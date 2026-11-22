@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode
 import { Annotation, Compartment, EditorState, StateEffect, StateField, Transaction } from "@codemirror/state";
 import { EditorView, getPanel, keymap, lineNumbers, placeholder, showPanel } from "@codemirror/view";
 import { defaultKeymap, history, historyField, historyKeymap } from "@codemirror/commands";
-import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
+import { findNext, openSearchPanel, search, searchKeymap, SearchQuery, setSearchQuery } from "@codemirror/search";
 import { syntaxHighlighting } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { html } from "@codemirror/lang-html";
@@ -14,6 +14,7 @@ import { NoteOutline } from "./NoteOutline";
 import { liveMarkdown } from "./markdownLive.tsx";
 import { attachmentMarkup, elementStylesheet, mergeNoteEditorStyles, type NoteEditorStyles } from "./noteFormat.ts";
 import { useNotebookPreferences } from "../notebookPreferences";
+import type { NotebookNotice } from "../notebookNotifications";
 import { imageClipboardContent, imageHelp } from "./clipboard.ts";
 import "./editor.css";
 
@@ -33,10 +34,15 @@ export interface NoteTabView {
 }
 export interface NoteEditorProps extends AttachmentReader {
   tabView?: NoteTabView;
+  searchRequest?: { query: string; stamp: number };
+  focusRequest?: number;
+  focusOrigin?: Element;
+  annotationAttachmentId?: string;
   format: "markdown" | "html";
   value: string;
   onChange(value: string): void;
   addAttachment(file: File): Promise<string>;
+  onNotify(notice: NotebookNotice): void;
   onPendingInsert?(operation: Promise<void>): void;
   styles: Record<string, unknown>;
   onStylesChange(styles: NoteEditorStyles): void;
@@ -46,6 +52,12 @@ export interface NoteEditorProps extends AttachmentReader {
 // Track pending insertions through intervening edits, undo, and concurrent drops.
 const anchorEffect = StateEffect.define<{ id: number; pos?: number }>();
 const externalValue = Annotation.define<boolean>();
+function annotationSource(markdown: string, attachmentId?: string) {
+  // A document imported without annotations consists of a single block widget.
+  // CodeMirror needs an editable line below it before the browser can place a caret.
+  return attachmentId && markdown.startsWith("![") && !markdown.includes("\n") &&
+    markdown.endsWith(`](mangoo-attachment:${attachmentId})`) ? markdown + "\n\n" : markdown;
+}
 const insertionPoints = StateField.define<ReadonlyMap<number, number>>({
   create: () => new Map(),
   update(points, tr) {
@@ -59,16 +71,19 @@ const insertionPoints = StateField.define<ReadonlyMap<number, number>>({
   }
 });
 
-function wrapSelection(view: EditorView, left: string, right: string) {
-  const { from, to } = view.state.selection.main;
+function toggleEmphasis(view: EditorView, marker: "*" | "**") {
+  const { from, to, anchor, head } = view.state.selection.main;
   const doc = view.state.doc;
-  const unwrap = from >= left.length && doc.sliceString(from - left.length, from) === left && doc.sliceString(to, to + right.length) === right;
-  const changeFrom = unwrap ? from - left.length : from;
-  const changeTo = unwrap ? to + right.length : to;
+  const surrounds = (delimiter: string) => from >= delimiter.length &&
+    doc.sliceString(from - delimiter.length, from) === delimiter && doc.sliceString(to, to + delimiter.length) === delimiter;
+  // Two stars encode bold alone. One or three stars include italic.
+  const unwrap = marker === "**" ? surrounds("**") : surrounds("*") && (!surrounds("**") || surrounds("***"));
+  const changeFrom = unwrap ? from - marker.length : from;
+  const changeTo = unwrap ? to + marker.length : to;
   const text = doc.sliceString(from, to);
-  const start = unwrap ? changeFrom : from + left.length;
-  view.dispatch({ changes: { from: changeFrom, to: changeTo, insert: unwrap ? text : left + text + right },
-    selection: { anchor: start, head: start + text.length }, userEvent: "input", scrollIntoView: true });
+  const shift = unwrap ? -marker.length : marker.length;
+  view.dispatch({ changes: { from: changeFrom, to: changeTo, insert: unwrap ? text : marker + text + marker },
+    selection: { anchor: anchor + shift, head: head + shift }, userEvent: "input", scrollIntoView: true });
   view.focus();
   return true;
 }
@@ -76,19 +91,24 @@ function wrapSelection(view: EditorView, left: string, right: string) {
 function prefixLine(view: EditorView, prefix: string) {
   const { from, to } = view.state.selection.main;
   const start = view.state.doc.lineAt(from).number;
-  const end = view.state.doc.lineAt(to).number;
-  const changes = [];
+  // Nonempty selections are half-open, including when made backwards.
+  const end = view.state.doc.lineAt(to > from ? to - 1 : to).number;
+  const missing = [];
+  const existing = [];
   for (let i = start; i <= end; i++) {
     const line = view.state.doc.line(i);
-    changes.push(line.text.startsWith(prefix) ? { from: line.from, to: line.from + prefix.length } : { from: line.from, insert: prefix });
+    const formatted = prefix === "- [ ] " ? /^- \[[ xX]\] /.test(line.text) : line.text.startsWith(prefix);
+    if (formatted) existing.push({ from: line.from, to: line.from + prefix.length });
+    else missing.push({ from: line.from, insert: prefix });
   }
-  view.dispatch({ changes, userEvent: "input", scrollIntoView: true });
+  view.dispatch({ changes: missing.length ? missing : existing, userEvent: "input", scrollIntoView: true });
   view.focus();
 }
 
 function Tool({ icon: Icon, label, onClick, pressed }: { icon: AppIcon; label: string; onClick(): void; pressed?: boolean }) {
   return <button className="nb-tool" type="button" aria-label={label} title={label} aria-pressed={pressed}
-    onMouseDown={e => e.preventDefault()} onClick={onClick}><Icon size={16} aria-hidden="true" /></button>;
+    onMouseDown={e => e.preventDefault()} onClick={onClick}><Icon size={16} aria-hidden="true" />
+  </button>;
 }
 
 export function NoteEditor(props: NoteEditorProps) {
@@ -98,6 +118,7 @@ export function NoteEditor(props: NoteEditorProps) {
   latest.current = props;
   const host = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const lastFocusRequest = useRef(0);
   const input = useRef<HTMLInputElement>(null);
   const sequence = useRef(0);
   const compartment = useMemo(() => new Compartment(), []);
@@ -114,10 +135,10 @@ export function NoteEditor(props: NoteEditorProps) {
   }, [props.tabView, tabSourceMode, tabHtmlMode, interactive, tabOutline]);
   const [styleAnchor, setStyleAnchor] = useState<HTMLElement | null>(null);
   const [previewStyles, setPreviewStyles] = useState<NoteEditorStyles | null>(null);
-  const [status, setStatus] = useState("");
-  const [busy, setBusy] = useState(0);
+  const [pendingUploads, setPendingUploads] = useState(0);
   const [cursor, setCursor] = useState({ offset: 0, line: 1, column: 1, lines: 1 });
   const lastEditorValue = useRef(value);
+  const emptyAnnotation = useRef<string>();
   const outlineButton = useRef<HTMLButtonElement>(null);
   const resolveAttachment = useCallback((id: string) => latest.current.resolveAttachment(id), []);
   const renderAttachment = useCallback((id: string, name: string): ReactNode =>
@@ -133,22 +154,30 @@ export function NoteEditor(props: NoteEditorProps) {
   const uploadAndInsert = useCallback(async (files: File[], pos?: number, clipboard?: NonNullable<ReturnType<typeof imageClipboardContent>>) => {
     const view = viewRef.current;
     if (!view || (!files.length && !clipboard)) return;
+    const { addAttachment, onNotify } = latest.current;
     const id = ++sequence.current;
     const selected = view.state.selection.main;
     const selectedText = clipboard && pos === undefined ? view.state.sliceDoc(selected.from, selected.to) : "";
     view.dispatch({ effects: [anchorEffect.of({ id, pos: pos ?? selected.to }), anchorEffect.of({ id: -id, pos: selected.from })] });
-    setBusy(n => n + 1);
-    setStatus("");
+    setPendingUploads(count => count + 1);
     const failed: string[] = [];
     const markup: string[] = [];
     const ids: Array<string | undefined> = [];
     for (const file of files) {
-      if (viewRef.current !== view) return;
+      if (viewRef.current !== view) break;
       try {
-        const attachment = await latest.current.addAttachment(file);
+        const attachment = await addAttachment(file);
         ids.push(attachment);
         markup.push(attachmentMarkup(format, attachment, file));
       } catch (reason) { ids.push(undefined); failed.push(`${file.name} · ${reason instanceof Error ? reason.message : String(reason)}`); }
+    }
+    if (failed.length) {
+      const count = failed.length;
+      onNotify({
+        status: "failed", title: zh ? "笔记附件保存失败" : "Could not save note attachments",
+        summary: zh ? `${count} 个附件保存失败` : `${count} attachment${count === 1 ? "" : "s"} could not be saved`,
+        detail: (clipboard?.linkedOnly ? [...failed, imageHelp(zh)] : failed).join("\n"),
+      });
     }
     if (viewRef.current !== view) return;
     const at = view.state.field(insertionPoints).get(id);
@@ -162,9 +191,10 @@ export function NoteEditor(props: NoteEditorProps) {
     const start = view.state.field(insertionPoints).get(-id) ?? at;
     const from = clipboard && selectedText && view.state.sliceDoc(start, at) === selectedText ? start : at;
     view.dispatch({ changes: { from, to: at, insert }, effects: [anchorEffect.of({ id }), anchorEffect.of({ id: -id })], userEvent: "input" });
-    setBusy(n => n - 1);
-    if (clipboard?.linkedOnly) failed.push(imageHelp(zh));
-    if (failed.length) setStatus(failed.join(" · "));
+    setPendingUploads(count => count - 1);
+    if (clipboard?.linkedOnly && !failed.length) {
+      onNotify({ status: "succeeded", title: zh ? "已插入图片链接" : "Image link inserted", summary: imageHelp(zh) });
+    }
   }, [format, zh]);
   const insertFiles = useCallback((...args: Parameters<typeof uploadAndInsert>) => {
     const operation = uploadAndInsert(...args);
@@ -175,9 +205,12 @@ export function NoteEditor(props: NoteEditorProps) {
   useLayoutEffect(() => {
     if (!host.current) return;
     const saved = latest.current.tabView;
-    const source = latest.current.value;
+    const stored = latest.current.value;
+    const source = annotationSource(stored, latest.current.annotationAttachmentId);
+    emptyAnnotation.current = source !== stored ? stored : undefined;
     const undo = saved?.undo;
-    const selection = saved?.anchor === undefined ? undefined : {
+    const selection = latest.current.annotationAttachmentId && (source !== stored || saved?.anchor === undefined)
+      ? { anchor: source.length } : saved?.anchor === undefined ? undefined : {
       anchor: Math.min(saved.anchor, source.length), head: Math.min(saved.head ?? saved.anchor, source.length),
     };
     const view = new EditorView({
@@ -197,8 +230,8 @@ export function NoteEditor(props: NoteEditorProps) {
           spellcheck: format === "markdown" ? "true" : "false" }),
         placeholder(zh ? (format === "html" ? "输入 HTML…" : "开始书写…") : (format === "html" ? "Write HTML…" : "Start writing…")),
         keymap.of([...(format === "markdown" ? [
-          { key: "Mod-b", run: (editor: EditorView) => wrapSelection(editor, "**", "**") },
-          { key: "Mod-i", run: (editor: EditorView) => wrapSelection(editor, "*", "*") }
+          { key: "Mod-b", run: (editor: EditorView) => toggleEmphasis(editor, "**") },
+          { key: "Mod-i", run: (editor: EditorView) => toggleEmphasis(editor, "*") }
         ] : []), ...searchKeymap, ...historyKeymap, ...defaultKeymap]),
         EditorView.updateListener.of(update => {
           // CodeMirror creates its search and go-to-line controls outside React.
@@ -212,12 +245,23 @@ export function NoteEditor(props: NoteEditorProps) {
                 const content = button.ownerDocument.createElement("span");
                 content.dataset.buttonContent = "";
                 button.replaceChild(content, label);
-                content.append(label);
+                if (button.name === "next" || button.name === "prev" || button.name === "close") {
+                  button.title = button.name === "next" ? (zh ? "下一个匹配项" : "Next match")
+                    : button.name === "prev" ? (zh ? "上一个匹配项" : "Previous match")
+                    : (zh ? "关闭查找" : "Close search");
+                  button.setAttribute("aria-label", button.title);
+                  content.setAttribute("aria-hidden", "true");
+                  content.textContent = button.name === "next" ? "↓" : button.name === "prev" ? "↑" : "×";
+                } else {
+                  content.append(label);
+                }
               }
             }
           }
           if (update.docChanged && update.transactions.some(t => !t.annotation(externalValue))) {
-            lastEditorValue.current = update.state.doc.toString();
+            const edited = update.state.doc.toString();
+            lastEditorValue.current = emptyAnnotation.current !== undefined && edited === emptyAnnotation.current + "\n\n"
+              ? emptyAnnotation.current : edited;
             latest.current.onChange(lastEditorValue.current);
           }
           if (update.selectionSet || update.docChanged) {
@@ -264,6 +308,7 @@ export function NoteEditor(props: NoteEditorProps) {
       ] })
     });
     viewRef.current = view;
+    setPendingUploads(0);
     const offset = view.state.selection.main.head;
     const line = view.state.doc.lineAt(offset);
     setCursor({ offset, line: line.number, column: offset - line.from + 1, lines: view.state.doc.lines });
@@ -294,11 +339,48 @@ export function NoteEditor(props: NoteEditorProps) {
     const editor = viewRef.current;
     if (editor && lastEditorValue.current !== value) {
       lastEditorValue.current = value;
-      if (editor.state.doc.toString() !== value) editor.dispatch({
-        changes: { from: 0, to: editor.state.doc.length, insert: value },
+      const source = annotationSource(value, props.annotationAttachmentId);
+      emptyAnnotation.current = source !== value ? value : undefined;
+      if (editor.state.doc.toString() !== source) editor.dispatch({
+        changes: { from: 0, to: editor.state.doc.length, insert: source },
+        ...(source !== value ? { selection: { anchor: source.length } } : {}),
         annotations: [externalValue.of(true), Transaction.addToHistory.of(false)] });
     }
-  }, [value]);
+  }, [value, props.annotationAttachmentId]);
+
+  useLayoutEffect(() => {
+    const request = props.focusRequest;
+    const editor = viewRef.current;
+    if (!request || request <= lastFocusRequest.current || !showEditor || !editor) return;
+    // Ancestor refs remove inert after child layout effects. Focus after the
+    // complete commit, before the workspace's passive-effect request cleanup.
+    const frame = requestAnimationFrame(() => {
+      if (viewRef.current !== editor || latest.current.focusRequest !== request) return;
+      const active = document.activeElement;
+      if (active !== document.body && !editor.dom.contains(active) && !latest.current.focusOrigin?.contains(active)) return;
+      editor.focus();
+      if (editor.hasFocus) {
+        lastFocusRequest.current = request;
+        if (latest.current.annotationAttachmentId) {
+          editor.dispatch({ effects: EditorView.scrollIntoView(editor.state.selection.main.head) });
+        }
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [props.focusRequest, showEditor, compartment, format, insertFiles, live, zh]);
+
+  useLayoutEffect(() => {
+    const request = props.searchRequest;
+    const editor = viewRef.current;
+    if (!request?.query || !editor) return;
+    if (format === "html") setHtmlMode(current => (current ?? preferences.htmlMode) === "preview" ? "split" : current);
+    editor.dispatch({ selection: { anchor: 0 }, effects: setSearchQuery.of(new SearchQuery({ search: request.query, literal: true })) });
+    const frame = requestAnimationFrame(() => {
+      openSearchPanel(editor);
+      findNext(editor);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [props.searchRequest]);
 
   const apply = (action: (editor: EditorView) => void) => { if (viewRef.current) action(viewRef.current); };
   const styleSheet = useMemo(() => elementStylesheet(currentStyles, false), [currentStyles]);
@@ -313,24 +395,26 @@ export function NoteEditor(props: NoteEditorProps) {
             label={(zh ? ["代码", "对照", "网页"] : ["Code", "Split", "Page"])[index]}
             pressed={htmlMode === mode} onClick={() => setHtmlMode(mode)} />)}
       </div>
-      {format === "markdown" && <div className="nb-format-tools">
-        <Tool icon={icons.Heading2} label={zh ? "二级标题" : "Heading 2"} onClick={() => apply(v => prefixLine(v, "## "))} />
-        <Tool icon={icons.Bold} label={zh ? "粗体 (Ctrl+B)" : "Bold (Ctrl+B)"} onClick={() => apply(v => wrapSelection(v, "**", "**"))} />
-        <Tool icon={icons.Italic} label={zh ? "斜体 (Ctrl+I)" : "Italic (Ctrl+I)"} onClick={() => apply(v => wrapSelection(v, "*", "*"))} />
-        <Tool icon={icons.Quote} label={zh ? "引用" : "Block quote"} onClick={() => apply(v => prefixLine(v, "> "))} />
-        <Tool icon={icons.ListBullets} label={zh ? "项目列表" : "Bullet list"} onClick={() => apply(v => prefixLine(v, "- "))} />
-        <Tool icon={icons.ListTodo} label={zh ? "任务列表" : "Task list"} onClick={() => apply(v => prefixLine(v, "- [ ] "))} />
+      {showEditor && <div className="nb-format-tools" role="group" aria-label={zh ? "正文编辑" : "Edit content"}>
+        {format === "markdown" && <>
+          <Tool icon={icons.Heading2} label={zh ? "二级标题" : "Heading 2"} onClick={() => apply(v => prefixLine(v, "## "))} />
+          <Tool icon={icons.Bold} label={zh ? "粗体 (Ctrl+B)" : "Bold (Ctrl+B)"} onClick={() => apply(v => toggleEmphasis(v, "**"))} />
+          <Tool icon={icons.Italic} label={zh ? "斜体 (Ctrl+I)" : "Italic (Ctrl+I)"} onClick={() => apply(v => toggleEmphasis(v, "*"))} />
+          <Tool icon={icons.Quote} label={zh ? "引用" : "Block quote"} onClick={() => apply(v => prefixLine(v, "> "))} />
+          <Tool icon={icons.ListBullets} label={zh ? "项目列表" : "Bullet list"} onClick={() => apply(v => prefixLine(v, "- "))} />
+          <Tool icon={icons.ListTodo} label={zh ? "任务列表" : "Task list"} onClick={() => apply(v => prefixLine(v, "- [ ] "))} />
+        </>}
+        <Tool icon={icons.Paperclip} label={zh ? "插入图片或文件" : "Insert image or file"} onClick={() => input.current?.click()} />
       </div>}
-      <div className="nb-editor-end">
+      <input ref={input} type="file" multiple hidden onChange={e => {
+        const files = Array.from(e.currentTarget.files ?? []); e.currentTarget.value = ""; void insertFiles(files);
+      }} />
+      <div className="nb-editor-end" role="group" aria-label={zh ? "查找与显示" : "Find and display"}>
         {format === "html" && showHtml && <label className="nb-interactive"><input type="checkbox" checked={interactive}
           onChange={e => setInteractive(e.target.checked)} />{zh ? "运行脚本" : "Run scripts"}</label>}
         <Tool icon={icons.Search} label={zh ? "查找正文 (Ctrl+F)" : "Find in note (Ctrl+F)"} onClick={() => {
           if (!showEditor) setHtmlMode("split");
           requestAnimationFrame(() => apply(openSearchPanel));
-        }} />
-        <Tool icon={icons.Paperclip} label={zh ? "插入图片或文件" : "Insert image or file"} onClick={() => input.current?.click()} />
-        <input ref={input} type="file" multiple hidden onChange={e => {
-          const files = Array.from(e.currentTarget.files ?? []); e.currentTarget.value = ""; void insertFiles(files);
         }} />
         <button className="nb-tool" type="button" title={zh ? "元素样式" : "Element styles"} aria-label={zh ? "元素样式" : "Element styles"}
           aria-haspopup="dialog" aria-expanded={Boolean(styleAnchor)} onClick={e => setStyleAnchor(e.currentTarget)}><icons.Palette size={16} /></button>
@@ -339,7 +423,7 @@ export function NoteEditor(props: NoteEditorProps) {
           aria-expanded={outline} onClick={() => setOutline(!outline)}><icons.LayoutList size={16} /></button>}
       </div>
     </div>
-    {(busy > 0 || status) && <div className="nb-editor-status" role="status">{status || (zh ? "正在保存附件…" : "Saving attachments…")}</div>}
+    {pendingUploads > 0 && <div className="nb-editor-status" role="status">{zh ? "正在保存附件…" : "Saving attachments…"}</div>}
     <div className="nb-editor-panes" data-split={showEditor && showHtml}>
       <div ref={host} hidden={!showEditor} className={isLive ? "nb-writing" : "nb-source"} />
       {showHtml && <HtmlPreview source={value} interactive={interactive} styles={currentStyles} zh={zh}
@@ -351,11 +435,11 @@ export function NoteEditor(props: NoteEditorProps) {
         })}
         onClose={() => { setOutline(false); outlineButton.current?.focus(); }} />}
     </div>
-    <footer className="nb-editor-foot">
+    {showEditor && <footer className="nb-editor-foot">
       <span>{format === "html" ? "HTML" : "Markdown"}</span>
       <span>{cursor.lines.toLocaleString()} {zh ? "行" : "lines"}</span>
-      {showEditor && <span>{zh ? `第 ${cursor.line} 行，第 ${cursor.column} 列` : `Line ${cursor.line}, Col ${cursor.column}`}</span>}
-    </footer>
+      <span>{zh ? `第 ${cursor.line} 行，第 ${cursor.column} 列` : `Line ${cursor.line}, Col ${cursor.column}`}</span>
+    </footer>}
     <style>{styleSheet}</style>
     <NoteStylePanel anchor={styleAnchor} zh={zh} styles={styles} inheritedStyles={inheritedStyles}
       onChange={onStylesChange} onPreview={setPreviewStyles} onClose={() => setStyleAnchor(null)} />

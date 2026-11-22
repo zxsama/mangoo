@@ -11,6 +11,52 @@ function file(path: string, body: BlobPart, type: string) {
   return result;
 }
 
+async function testPagePalettes(host: HTMLElement, root: ReturnType<typeof createRoot>) {
+  host.style.colorScheme = "dark";
+  host.style.backgroundColor = "Canvas";
+  const clear = "rgba(0, 0, 0, 0)", white = "rgb(255, 255, 255)";
+  const samples = [
+    { html: "<style>@namespace s url(http://www.w3.org/2000/svg); s|svg {color:red}</style>", ink: white, backgrounds: [clear, clear] },
+    { html: "<style>body{background:transparent}</style>", ink: white, backgrounds: [clear, clear] },
+    { html: "<style>body{background:none}</style>", ink: white, backgrounds: [clear, clear] },
+    { html: "<style>body{background:white}</style>", ink: "rgb(0, 0, 0)", backgrounds: [clear, white] },
+    { html: '<body class="article"><style>@media screen { .article{color:#222} }</style>', ink: "rgb(34, 34, 34)", backgrounds: [white, clear] },
+    { html: '<meta name="color-scheme" content="dark"><body style="color:#eee">', ink: "rgb(238, 238, 238)", backgrounds: [getComputedStyle(host).backgroundColor, clear] },
+    { html: "", styles: { body: { color: "#161616" } }, ink: "rgb(22, 22, 22)", backgrounds: [white, clear] }
+  ];
+  const report = `<script>onload = () => parent.postMessage({palette: [
+    getComputedStyle(document.body).color, getComputedStyle(document.documentElement).backgroundColor,
+    getComputedStyle(document.body).backgroundColor
+  ], scheme: [matchMedia("(prefers-color-scheme: dark)").matches, getComputedStyle(document.documentElement).colorScheme, document.querySelector('meta[name="color-scheme"]').content]}, "*")</script>`;
+  const seen = new Set<number>();
+  await new Promise<void>((resolve, reject) => {
+    function finish(error?: Error) {
+      clearTimeout(timer);
+      window.removeEventListener("message", receive);
+      if (error) reject(error); else resolve();
+    }
+    function receive(event: MessageEvent) {
+      if (event.origin !== "null" || !Array.isArray(event.data?.palette)) return;
+      const frame = Array.from(host.querySelectorAll("iframe")).find(frame => frame.contentWindow === event.source);
+      const id = frame?.closest<HTMLElement>("[data-palette-sample]")?.dataset.paletteSample;
+      if (id === undefined) return;
+      const index = Number(id);
+      const sample = samples[index];
+      if (JSON.stringify(event.data.palette) !== JSON.stringify([sample.ink, ...sample.backgrounds])) {
+        return finish(new Error(`Unexpected palette for HTML sample ${index}: ${event.data.palette.join(" / ")} (${getComputedStyle(frame!).colorScheme}: ${event.data.scheme})`));
+      }
+      seen.add(index);
+      if (seen.size === samples.length) finish();
+    }
+    const timer = setTimeout(() => finish(new Error("Timed out reading isolated HTML palettes")), 5000);
+    window.addEventListener("message", receive);
+    root.render(samples.map((sample, index) => <div key={index} data-palette-sample={index}>
+      <HtmlPreview source={sample.html + "<p>Example</p>" + report} styles={sample.styles ?? {}} interactive zh
+        resolveAttachment={async () => { throw new Error("Unexpected attachment in palette test"); }} />
+    </div>));
+  });
+}
+
 export async function testCssImportAndArchive() {
   const nativeFetch = window.fetch;
   const nativeClick = HTMLAnchorElement.prototype.click;
@@ -105,6 +151,7 @@ export async function testCssImportAndArchive() {
     }} />);
     const actual = await colors;
     ensure(JSON.stringify(actual) === '["255,0,0,255","255,0,0,255","0,0,255,255"]', "Incorrect rendered CSS colors " + JSON.stringify(actual));
+    await testPagePalettes(host, root);
   } finally {
     root.unmount(); host.remove(); HTMLAnchorElement.prototype.click = nativeClick; URL.createObjectURL = nativeObjectUrl;
     window.fetch = nativeFetch; window.mangooDesktop = desktop;

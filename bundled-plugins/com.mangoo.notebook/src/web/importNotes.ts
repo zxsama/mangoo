@@ -15,6 +15,50 @@ const imageMimeByExtension: Record<string, string> = {
 };
 export const importFormats =
   ".md,.markdown,.mdown,.html,.htm,.txt,.pdf,.epub,.doc,.docx,.docm,.xls,.xlsx,.xlsm,.ppt,.pptx,.pptm,.odt,.ods,.odp,.rtf,.csv,.json,.png,.jpg,.jpeg,.gif,.webp,.avif,.bmp,.svg,.css,.js,.mjs,.zip";
+
+export interface NoteImportOptions {
+  /** Finish the current file, then stop without interrupting committed writes. */
+  signal?: AbortSignal;
+}
+
+export interface NoteImportResult {
+  last?: NotebookNote;
+  missing: string[];
+  imported: Pick<NotebookNote, "id" | "title" | "format">[];
+  failures: { name: string; message: string }[];
+  /** Unsupported/unused files and files left after cancellation or a stopped batch. */
+  skipped: string[];
+  cancelled: boolean;
+  stoppedReason?: string;
+}
+
+class ImportCleanupError extends Error {}
+
+async function discardFailedNote(created: NotebookNote, options: NoteRequestOptions, cause: unknown): Promise<never> {
+  try {
+    await createCoreClient().deleteNote(created.id, created.revision, options);
+  } catch {
+    throw new ImportCleanupError("未完成的笔记未能清理，已停止后续导入。请检查笔记列表后重试。", { cause });
+  }
+  throw cause;
+}
+
+function mustStopImport(cause: unknown): boolean {
+  return cause instanceof ImportCleanupError || cause instanceof TypeError ||
+    (cause instanceof CoreApiError && ([401, 403, 404, 409].includes(cause.status) || cause.status >= 500));
+}
+
+function importFailureMessage(file: File, cause: unknown): string {
+  let message = cause instanceof Error ? cause.message : String(cause);
+  if (cause instanceof CoreApiError) {
+    message = [401, 403].includes(cause.status) ? "当前会话已失效或无权访问，请重新打开笔记后重试。"
+      : [404, 409].includes(cause.status) ? "笔记库或当前会话已变化，已停止后续导入，请刷新后重试。"
+      : "笔记服务未能完成请求，请稍后重试。";
+  } else if (/\.zip$/i.test(file.name) && !(cause instanceof ImportCleanupError)) {
+    message = "无法读取 ZIP 笔记归档，文件可能已损坏或格式不受支持。";
+  }
+  return `${file.name} 导入失败：${message}`;
+}
 export function attachmentMarkup(name: string, id: string) {
   return `![${name.replace(/[\\\[\]\r\n]/g, " ")}](mangoo-attachment:${id})`;
 }
@@ -49,6 +93,7 @@ async function importArchive(
     if (!entries.has(noteArchiveManifest)) return;
     const manifest = JSON.parse(await (await entryBlob(noteArchiveManifest)).text());
     if (
+      !manifest || typeof manifest !== "object" ||
       manifest.version !== 1 ||
       !["markdown", "html", "document"].includes(manifest.format) ||
       typeof manifest.title !== "string" ||
@@ -94,8 +139,7 @@ async function importArchive(
         options,
       );
     } catch (cause) {
-      await client.deleteNote(created.id, created.revision, options).catch(() => {});
-      throw cause;
+      return discardFailedNote(created, options, cause);
     }
   } finally {
     await reader.close();
@@ -108,7 +152,13 @@ export async function importNoteFiles(
   progress: (filename: string) => void,
   folderId: string | null = null,
   onImported?: (note: NotebookNote) => void,
-) {
+  controls: NoteImportOptions = {},
+): Promise<NoteImportResult> {
+  const signals = [controls.signal, options.signal];
+  // Request cancellation can race a successful server write. Keep each file's
+  // writes/cleanup intact and observe cancellation only at file boundaries.
+  options = { ...options, signal: undefined };
+  const result: NoteImportResult = { missing: [], imported: [], failures: [], skipped: [], cancelled: false };
   const client = createCoreClient();
   const consumed = new Set<File>();
   const names = new Map<string, File[]>();
@@ -116,16 +166,18 @@ export async function importNoteFiles(
   const missing = new Set<string>();
   const directories = new Map<string, string>();
   const siblingKey = (parent: string | null, name: string) => (parent ?? "") + "/" + name.trim().normalize("NFC").toLowerCase();
-  if (files.some(file => file.webkitRelativePath)) {
-    const tree = await client.getNotebookTree(options);
-    for (const folder of tree.folders) {
-      const key = siblingKey(folder.parentId, folder.name);
-      if (!directories.has(key)) directories.set(key, folder.id);
-    }
-  }
+  let treeLoaded = false;
   async function parentFor(file: File) {
     let parent = folderId;
     if (!file.webkitRelativePath) return parent;
+    if (!treeLoaded) {
+      const tree = await client.getNotebookTree(options);
+      for (const folder of tree.folders) {
+        const key = siblingKey(folder.parentId, folder.name);
+        if (!directories.has(key)) directories.set(key, folder.id);
+      }
+      treeLoaded = true;
+    }
     for (const part of file.webkitRelativePath.split("/").slice(0, -1)) {
       const key = siblingKey(parent, part);
       let child = directories.get(key);
@@ -146,7 +198,6 @@ export async function importNoteFiles(
     }
     return parent;
   }
-  let last: NotebookNote | undefined;
   for (const file of files) {
     const key = file.name.toLowerCase();
     names.set(key, [...(names.get(key) ?? []), file]);
@@ -155,154 +206,168 @@ export async function importNoteFiles(
   const sorted = [...files].sort((a, b) => Number(sidecar.test(a.name)) - Number(sidecar.test(b.name)));
   for (const file of sorted) {
     if (consumed.has(file)) continue;
-    if (/\.(css|m?js)$/i.test(file.name) && files.length > 1) continue;
+    if (signals.some(signal => signal?.aborted)) result.cancelled = true;
     if (
-      file.webkitRelativePath &&
-      !importFormats.split(",").includes("." + file.name.split(".").pop()?.toLowerCase())
-    )
+      result.cancelled || result.stoppedReason ||
+      (/\.(css|m?js)$/i.test(file.name) && files.length > 1) ||
+      (file.webkitRelativePath && !importFormats.split(",").includes("." + file.name.split(".").pop()?.toLowerCase()))
+    ) {
+      result.skipped.push(file.webkitRelativePath || file.name);
       continue;
-    progress(file.name);
-    // Only materialize directories for surviving notes/documents. Sidecars
-    // consumed as attachments keep their relative links inside the note.
-    const parentId = await parentFor(file);
-    if (/\.zip$/i.test(file.name)) {
-      const imported = await importArchive(file, options, parentId);
-      if (imported) {
-        last = imported;
-        onImported?.(imported);
-        continue;
-      }
     }
-    const html = /\.html?$/i.test(file.name);
-    const document = !noteText.test(file.name);
-    const title = document ? file.name : file.name.replace(/\.[^.]+$/, "") || file.name;
-    const created = await client.createNote(
-      { title, folderId: parentId, format: document ? "document" : html ? "html" : "markdown", markdown: "", styles: {} },
-      options,
-    );
-    try {
-      const uploads = new Map<File, string>();
-      const embedded = new Map<string, string>();
-      const find = (src: string, owner = file): File | undefined => {
-        if (/^[a-z][\w+.-]*:|^\/\/|^#/i.test(src)) return;
-        const base = "https://files.invalid/" + (owner.webkitRelativePath || owner.name).split("/").map(encodeURIComponent).join("/");
-        const pathname = new URL(src.replaceAll("\\", "/"), base).pathname.slice(1);
-        let path: string;
-        try { path = decodeURIComponent(pathname.replace(/%(?![\da-f]{2})/gi, "%25")); }
-        catch { return; }
-        if (owner.webkitRelativePath) return paths.get(path);
-        const byName = names.get(path.split("/").pop()!.toLowerCase());
-        return byName?.length === 1 ? byName[0] : undefined;
-      };
-      const upload = async (linked: File) => {
-        const existing = uploads.get(linked);
-        if (existing) return existing;
-        consumed.add(linked);
-        const imageType = imageMimeByExtension[linked.name.split(".").at(-1)?.toLowerCase() ?? ""];
-        const normalized = imageType && (!linked.type || linked.type === "application/octet-stream")
-          ? new File([linked], linked.name, { type: imageType, lastModified: linked.lastModified }) : linked;
-        const attachment = await client.uploadNoteAttachment(created.id, normalized, options);
-        const ref = "mangoo-attachment:" + attachment.id;
-        uploads.set(linked, ref);
-        return ref;
-      };
-      const collect = async (src: string) => {
-        if (embedded.has(src)) return embedded.get(src)!;
-        const linked = imageDataFile(src) ?? find(src);
-        if (!linked) {
-          if (!src.startsWith("mangoo-attachment:"))
-            missing.add(src.startsWith("data:") ? "内嵌图像" : src);
-          return src;
-        }
-        const value = await upload(linked);
-        if (src.startsWith("data:")) embedded.set(src, value);
-        return value;
-      };
-      const collectCssImage = async (src: string, owner: File) => {
-        if (src.startsWith("mangoo-attachment:")) return;
-        const linked = find(src, owner);
-        if (!linked) {
-          if (isImageFile({ name: src.split(/[?#]/)[0], type: "" })) missing.add(src);
-          return;
-        }
-        if (!isImageFile(linked)) return;
-        const fragment = src.indexOf("#");
-        return await upload(linked) + (fragment < 0 ? "" : src.slice(fragment));
-      };
-      let markdown: string;
-      if (!noteText.test(file.name)) {
-        const resource = await client.uploadNoteAttachment(created.id, file, options);
-        markdown = attachmentMarkup(file.name, resource.id);
-      } else if (html) {
-        const doc = new DOMParser().parseFromString(await file.text(), "text/html");
-        await rewriteDocumentCss(doc, (src) => collectCssImage(src, file));
-        for (const element of doc.querySelectorAll<HTMLImageElement>("img[src]")) {
-          element.setAttribute("src", await collect(element.getAttribute("src")!));
-          element.removeAttribute("srcset");
-        }
-        for (const element of doc.querySelectorAll('script[src],link[rel~="stylesheet"][href]')) {
-          const script = element.tagName === "SCRIPT";
-          const source = element.getAttribute(script ? "src" : "href")!;
-          const linked = find(source);
-          if (!linked) {
-            missing.add(source);
-            continue;
-          }
-          consumed.add(linked);
-          const replacement = doc.createElement(script ? "script" : "style");
-          if (script && element.getAttribute("type"))
-            replacement.setAttribute("type", element.getAttribute("type")!);
-          const contents = await linked.text();
-          if (!script && element.hasAttribute("media")) replacement.setAttribute("media", element.getAttribute("media")!);
-          replacement.textContent = script ? contents : await rewriteCssImageUrls(contents, (src) => collectCssImage(src, linked));
-          element.replaceWith(replacement);
-        }
-        markdown = "<!doctype html>\n" + doc.documentElement.outerHTML;
-      } else {
-        markdown = await file.text();
-        const urls: SyntaxNode[] = [];
-        const referenceIds = new Set<string>();
-        const definitions = new Map<string, SyntaxNode>();
-        const labelKey = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
-        if (markdown.includes("![")) markdownParser.parse(markdown).iterate({ enter(cursor) {
-          const node = cursor.node;
-          if (node.name === "Image") {
-            const url = node.getChild("URL");
-            if (url) { urls.push(url); return false; }
-            const label = node.getChild("LinkLabel");
-            const marks = node.getChildren("LinkMark");
-            const alt = marks.length > 1 ? markdown.slice(marks[0].to, marks[1].from) : "";
-            referenceIds.add(labelKey((label && markdown.slice(label.from + 1, label.to - 1)) || alt));
-          } else if (node.name === "LinkReference") {
-            const label = node.getChild("LinkLabel"), url = node.getChild("URL");
-            if (label && url) {
-              const key = labelKey(markdown.slice(label.from + 1, label.to - 1));
-              if (!definitions.has(key)) definitions.set(key, url);
-            }
-          }
-        } });
-        for (const key of referenceIds) {
-          const definition = definitions.get(key);
-          if (definition) urls.push(definition);
-        }
-        for (const url of urls.sort((a, b) => b.from - a.from)) {
-          const original = markdown.slice(url.from, url.to);
-          const value = await collect(original.replace(/^<|>$/g, "").replace(/\\([()])/g, "$1"));
-          markdown = markdown.slice(0, url.from) + value + markdown.slice(url.to);
-        }
+    progress(file.name);
+    let imported: NotebookNote;
+    const noteConsumed = new Set<File>();
+    const noteMissing = new Set<string>();
+    const importFile = async (): Promise<NotebookNote> => {
+      // Only materialize directories for surviving notes/documents. Sidecars
+      // consumed as attachments keep their relative links inside the note.
+      const parentId = await parentFor(file);
+      if (/\.zip$/i.test(file.name)) {
+        const archived = await importArchive(file, options, parentId);
+        if (archived) return archived;
       }
-      last = await client.updateNote(
-        created.id,
-        { title, format: created.format, markdown, styles: {}, expectedRevision: created.revision },
+      const html = /\.html?$/i.test(file.name);
+      const document = !noteText.test(file.name);
+      const title = document ? file.name : file.name.replace(/\.[^.]+$/, "") || file.name;
+      const created = await client.createNote(
+        { title, folderId: parentId, format: document ? "document" : html ? "html" : "markdown", markdown: "", styles: {} },
         options,
       );
-      onImported?.(last);
+      try {
+        const uploads = new Map<File, string>();
+        const embedded = new Map<string, string>();
+        const find = (src: string, owner = file): File | undefined => {
+          if (/^[a-z][\w+.-]*:|^\/\/|^#/i.test(src)) return;
+          const base = "https://files.invalid/" + (owner.webkitRelativePath || owner.name).split("/").map(encodeURIComponent).join("/");
+          const pathname = new URL(src.replaceAll("\\", "/"), base).pathname.slice(1);
+          let path: string;
+          try { path = decodeURIComponent(pathname.replace(/%(?![\da-f]{2})/gi, "%25")); }
+          catch { return; }
+          if (owner.webkitRelativePath) return paths.get(path);
+          const byName = names.get(path.split("/").pop()!.toLowerCase());
+          return byName?.length === 1 ? byName[0] : undefined;
+        };
+        const upload = async (linked: File) => {
+          const existing = uploads.get(linked);
+          if (existing) return existing;
+          noteConsumed.add(linked);
+          const imageType = imageMimeByExtension[linked.name.split(".").at(-1)?.toLowerCase() ?? ""];
+          const normalized = imageType && (!linked.type || linked.type === "application/octet-stream")
+            ? new File([linked], linked.name, { type: imageType, lastModified: linked.lastModified }) : linked;
+          const attachment = await client.uploadNoteAttachment(created.id, normalized, options);
+          const ref = "mangoo-attachment:" + attachment.id;
+          uploads.set(linked, ref);
+          return ref;
+        };
+        const collect = async (src: string) => {
+          if (embedded.has(src)) return embedded.get(src)!;
+          const linked = imageDataFile(src) ?? find(src);
+          if (!linked) {
+            if (!src.startsWith("mangoo-attachment:"))
+              noteMissing.add(src.startsWith("data:") ? "内嵌图像" : src);
+            return src;
+          }
+          const value = await upload(linked);
+          if (src.startsWith("data:")) embedded.set(src, value);
+          return value;
+        };
+        const collectCssImage = async (src: string, owner: File) => {
+          if (src.startsWith("mangoo-attachment:")) return;
+          const linked = find(src, owner);
+          if (!linked) {
+            if (isImageFile({ name: src.split(/[?#]/)[0], type: "" })) noteMissing.add(src);
+            return;
+          }
+          if (!isImageFile(linked)) return;
+          const fragment = src.indexOf("#");
+          return await upload(linked) + (fragment < 0 ? "" : src.slice(fragment));
+        };
+        let markdown: string;
+        if (!noteText.test(file.name)) {
+          const resource = await client.uploadNoteAttachment(created.id, file, options);
+          markdown = attachmentMarkup(file.name, resource.id);
+        } else if (html) {
+          const doc = new DOMParser().parseFromString(await file.text(), "text/html");
+          await rewriteDocumentCss(doc, (src) => collectCssImage(src, file));
+          for (const element of doc.querySelectorAll<HTMLImageElement>("img[src]")) {
+            element.setAttribute("src", await collect(element.getAttribute("src")!));
+            element.removeAttribute("srcset");
+          }
+          for (const element of doc.querySelectorAll('script[src],link[rel~="stylesheet"][href]')) {
+            const script = element.tagName === "SCRIPT";
+            const source = element.getAttribute(script ? "src" : "href")!;
+            const linked = find(source);
+            if (!linked) {
+              noteMissing.add(source);
+              continue;
+            }
+            noteConsumed.add(linked);
+            const replacement = doc.createElement(script ? "script" : "style");
+            if (script && element.getAttribute("type"))
+              replacement.setAttribute("type", element.getAttribute("type")!);
+            const contents = await linked.text();
+            if (!script && element.hasAttribute("media")) replacement.setAttribute("media", element.getAttribute("media")!);
+            replacement.textContent = script ? contents : await rewriteCssImageUrls(contents, (src) => collectCssImage(src, linked));
+            element.replaceWith(replacement);
+          }
+          markdown = "<!doctype html>\n" + doc.documentElement.outerHTML;
+        } else {
+          markdown = await file.text();
+          const urls: SyntaxNode[] = [];
+          const referenceIds = new Set<string>();
+          const definitions = new Map<string, SyntaxNode>();
+          const labelKey = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
+          if (markdown.includes("![")) markdownParser.parse(markdown).iterate({ enter(cursor) {
+            const node = cursor.node;
+            if (node.name === "Image") {
+              const url = node.getChild("URL");
+              if (url) { urls.push(url); return false; }
+              const label = node.getChild("LinkLabel");
+              const marks = node.getChildren("LinkMark");
+              const alt = marks.length > 1 ? markdown.slice(marks[0].to, marks[1].from) : "";
+              referenceIds.add(labelKey((label && markdown.slice(label.from + 1, label.to - 1)) || alt));
+            } else if (node.name === "LinkReference") {
+              const label = node.getChild("LinkLabel"), url = node.getChild("URL");
+              if (label && url) {
+                const key = labelKey(markdown.slice(label.from + 1, label.to - 1));
+                if (!definitions.has(key)) definitions.set(key, url);
+              }
+            }
+          } });
+          for (const key of referenceIds) {
+            const definition = definitions.get(key);
+            if (definition) urls.push(definition);
+          }
+          for (const url of urls.sort((a, b) => b.from - a.from)) {
+            const original = markdown.slice(url.from, url.to);
+            const value = await collect(original.replace(/^<|>$/g, "").replace(/\\([()])/g, "$1"));
+            markdown = markdown.slice(0, url.from) + value + markdown.slice(url.to);
+          }
+        }
+        return await client.updateNote(
+          created.id,
+          { title, format: created.format, markdown, styles: {}, expectedRevision: created.revision },
+          options,
+        );
+      } catch (cause) {
+        return discardFailedNote(created, options, cause);
+      }
+    };
+    try {
+      imported = await importFile();
     } catch (cause) {
-      await client.deleteNote(created.id, created.revision, options).catch(() => {});
-      throw new Error(
-        `${file.name} 导入失败：${cause instanceof Error ? cause.message : String(cause)}`,
-      );
+      const message = importFailureMessage(file, cause);
+      result.failures.push({ name: file.webkitRelativePath || file.name, message });
+      if (mustStopImport(cause)) result.stoppedReason = message;
+      continue;
     }
+    for (const linked of noteConsumed) consumed.add(linked);
+    for (const source of noteMissing) missing.add(source);
+    result.last = imported;
+    result.imported.push({ id: imported.id, title: imported.title, format: imported.format });
+    onImported?.(imported);
   }
-  return { last, missing: [...missing] };
+  result.missing = [...missing];
+  return result;
 }

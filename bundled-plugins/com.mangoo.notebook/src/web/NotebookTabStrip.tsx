@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState, type DragEvent } from "react";
-import type { NoteSummary } from "@mangoo/core-client";
+import type { NotebookAppearance, NoteSummary } from "@mangoo/core-client";
 import { icons } from "@mangoo/web/plugin-host";
 import type { SaveStatus } from "./noteSession";
+import { NotebookItemGlyph } from "./NotebookAppearance";
 import "./notebookTabs.css";
 
 export interface NotebookTab {
   id: string;
   title: string;
   format: NoteSummary["format"];
+  originalFilename?: string;
+  parentName?: string;
   status?: SaveStatus;
+  appearance?: NotebookAppearance;
 }
 
 const tabDragType = "application/x-mangoo-notebook-tab";
@@ -36,6 +40,19 @@ export function NotebookTabStrip({ tabs, activeId, disabled, select, close, reor
   const dragged = useRef<string | null>(null);
   const [insertion, setInsertion] = useState<DropPosition | null>(null);
   const add = useRef<HTMLButtonElement>(null);
+  const strip = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const release = (event: Event) => {
+      if (event.type === "focusin" && event.target === document.body) return;
+      if (event.target instanceof Node && !strip.current?.contains(event.target)) restoreFocus.current = false;
+    };
+    document.addEventListener("focusin", release, true);
+    document.addEventListener("pointerdown", release, true);
+    return () => {
+      document.removeEventListener("focusin", release, true);
+      document.removeEventListener("pointerdown", release, true);
+    };
+  }, []);
   useEffect(() => {
     const element = list.current;
     if (!element) return;
@@ -74,7 +91,7 @@ export function NotebookTabStrip({ tabs, activeId, disabled, select, close, reor
   }
   function endDrag() { dragged.current = null; setInsertion(null); }
 
-  return <div className="notebook-tabstrip" onKeyDown={event => {
+  return <div className="notebook-tabstrip" ref={strip} onKeyDown={event => {
     if (disabled || event.defaultPrevented || event.altKey || !(event.ctrlKey || event.metaKey)) return;
     // Workspace shortcuts own the operation. Keep keyboard focus in the tabstrip
     // when those shortcuts are invoked from a tab that will be removed or deselected.
@@ -107,14 +124,13 @@ export function NotebookTabStrip({ tabs, activeId, disabled, select, close, reor
         const current = tab.id === activeId;
         const dirty = tab.status && tab.status !== "saved";
         const warning = tab.status === "conflict" || tab.status === "deleted" || tab.status === "failed";
-        const Icon = tab.format === "html" ? icons.FileCode2 : tab.format === "document" ? icons.File : icons.FileText;
         return <div key={tab.id} className="notebook-tab" role="presentation" data-active={current} data-tab-id={tab.id}
           data-drop-side={insertion?.id === tab.id ? insertion.side : undefined}
           onMouseDown={event => { if (event.button === 1) event.preventDefault(); }}
           onAuxClick={event => {
             if (event.button !== 1 || disabled) return;
             event.preventDefault();
-            restoreFocus.current = current;
+            restoreFocus.current = current && !!strip.current?.contains(document.activeElement);
             close(tab.id);
           }}>
           <button type="button" role="tab" id={"nb-tab-" + tab.id} aria-controls={current ? "nb-active-document" : undefined}
@@ -160,12 +176,13 @@ export function NotebookTabStrip({ tabs, activeId, disabled, select, close, reor
               event.preventDefault();
               if (next !== index) { restoreFocus.current = true; select(tabs[next].id); }
             }}>
-            <Icon size={15} aria-hidden="true" /><span>{tab.title}</span>
-            {dirty && <i data-button-content className="notebook-tab-dirty" data-warning={warning} aria-hidden="true" />}
+            <NotebookItemGlyph item={{ note: tab }} parentName={tab.parentName} icon={tab.appearance?.icon} color={tab.appearance?.color} size={16} motion="static" />
+            <span className="notebook-tab-label">{tab.title}</span>
+            {dirty && <i className="notebook-tab-dirty" data-warning={warning} aria-hidden="true" />}
           </button>
           <button type="button" className="notebook-tab-close" title={"关闭「" + tab.title + "」"}
             aria-label={"关闭标签页 " + tab.title} disabled={disabled} tabIndex={current ? 0 : -1}
-            onClick={() => { restoreFocus.current = current; close(tab.id); }}><icons.X size={12} /></button>
+            onClick={() => { restoreFocus.current = current; close(tab.id); }}><icons.X size={14} data-button-motion="static" aria-hidden="true" /></button>
         </div>;
       })}
     </div>

@@ -13,9 +13,24 @@ export interface TreeRow {
   depth: number;
   position: number;
   siblings: number;
+  parent?: TreeRow;
+  precedingFolderId?: string;
 }
 
 const collator = new Intl.Collator("zh-CN", { numeric: true });
+
+export function notebookFilename(note: Pick<NoteSummary, "title" | "format" | "originalFilename">) {
+  const title = note.title || "无标题";
+  if (note.format === "document") {
+    const original = note.originalFilename ?? "";
+    const dot = original.lastIndexOf(".");
+    if (dot <= 0 || dot === original.length - 1) return title;
+    const suffix = original.slice(dot);
+    return title.toLowerCase().endsWith(suffix.toLowerCase()) ? title : title + suffix;
+  }
+  if (note.format === "html") return /\.html?$/i.test(title) ? title : title + ".html";
+  return /\.(?:md|markdown|mdown)$/i.test(title) ? title : title + ".md";
+}
 
 export function indexNotebook(tree: NotebookTree, notes: NoteSummary[], search: string) {
   const items = new Map<string, TreeItem>();
@@ -55,20 +70,38 @@ export function flattenNotebook(
 ): TreeRow[] {
   const rows: TreeRow[] = [];
   const stack: TreeRow[] = [];
-  const addChildren = (id: string | null, depth: number) => {
-    let siblings = index.children.get(id) ?? [];
+  const addChildren = (parent?: TreeRow) => {
+    let siblings = index.children.get(parent?.item.id ?? null) ?? [];
     if (index.matches) siblings = siblings.filter((item) => index.matches!.has(item.id));
     for (let i = siblings.length - 1; i >= 0; i--) {
-      stack.push({ item: siblings[i], depth, position: i + 1, siblings: siblings.length });
+      stack.push({ item: siblings[i], depth: (parent?.depth ?? 0) + 1, position: i + 1, siblings: siblings.length, parent });
     }
   };
-  addChildren(null, 1);
+  addChildren();
   while (stack.length) {
     const row = stack.pop()!;
+    const previous = rows[rows.length - 1];
+    if (previous && previous.depth > row.depth) {
+      let folder = previous.parent;
+      while (folder && folder.depth > row.depth) folder = folder.parent;
+      // A last direct leaf turns into its own icon. Only a passing ancestor
+      // rail or a disclosure on that axis can carry on into the next row.
+      const endsAtLeaf = folder === previous.parent && (index.matches !== null || !index.children.has(previous.item.id));
+      if (!endsAtLeaf) row.precedingFolderId = folder?.item.id;
+    }
     rows.push(row);
-    if (row.item.folder && (expanded.has(row.item.id) || index.matches)) addChildren(row.item.id, row.depth + 1);
+    if (row.item.folder && (expanded.has(row.item.id) || index.matches)) {
+      addChildren(row);
+    }
   }
   return rows;
+}
+
+/** Resolve the covering folders only for rows mounted by the virtualizer. */
+export function folderScopes(row: TreeRow) {
+  const owners = [];
+  for (let parent = row.parent; parent; parent = parent.parent) owners.push(parent.item.id);
+  return owners.reverse();
 }
 
 export function moveDestinations(folders: NotebookFolder[], excluded: string | undefined) {

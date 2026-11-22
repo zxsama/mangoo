@@ -1,0 +1,21 @@
+.file-operation-dialog.notebook-conflict-dialog {
+  width: min(960px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+}
+.notebook-conflict-dialog .overlay-dialog-body { min-height: 0; overflow: auto; }
+.notebook-conflict-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.notebook-conflict-version { min-width: 0; }
+.notebook-conflict-version h3 { margin: 0 0 10px; font-size: 13px; color: var(--text-muted); }
+.notebook-conflict-title { display: block; overflow-wrap: anywhere; }
+.notebook-conflict-meta { margin: 7px 0; color: var(--text-muted); font-size: 12px; overflow-wrap: anywhere; }
+.notebook-conflict-text {
+  max-height: min(48dvh, 480px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  padding: 12px; margin: 12px 0 0; background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  border-radius: 8px; font: 13px/1.6 "Cascadia Code", Consolas, monospace;
+}
+.notebook-conflict-dialog .overlay-dialog-header { flex-shrink: 0; }
+.notebook-conflict-dialog .overlay-dialog-actions { flex-shrink: 0; flex-wrap: wrap; padding: 8px 18px 14px; }
+@media (max-width: 640px) {
+  .notebook-conflict-columns { grid-template-columns: minmax(0, 1fr); }
+  .notebook-conflict-text { max-height: 28dvh; }
+}

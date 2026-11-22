@@ -1,14 +1,19 @@
-import { LiquidGlassButton, SettingRow, SettingsSection, SettingsSegmented, SettingsSwitch } from "@mangoo/web/plugin-host";
+import { LiquidGlassButton, SettingRow, SettingsSection, SettingsSegmented, SettingsSwitch, icons } from "@mangoo/web/plugin-host";
 import { NoteElementStyleFields } from "./editor/NoteElementStyleFields";
-import { resetNotebookPreferences, updateNotebookPreferences, useNotebookPreferences } from "./notebookPreferences";
+import { defaultNotebookPreferences, resetNotebookPreferences, updateNotebookPreferences, useNotebookPreferences } from "./notebookPreferences";
 
 export function NotebookSettings({ zh = true }: { zh?: boolean }) {
   const preferences = useNotebookPreferences();
+  const atDefaults = preferences.markdownMode === defaultNotebookPreferences.markdownMode &&
+    preferences.htmlMode === defaultNotebookPreferences.htmlMode && preferences.outlineOpen === defaultNotebookPreferences.outlineOpen &&
+    preferences.wrapSource === defaultNotebookPreferences.wrapSource && preferences.readingWidth === defaultNotebookPreferences.readingWidth &&
+    Object.keys(preferences.elementStyles).length === 0;
   const text = (chinese: string, english: string) => zh ? chinese : english;
   const markdown = text("Markdown 默认视图", "Default Markdown view");
   const html = text("HTML 默认视图", "Default HTML view");
   const outline = text("默认展开文档大纲", "Open the outline by default");
   const wrap = text("源码自动换行", "Wrap source lines");
+  const reset = text("恢复笔记默认设置", "Restore notebook defaults");
   return <div data-notebook-settings="">
     <SettingsSection id="notebook-editing" title={text("编辑与阅读", "Editing and reading")}>
       <SettingRow title={markdown} description={text("可在每个笔记标签页临时切换视图。", "You can switch views in each note tab.")}>
@@ -37,8 +42,8 @@ export function NotebookSettings({ zh = true }: { zh?: boolean }) {
     </SettingsSection>
     <SettingsSection id="notebook-defaults" title={text("恢复默认设置", "Restore defaults")}>
       <SettingRow title={text("本机笔记偏好", "Device notebook preferences")}
-        description={text("恢复本机的编辑偏好和默认元素样式。单篇笔记保留自己的样式。", "Reset editing preferences and default element styles on this device. Each note keeps its own styles.")}>
-        <LiquidGlassButton onClick={resetNotebookPreferences}>{text("恢复笔记默认设置", "Restore notebook defaults")}</LiquidGlassButton>
+        description={text("恢复本机的编辑偏好、阅读宽度和默认元素样式。单篇笔记保留自己的样式。", "Reset editing preferences, reading width and default element styles on this device. Each note keeps its own styles.")}>
+        <LiquidGlassButton aria-label={reset} title={reset} disabled={atDefaults} onClick={resetNotebookPreferences}><icons.RotateCcw size={16} /></LiquidGlassButton>
       </SettingRow>
     </SettingsSection>
   </div>;

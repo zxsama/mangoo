@@ -22,6 +22,16 @@ await mkdir(temp, { recursive: true });
 const run = await mkdtemp(path.join(temp, "run-"));
 const names = ["writer.docx", "writer.doc", "ledger.xlsx", "ledger.xls", "slides.pptx", "slides.ppt"];
 const samples = new Map(await Promise.all(names.map(async name => [name, await readFile(path.join(fixtures,name))])));
+const extraOfficeSamples = ["writer.odt", "writer.rtf", "writer.docm", "ledger.ods", "ledger.xlsm", "slides.odp", "slides.pptm"];
+const missingSamples = [];
+for (const name of extraOfficeSamples) {
+  try { samples.set(name, await readFile(path.join(fixtures, name))); }
+  catch (cause) {
+    if (cause.code !== "ENOENT") throw cause;
+    missingSamples.push(name);
+  }
+}
+if (missingSamples.length) console.warn("Extended Office cases skipped. Generate a fresh sample directory to cover:", missingSamples.join(", "));
 for (const legacy of ["writer.doc", "ledger.xls", "slides.ppt"]) assert.equal(samples.get(legacy).subarray(0, 8).toString("hex"), "d0cf11e0a1b11ae1");
 for (const modern of ["writer.docx", "ledger.xlsx", "slides.pptx"]) assert.equal(samples.get(modern).subarray(0, 4).toString("hex"), "504b0304");
 const entries = {
@@ -37,6 +47,12 @@ epubEntries["OEBPS/images/dot.png"] = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAA
 const oversizedEntry = new Uint8Array(32 * 1024 ** 2 + 1);
 samples.set("book.epub", Buffer.from(zipSync({ ...epubEntries, "unused.bin": oversizedEntry })));
 samples.set("preview-budget.epub", Buffer.from(zipSync({ ...epubEntries, "OEBPS/text/b.xhtml": oversizedEntry })));
+for (const [name, text] of Object.entries({
+  "reference.txt": "Text <fixture> & 中文", "trace.log": "Log line <two>", "catalog.csv": "label,value\nSample entry,42",
+  "settings.json": '{"display":"Notebook settings"}', "article.md": "# Markdown fixture", "article.markdown": "# Markdown fixture",
+  "article.html": "<h1>HTML fixture</h1>", "article.htm": "<h1>HTML fixture</h1>"
+})) samples.set(name, Buffer.from(text));
+samples.set("pixel.png", epubEntries["OEBPS/images/dot.png"]);
 
 function cjkPdf() {
   const stream = text => `<< /Length ${text.length} >>\nstream\n${text}\nendstream`;
@@ -109,7 +125,7 @@ for (const mode of ["development","production"]) {
   else server = await productionCore(port);
   try {
     const report = path.join(run,mode); await mkdir(report);
-    const env = { ...process.env, NOTEBOOK_READER_REPORT: report }; delete env.ELECTRON_RUN_AS_NODE;
+    const env = { ...process.env, NOTEBOOK_READER_REPORT: report, NOTEBOOK_READER_MISSING: JSON.stringify(missingSamples) }; delete env.ELECTRON_RUN_AS_NODE;
     const electron = (await import("electron")).default;
     const child = spawn(electron, [path.join(root,"tests/fixtures/runNotebookReaders.mjs"),
       `http://127.0.0.1:${port}/tests/fixtures/notebook-readers.html`], {env, windowsHide:true, stdio:["ignore","pipe","pipe"]});

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { icons } from "@mangoo/web/plugin-host";
 import { escapeMarkup, readerDocument, type DocumentPage } from "./documentPages";
 import { readerAssetUrl } from "./readerAssetUrl";
@@ -36,14 +36,22 @@ async function readPages(blob: Blob, name: string, signal: AbortSignal): Promise
   });
 }
 
-export function DocumentReader({ name, load, view }: { name: string; load: () => Promise<Blob>; view?: { page?: number } }) {
+export function DocumentReader({ name, load, view, noteTitle }: {
+  name: string;
+  load: () => Promise<Blob>;
+  view?: { page?: number };
+  noteTitle?: string;
+}) {
   const [blob, setBlob] = useState<Blob>();
   const [url, setUrl] = useState("");
   const [pages, setPages] = useState<DocumentPage[]>();
   const [page, setPage] = useState(view?.page ?? 0);
+  const html = pages?.[page]?.html;
+  const pageSource = useMemo(() => html === undefined ? undefined : readerDocument(html), [html]);
   const [error, setError] = useState("");
   const isPdf = /\.pdf$/i.test(name);
   const image = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i.test(name);
+  const extension = name.match(/\.([a-z0-9]{1,8})$/i)?.[1].toUpperCase();
   useEffect(() => {
     const abort = new AbortController();
     let objectUrl = "";
@@ -63,13 +71,20 @@ export function DocumentReader({ name, load, view }: { name: string; load: () =>
     return () => { abort.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [load, name, isPdf, image, view]);
   return <section className="notebook-reader" aria-label={name}>
-    <header><icons.FileText size={16} /><strong>{name}</strong>{url && <a href={url} download={name} title="下载原文件" aria-label={`下载 ${name}`}><icons.Download size={16} /></a>}</header>
+    <header>
+      <icons.FileText size={16} />
+      <strong title={name}>{name === noteTitle ? (extension ? extension + " 原件" : "原件") : name}</strong>
+      {url && <a href={url} download={name} title={`下载原文件：${name}`}
+        aria-label={noteTitle === undefined ? `下载 ${name}` : `下载原件：${name}`}>
+        <icons.Download size={16} />
+      </a>}
+    </header>
     {error ? <p role="alert">预览失败 · {error}</p> : !blob ? <p role="status">正在读取附件…</p> :
       image ? <img src={url} alt={name} /> : isPdf ? <Suspense fallback={<p>正在打开 PDF…</p>}><PdfReader blob={blob} view={view} /></Suspense> :
       !pages ? <p role="status">正在解析文档…</p> : !pages.length ? <p>此格式可下载后查看。</p> :
       <>{pages.length > 1 && <label className="notebook-reader-nav">页面<select aria-label="选择页面" value={page} onChange={e => {
         const selected = Number(e.target.value); if (view) view.page = selected; setPage(selected);
       }}>{pages.map((item, i) => <option value={i} key={i}>{item.title}</option>)}</select></label>}
-      <iframe sandbox="" name="mangoo-notebook-preview" title={name} srcDoc={readerDocument(pages[page].html)} /></>}
+      <iframe sandbox="" name="mangoo-notebook-preview" title={name} srcDoc={pageSource} /></>}
   </section>;
 }

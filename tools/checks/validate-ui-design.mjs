@@ -2945,6 +2945,21 @@ if (
 ) {
   fail("Plugins sidebar must use the dark secondary-window pane material");
 }
+
+const notebookCss = read("bundled-plugins/com.mangoo.notebook/src/web/notebook.css");
+const notebookEditorCss = read("bundled-plugins/com.mangoo.notebook/src/web/editor/editor.css");
+for (const [source, selector] of [
+  [notebookCss, ".notebook-document"],
+  [notebookCss, ".notebook-reader iframe"],
+  [notebookEditorCss, ".nb-html-output iframe"]
+]) {
+  const blocks = cssBlocksForExactSelector(source, selector);
+  if (latestDeclarationValueAcrossBlocks(blocks, "background") !== "transparent" ||
+      ["backdrop-filter", "-webkit-backdrop-filter"].some(property =>
+        ![null, "none"].includes(latestDeclarationValueAcrossBlocks(blocks, property)))) {
+    fail(`${selector} must reveal the workbench center's existing glass without a second blur`);
+  }
+}
 const secondaryWindowBlocks = cssBlocksForExactSelector(stylesForChecks, ".secondary-window");
 if (
   !secondaryWindowBlocks.some(

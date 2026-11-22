@@ -2,6 +2,7 @@ import { useDeferredValue, useEffect, useState, type ReactNode } from "react";
 import { attachmentId, elementStylesheet, type NoteEditorStyles } from "./noteFormat.ts";
 import { imageHelp } from "./clipboard.ts";
 import { rewriteDocumentCss } from "../cssImageUrls.ts";
+import { notebookPaneScheme } from "../readers/documentPages.ts";
 
 export interface AttachmentReader {
   resolveAttachment(id: string): Promise<Blob>;
@@ -23,6 +24,67 @@ interface Page {
   missing: string[];
 }
 
+function applyPreviewPalette(doc: Document) {
+  const roots = [doc.documentElement, doc.body];
+  let foreground = doc.body.hasAttribute("text");
+  let background = doc.body.hasAttribute("bgcolor") || doc.body.hasAttribute("background");
+  const resets = new Set(["", "initial", "unset", "inherit", "revert", "revert-layer"]);
+  function record(style: CSSStyleDeclaration) {
+    foreground ||= Boolean(style.color);
+    const color = style.backgroundColor;
+    // Shorthand resets expand to transparent / none even when the page paints no pixels.
+    const clearColor = resets.has(color) || color === "transparent" ||
+      (color.startsWith("rgba(") && color.endsWith(", 0)")) || /\/\s*0%?\)$/.test(color);
+    const noImage = resets.has(style.backgroundImage) || /^none(?:,\s*none)*$/.test(style.backgroundImage);
+    background ||= !clearColor || !noImage;
+  }
+  function matchesRoot(selector: string) {
+    try {
+      return roots.some(element => element.matches(selector));
+    } catch (error) {
+      // matches() cannot resolve namespace prefixes declared within a stylesheet.
+      if (error instanceof DOMException && error.name === "SyntaxError") return false;
+      throw error;
+    }
+  }
+  function inspect(rules: CSSRuleList) {
+    for (const rule of rules) {
+      if (background) return;
+      if (rule instanceof CSSStyleRule) {
+        if ((rule.style.color || rule.style.backgroundColor || rule.style.backgroundImage) &&
+            matchesRoot(rule.selectorText)) record(rule.style);
+      } else if (rule instanceof CSSMediaRule && !matchMedia(rule.conditionText).matches) {
+        continue;
+      } else if (rule instanceof CSSGroupingRule) {
+        inspect(rule.cssRules);
+      }
+    }
+  }
+  roots.forEach(element => record(element.style));
+  for (const element of doc.querySelectorAll("style")) {
+    if (background) break;
+    if (element.media && !matchMedia(element.media).matches) continue;
+    const css = element.textContent ?? "";
+    if (!/color|background/i.test(css)) continue;
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(css);
+    inspect(sheet.cssRules);
+  }
+  // Color on its own was authored against a browser canvas. Keep that backing
+  // below the original stylesheet and the notebook's own element overrides.
+  if (foreground && !background) {
+    const canvas = doc.createElement("style");
+    canvas.textContent = "@layer { :where(html) { background-color: Canvas } }";
+    doc.head.insertBefore(canvas, doc.head.querySelector("style"));
+  }
+  if (!doc.querySelector('meta[name="color-scheme" i]')) {
+    const scheme = doc.createElement("meta");
+    scheme.name = "color-scheme";
+    scheme.content = foreground || background ? "light" : notebookPaneScheme();
+    doc.head.append(scheme);
+  }
+}
+
 async function buildNotebookPage(source: string, interactive: boolean, stylesheet: string,
   resolve: AttachmentReader["resolveAttachment"], signal: AbortSignal): Promise<Page> {
   // The policy precedes user content even while the detached document is being parsed.
@@ -33,6 +95,7 @@ async function buildNotebookPage(source: string, interactive: boolean, styleshee
   const css = doc.createElement("style");
   css.textContent = stylesheet;
   doc.head.append(css);
+  applyPreviewPalette(doc);
   const attachments = new Map<string, string>();
   doc.querySelectorAll("a,area").forEach(link => {
     const href = link.getAttribute("href") ?? "";

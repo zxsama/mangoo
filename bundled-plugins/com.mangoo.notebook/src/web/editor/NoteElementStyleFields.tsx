@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { ColorPicker, DisclosureSummary, LiquidGlassButton, SettingRow, icons } from "@mangoo/web/plugin-host";
 import { customDeclarations, elements, styleDeclarations, type ElementStyle, type NoteEditorStyles, type StyleElement } from "./noteFormat.ts";
 import "../notebookSettings.css";
@@ -10,6 +10,26 @@ interface Props {
   onPreview?(next: NoteEditorStyles | null): void;
   zh: boolean;
   presentation?: "compact" | "settings";
+}
+
+function NumberStyleInput({ value, onCommit, ...props }: {
+  value: number | undefined; onCommit(value: number | undefined): void;
+  id: string; min: number; max: number; step: number; placeholder: string;
+}) {
+  const [draft, setDraft] = useState(String(value ?? ""));
+  useEffect(() => setDraft(String(value ?? "")), [value]);
+  const commit = (input: HTMLInputElement) => {
+    if (input.validity.valid) onCommit(input.value === "" ? undefined : input.valueAsNumber);
+    else setDraft(String(value ?? ""));
+  };
+  return <input {...props} className="settings-control-input" type="number" value={draft}
+    onChange={event => setDraft(event.currentTarget.value)}
+    onBlur={event => commit(event.currentTarget)}
+    onKeyDown={event => {
+      if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+      event.preventDefault();
+      commit(event.currentTarget);
+    }} />;
 }
 
 export function NoteElementStyleFields({ styles, inheritedStyles, onChange, onPreview, zh, presentation = "compact" }: Props) {
@@ -44,14 +64,9 @@ export function NoteElementStyleFields({ styles, inheritedStyles, onChange, onPr
     return <label htmlFor={id + key}>{title}{control}</label>;
   }
   function number(key: "fontSize" | "lineHeight" | "width", title: string, min: number, max: number, step: number) {
-    return field(key, title, <input key={element + key + (entry[key] ?? "")} id={id + key}
-      className="settings-control-input" type="number" min={min} max={max} step={step}
-      defaultValue={entry[key] ?? ""} placeholder={String(base[key] ?? automatic)}
-      onBlur={event => {
-        const input = event.currentTarget;
-        if (input.validity.valid) update(key, input.value === "" ? undefined : input.valueAsNumber);
-        else input.value = String(entry[key] ?? "");
-      }} onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} />);
+    return field(key, title, <NumberStyleInput key={element + key} id={id + key}
+      min={min} max={max} step={step} value={entry[key]} placeholder={String(base[key] ?? automatic)}
+      onCommit={value => update(key, value)} />);
   }
   function color(key: "color" | "background", title: string, fallback: string) {
     return field(key, title, <span className="nb-element-color">
@@ -71,7 +86,7 @@ export function NoteElementStyleFields({ styles, inheritedStyles, onChange, onPr
     aria-label={text("元素 CSS 声明", "Element CSS declarations")} placeholder={base.customCss || "font-family: Georgia; letter-spacing: 0.04em;"}
     value={entry.customCss ?? ""} onChange={event => update("customCss", event.target.value)} />;
   const resetLabel = text("恢复此元素默认样式", "Restore element defaults");
-  const resetProps = { disabled: !Object.keys(entry).length, onClick: () => save({}) };
+  const resetProps = { "aria-label": resetLabel, title: resetLabel, disabled: !Object.keys(entry).length, onClick: () => save({}) };
   const sampleStyles = sampleDraft ?? styles;
   return <>
     {field("element", text("元素", "Element"), <select id={id + "element"} className="settings-control-input" value={element}
@@ -107,14 +122,14 @@ export function NoteElementStyleFields({ styles, inheritedStyles, onChange, onPr
       </SettingRow>
       <SettingRow title={customTitle} htmlFor={id + "customCss"} stacked>{cssInput}</SettingRow>
       <SettingRow title={text("重置当前元素", "Reset selected element")}>
-        <LiquidGlassButton {...resetProps}>{resetLabel}</LiquidGlassButton>
+        <LiquidGlassButton {...resetProps}><icons.RotateCcw size={16} /></LiquidGlassButton>
       </SettingRow>
     </> : <>
       <details className="nb-custom-style"><DisclosureSummary label={customTitle} />
         {cssInput}
         {entry.customCss && <small>{text("已应用声明", "Applied declarations")} · {customDeclarations(entry.customCss).length}</small>}
       </details>
-      <button type="button" className="nb-reset" {...resetProps}><span data-button-content>{resetLabel}</span></button>
+      <button type="button" className="nb-reset" {...resetProps}><icons.RotateCcw size={16} /></button>
     </>}
   </>;
 }

@@ -1,5 +1,6 @@
 import type { NotebookNote, NoteInput, NoteRequestOptions } from "@mangoo/core-client";
 import { CoreApiError, createCoreClient } from "@mangoo/web/plugin-host";
+import { isTemporaryCoreFailure } from "./notebookConnection";
 import { draftToken, loadDraft, onDraftChange, readDrafts, removeDraft, writeDraft, type DraftInfo, type DraftFields as Fields, type SavedDraft } from "./noteDrafts";
 export { orphanDrafts } from "./noteDrafts";
 
@@ -16,6 +17,7 @@ export class NoteSession {
   private editNumber = 0;
   private savedNumber = 0;
   private inFlight?: Promise<void>;
+  private retryWhenConnected = false;
   private timer?: ReturnType<typeof setTimeout>;
   private disposed = false;
   private key?: string;
@@ -174,9 +176,11 @@ export class NoteSession {
           }
           if (!this.disposed) await this.readOtherDrafts();
         }
-      }).catch(cause => {
+      }).catch(async cause => {
         const conflict = cause instanceof CoreApiError && cause.status === 409 && JSON.stringify(cause.body).includes("note_revision_conflict");
         const deleted = cause instanceof CoreApiError && cause.status === 404 && JSON.stringify(cause.body).includes("note_not_found");
+        if (!deleted && !conflict) await this.waitForDraft();
+        this.retryWhenConnected = isTemporaryCoreFailure(cause);
         this.status = deleted ? "deleted" : conflict ? "conflict" : "failed";
         this.error = deleted ? "原笔记已删除。草稿可以恢复为新笔记，附件需重新添加。" : conflict ? "另一处已保存了更新。" : this.draftOnDisk ? "保存失败，编辑内容保留在本机草稿中。" : "保存失败。请保持窗口打开并导出正文。";
         throw cause;
@@ -184,16 +188,42 @@ export class NoteSession {
     await this.inFlight;
     if (target !== this.editNumber) await this.flush();
   }
-  async resolve(keepDraft: boolean) {
+  retryAfterReconnect() {
+    if (this.status === "failed" && this.retryWhenConnected) void this.flush().catch(() => {});
+  }
+  async resolve(keepDraft: boolean, expectedRemoteRevision?: number) {
     const remote = await createCoreClient().getNote(this.note.id, this.options);
-    this.baseRevision = remote.revision;
+    if (this.disposed) throw new Error("笔记窗口已关闭，请重新打开后处理。");
+    if (expectedRemoteRevision !== undefined && remote.revision !== expectedRemoteRevision) {
+      this.status = "conflict";
+      this.error = "资料库版本再次更新，请重新读取并比较。";
+      this.changed();
+      throw new Error(this.error);
+    }
     if (keepDraft) {
+      const previousRevision = this.baseRevision;
+      this.baseRevision = remote.revision;
       this.note = { ...remote, ...this.fields() };
       this.status = "pending"; this.remember();
-      await this.flush();
+      try { await this.flush(); }
+      catch (cause) {
+        // A failed explicit choice still needs comparison before another save.
+        if (!(cause instanceof CoreApiError && cause.status === 404 && JSON.stringify(cause.body).includes("note_not_found"))) this.status = "conflict";
+        this.baseRevision = previousRevision;
+        this.remember();
+        this.changed();
+        throw cause;
+      }
     } else {
+      // Keep the editable version until draft cleanup has succeeded.
+      try { await this.clearDraft(); }
+      catch (cause) {
+        this.status = "conflict"; this.remember(); this.changed();
+        throw cause;
+      }
+      this.baseRevision = remote.revision;
       this.note = remote; this.savedNumber = this.editNumber; this.status = "saved";
-      this.error = ""; await this.clearDraft(); await this.readOtherDrafts();
+      this.error = ""; await this.readOtherDrafts();
     }
   }
   refresh(remote: NotebookNote) {

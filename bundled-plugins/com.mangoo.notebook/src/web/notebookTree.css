@@ -1,4 +1,18 @@
+.nb-tree-actions .notebook-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: var(--nb-fill);
+  color: var(--text-soft);
+}
+
 .nb-tree {
+  container: nb-tree / inline-size;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -12,7 +26,8 @@
 }
 
 .nb-tree-tools {
-  min-height: 33px;
+  min-height: 36px;
+  flex: none;
   justify-content: space-between;
   gap: 3px;
 }
@@ -25,14 +40,27 @@
 }
 
 .nb-tree .nb-tree-root {
-  padding: 4px 5px;
-  color: var(--nb-muted);
-  font-size: 11px;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 26px;
+  padding: 3px 4px;
+  color: var(--text-soft);
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: .055em;
 }
 
-.nb-tree-actions { gap: 1px; }
+.nb-tree-heading { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; white-space: nowrap; }
+.nb-tree-heading > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.nb-tree-count { flex: none; color: var(--nb-muted); font-size: 11px; font-weight: 450; font-variant-numeric: tabular-nums; }
+.nb-tree-actions { flex: none; gap: 1px; }
+.nb-tree-actions .notebook-add:not(:first-child) { margin-inline-start: 3px; }
+@container nb-tree (max-width: 215px) {
+  .nb-tree-actions { gap: 0; }
+  .nb-tree-actions .notebook-add:not(:first-child) { margin-inline-start: 0; }
+  .nb-tree .nb-tree-actions button { width: 24px; }
+  .nb-tree-heading { gap: 3px; }
+}
 .nb-tree .nb-tree-icon {
   display: inline-grid;
   place-items: center;
@@ -43,33 +71,101 @@
 }
 
 .nb-tree-scroll {
+  /* The first disclosure lives in the sidebar padding, outside the label grid. */
+  --nb-tree-gutter: max(0px, calc(var(--nb-index-padding, 0px) - 2px));
+  margin-inline-start: calc(-1 * var(--nb-tree-gutter));
   flex: 1;
   min-height: 0;
   overflow: auto;
   scrollbar-width: thin;
+  container-type: inline-size;
+}
+
+.nb-tree-list {
+  position: relative;
+  --nb-tree-inset: max(16px, calc(var(--nb-tree-gutter) + 3px));
+  /* An odd-sized icon and chevron share a pixel centre with the one-pixel rail. */
+  --nb-tree-icon-size: 17px;
+  --nb-tree-chevron-size: 11px;
+  --nb-tree-icon-gap: 6px;
+  --nb-folder-ink: color-mix(in srgb, var(--nb-accent) 56%, var(--nb-muted));
+  /* Keep names readable in deep trees while preserving a distinct axis for each level. */
+  --nb-tree-label-space: 124px;
+  --nb-tree-step: round(down, clamp(16px, calc((100cqi - var(--nb-tree-label-space)) / max(1, var(--nb-tree-levels))), 18px), 1px);
+  min-width: calc(var(--nb-tree-label-space) + var(--nb-tree-levels) * var(--nb-tree-step));
 }
 
 .nb-tree .nb-tree-row {
+  --nb-icon-left: calc(var(--nb-tree-inset) + var(--nb-tree-indent) * var(--nb-tree-step));
   box-sizing: border-box;
   position: absolute;
   inset: 0 0 auto;
-  width: 100%;
-  display: flex;
+  width: max(100cqi, calc(var(--nb-tree-label-space) + var(--nb-tree-indent) * var(--nb-tree-step)));
+  max-width: 100%;
+  display: grid;
+  grid-template-columns: var(--nb-tree-icon-size) minmax(0, 1fr) auto;
   align-items: center;
-  gap: 6px;
   padding-block: 0;
+  padding-inline-start: var(--nb-icon-left);
   padding-inline-end: 8px;
   text-align: start;
 }
 
-.nb-tree-row > svg, .nb-tree-disclosure {
-  flex-shrink: 0;
-  color: var(--nb-muted);
-}
+.nb-tree-row > svg { width: var(--nb-tree-icon-size); height: var(--nb-tree-icon-size); color: var(--nb-item-color, var(--nb-muted)); }
 
-.nb-tree-disclosure { width: 11px; display: inline-flex; }
+.nb-tree-disclosure {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: calc(var(--nb-icon-left) - var(--nb-tree-step));
+  display: grid;
+  place-items: center;
+  width: var(--nb-tree-icon-size);
+  color: var(--nb-item-color, var(--nb-folder-ink));
+}
+.nb-tree-disclosure svg, .nb-tree-row > svg { display: block; }
+.nb-tree-disclosure svg { width: var(--nb-tree-chevron-size); height: var(--nb-tree-chevron-size); }
+.nb-tree-scope, .nb-tree-stem, .nb-tree-join {
+  position: absolute;
+  inset-block: 0;
+  /* Parent icon and child caret share the same column. Keep the hairline on a pixel edge. */
+  inset-inline-start: calc(var(--nb-tree-inset) + (var(--nb-tree-icon-size) - 1px) / 2 + var(--nb-guide-indent) * var(--nb-tree-step));
+  width: 1px;
+  background: currentColor;
+  color: color-mix(in srgb, var(--nb-guide-color, var(--nb-folder-ink)) 42%, transparent);
+  pointer-events: none;
+}
+.nb-tree-stem, .nb-tree-join { --nb-guide-indent: var(--nb-tree-indent); }
+.nb-tree-stem {
+  --nb-guide-color: var(--nb-item-color, var(--nb-folder-ink));
+  inset-block-start: round(up, calc(50% + var(--nb-icon-below, .5) * var(--nb-tree-icon-size) + var(--nb-tree-icon-gap)), 1px);
+}
+/* Snap away from partially painted artwork so the empty pixels stay clear on both sides. */
+.nb-tree-join { inset-block-end: round(up, calc(50% + var(--nb-icon-above, .5) * var(--nb-tree-icon-size) + var(--nb-tree-icon-gap)), 1px); }
+.nb-tree-scope[data-disclosure] {
+  --nb-above-chevron: calc(var(--nb-chevron-above, .5) * var(--nb-tree-chevron-size) + var(--nb-tree-icon-gap));
+  --nb-below-chevron: calc(var(--nb-chevron-below, .5) * var(--nb-tree-chevron-size) + var(--nb-tree-icon-gap));
+  --nb-chevron-entry: round(down, calc(50% - var(--nb-above-chevron)), 1px);
+  --nb-chevron-exit: round(up, calc(50% + var(--nb-below-chevron)), 1px);
+  background-color: transparent;
+  background-image: linear-gradient(to bottom, currentColor var(--nb-chevron-entry), transparent var(--nb-chevron-entry) var(--nb-chevron-exit), currentColor var(--nb-chevron-exit));
+}
+.nb-tree-scope[data-terminal]:not([data-connects-next]) { inset-block-end: round(down, 50%, 1px); }
+.nb-tree-scope[data-terminal][data-disclosure]:not([data-connects-next]) { inset-block-end: round(up, calc(50% + var(--nb-above-chevron)), 1px); background-color: currentColor; background-image: none; }
+.nb-tree-scope { box-sizing: border-box; background-origin: border-box; background-clip: content-box; }
+.nb-tree-scope[data-after-stem] { padding-block-start: var(--nb-stem-spill, 0px); }
+.nb-tree-scope[data-connects-next] { padding-block-end: var(--nb-join-spill, 0px); }
+.nb-tree-scope[data-elbow]::after {
+  content: "";
+  position: absolute;
+  /* The vertical stroke owns the corner pixel. */
+  inset-inline-start: 100%;
+  inset-block-end: 0;
+  width: max(0px, round(down, calc(var(--nb-tree-step) - .5px - var(--nb-icon-left-extent, .5) * var(--nb-tree-icon-size) - var(--nb-tree-icon-gap)), 1px));
+  height: 1px;
+  background: currentColor;
+}
 .nb-tree-row strong {
-  flex: 1;
+  margin-inline-start: 6px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -77,9 +173,13 @@
   font-weight: 450;
   font-size: 13px;
 }
+.nb-tree-row[data-note-id] strong { display: flex; }
+.nb-tree-basename { overflow: hidden; text-overflow: ellipsis; }
+.nb-tree-extension { flex: none; }
 
-.nb-tree .nb-tree-folder > svg { color: color-mix(in srgb, var(--nb-accent) 56%, var(--nb-muted)); }
+.nb-tree .nb-tree-folder > svg { color: var(--nb-item-color, var(--nb-folder-ink)); }
 .nb-tree-row small {
+  margin-inline-start: 5px;
   color: var(--nb-muted);
   font-size: 9px;
   font-variant-numeric: tabular-nums;
@@ -88,7 +188,7 @@
 .nb-tree .nb-tree-row[aria-selected="true"] {
   background: color-mix(in srgb, var(--nb-accent) 12%, transparent);
 }
-.nb-tree-row[aria-current="page"] > svg { color: var(--nb-accent); }
+.nb-tree-row[aria-current="page"] > svg { color: var(--nb-item-color, var(--nb-accent)); }
 .nb-tree-row[aria-selected="true"] strong { font-weight: 600; }
 .nb-tree button[data-drop-target="true"] {
   color: var(--nb-accent);
@@ -118,6 +218,6 @@
 .nb-tree-form :is(input, select):focus-visible { border-color: var(--nb-accent); outline: 0; }
 .nb-tree-form select option { background: var(--native-select-popup-background); }
 .nb-tree-form-actions { justify-content: flex-end; gap: 6px; }
-.nb-tree-form-actions button { padding: 3px 8px; font-size: 12px; }
+.nb-tree-form-actions button { display: inline-grid; place-items: center; min-width: 26px; min-height: 26px; padding: 3px 7px; font-size: 12px; }
 .nb-tree-form-actions button[type="submit"] { color: var(--nb-accent); background: var(--nb-fill); }
 .nb-tree-empty, .nb-tree-message { margin: 8px; color: var(--nb-muted); font-size: 12px; overflow-wrap: anywhere; }

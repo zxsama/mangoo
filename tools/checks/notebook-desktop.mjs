@@ -9,6 +9,7 @@ import { once } from "node:events";
 import { zipSync, strToU8 } from "fflate";
 import sharp from "sharp";
 import { connectCdp } from "../dev/cdp-client.mjs";
+import { verifyNotebookReadingLayout } from "./notebook-reading-layout.mjs";
 import { availableLoopbackPort } from "../dev/web-dev-url.mjs";
 import {
   managedLibraryHostEnv,
@@ -146,6 +147,58 @@ const click = (label) =>
   browser(
     `(()=>{const el=[...document.querySelectorAll('button')].find(x=>(x.getAttribute('aria-label')===${JSON.stringify(label)} || x.textContent.trim()===${JSON.stringify(label)}) && x.offsetWidth && !x.disabled);if(!el)throw Error('Button unavailable: '+${JSON.stringify(label)});el.click()})()`,
   );
+async function clickDocumentButton(label) {
+  const point = await browser(`(() => {
+    const button = [...document.querySelectorAll('.notebook-document button')].find(el =>
+      el.checkVisibility() && !el.disabled && (el.ariaLabel === ${JSON.stringify(label)} || el.textContent.trim() === ${JSON.stringify(label)}));
+    const rect = button.getBoundingClientRect();
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  })()`);
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await cdp.send("Input.dispatchMouseEvent", { ...point, type, button: "left", clickCount: 1 });
+  }
+}
+const capturedMenus = new Set();
+async function chooseNotebookCommand(menu, command) {
+  const visiblePoint = (selector, name) => browser(`(() => {
+    for (const option of document.querySelectorAll(${JSON.stringify(selector)})) {
+      if ((option.ariaLabel || option.textContent.trim()) !== ${JSON.stringify(name)} ||
+        option.disabled || option.getAttribute('aria-disabled') === 'true') continue;
+      const r = option.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+      if (r.width && r.height && option.contains(document.elementFromPoint(x, y))) return { x, y };
+    }
+    return null;
+  })()`);
+  const clickPoint = async (selector, label) => {
+    const point = await wait(() => visiblePoint(selector, label), "visible notebook command " + label, 5000);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await cdp.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+    }
+  };
+  const trigger = menu === "添加" ? '.workbench-column-body-left .nb-tree-tools button[aria-haspopup="menu"]' : 'button[aria-haspopup="menu"]';
+  await clickPoint(trigger, menu);
+  if (menu === "添加") {
+    const listed = await wait(() => browser(`(() => {
+      const rows = [...document.querySelectorAll('[role=menu][aria-label="添加到目录"] [role=menuitem]')].filter(el => el.checkVisibility());
+      return rows.length && rows.map(el => el.ariaLabel || el.textContent.trim());
+    })()`), "add menu lists create and import actions");
+    assert.deepEqual(listed, ["新建 Markdown 笔记", "新建 HTML 笔记", "新建文件夹", "导入文件", "导入文件夹"]);
+  }
+  if (!capturedMenus.has(menu)) {
+    await wait(() => browser("!!document.querySelector('[data-overlay-state=open] [role=menuitem]')"), "notebook menu finished opening");
+    const menuRowsAligned = await browser(`(() => {
+      const rows = [...document.querySelectorAll('[data-overlay-state=open] [role=menuitem]')];
+      return rows.length > 0 && rows.every(row => {
+        const box = row.getBoundingClientRect(), list = row.closest('[role=menu]').getBoundingClientRect();
+        return box.height >= 30 && Math.abs(box.width - list.width) <= 1 && getComputedStyle(row).borderTopWidth === '0px';
+      });
+    })()`);
+    assert.ok(menuRowsAligned, menu + " uses full-width, aligned menu targets");
+    await cdp.screenshot(path.join(dir, menu === "添加" ? "add-menu.png" : "note-actions.png"));
+    capturedMenus.add(menu);
+  }
+  await clickPoint('[role="menuitem"]', command);
+}
 const fill = (selector, text) =>
   browser(
     `(()=>{const el=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(el,${JSON.stringify(text)});el.dispatchEvent(new Event("input",{bubbles:true}))})()`,
@@ -285,6 +338,108 @@ async function dragDivider(offset) {
 }
 const targetFor = async route => (await (await fetch(`http://127.0.0.1:${debugPort}/json`)).json())
   .find(target => target.type === "page" && target.url.startsWith(origin) && target.url.includes(route));
+async function verifyNotebookHistory(libraryId) {
+  await titlebarClick("notifications");
+  await wait(() => has(".notification-open-center"), "open notebook titlebar bell");
+  await click("打开完整通知中心");
+  const target = await wait(() => targetFor("#/notifications"), "open the host notification center from the bell");
+  const center = connectCdp(target.webSocketDebuggerUrl);
+  await center.ready;
+  try {
+    await wait(() => center.evalJson("!!document.querySelector('#notification-tab-history')"), "notification history navigation");
+    await center.evalJson("document.querySelector('#notification-tab-history').click()");
+    await wait(() => center.evalJson("!!document.querySelector('input[aria-label=搜索通知]')"), "history search field");
+    const searchHistory = query => center.evalJson(`(() => {
+      const field = document.querySelector('input[aria-label=搜索通知]');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, ${JSON.stringify(query)});
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await searchHistory("笔记保存失败");
+    await wait(() => center.evalJson(`(() => {
+      const rows = document.querySelectorAll('[data-notification-operation]');
+      return rows.length === 1 && rows[0].dataset.notificationOperation.startsWith(${JSON.stringify(libraryId + ":plugin:com.mangoo.notebook:")}) &&
+        rows[0].querySelector('strong')?.textContent === '笔记保存失败' && rows[0].querySelector('.notification-status-pill')?.textContent === '失败';
+    })()`), "host history has exactly one recovered save-failure receipt");
+    await center.evalJson("document.querySelector('[data-notification-operation] [aria-expanded=false]').click()");
+    await wait(() => center.evalJson("document.querySelector('.notification-history-details')?.innerText.includes('《连续写作乙》保存失败，编辑内容保留在本机草稿中。')"),
+      "recovered notification identifies the note and its protected draft");
+    await searchHistory("笔记导入");
+    const rows = await wait(() => center.evalJson(`(() => {
+      const rows = [...document.querySelectorAll('[data-notification-operation]')];
+      if (rows.length < 4 || !rows.every(row => row.querySelector('strong')?.textContent.startsWith('笔记导入'))) return false;
+      return rows.map(row => ({
+        id: row.dataset.notificationOperation,
+        title: row.querySelector('strong').textContent,
+        meta: row.querySelector('.notification-history-meta').innerText,
+        status: row.querySelector('.notification-status-pill').textContent
+      }));
+    })()`), "load every notebook import batch from history");
+    assert.equal(await center.evalJson("document.querySelector('.notification-history-heading .notification-heading-actions span').textContent"), "4 条记录",
+      "exactly one history record for each of the four import batches");
+    assert.equal(new Set(rows.map(row => row.id)).size, 4);
+    const details = [];
+    for (const row of rows) {
+      assert.ok(row.id.startsWith(libraryId + ":plugin:com.mangoo.notebook:"), "record belongs to the active notebook plugin");
+      assert.ok(row.meta.includes("工作笔记") && row.meta.includes("com.mangoo.notebook"), "history identifies the notebook library and plugin source");
+      const selector = JSON.stringify('[data-notification-operation="' + row.id + '"]');
+      await center.evalJson(`document.querySelector(${selector}).querySelector('[aria-expanded=false]').click()`);
+      const detail = await wait(() => center.evalJson(`document.querySelector(${selector})?.querySelector('.notification-history-details')?.innerText`),
+        "expand host history details for " + row.title);
+      details.push({ ...row, detail });
+      if (row.title === "笔记导入部分完成") await center.screenshot(path.join(dir, "notebook-import-history.png"));
+      await center.evalJson(`document.querySelector(${selector}).querySelector('[aria-expanded=true]').click()`);
+    }
+    for (const [title, status, fragments] of [
+      ["笔记导入完成", "已完成", ["成功 4 篇"]],
+      ["笔记导入完成", "已完成", ["成功 1 篇"]],
+      ["笔记导入部分完成", "失败", ["成功 2 篇", "失败 1 个", "不可读.zip", "无法读取 ZIP 笔记归档"]],
+      ["笔记导入已停止", "已取消", ["成功 1 篇", "未导入 1 个", "停止后跳过.md"]]
+    ]) {
+      assert.equal(details.filter(row => row.title === title && row.status === status && fragments.every(fragment => row.detail.includes(fragment))).length, 1,
+        title + " should preserve its counts and file details: " + JSON.stringify(details));
+    }
+  } catch (cause) {
+    await center.screenshot(path.join(dir, "notebook-import-history-failure.png")).catch(() => {});
+    console.error("Notification history", await center.evalJson("document.body.innerText").catch(() => ""));
+    throw cause;
+  } finally {
+    center.close();
+    await cdp.send("Target.closeTarget", { targetId: target.id });
+    await cdp.send("Page.bringToFront");
+  }
+}
+// Read the painted frame's accessibility tree. Checking srcdoc alone can pass
+// while Chromium is still showing the previous document or an empty frame.
+async function previewContains(text) {
+  const { frameTree } = await cdp.send("Page.getFrameTree");
+  const frameId = frameTree.childFrames?.find(child => child.frame.name === "mangoo-notebook-preview")?.frame.id;
+  const match = tree => tree.nodes.some(node => node.role?.value === "StaticText" && node.name?.value.includes(text));
+  if (frameId && match(await cdp.send("Accessibility.getFullAXTree", { frameId }))) return true;
+  const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json`)).json();
+  for (const target of targets.filter(item => item.type === "iframe" && item.url === "about:srcdoc")) {
+    const frame = connectCdp(target.webSocketDebuggerUrl);
+    try {
+      await frame.ready;
+      if (match(await frame.send("Accessibility.getFullAXTree"))) return true;
+    } finally { frame.close(); }
+  }
+  return false;
+}
+async function checkReadingGlass(filename, selector, horizontalFraction) {
+  const area = await browser(`(() => {
+    const rect = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+    return { x: rect.left + rect.width * ${horizontalFraction}, y: rect.top + rect.height * 0.64,
+      width: innerWidth, height: innerHeight };
+  })()`);
+  const screenshot = path.join(dir, filename);
+  await cdp.screenshot(screenshot);
+  const { data, info } = await sharp(screenshot).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const x = Math.floor(area.x * info.width / area.width);
+  const y = Math.floor(area.y * info.height / area.height);
+  const alpha = data[(y * info.width + x) * 4 + 3];
+  assert.ok(alpha > 0 && alpha < 235, `${filename} must transmit the backdrop in the reading area (alpha ${alpha}/255)`);
+  return alpha;
+}
 try {
   await wait(() => api("/libraries"), "Core");
   const media = await createAndActivateManagedLibrary({
@@ -334,6 +489,7 @@ try {
   await cdp.send("Runtime.enable");
   await cdp.send("Log.enable");
   await cdp.send("Page.enable");
+  await cdp.send("Page.bringToFront");
   await wait(() => has(".shell-library-switcher-button"), "library selector");
   const mediaChrome = await settledChrome("媒体");
   const iconSizes = {
@@ -411,7 +567,7 @@ try {
   const id = (await api("/libraries/active")).library.libraryUuid;
   const notes = "/notebooks/" + id + "/notes";
   const createFolder = async (name) => {
-    await wait(async () => { await click("新建文件夹"); return true; }, "start folder " + name);
+    await chooseNotebookCommand("添加", "新建文件夹");
     await wait(() => has('input[aria-label="文件夹名称"]'), "folder name");
     await fill('input[aria-label="文件夹名称"]', name);
     await click("确认新建文件夹");
@@ -428,11 +584,20 @@ try {
   await click("删除空文件夹");
   await click("确认删除空文件夹");
   await wait(async () => !(await has("[data-folder-id][aria-label='临时']")), "removed empty folder");
-  await click("新建 Markdown 笔记");
+  await chooseNotebookCommand("添加", "新建 Markdown 笔记");
   await wait(() => has(".cm-content"), "live editor");
   await fill('input[aria-label="笔记标题"]', "渲染调研");
+  await fill(".notebook-search input", "曝光");
   await browser("document.querySelector('.cm-content').focus()");
   await cdp.send("Input.insertText", { text: "# 光照笔记\n\n记录材质与曝光。" });
+  await click("搜索正文");
+  await wait(() => browser("document.querySelector('.notebook-search-feedback')?.textContent.includes('标题和正文 · 1 篇')"),
+    "immediate full-text search saves the current draft first");
+  await browser("document.querySelector('[role=treeitem][data-note-id]').click()");
+  await wait(() => browser("document.querySelector('.cm-search input')?.value === '曝光' && document.querySelector('.cm-searchMatch-selected')?.textContent === '曝光'"),
+    "opening a search result locates the query in the note");
+  await browser("document.querySelector('.cm-search button[name=close]').click()");
+  await fill(".notebook-search input", "");
   await wait(async () => {
     const list = await api(notes);
     return (
@@ -448,6 +613,8 @@ try {
       !(await browser("document.querySelector('.notebook-document')?.getAttribute('aria-busy') === 'true'")),
     "completed import",
   );
+  const directoryCount = ".workbench-column-body-left .nb-tree-tools [aria-label='选择根目录'] .nb-tree-count[aria-label='5 篇笔记']";
+  await wait(() => has(directoryCount), "directory heading shows the imported library total");
   const selectNote = async (name) => {
     const id = (await api(notes)).find(note => note.title === name)?.id;
     assert.ok(id, "No stored note " + name);
@@ -463,18 +630,90 @@ try {
       "open " + name,
     );
   };
+  const expectMaterialNoteIcon = async (name, icon, selectedKey = null) => {
+    await wait(() => browser(`(() => {
+      const tab = document.querySelector('.notebook-titlebar-tabs [role=tab][aria-selected=true]');
+      if (tab?.title !== ${JSON.stringify(name)}) return false;
+      const id = tab.closest('[data-tab-id]').dataset.tabId;
+      const row = document.querySelector('[role=treeitem][data-note-id="' + CSS.escape(id) + '"]');
+      return [row, tab].every(item => {
+        const svg = item?.querySelector(':scope > svg');
+        if (svg?.dataset.materialIcon !== ${JSON.stringify(icon)} || svg.getAttribute('data-identity-icon') !== ${JSON.stringify(selectedKey)}) return false;
+        const artwork = svg.getBBox();
+        return artwork.width > 0 && artwork.height > 0;
+      });
+    })()`), name + " shows the " + icon + " theme artwork in its directory row and titlebar tab");
+  };
   await fill(".notebook-search input", "曝光");
-  await browser("document.querySelector('.notebook-search').requestSubmit()");
+  await click("搜索正文");
   await wait(
     () =>
       browser(
-        "document.querySelectorAll('[role=treeitem][data-note-id]').length === 1 && document.querySelector('[role=treeitem][data-note-id]')?.textContent.includes('渲染调研')",
+        "document.querySelectorAll('[role=treeitem][data-note-id]').length === 1 && document.querySelector('[role=treeitem][data-note-id]')?.ariaLabel === '渲染调研.md'",
       ),
     "library full-text search",
   );
+  assert.ok(await has(directoryCount), "the filtered directory keeps its library total");
   await fill(".notebook-search input", "");
   await selectNote("网页");
+  await expectMaterialNoteIcon("网页", "html");
   await selectNote("材质评审手册");
+  await expectMaterialNoteIcon("材质评审手册", "markdown");
+  const directoryFiles = await browser(`[...document.querySelectorAll('.workbench-column-body-left [role=treeitem][data-note-id]')]
+    .map(row => {
+      const stem = row.querySelector('.nb-tree-basename').getBoundingClientRect();
+      const suffix = row.querySelector('.nb-tree-extension').getBoundingClientRect();
+      return { name: row.textContent.trim(), label: row.ariaLabel, tooltip: row.title,
+        icon: row.querySelector(':scope > svg')?.dataset.materialIcon,
+        inline: suffix.width > 0 && Math.abs(stem.right - suffix.left) < .05 && Math.abs(stem.top - suffix.top) < .05 };
+    })`);
+  const filenameIcons = { "渲染调研.md": "markdown", "材质评审手册.md": "markdown", "网页.html": "html", "电子书.epub": "epub", "计划.docx": "word" };
+  assert.deepEqual(directoryFiles.map(file => file.name).sort(), Object.keys(filenameIcons).sort(),
+    "the directory shows each new and imported filename with its extension exactly once");
+  for (const file of directoryFiles) {
+    assert.equal(file.icon, filenameIcons[file.name], "Material file artwork for " + file.name);
+    assert.ok(file.inline, "suffix follows the basename on the same line for " + file.name);
+    assert.equal(file.label, file.name, "accessible filename for " + file.name);
+    assert.equal(file.tooltip, file.name, "full filename tooltip for " + file.name);
+  }
+  await fill(".notebook-search input", "网页.HTML");
+  const htmlFilenameResult = '[role=treeitem][aria-label="网页.html"]';
+  await wait(async () => await has(htmlFilenameResult) && await browser("document.querySelectorAll('[role=treeitem][data-note-id]').length === 1"), "find the displayed filename with its extension");
+  await click("搜索正文");
+  await wait(() => browser("document.querySelector('.notebook-search-feedback')?.textContent.includes('标题和正文')"), "full-text filename search completes");
+  assert.ok(await has(htmlFilenameResult), "submitting the filename keeps its matching note");
+  await fill(".notebook-search input", "");
+  await wait(() => has('[role=treeitem][aria-label="材质评审手册.md"]'), "clearing the filename search restores the directory");
+  assert.ok(await browser(`(() => {
+    const tree = document.querySelector('.workbench-column-body-left [role=tree]');
+    const rails = [...tree.querySelectorAll('.nb-tree-scope, .nb-tree-stem')];
+    const rowHeights = new Set([...tree.querySelectorAll('[role=treeitem]')].map(row => row.offsetHeight));
+    return !tree.querySelector('.nb-tree-guide, .nb-tree-scope-start') && rowHeights.size > 1 && rails.some(rail => rail.dataset.terminal === 'true') &&
+      rails.every(rail => rail.offsetWidth === 1 && (rail.matches('.nb-tree-stem') || rail.offsetHeight > 0) && rail.checkVisibility());
+  })()`), "expanded directory renders thin branches and distinct file and folder heights");
+  const treeAlignment = await browser(`(() => {
+    const sidebar = document.querySelector('.notebook-index');
+    const searchLeft = sidebar.querySelector('.notebook-search').getBoundingClientRect().left;
+    const rows = [...sidebar.querySelectorAll('[role=treeitem]')];
+    const folders = rows.filter(row => row.querySelector('.nb-tree-disclosure svg'));
+    const root = folders.find(row => row.getAttribute('aria-level') === '1');
+    if (!root) return { missingRoot: true, rows: [] };
+    const rootIcon = root.querySelector(':scope > svg').getBoundingClientRect();
+    const rootArrow = root.querySelector('.nb-tree-disclosure svg').getBoundingClientRect();
+    return { rootInset: rootIcon.left - searchLeft, arrowInGutter: rootArrow.right <= searchLeft,
+      rows: folders.map(row => {
+        const bounds = row.getBoundingClientRect(), glyph = row.querySelector(':scope > svg').getBoundingClientRect();
+        const arrow = row.querySelector('.nb-tree-disclosure svg').getBoundingClientRect(), gap = glyph.left - arrow.right;
+        const path = row.querySelector('.nb-tree-disclosure svg path').getBoundingClientRect();
+        const axis = row.querySelector('.nb-tree-scope[data-disclosure]')?.getBoundingClientRect() ?? arrow;
+        return { name: row.ariaLabel, inside: arrow.left >= bounds.left && arrow.right <= bounds.right, gap,
+          dx: path.left + path.width / 2 - axis.left - axis.width / 2,
+          dy: path.top + path.height / 2 - bounds.top - bounds.height / 2 };
+      }) };
+  })()`);
+  assert.ok(treeAlignment.arrowInGutter && Math.abs(treeAlignment.rootInset - 3) <= 1 &&
+    treeAlignment.rows.every(row => row.inside && row.gap >= 2 && row.gap <= 5 && Math.abs(row.dx) < 0.05 && Math.abs(row.dy) < 0.05),
+    "Folder artwork and rail alignment: " + JSON.stringify(treeAlignment));
   await wait(
     () => browser("document.querySelector('.nb-embed img')?.naturalWidth===510"),
     "managed image visible",
@@ -483,6 +722,7 @@ try {
     () => browser("document.querySelector('.nb-writing table')?.textContent.includes('陶瓷') && document.querySelectorAll('.nb-writing input[type=checkbox]').length === 2"),
     "live task list and table",
   );
+  await cdp.screenshot(path.join(dir, "notebook-directory.png"));
   await wait(() => browser("document.querySelectorAll('.shell-titlebar .notebook-titlebar-tabs [role=tab]').length >= 3 && !document.querySelector('.notebook-document [role=tablist]')"), "multiple tabs inside native titlebar");
   const noteChrome = await settledChrome("工作笔记");
   await verifyRightChrome();
@@ -552,7 +792,9 @@ try {
   await cdp.screenshot(path.join(dir, "notebook-collapsed.png"));
   await titlebarClick("toggle-sidebars");
   await wait(() => browser(`document.querySelector('.workbench-column-body-left .notebook-index')?.getBoundingClientRect().width >= ${divider.treeWidth - 2}`), "restore directory and its previous width");
-  await cdp.screenshot(path.join(dir, "notebook.png"));
+  assert.equal(await has('[aria-label="导入结果"]'), false, "successful import leaves the reading area clear");
+  const writingAlpha = await checkReadingGlass("notebook.png", ".notebook-document", 0.025);
+  await verifyNotebookReadingLayout({ browser, cdp, wait, selectNote, dir });
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 760, height: 720, deviceScaleFactor: 1, mobile: false });
   await wait(() => browser("innerWidth===760 && document.querySelector('.nb-doc-editor').clientWidth < 590"), "compact editor");
   await wait(() => browser(`(() => {
@@ -589,7 +831,7 @@ try {
   await titlebarClick("locate-folder");
   await wait(() => browser(`(() => {
     const note = document.querySelector('.workbench-column-body-left [role=treeitem][data-note-id][aria-selected=true]');
-    if (note?.getAttribute('aria-label') !== '材质评审手册') return false;
+    if (note?.getAttribute('aria-label') !== '材质评审手册.md') return false;
     const rect = note.getBoundingClientRect();
     return note.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
   })()`), "titlebar locator reveals current note in the host directory");
@@ -619,7 +861,7 @@ try {
   const downloads = path.join(dir, "downloads");
   await mkdir(downloads);
   await cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads });
-  await browser("document.querySelector('[aria-label=导出笔记]').click()");
+  await chooseNotebookCommand("笔记操作", "导出笔记");
   const archive = await wait(() => readFile(path.join(downloads, "材质评审手册.zip")), "portable export");
   await browser(`(()=>{const data=new DataTransfer();data.items.add(new File([Uint8Array.from(atob(${JSON.stringify(archive.toString("base64"))}),v=>v.charCodeAt(0))],"手册.zip",{type:"application/zip"}));const input=document.querySelector('input[type=file][accept]');input.files=data.files;input.dispatchEvent(new Event('change',{bubbles:true}))})()`);
   await wait(async()=> {
@@ -628,11 +870,12 @@ try {
     const documents = await Promise.all(copies.map(item=>api(notes+"/"+item.id)));
     return documents.every(item=>item.attachments.length===1 && item.markdown.includes(item.attachments[0].id));
   }, "archive round trip");
-  for (const [title, expected] of [
-    ["电子书.epub", "第一章"],
-    ["计划.docx", "目录审阅"],
+  for (const [title, expected, icon] of [
+    ["电子书.epub", "第一章", "epub"],
+    ["计划.docx", "目录审阅", "word"],
   ]) {
     await selectNote(title);
+    await expectMaterialNoteIcon(title, icon);
     await wait(
       () =>
         browser(
@@ -641,8 +884,26 @@ try {
       "inline " + title,
       15000,
     );
+    await wait(() => previewContains(expected), "rendered original text " + title);
   }
-  await cdp.screenshot(path.join(dir, "office.png"));
+  const originalAlpha = await checkReadingGlass("office.png", ".notebook-original iframe", 0.7);
+  await writeFile(path.join(dir, "reading-glass.json"), JSON.stringify({ writingAlpha, originalAlpha }, null, 2));
+  const officeId = (await api(notes)).find(note => note.title === "计划.docx").id;
+  const office = await api(notes + "/" + officeId);
+  await clickDocumentButton("编辑批注");
+  await wait(() => browser("document.activeElement?.matches('.notebook-writing .cm-content')"), "annotation opens ready for typing");
+  await clickDocumentButton("查看原件");
+  await wait(() => previewContains("目录审阅"), "return to original without editing");
+  assert.equal((await api(notes + "/" + officeId)).revision, office.revision, "viewing the annotation does not write a revision");
+  await clickDocumentButton("编辑批注");
+  await wait(() => browser("document.activeElement?.matches('.notebook-writing .cm-content')"), "return directly to writing an annotation");
+  await cdp.send("Input.insertText", { text: "复核批注" });
+  await clickDocumentButton("查看原件");
+  await wait(() => previewContains("目录审阅"), "return to readable original after editing");
+  await wait(async () => {
+    const saved = await api(notes + "/" + officeId);
+    return saved.markdown.endsWith("复核批注") && saved.attachments.some(a => a.id === office.attachments[0].id);
+  }, "annotation persisted alongside original");
   const activeTab = await browser("document.querySelector('.notebook-tablist [aria-selected=true]').id");
   const previousOrder = await browser("Array.from(document.querySelectorAll('.notebook-tablist [role=tab]'), t=>t.id)");
   const oldIndex = previousOrder.indexOf(activeTab);
@@ -658,8 +919,8 @@ try {
   await click("关闭标签页 网页");
   await wait(() => browser(`document.querySelectorAll('.notebook-tablist [role=tab]').length === ${retainedTabs.length - 1} && document.querySelector('.notebook-title').value === '计划.docx'`), "background tab closed");
   const currentTabs = await browser("Array.from(document.querySelectorAll('.notebook-tablist [role=tab]'), t => t.id)");
-  const sendCtrl = async (key, code, virtualKey) => {
-    const event = { key, code, modifiers: 2, windowsVirtualKeyCode: virtualKey };
+  const sendCtrl = async (key, code, virtualKey, modifiers = 2) => {
+    const event = { key, code, modifiers, windowsVirtualKeyCode: virtualKey };
     await cdp.send("Input.dispatchKeyEvent", { ...event, type: "keyDown" });
     await cdp.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
   };
@@ -685,6 +946,444 @@ try {
   const emptyPage = await browser("performance.timeOrigin");
   await cdp.send("Page.reload");
   await wait(() => browser(`performance.timeOrigin !== ${emptyPage} && !!document.querySelector('.notebook-empty-actions') && !document.querySelector('.notebook-tablist [role=tab]')`), "empty tab state persists after reload");
+  for (const [name, selector] of [["连续写作甲", ".notebook-empty-actions"], ["连续写作乙", ".notebook-titlebar-tabs"]]) {
+    await browser(`document.querySelector('${selector} button[aria-label="新建 Markdown 笔记"]').click()`);
+    await wait(() => browser("document.querySelector('.notebook-title')?.value === '无标题' && document.querySelector('.notebook-document')?.getAttribute('aria-busy') === 'false'"), "create keyboard writing note");
+    await fill(".notebook-title", name);
+    await browser("document.querySelector('.cm-content').focus()");
+    await cdp.send("Input.insertText", { text: name + "正文" });
+  }
+  const expectWritingFocus = title => wait(() => browser(`document.querySelector('.notebook-title')?.value === ${JSON.stringify(title)} && document.activeElement?.matches('.cm-content')`), "resume writing in " + title);
+  async function verifyWritingTabs(title, expectDirty = false) {
+    const tabs = await browser(`Array.from(document.querySelectorAll('.notebook-tablist .notebook-tab'), tab => {
+      const bounds = tab.getBoundingClientRect();
+      const center = bounds.top + bounds.height / 2;
+      const parts = ['.notebook-tab-select svg', '.notebook-tab-label', '.notebook-tab-dirty', '.notebook-tab-close svg'];
+      const boxes = parts.map(selector => {
+        const rect = tab.querySelector(selector)?.getBoundingClientRect();
+        return rect && { left: rect.left, right: rect.right, height: rect.height, offset: rect.top + rect.height / 2 - center };
+      });
+      const line = getComputedStyle(tab, '::before');
+      const marked = line.content !== 'none' && line.content !== 'normal' && line.display !== 'none' &&
+        line.visibility === 'visible' && Number(line.opacity) > 0 && parseFloat(line.height) > 0 &&
+        parseFloat(line.width) > parseFloat(line.height) && line.backgroundColor !== 'rgba(0, 0, 0, 0)';
+      return { title: tab.querySelector('[role=tab]').title, boxes, marked, bottom: parseFloat(line.bottom) };
+    })`);
+    assert.deepEqual(tabs.filter(tab => tab.marked).map(tab => tab.title), [title], "only the selected note has an underline");
+    for (const tab of tabs) {
+      const [icon, label, dirty, close] = tab.boxes;
+      assert.ok(icon && label && close, "visible tab parts for " + tab.title);
+      if (tab.title === title) {
+        assert.equal(Boolean(dirty), expectDirty, "active note's unsaved marker");
+        assert.ok(tab.bottom >= 0 && tab.bottom <= 3, "underline at the bottom of the selected note");
+      }
+      let previousRight = -Infinity;
+      for (const box of tab.boxes.filter(Boolean)) {
+        assert.ok(box.height > 0 && box.right > box.left && Math.abs(box.offset) <= 1.5 && box.left >= previousRight,
+          "aligned tab contents in reading order: " + JSON.stringify(tab));
+        previousRight = box.right;
+      }
+    }
+  }
+  const expectWritten = async (title, text) => wait(async () => {
+    const summary = (await api(notes)).find(item => item.title === title);
+    return summary && (await api(notes + "/" + summary.id)).markdown.includes(text);
+  }, "keyboard text saved to " + title);
+  await expectWritten("连续写作乙", "连续写作乙正文");
+  const networkConditions = { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
+  await cdp.send("Network.enable");
+  try {
+    await cdp.send("Network.emulateNetworkConditions", { ...networkConditions, latency: 250 });
+    await sendCtrl("Tab", "Tab", 9);
+    await wait(() => browser("document.querySelector('.notebook-writing')?.inert === true"), "slow opening paints busy writing state");
+    await expectWritingFocus("连续写作甲");
+  } finally { await cdp.send("Network.emulateNetworkConditions", networkConditions); }
+  await verifyWritingTabs("连续写作甲");
+  await cdp.send("Input.insertText", { text: "正向切换继续写" });
+  await expectWritten("连续写作甲", "正向切换继续写");
+  await sendCtrl("Tab", "Tab", 9, 10);
+  await expectWritingFocus("连续写作乙");
+  await cdp.send("Input.insertText", { text: "反向切换继续写" });
+  await expectWritten("连续写作乙", "反向切换继续写");
+  try {
+    await cdp.send("Network.emulateNetworkConditions", { ...networkConditions, latency: 250 });
+    await sendCtrl("Tab", "Tab", 9);
+    await wait(() => browser("document.querySelector('.notebook-writing')?.inert === true"), "opening can yield focus to another control");
+    await browser("document.querySelector('.notebook-search input').focus()");
+    await wait(() => browser("document.querySelector('.notebook-title')?.value === '连续写作甲' && document.querySelector('.notebook-document')?.getAttribute('aria-busy') === 'false'"), "slow opening completes after user changes focus");
+    assert.ok(await browser("document.activeElement.matches('.notebook-search input')"), "opening must not steal focus back from search");
+  } finally { await cdp.send("Network.emulateNetworkConditions", networkConditions); }
+  await browser("document.querySelector('.cm-content').focus()");
+  await sendCtrl("Tab", "Tab", 9);
+  await expectWritingFocus("连续写作乙");
+  try {
+    await cdp.send("Network.emulateNetworkConditions", { ...networkConditions, offline: true });
+    await cdp.send("Input.insertText", { text: "关闭失败仍保留" });
+    await sendCtrl("w", "KeyW", 87);
+    await wait(() => has('.notebook-save-state[data-status="failed"]'), "failed close reports unsaved content");
+    await expectWritingFocus("连续写作乙");
+    assert.equal(await browser("document.querySelectorAll('.notebook-tablist [role=tab]').length"), 2, "failed close retains the writing tab");
+    await verifyWritingTabs("连续写作乙", true);
+    await wait(() => browser(`[...document.querySelectorAll('.notebook-message[role=alert]')].some(el =>
+      el.textContent.includes('「笔记保存失败」尚未送达通知中心。') && el.textContent.includes('编辑内容保留在本机草稿中'))`), "offline failure reports both pending delivery and a stored local draft");
+    const draftBody = await browser(`new Promise((resolve, reject) => {
+      const open = indexedDB.open('mangoo.notebook.drafts');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction('bodies');
+        const request = tx.objectStore('bodies').getAll();
+        tx.oncomplete = () => { db.close(); resolve(request.result.find(item => item.title === '连续写作乙')?.markdown); };
+        tx.onabort = () => { db.close(); reject(tx.error); };
+      };
+    })`);
+    assert.ok(draftBody?.includes("关闭失败仍保留"), "the failed immediate close persisted the last keystrokes in IndexedDB");
+    await cdp.screenshot(path.join(dir, "notebook-offline-close.png"));
+  } finally { await cdp.send("Network.emulateNetworkConditions", networkConditions); }
+  await expectWritten("连续写作乙", "关闭失败仍保留");
+  await wait(() => browser(`document.querySelector('.notebook-save-state')?.dataset.status === 'saved' &&
+    !document.querySelector('button[aria-label=重试发送]')`), "reconnection saves the note and delivers the queued notification without user input");
+  await verifyWritingTabs("连续写作乙");
+  await cdp.screenshot(path.join(dir, "notebook-tab-alignment.png"));
+  await cdp.send("Input.insertText", { text: "失败恢复继续写" });
+  await sendCtrl("s", "KeyS", 83);
+  await expectWritten("连续写作乙", "关闭失败仍保留");
+  await expectWritten("连续写作乙", "失败恢复继续写");
+  await sendCtrl("w", "KeyW", 87);
+  await expectWritingFocus("连续写作甲");
+  await cdp.send("Input.insertText", { text: "关闭后继续写" });
+  await expectWritten("连续写作甲", "关闭后继续写");
+  await cdp.screenshot(path.join(dir, "keyboard-writing-focus.png"));
+  await sendCtrl("w", "KeyW", 87);
+  await wait(() => browser("!!document.querySelector('.notebook-empty-actions') && document.activeElement?.matches('.notebook-empty-actions button')"), "last writing tab returns to creation action");
+  assert.ok(await browser("!document.querySelector('.notebook-empty-actions button').closest('[inert]')"), "empty workspace must not retain writing's busy inert state");
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await wait(() => browser("document.querySelector('.notebook-title')?.value === '无标题' && document.querySelector('.notebook-document')?.getAttribute('aria-busy') === 'false'"), "empty workspace creation works with keyboard");
+  await click("关闭标签页 无标题");
+  await wait(() => has(".notebook-empty-actions"), "close keyboard-created note");
+  await selectNote("无标题");
+  const disposable = (await api(notes)).find(item => item.title === "无标题").id;
+  await browser("document.querySelector('.cm-content').focus()");
+  await cdp.send("Input.insertText", { text: "draft1 draft2 Draft3 draft4x" });
+  await sendCtrl("f", "KeyF", 70);
+  await wait(() => has(".cm-search input[name=replace]"), "open document find and replace");
+  await browser(`(() => {
+    const panel = document.querySelector('.cm-search');
+    for (const name of ['case', 're', 'word']) panel.querySelector('input[name=' + name + ']').click();
+    for (const [name, value] of [['search', 'draft[0-9]'], ['replace', '终稿']]) {
+      const input = panel.querySelector('input[name=' + name + ']');
+      input.value = value;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    for (const name of ['next', 'prev', 'select', 'replaceAll', 'close']) panel.querySelector('button[name=' + name + ']').click();
+  })()`);
+  await wait(async () => (await api(notes + "/" + disposable)).markdown === "终稿 终稿 Draft3 draft4x",
+    "case-sensitive whole-word regex replaces only the two matching words");
+  await chooseNotebookCommand("笔记操作", "删除当前笔记");
+  await wait(() => browser("document.querySelector('#notebook-delete')?.contains(document.activeElement) && document.activeElement.textContent.trim() === '取消'"),
+    "delete confirmation starts on cancel");
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await wait(() => browser("!document.querySelector('#notebook-delete') && document.activeElement?.ariaLabel === '笔记操作'"),
+    "Escape cancels deletion and restores the notebook actions trigger");
+  assert.ok((await api(notes)).some(item => item.id === disposable), "cancel preserves the note");
+  await chooseNotebookCommand("笔记操作", "删除当前笔记");
+  await wait(() => browser("document.querySelector('#notebook-delete')?.contains(document.activeElement) && document.activeElement.textContent.trim() === '取消'"),
+    "reopened confirmation is ready for the selected note");
+  await click("确认删除");
+  await wait(async () => !(await api(notes)).some(item => item.id === disposable) && await has(".notebook-empty-actions"),
+    "confirm deletes the chosen note and returns to an available workspace");
+  await wait(() => browser("document.activeElement?.matches('.notebook-empty-actions button')"), "keyboard can continue after deletion");
+  // Exercise Chromium's actual directory selection and the resulting relative paths.
+  const sourceFolder = path.join(dir, "项目交接");
+  await mkdir(path.join(sourceFolder, "附录"), { recursive: true });
+  await writeFile(path.join(sourceFolder, "说明.md"), "# 交接说明");
+  await writeFile(path.join(sourceFolder, "不可读.zip"), "invalid local test file");
+  await writeFile(path.join(sourceFolder, "附录", "离线网页.html"), "<main>已归档的网页</main>");
+  const { root: dom } = await cdp.send("DOM.getDocument");
+  const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: dom.nodeId, selector: "input[webkitdirectory]" });
+  await cdp.send("DOM.setFileInputFiles", { nodeId, files: [sourceFolder] });
+  await wait(async () => (await api(notes)).some(item => item.title === "离线网页") &&
+    await has('.notebook-document[aria-busy="false"]'), "directory import finishes before the next batch");
+  assert.equal(await has(".notebook-import-summary"), false, "directory results use the host notification center");
+  const importedTree = await api("/notebooks/" + id + "/tree");
+  const importedNotes = await api(notes);
+  const importedRoot = importedTree.folders.find(folder => folder.name === "项目交接");
+  const importedChild = importedTree.folders.find(folder => folder.name === "附录" && folder.parentId === importedRoot?.id);
+  assert.ok(importedRoot && importedChild, "imported folder hierarchy is preserved");
+  // Stop between two files through the same button the user sees. Latency leaves the
+  // first write in flight until the stop request has been registered.
+  const stopFiles = ["保留首篇.md", "停止后跳过.md"];
+  for (const name of stopFiles) await writeFile(path.join(dir, name), name);
+  const { nodeId: filePicker } = await cdp.send("DOM.querySelector", {
+    nodeId: dom.nodeId, selector: "input[type=file][accept]"
+  });
+  try {
+    await cdp.send("Network.emulateNetworkConditions", { ...networkConditions, latency: 500 });
+    await cdp.send("DOM.setFileInputFiles", { nodeId: filePicker, files: stopFiles.map(name => path.join(dir, name)) });
+    await wait(() => browser("document.querySelector('.notebook-save-state')?.textContent.includes('保留首篇.md')"),
+      "first file is being imported");
+    await click("停止导入");
+  } finally { await cdp.send("Network.emulateNetworkConditions", networkConditions); }
+  await wait(() => browser("document.querySelector('.notebook-title')?.value === '保留首篇' && document.querySelector('.notebook-document')?.getAttribute('aria-busy') === 'false'"),
+    "stopping the import retains its completed note");
+  const stoppedNotes = await api(notes);
+  assert.ok(stoppedNotes.some(item => item.title === "保留首篇") && !stoppedNotes.some(item => item.title === "停止后跳过"),
+    "the unprocessed file never becomes a note");
+  const styledNote = { ...importedNotes.find(note => note.title === "离线网页"), fileName: "离线网页.html" };
+  await fill(".notebook-search input", styledNote.title);
+  await selectNote(styledNote.title);
+  await fill(".notebook-search input", "");
+  await titlebarClick("locate-folder");
+  const treeRow = item => `[role="treeitem"][aria-label="${item.fileName ?? item.name}"]`;
+  const appearancePanel = '[role="dialog"][aria-label="图标与颜色"]';
+  async function clickAppearanceControl(selector, button = "left") {
+    const point = await wait(() => browser(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el || el.disabled || !el.checkVisibility()) return null;
+      el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      const r = el.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+      return el.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+    })()`), "appearance control " + selector, 8000);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await cdp.send("Input.dispatchMouseEvent", { type, ...point, button, clickCount: 1 });
+    }
+  }
+  async function editAppearance(item, { icon, color, custom, reset, dismiss = "escape", toolbar, previousIcon }, expectedIcon, expectedColor) {
+    await clickAppearanceControl(toolbar ? '.nb-tree-tools button[aria-label="更改图标和颜色"]' : treeRow(item), toolbar ? "left" : "right");
+    await wait(() => browser(`document.querySelector('${appearancePanel} .library-appearance-preview-name')?.textContent === ${JSON.stringify(item.title ?? item.name)}`), "appearance editor belongs to " + (item.title ?? item.name));
+    if (previousIcon) {
+      await wait(() => has(`${appearancePanel} .library-appearance-preview-glyph svg[data-identity-icon="${previousIcon}"]`), "reopened appearance preview shows " + previousIcon);
+      await wait(() => has(`${appearancePanel} [role="radio"][data-icon="${previousIcon}"][aria-checked=true]`), "the existing icon grid retains the saved Material selection");
+      const clip = await browser(`(async () => {
+        const panel = document.querySelector('${appearancePanel}');
+        const grid = panel.querySelector('.library-icon-picker-grid');
+        const material = grid.querySelector('[data-icon-category=material]');
+        const colors = panel.querySelector('.library-icon-picker-colors');
+        const reset = panel.querySelector('.library-appearance-preview button[aria-label="恢复默认"]');
+        const name = panel.querySelector('.library-appearance-preview-name');
+        const custom = colors.querySelector('button[aria-label*="自定义颜色"]');
+        if (!reset || reset.textContent.trim() || reset.getBoundingClientRect().left < name.getBoundingClientRect().right - 1 ||
+            colors.children.length !== 11 || !colors.firstElementChild.matches('button') ||
+            !colors.matches('[role=radiogroup][aria-label$="颜色"]') || custom !== [...colors.querySelectorAll('button')].at(-1) ||
+            panel.querySelector('.overlay-dialog-header, .library-custom-color, .library-appearance-apply, .overlay-dialog-actions')) {
+          throw Error('Appearance must expose an icon-only reset beside the name and a single palette ending in custom color');
+        }
+        if (material.previousElementSibling?.dataset.iconCategory !== 'chinese-numerals' ||
+            !grid.nextElementSibling?.matches('.library-icon-picker-colors') ||
+            panel.querySelector('select[aria-label="图标分类"]').value !== 'all') {
+          throw Error('The existing picker must append Material after the original groups and retain its original controls');
+        }
+        const animations = [];
+        for (let el = panel; el; el = el.parentElement) animations.push(...el.getAnimations());
+        await Promise.allSettled(animations.filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime)).map(a => a.finished));
+        grid.scrollTop += material.getBoundingClientRect().top - grid.getBoundingClientRect().top - 30;
+        await new Promise(requestAnimationFrame);
+        const r = panel.getBoundingClientRect();
+        return {x:r.x, y:r.y, width:r.width, height:r.height, scale:1};
+      })()`);
+      const shot = await cdp.send("Page.captureScreenshot", { format: "png", clip });
+      await writeFile(path.join(dir, "material-icon-picker.png"), Buffer.from(shot.data, "base64"));
+      await fill(appearancePanel + " input[type=search]", previousIcon);
+      await wait(() => has(`${appearancePanel} [role="radio"][data-icon="${previousIcon}"][aria-checked=true]`), "the saved icon is checked after reopening");
+    }
+    if (reset) await clickAppearanceControl(appearancePanel + " .library-appearance-reset");
+    if (icon) {
+      await fill(appearancePanel + " input[type=search]", icon);
+      await clickAppearanceControl(`${appearancePanel} [role="radio"][data-icon="${icon}"]`);
+    }
+    if (color) await clickAppearanceControl(`${appearancePanel} [role="radio"][data-color="${color}"]`);
+    if (custom) {
+      await clickAppearanceControl(appearancePanel + ' .library-icon-picker-colors button[aria-label*="自定义颜色"]');
+      const hexField = '.color-picker-popup input[aria-label="HEX 颜色"]';
+      await wait(() => has(hexField), "the last swatch opens its color picker");
+      await fill(hexField, custom);
+      await wait(async () => (await api("/notebooks/" + id + "/tree")).appearances?.[item.id]?.color === custom,
+        "custom HEX persists with the color picker still open");
+      assert.ok(await has(appearancePanel) && await has(hexField), "custom color stays inside the appearance focus family");
+      await clickAppearanceControl(".color-picker-popup .color-picker-close");
+      await wait(async () => !(await has(hexField)), "only the nested color picker closes");
+    }
+    await wait(async () => {
+      const stored = (await api("/notebooks/" + id + "/tree")).appearances?.[item.id];
+      return (stored?.icon ?? null) === expectedIcon && (stored?.color ?? null) === expectedColor;
+    }, "live appearance persisted while panel is open for " + (item.title ?? item.name));
+    assert.ok(await has(appearancePanel), "selecting and saving keeps the appearance panel open");
+    if (dismiss === "focus") {
+      await browser("document.querySelector('.notebook-title').focus()");
+    } else if (dismiss === "blur") {
+      await browser("document.activeElement.blur()");
+    } else if (dismiss === "outside") {
+      await clickAppearanceControl(".notebook-title");
+    } else {
+      for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    }
+    await wait(async () => !(await has(appearancePanel)), "appearance editor closed");
+    const stored = (await api("/notebooks/" + id + "/tree")).appearances?.[item.id];
+    assert.deepEqual([stored?.icon ?? null, stored?.color ?? null], [expectedIcon, expectedColor], "read back " + (item.title ?? item.name) + " appearance from Core");
+  }
+  const rootTint = "#7cc4ff", childTint = "#5ce1a6", fileTint = "#ffd166";
+  await editAppearance(importedRoot, { color: rootTint }, null, rootTint);
+  await wait(() => has(treeRow(importedRoot) + ' > svg[data-material-icon="folder-open"]'), "setting only a folder color keeps its expanded theme artwork");
+  await editAppearance(importedRoot, { icon: "archive" }, "archive", rootTint);
+  await editAppearance(importedChild, { icon: "book" }, "book", null);
+  await editAppearance(importedChild, { color: childTint, dismiss: "blur" }, "book", childTint);
+  await clickAppearanceControl(treeRow(styledNote));
+  const chosenMaterialIcon = "material-markdown";
+  await editAppearance(styledNote, { toolbar: true, icon: chosenMaterialIcon }, chosenMaterialIcon, null);
+  await expectMaterialNoteIcon(styledNote.title, "markdown", chosenMaterialIcon);
+  await editAppearance(styledNote, { previousIcon: chosenMaterialIcon, reset: true }, null, null);
+  await expectMaterialNoteIcon(styledNote.title, "html");
+  await editAppearance(styledNote, { toolbar: true, icon: "star", color: fileTint }, "star", fileTint);
+  await editAppearance(styledNote, { dismiss: "focus" }, "star", fileTint);
+  await editAppearance(styledNote, { reset: true, dismiss: "outside" }, null, null);
+  const tabButton = `[data-tab-id="${styledNote.id}"] [role="tab"]`;
+  await expectMaterialNoteIcon(styledNote.title, "html");
+  await editAppearance(styledNote, { custom: "#8054ab" }, null, "#8054ab");
+  await editAppearance(styledNote, { icon: "star", color: fileTint }, "star", fileTint);
+  for (const [selector, icon, rgb] of [
+    [treeRow(importedRoot), "archive", "rgb(124, 196, 255)"],
+    [treeRow(importedChild), "book", "rgb(92, 225, 166)"],
+    [treeRow(styledNote), "star", "rgb(255, 209, 102)"],
+    [tabButton, "star", "rgb(255, 209, 102)"],
+  ]) {
+    const artwork = selector + ` > svg[data-identity-icon="${icon}"]`;
+    await wait(() => browser(`(() => { const svg = document.querySelector(${JSON.stringify(artwork)}); return svg && getComputedStyle(svg).color === ${JSON.stringify(rgb)}; })()`), "visible custom artwork " + artwork);
+  }
+  const outerPixelEdge = (svg, edge) => {
+    const box = svg.getBBox(), matrix = svg.getScreenCTM();
+    const start = new DOMPoint(box.x, box.y).matrixTransform(matrix);
+    const end = new DOMPoint(box.x + box.width, box.y + box.height).matrixTransform(matrix);
+    const row = svg.closest('[role=treeitem]').getBoundingClientRect();
+    const origin = edge === "left" ? row.left : row.top;
+    return origin + (edge === "bottom" ? Math.ceil(end.y - origin - 0.001)
+      : Math.floor((edge === "left" ? start.x : start.y) - origin + 0.001));
+  };
+  const paintedStemTop = folder => {
+    const stem = folder.querySelector(".nb-tree-stem")?.getBoundingClientRect();
+    if (!stem) return NaN;
+    if (stem.height > 0) return stem.top;
+    const next = folder.closest('[role=tree]').querySelector('[data-tree-row="' + (Number(folder.dataset.treeRow) + 1) + '"]');
+    const rail = next?.querySelector('.nb-tree-scope[data-guide-owner="' + CSS.escape(folder.dataset.folderId) + '"]');
+    return rail ? rail.getBoundingClientRect().top + parseFloat(getComputedStyle(rail).paddingTop) : NaN;
+  };
+  const scopeColors = await browser(`(() => {
+    const row = document.querySelector(${JSON.stringify(treeRow(styledNote))});
+    const rails = [...row.querySelectorAll(".nb-tree-scope")];
+    const center = bounds => bounds.left + bounds.width / 2;
+    return [${JSON.stringify(importedRoot.id)}, ${JSON.stringify(importedChild.id)}].map((id, index) => {
+      const folder = document.querySelector('[role=treeitem][data-folder-id="' + id + '"]');
+      const stems = [...folder.querySelectorAll(".nb-tree-stem")];
+      const artwork = folder.querySelector(":scope > svg"), glyph = artwork.getBoundingClientRect();
+      const stem = stems[0]?.getBoundingClientRect();
+      const rail = rails[index];
+      return rail && { ownerColor: rail.style.getPropertyValue("--nb-guide-color").trim(), painted: getComputedStyle(rail).backgroundColor,
+        aligned: rails.length === 2 && rail.dataset.guideOwner === id && stems.length === 1 && stems[0].dataset.guideOwner === id &&
+          Math.abs(center(rail.getBoundingClientRect()) - center(glyph)) <= 1 && Math.abs(center(stem) - center(glyph)) <= 1 &&
+          Math.abs((${paintedStemTop})(folder) - (${outerPixelEdge})(artwork, "bottom") - 6) < 0.05 && getComputedStyle(stems[0]).color === getComputedStyle(rail).color,
+        width: rail.offsetWidth, height: rail.offsetHeight };
+    });
+  })()`);
+  assert.deepEqual(scopeColors.map(rail => rail?.ownerColor), [rootTint, childTint], "each enclosing folder supplies its own branch color");
+  assert.ok(scopeColors.every(rail => rail.aligned), "each rail shares the origin and column of its owner's icon stem");
+  assert.ok(scopeColors.every(rail => rail.width === 1 && rail.height > 0 && rail.painted !== "rgba(0, 0, 0, 0)") && scopeColors[0].painted !== scopeColors[1].painted,
+    "the nested file has two independently painted folder rails");
+  const folderIconSelector = treeRow(importedChild) + " > svg";
+  const hoverPoint = await browser(`(() => {
+    const bounds = document.querySelector(${JSON.stringify(folderIconSelector)}).getBoundingClientRect();
+    return { x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2 };
+  })()`);
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...hoverPoint });
+  await wait(() => browser(`document.querySelector(${JSON.stringify(treeRow(importedChild))}).matches(':hover')`), "pointer rests on the custom folder");
+  const hoverGap = await browser(`(async () => {
+    const icon = document.querySelector(${JSON.stringify(folderIconSelector)});
+    await new Promise(requestAnimationFrame);
+    await Promise.allSettled(icon.getAnimations({ subtree: true })
+      .filter(animation => Number.isFinite(animation.effect?.getComputedTiming().endTime)).map(animation => animation.finished));
+    return (${paintedStemTop})(icon.parentElement) - (${outerPixelEdge})(icon, "bottom");
+  })()`);
+  assert.ok(Math.abs(hoverGap - 6) < 0.05, "hovered folder keeps six pixels below the painted icon: " + hoverGap);
+  for (const [fileName, parentId] of [["离线网页.html", importedChild.id], ["说明.md", importedRoot.id]]) {
+    const terminal = await browser(`(() => {
+      const row = document.querySelector(${JSON.stringify(treeRow({ fileName }))});
+      const tree = row.closest('[role=tree]');
+      const next = tree.querySelector('[data-tree-row="' + (Number(row.dataset.treeRow) + 1) + '"]');
+      const owner = '[data-guide-owner=' + CSS.escape(${JSON.stringify(parentId)}) + ']';
+      const rail = row.querySelector('.nb-tree-scope[data-terminal=true][data-elbow]' + owner);
+      if (!rail || !next) return false;
+      const bounds = row.getBoundingClientRect(), line = rail.getBoundingClientRect();
+      const arm = getComputedStyle(rail, '::after');
+      const iconEdge = (${outerPixelEdge})(row.querySelector(':scope > svg'), "left");
+      const armEnd = line.left + parseFloat(arm.left) + parseFloat(arm.width);
+      return Math.abs(line.top - bounds.top) < 0.05 && Math.abs(line.bottom - bounds.top - bounds.height / 2) <= 0.5 &&
+        line.width === 1 && arm.content === '""' && parseFloat(arm.width) > 0 && parseFloat(arm.height) === 1 &&
+        parseFloat(arm.left) === line.width && parseFloat(arm.bottom) === 0 && arm.backgroundColor === getComputedStyle(rail).color &&
+        Math.abs(iconEdge - armEnd - 6) < 0.05 &&
+        !next.querySelector('.nb-tree-join' + owner);
+    })()`);
+    assert.ok(terminal, fileName + " ends its parent's branch with a painted elbow at the row midpoint");
+  }
+  assert.ok(await browser(`(() => {
+    const tree = document.querySelector('.notebook-index [role=tree]');
+    const item = title => tree.querySelector('[role=treeitem][aria-label="' + title + '"]');
+    const owner = item("项目资料"), previous = item("渲染调研.md"), next = item("连续写作甲.md");
+    if (!owner || !previous || !next || Number(next.dataset.treeRow) !== Number(previous.dataset.treeRow) + 1) return false;
+    const ownerSelector = '[data-guide-owner="' + owner.dataset.folderId + '"]';
+    const rail = previous.querySelector('.nb-tree-scope[data-terminal=true][data-connects-next=true]' + ownerSelector);
+    const joins = next.querySelectorAll('.nb-tree-join');
+    if (!rail || joins.length !== 1 || !joins[0].matches(ownerSelector)) return false;
+    const above = rail.getBoundingClientRect(), below = joins[0].getBoundingClientRect();
+    const paintedEnd = below.height > 0 ? below.bottom : above.bottom - parseFloat(getComputedStyle(rail).paddingBottom);
+    const artwork = next.querySelector(':scope > svg'), icon = artwork.getBoundingClientRect();
+    const close = (a, b) => Math.abs(a - b) <= 1;
+    return close(above.bottom, previous.getBoundingClientRect().bottom) && close(below.top, next.getBoundingClientRect().top) &&
+      close(above.bottom, below.top) && close(above.left, below.left) && Math.abs((${outerPixelEdge})(artwork, "top") - paintedEnd - 6) < 0.05 &&
+      close(below.left + below.width / 2, icon.left + icon.width / 2) && below.width === 1 && above.width === 1 &&
+      getComputedStyle(joins[0]).backgroundColor === getComputedStyle(rail).color;
+  })()`), "项目资料's rail continues past 渲染调研 and leaves a six-pixel gap above 连续写作甲");
+  // Capture sibling folders, nested notes and root notes together at the actual sidebar width.
+  const treeClip = await browser(`(() => {
+    const sidebar = document.querySelector('.notebook-index').getBoundingClientRect();
+    const list = document.querySelector('.nb-tree-list').getBoundingClientRect();
+    return { x: sidebar.left, y: sidebar.top, width: sidebar.width,
+      height: Math.min(sidebar.bottom, list.bottom + 8) - sidebar.top, scale: 1 };
+  })()`);
+  const treeShot = await cdp.send("Page.captureScreenshot", { format: "png", clip: treeClip });
+  await writeFile(path.join(dir, "notebook-tree-branches.png"), Buffer.from(treeShot.data, "base64"));
+  await verifyNotebookHistory(id);
+  for (const [title, folder, ext] of [["说明", importedRoot.id, ".md"], ["离线网页", importedChild.id, ".html"]]) {
+    const stored = importedNotes.find(note => note.title === title);
+    assert.equal(importedTree.noteParents[stored.id], folder);
+    await fill(".notebook-search input", title);
+    await selectNote(title);
+    await chooseNotebookCommand("笔记操作", "导出笔记");
+    const expectedText = (await api(notes + "/" + stored.id)).markdown;
+    await wait(async () => (await readFile(path.join(downloads, title + ext), "utf8")) === expectedText, "export original text " + ext);
+  }
+  await fill(".notebook-search input", "说明");
+  await selectNote("说明");
+  const competingNote = importedNotes.find(item => item.title === "说明");
+  const competingPath = notes + "/" + competingNote.id;
+  const current = await api(competingPath);
+  const { contextRevision } = await api("/libraries/active");
+  const elsewhere = await fetch(origin + "/api" + competingPath, {
+    method: "PUT", headers: { "content-type": "application/json", "x-mangoo-session": token,
+      "x-mangoo-context-revision": String(contextRevision) },
+    body: JSON.stringify({ title: current.title, markdown: "另一窗口的交接记录", format: current.format,
+      styles: current.styles, expectedRevision: current.revision })
+  });
+  assert.ok(elsewhere.ok, "second writer updates the isolated note");
+  await browser("document.querySelector('.cm-content').focus()");
+  await cdp.send("Input.insertText", { text: "本机补充" });
+  await wait(() => has('.notebook-save-state[data-status=conflict]'), "concurrent edit keeps the local draft");
+  await click("比较版本…");
+  await wait(() => browser("document.querySelector('[aria-label=本机编辑正文]')?.textContent.includes('本机补充') && document.querySelector('[aria-label=资料库版本正文]')?.textContent === '另一窗口的交接记录'"),
+    "compare the two actual saved versions");
+  await click("使用资料库版本");
+  await wait(() => browser("!document.querySelector('.notebook-conflict-dialog') && document.querySelector('.cm-content')?.textContent.includes('另一窗口的交接记录')"),
+    "selected version becomes the editable note");
+  await fill(".notebook-search input", "");
   if (process.argv.includes("--large")) {
     await browser(`(() => {
       const section = "Reference samples are recorded at the same angle and light intensity.\\n\\n";
@@ -844,6 +1543,7 @@ try {
   await settingsCdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", deltaX: 0, ...wheel });
   await wait(async () => await currentCategory() === "settings-thumbnails", "wheel across sections updates the sidebar");
   const showCategory = async (id) => {
+    await settingsCdp.send("Page.bringToFront");
     const panel = "settings-" + id;
     await settingsCdp.evalJson(`document.querySelector('[aria-controls="${panel}"]').click()`);
     await wait(() => settingsCdp.evalJson(`(() => {
@@ -935,7 +1635,7 @@ try {
     return field.value;
     })()`);
   };
-  const liveTabColor = () => browser("getComputedStyle(document.querySelector('.notebook-tab[data-active=true] .notebook-tab-select > svg')).color");
+  const liveTabColor = () => browser("getComputedStyle(document.querySelector('.notebook-tab[data-active=true] .notebook-tab-select svg')).color");
   const originalTabColor = await liveTabColor();
   const finishColor = async (action) => {
     await settingsCdp.evalJson(`document.querySelector(${JSON.stringify(colorPopup + " " + action)}).click()`);
@@ -968,7 +1668,7 @@ try {
   await startColorEdit("theme-accent-color", accent);
   await finishColor(".color-picker-confirm");
   await wait(async () => await storedAccent() === accent, "confirm persists accent");
-  await wait(() => browser("getComputedStyle(document.querySelector('.notebook-tab[data-active=true] .notebook-tab-select > svg')).color === 'rgb(215, 166, 255)'"), "custom theme recolors an active notebook tab in the main window");
+  await wait(async () => await liveTabColor() === "rgb(215, 166, 255)", "custom theme recolors an active notebook tab in the main window");
   assert.equal(await settingsCdp.evalJson("getComputedStyle(document.querySelector('.settings-layout-nav-item[data-active=true] svg')).color"), "rgb(215, 166, 255)");
   assert.equal(await settingsCdp.evalJson("document.querySelector('.host-settings-role-colors').open"), false);
   await settingsCdp.evalJson("document.querySelector('.host-settings-role-colors summary').click()");
@@ -1138,8 +1838,10 @@ try {
   await showNotebookSettings();
   assert.equal(await settingsCdp.evalJson(`document.querySelector(${JSON.stringify(wrapSelector)}).checked`), false);
   assert.equal(await settingsCdp.evalJson(`(${weightSelect("[data-notebook-settings]")}).value`), "900");
-  await settingsCdp.evalJson("[...document.querySelector('[data-notebook-settings]').querySelectorAll('button')].find(el=>el.textContent.trim()==='恢复笔记默认设置').click()");
+  await settingsCdp.evalJson(`document.querySelector('[data-notebook-settings] button[aria-label="恢复笔记默认设置"]').click()`);
   await wait(() => matchesWeight(400), "reset restores the built-in notebook defaults in the editor");
+  await wait(() => settingsCdp.evalJson(`document.querySelector('[data-notebook-settings] button[aria-label="恢复笔记默认设置"]')?.disabled`),
+    "reset is unavailable once all notebook preferences are at their defaults");
   await cdp.send("Page.bringToFront");
   await titlebarClick("open-plugins");
   const managerTarget = await wait(() => targetFor("#/plugins"), "plugins opened from notebook titlebar");
@@ -1180,6 +1882,13 @@ try {
   await showNotebookSettings();
   console.log("PASS notebook desktop", dir);
 } catch (cause) {
+  if (cdp) {
+    console.error("Before failure capture", await browser(`({ visibility: document.visibilityState,
+      hidden: document.hidden, windowFocused: document.hasFocus(),
+      activeElement: document.activeElement?.outerHTML?.slice(0, 500),
+      query: document.querySelector('.cm-search input')?.value,
+      matches: [...document.querySelectorAll('.cm-searchMatch')].map(node => ({ text: node.textContent, className: node.className })) })`).catch(() => null));
+  }
   if (settingsCdp) {
     await settingsCdp.screenshot(path.join(dir, "settings-failure.png")).catch(() => {});
     console.error(await settingsCdp.evalJson(`(() => {
@@ -1195,6 +1904,10 @@ try {
   }
   if (cdp) {
     await cdp.screenshot(path.join(dir, "failure.png")).catch(() => {});
+    console.error("Focused element", await browser("document.activeElement?.outerHTML?.slice(0, 500)").catch(() => ""));
+    console.error("Search selection", await browser(`({ query: document.querySelector('.cm-search input')?.value,
+      matches: [...document.querySelectorAll('.cm-searchMatch')].map(node => ({ text: node.textContent, className: node.className })),
+      content: document.querySelector('.cm-content')?.innerHTML.slice(0, 1200) })`).catch(() => null));
     console.error(await browser("document.body.innerText").catch(() => ""), cdp.consoleErrors);
     console.error(await browser("performance.getEntriesByType('resource').filter(e=>e.name.includes('/libraries') || e.duration>3000).slice(-30).map(e=>[new URL(e.name).pathname,e.startTime,e.duration,e.responseStatus])").catch(()=>[]));
   }

@@ -1,0 +1,76 @@
+.notebook-document {
+  position: relative;
+}
+.notebook-document > * {
+  --nb-pane-padding: clamp(20px, 4.7cqi, 64px);
+  /* A narrow column inside a wide window needs room for the same tools as a narrow window. */
+  --nb-reading-padding: min(var(--nb-pane-padding), clamp(8px, calc(8px + (var(--nb-page-width) - 320px) * .12), 64px));
+}
+.notebook-document > .notebook-message {
+  box-sizing: border-box;
+  width: calc(min(100%, var(--nb-page-width)) - 2 * var(--nb-reading-padding));
+  margin-inline: auto;
+}
+.nb-reading-edge {
+  --nb-edge-inset: max(3px, calc((100% - var(--nb-page-width)) / 2 - 7px));
+  position: absolute;
+  z-index: 1;
+  top: 22%;
+  bottom: 15%;
+  display: grid;
+  place-items: center;
+  width: 14px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  color: var(--nb-muted);
+}
+.nb-reading-edge[data-reading-edge="left"] { left: var(--nb-edge-inset); }
+.nb-reading-edge[data-reading-edge="right"] { right: var(--nb-edge-inset); }
+.nb-reading-grip {
+  width: 3px;
+  height: 30px;
+  border-radius: 2px;
+  background: currentColor;
+  opacity: .34;
+  pointer-events: none;
+}
+.nb-reading-edge:is(:hover, :focus-visible) .nb-reading-grip,
+.notebook-document[data-reading-dragging] .nb-reading-grip {
+  opacity: 1;
+  color: var(--nb-accent);
+}
+.nb-reading-edge:focus-visible { outline: none; }
+.nb-reading-value {
+  position: absolute;
+  top: calc(50% + 24px);
+  display: none;
+  padding: 2px 6px;
+  background: var(--surface-2);
+  color: var(--text-primary);
+  border-radius: var(--radius-tight);
+  white-space: nowrap;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.nb-reading-edge[data-reading-edge="left"] .nb-reading-value { left: 4px; }
+.nb-reading-edge[data-reading-edge="right"] .nb-reading-value { right: 4px; }
+.nb-reading-edge:focus-visible .nb-reading-value,
+.notebook-document[data-reading-dragging] .nb-reading-edge:focus .nb-reading-value { display: block; }
+.notebook-document[data-reading-dragging] { user-select: none; cursor: col-resize; }
+.notebook-document[data-reading-dragging] iframe { pointer-events: none; }
+@container nb-document (max-width: 560px) {
+  .notebook-document > * { --nb-pane-padding: 14px; }
+}
+@container nb-document (max-width: 365px) {
+  .notebook-document > * { --nb-pane-padding: 8px; }
+  .nb-reading-edge {
+    --nb-edge-inset: max(0px, calc((100% - var(--nb-page-width)) / 2 - 3px));
+    width: 7px;
+  }
+}
+@media (forced-colors: active) {
+  .nb-reading-grip { background: ButtonText; forced-color-adjust: none; }
+  .nb-reading-edge:focus-visible .nb-reading-grip { background: Highlight; }
+}

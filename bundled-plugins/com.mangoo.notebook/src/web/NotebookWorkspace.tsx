@@ -2,21 +2,35 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { NotebookNote, NotebookTree, NoteRequestOptions, NoteSummary } from "@mangoo/core-client";
 import {
+  AnchoredOverlay,
   CoreApiError,
   createCoreClient,
   icons,
   LiquidGlassButton,
+  ModalSurface,
+  OverlayDialogActions,
+  OverlayDialogBody,
+  OverlayDialogHeader,
+  OverlayInlineStatus,
+  OverlayMenuItem,
+  OverlayMenuList,
   subscribeBeforeLibraryChange,
 } from "@mangoo/web/plugin-host";
 import { NotebookIndex } from "./NotebookIndex";
+import { NotebookItemGlyph } from "./NotebookAppearance";
+import { notebookFilename } from "./notebookTree";
+import { NotebookReadingArea } from "./NotebookReadingArea";
 import { NoteEditor, type NoteTabView } from "./editor/NoteEditor";
 import { NotebookTabStrip } from "./NotebookTabStrip";
 import { readTabs, reorderTab, retainTabs, selectTab, writeTabs, type NotebookTabs } from "./notebookTabs";
 import { DocumentReader } from "./readers/DocumentReader";
 import { exportNote } from "./exportNote";
 import { NoteSession, orphanDrafts } from "./noteSession";
+import { NoteConflictDialog } from "./NoteConflictDialog";
 import { loadDraft, removeDraft, type DraftInfo } from "./noteDrafts";
 import { importFormats, importNoteFiles } from "./importNotes";
+import { notebookImportNotice } from "./notebookNotifications";
+import { useNotebookNotifications } from "./useNotebookNotifications";
 import "./notebook.css";
 
 const statusLabel = {
@@ -34,18 +48,20 @@ function AttachmentView({
   id,
   name,
   view,
+  noteTitle,
 }: {
   noteId: string;
   options: NoteRequestOptions;
   id: string;
   name: string;
   view?: NoteTabView;
+  noteTitle?: string;
 }) {
   const load = useCallback(
     () => createCoreClient().getNoteAttachment(noteId, id, options),
     [options, noteId, id],
   );
-  return <DocumentReader name={name} load={load} view={view} />;
+  return <DocumentReader name={name} load={load} view={view} noteTitle={noteTitle} />;
 }
 
 export function NotebookWorkspace({
@@ -67,6 +83,7 @@ export function NotebookWorkspace({
 }) {
   const client = useMemo(() => createCoreClient(), []);
   const options = useMemo(() => ({ libraryId, contextRevision }), [libraryId, contextRevision]);
+  const { notify, pending: pendingNotices, retry: retryNotifications } = useNotebookNotifications(client, options);
   const [orphans, setOrphans] = useState<DraftInfo[]>([]);
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [tree, setTree] = useState<NotebookTree>({ folders: [], noteParents: {} });
@@ -76,10 +93,23 @@ export function NotebookWorkspace({
   const [search, setSearch] = useState("");
   const [bodyMatches, setBodyMatches] = useState<Set<string> | null>(null);
   const [searching, setSearching] = useState(false);
+  const [editorSearch, setEditorSearch] = useState<{ noteId: string; query: string; stamp: number }>();
+  const [editorFocus, setEditorFocus] = useState<{ noteId: string | null; stamp: number; origin: Element }>();
+  const focusSequence = useRef(0);
   const searchRequest = useRef<AbortController>();
   const [busy, setBusy] = useState("");
-  const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [deleteError, setDeleteError] = useState("");
+  const previousErrors = useRef(new Map<string, string>());
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [noteActionsOpen, setNoteActionsOpen] = useState(false);
+  const [noteActionsPresent, setNoteActionsPresent] = useState(false);
+  const noteActionsTrigger = useRef<HTMLButtonElement>(null);
+  const cancelDelete = useRef<HTMLButtonElement>(null);
+  const focusAfterDelete = useRef(false);
+  const [conflictSession, setConflictSession] = useState<NoteSession>();
+  const importRequest = useRef<AbortController>();
+  const [importStopping, setImportStopping] = useState(false);
   const inserts = useRef(new Set<Promise<void>>());
   const trackInsert = useCallback((operation: Promise<void>) => {
     inserts.current.add(operation);
@@ -105,14 +135,30 @@ export function NotebookWorkspace({
   const note = active?.note;
   const tabView = selectedId ? views.current.get(selectedId) : undefined;
   const annotating = tabView?.annotating ?? false;
-  const report = (e: unknown) => {
-    if (mounted.current) setError(e instanceof Error ? e.message : String(e));
-  };
+  useEffect(() => {
+    if (!focusAfterDelete.current || busy) return;
+    focusAfterDelete.current = false;
+    if (document.activeElement !== document.body && document.activeElement !== noteActionsTrigger.current) return;
+    const next = titleInput.current ?? workspace.current?.querySelector<HTMLButtonElement>(".notebook-empty-actions button");
+    next?.focus({ preventScroll: true });
+  }, [busy]);
+  const report = useCallback((title: string, cause: unknown, origin: "user" | "background" = "user") => {
+    const summary = (cause instanceof Error ? cause.message : String(cause)).trim() || title;
+    if (origin === "background") {
+      if (previousErrors.current.get(title) === summary) return;
+      previousErrors.current.set(title, summary);
+    }
+    return notify({ title, summary, status: "failed", origin });
+  }, [notify]);
 
   // An inactive clean tab only needs a summary and its view position. Dirty sessions
   // stay alive until their own write finishes, including recoverable conflicts.
   const setLayout = useCallback((next: NotebookTabs) => {
-    if (layout.current?.activeId !== next.activeId) setConfirmDelete(false);
+    if (layout.current?.activeId !== next.activeId) {
+      setConfirmDelete(false);
+      setNoteActionsOpen(false);
+      setEditorFocus(undefined);
+    }
     layout.current = next;
     writeTabs(libraryId, next);
     const open = new Set(next.ids);
@@ -133,14 +179,24 @@ export function NotebookWorkspace({
     redraw(i => i + 1);
   }, [libraryId]);
 
-  const show = useCallback((item: NotebookNote) => {
+  const show = useCallback((item: NotebookNote, nextLayout?: NotebookTabs) => {
     const id = item.id;
     if (!sessions.current.has(id)) {
       let title = item.title;
       let revision = item.revision;
+      let saveFailureReported = false;
+      let lastDraftError = "";
       const entry = new NoteSession(options, item, () => {
         if (!mounted.current || sessions.current.get(id) !== entry) return;
         const current = entry.note;
+        if (entry.status === "failed" && !saveFailureReported) {
+          saveFailureReported = true;
+          void notify({ title: "笔记保存失败", summary: `《${current.title}》${entry.error}`, status: "failed", origin: "background" });
+        } else if (entry.status === "saved") saveFailureReported = false;
+        if (entry.draftError && entry.draftError !== lastDraftError) {
+          void notify({ title: "本机笔记草稿异常", summary: `《${current.title}》${entry.draftError}`, status: "failed", origin: "background" });
+        }
+        lastDraftError = entry.draftError;
         const view = views.current.get(id);
         if (view) view.revision = current.revision;
         if (current.title !== title || current.revision !== revision) {
@@ -157,17 +213,18 @@ export function NotebookWorkspace({
       });
       sessions.current.set(id, entry);
     }
-    setLayout(selectTab(layout.current ?? { ids: [], activeId: null }, id));
+    setLayout(nextLayout ?? selectTab(layout.current ?? { ids: [], activeId: null }, id));
     const view = views.current.get(id)!;
     if (view.revision !== item.revision) delete view.undo;
     view.revision = item.revision;
     if (view.annotating === undefined) view.annotating = item.format === "document" && /\n\S/.test(item.markdown.trim());
-  }, [options, setLayout]);
+  }, [options, setLayout, notify]);
 
   const refresh = useCallback(async () => {
     const owner = ++loadGeneration.current;
     const [rows, folders] = await Promise.all([client.listNotes(options), client.getNotebookTree(options)]);
     if (!mounted.current || owner !== loadGeneration.current) return;
+    void retryNotifications(true);
     const live = new Set(rows.map(row => row.id));
     setTree(folders);
     setFolderId(current => current && folders.folders.some(folder => folder.id === current) ? current : null);
@@ -176,11 +233,18 @@ export function NotebookWorkspace({
       return entry && entry.status !== "saved" ? { ...row, title: entry.note.title } : row;
     }));
     setLoaded(true);
+    setLoadError("");
     void orphanDrafts(libraryId, live).then(drafts => {
-      if (mounted.current && owner === loadGeneration.current) setOrphans(drafts);
-    }).catch(report);
+      if (mounted.current && owner === loadGeneration.current) {
+        setOrphans(drafts);
+        previousErrors.current.delete("本机笔记草稿读取失败");
+      }
+    }).catch(cause => {
+      if (mounted.current && owner === loadGeneration.current) void report("本机笔记草稿读取失败", cause, "background");
+    });
     for (const [id, entry] of sessions.current) {
-      if (!live.has(id) && entry.status !== "saved") entry.markDeleted();
+      if (live.has(id)) entry.retryAfterReconnect();
+      else entry.markDeleted();
     }
     const previous = layout.current;
     const next = previous ? retainTabs(previous, id => {
@@ -203,7 +267,20 @@ export function NotebookWorkspace({
         setFolderId(folders.noteParents[document.id] ?? null);
       }
     }
-  }, [client, options, libraryId, setLayout, show]);
+  }, [client, options, libraryId, setLayout, show, report, retryNotifications]);
+
+  const refreshInBackground = useCallback(async () => {
+    const task = refresh();
+    const generation = loadGeneration.current;
+    try {
+      await task;
+      if (mounted.current && generation === loadGeneration.current) previousErrors.current.delete("笔记库刷新失败");
+    } catch (cause) {
+      if (!mounted.current || generation !== loadGeneration.current) return;
+      if (!layout.current) setLoadError(cause instanceof Error ? cause.message : String(cause));
+      else void report("笔记库刷新失败", cause, "background");
+    }
+  }, [refresh, report]);
 
   const waitForInsertions = useCallback(async () => {
     while (inserts.current.size) await Promise.all([...inserts.current]);
@@ -218,18 +295,19 @@ export function NotebookWorkspace({
 
   useEffect(() => {
     mounted.current = true;
-    void refresh().catch(report);
+    void refreshInBackground();
     const onFocus = () => {
-      if (!document.hidden && !busyRef.current) void refresh().catch(report);
+      if (!document.hidden && !busyRef.current) void refreshInBackground();
     };
     const interval = setInterval(onFocus, 15000);
     window.addEventListener("focus", onFocus);
+    window.addEventListener("online", onFocus);
     const unsubscribe = subscribeBeforeLibraryChange(async () => {
       if (busyRef.current) throw new Error("当前笔记操作完成后可切换资料库。");
       await saveAll();
     });
     const beforeUnload = (e: BeforeUnloadEvent) => {
-      if (inserts.current.size || [...sessions.current.values()].some(entry => entry.status !== "saved")) {
+      if (importRequest.current || inserts.current.size || [...sessions.current.values()].some(entry => entry.status !== "saved")) {
         void saveAll().catch(() => {});
         e.preventDefault();
         e.returnValue = "";
@@ -239,32 +317,43 @@ export function NotebookWorkspace({
     return () => {
       mounted.current = false;
       searchRequest.current?.abort();
+      importRequest.current?.abort();
       ++loadGeneration.current;
       clearInterval(interval);
       unsubscribe();
       window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onFocus);
       window.removeEventListener("beforeunload", beforeUnload);
       for (const entry of sessions.current.values()) entry.dispose();
       sessions.current.clear();
     };
-  }, [refresh, saveAll]);
+  }, [refreshInBackground, saveAll]);
 
-  const run = async (label: string, action: () => Promise<void>) => {
+  const run = async (operation: string, action: () => Promise<void>, focusOrigin?: Element) => {
     if (busyRef.current) return;
     busyRef.current = true;
     ++loadGeneration.current;
-    setBusy(label);
-    setError("");
+    setNoteActionsOpen(false);
+    setBusy("正在" + operation + "…");
     try {
       await action();
     } catch (e) {
-      report(e);
+      if (operation === "删除" && confirmDelete) setDeleteError(e instanceof Error ? e.message : String(e));
+      else await report("笔记" + operation + "失败", e);
     } finally {
       busyRef.current = false;
-      if (mounted.current) setBusy("");
+      if (mounted.current) {
+        setBusy("");
+        // Inert writing content loses DOM focus while the operation runs. Only
+        // actions that request writing focus resume it, and never after the user has
+        // deliberately focused another control during the request.
+        if (focusOrigin && (document.activeElement === document.body || focusOrigin.contains(document.activeElement))) {
+          setEditorFocus({ noteId: layout.current?.activeId ?? null, stamp: ++focusSequence.current, origin: focusOrigin });
+        }
+      }
     }
   };
-  const open = async (id: string) => {
+  const open = async (id: string, nextLayout?: NotebookTabs) => {
     const current = sessions.current.get(id);
     const item = current?.note ?? await client.getNote(id, options).catch(async cause => {
       if (cause instanceof CoreApiError && cause.status === 404 && JSON.stringify(cause.body).includes("note_not_found") && mounted.current) {
@@ -274,17 +363,17 @@ export function NotebookWorkspace({
       throw cause;
     });
     if (!mounted.current) return;
-    show(item);
+    show(item, nextLayout);
     setFolderId(tree.noteParents[id] ?? null);
   };
-  const choose = (id: string) => {
+  const choose = (id: string, focusOrigin?: Element) => {
     if (id === layout.current?.activeId && sessions.current.has(id)) return;
-    void run("正在打开…", async () => {
+    void run("打开", async () => {
       await waitForInsertions();
       await open(id);
-    });
+    }, focusOrigin);
   };
-  const closeTab = (id: string) => void run("正在关闭…", async () => {
+  const closeTab = (id: string, focusOrigin?: Element) => void run("关闭", async () => {
     await waitForInsertions();
     const entry = sessions.current.get(id);
     if (entry?.status === "deleted") await entry.waitForDraft();
@@ -292,55 +381,68 @@ export function NotebookWorkspace({
       try { await entry.flush(); }
       catch (cause) {
         if (mounted.current) show(entry.note);
+        if (entry.status === "failed" || entry.status === "conflict" || entry.status === "deleted") return;
         throw cause;
       }
     }
     if (!mounted.current || !layout.current) return;
     const wasActive = layout.current.activeId === id;
     const next = retainTabs(layout.current, key => key !== id);
-    setLayout(next);
-    if (wasActive && next.activeId) await open(next.activeId);
-    if (entry?.status === "deleted") await refresh();
-  });
+    // The neighbouring document must be readable before we discard the current
+    // tab and its view state. A temporary read failure leaves Close retryable.
+    if (wasActive && next.activeId) await open(next.activeId, next);
+    else setLayout(next);
+    if (mounted.current && entry?.status === "deleted") await refreshInBackground();
+  }, focusOrigin);
   const create = (format: "markdown" | "html") =>
-    void run("正在新建…", async () => {
+    void run("新建", async () => {
       await waitForInsertions();
       const item = await client.createNote({ title: "无标题", markdown: "", styles: {}, format, folderId }, options);
       if (!mounted.current) return;
       changeSearch("");
       show(item);
-      await refresh();
+      await refreshInBackground();
       requestAnimationFrame(() => {
         titleInput.current?.focus();
         titleInput.current?.select();
       });
     });
   const importFiles = (list: FileList | null) => {
-    if (!list?.length) return;
+    if (!list?.length || busyRef.current) return;
     const files = Array.from(list);
-    void run("正在导入…", async () => {
-      await waitForInsertions();
+    const request = new AbortController();
+    importRequest.current = request;
+    setImportStopping(false);
+    void run("导入", async () => {
       let last: NotebookNote | undefined;
       try {
+        await waitForInsertions();
         const result = await importNoteFiles(options, files, name => {
           if (mounted.current) setBusy("正在导入 " + name);
-        }, folderId, item => { last = item; });
-        if (mounted.current && result.missing.length)
-          setError("已导入正文。未收集的外部资源：" + result.missing.map(name => name.slice(0, 120)).join("、"));
+        }, folderId, item => { last = item; }, { signal: request.signal });
+        await notify(notebookImportNotice(result));
       } finally {
+        if (importRequest.current === request) importRequest.current = undefined;
         if (mounted.current) {
+          setImportStopping(false);
           if (last) { changeSearch(""); show(last); }
-          await refresh();
+          await refreshInBackground();
         }
       }
     });
   };
-  const remove = () => void run("正在删除…", async () => {
+  const remove = () => void run("删除", async () => {
     if (!active) return;
+    setDeleteError("");
     await waitForInsertions();
     await active.flush();
     await client.deleteNote(active.note.id, active.note.revision, options);
-    if (mounted.current) await refresh();
+    if (!mounted.current) return;
+    focusAfterDelete.current = true;
+    setConfirmDelete(false);
+    setNotes(rows => rows.filter(row => row.id !== active.note.id));
+    if (layout.current) setLayout(retainTabs(layout.current, id => id !== active.note.id));
+    await refreshInBackground();
   });
 
   useEffect(() => {
@@ -354,16 +456,17 @@ export function NotebookWorkspace({
       }
       const key = event.key.toLowerCase();
       const current = layout.current;
+      const writingOrigin = target instanceof Element ? target.closest(".cm-content") ?? undefined : undefined;
       if (key === "w" && !event.shiftKey && current?.activeId) {
         event.preventDefault();
-        closeTab(current.activeId);
+        closeTab(current.activeId, writingOrigin);
       } else if (key === "tab" && current && current.ids.length > 1) {
         event.preventDefault();
         const index = current.ids.indexOf(current.activeId!);
-        choose(current.ids[(index + current.ids.length + (event.shiftKey ? -1 : 1)) % current.ids.length]);
+        choose(current.ids[(index + current.ids.length + (event.shiftKey ? -1 : 1)) % current.ids.length], writingOrigin);
       } else if (key === "s" && !event.shiftKey && active) {
         event.preventDefault();
-        if (!busyRef.current) void waitForInsertions().then(() => active.flush()).catch(report);
+        if (!busyRef.current) void waitForInsertions().then(() => active.flush().catch(() => {})).catch(cause => report("笔记保存未完成", cause));
       } else if (key === "k" && !event.shiftKey) {
         event.preventDefault();
         onSidebarOpenChange(true);
@@ -373,6 +476,20 @@ export function NotebookWorkspace({
     window.addEventListener("keydown", handle);
     return () => window.removeEventListener("keydown", handle);
   });
+  useEffect(() => {
+    if (busy || !editorFocus || editorFocus.noteId !== (selectedId ?? null)) return;
+    const frame = requestAnimationFrame(() => {
+      // Read-only originals/HTML previews have no writing surface. Keep their
+      // viewing mode and return to the title; an empty workspace offers creation.
+      if (document.activeElement === document.body &&
+          !workspace.current?.querySelector(".cm-content")?.checkVisibility()) {
+        (titleInput.current ?? workspace.current?.querySelector<HTMLButtonElement>(".notebook-empty-actions button"))
+          ?.focus({ preventScroll: true });
+      }
+      setEditorFocus(current => current === editorFocus ? undefined : current);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [busy, editorFocus, selectedId]);
   const original = note?.format === "document" ? note.attachments[0] : undefined;
   const resolveAttachment = useCallback(
     (id: string) => client.getNoteAttachment(selectedId!, id, options),
@@ -407,6 +524,7 @@ export function NotebookWorkspace({
     searchRequest.current?.abort();
     setSearching(false);
     setBodyMatches(null);
+    setEditorSearch(undefined);
     setSearch(value);
   }, []);
   const lastLocate = useRef(locateRequest);
@@ -418,8 +536,10 @@ export function NotebookWorkspace({
     setReveal(previous => ({ folderId: parent, noteId: selectedId, stamp: (previous?.stamp ?? 0) + 1 }));
   }, [locateRequest, selectedId, tree.noteParents, folderId, changeSearch]);
   const searchBody = async () => {
+    if (busyRef.current) return;
     searchRequest.current?.abort();
-    if (!search.trim()) {
+    const query = search.trim();
+    if (!query) {
       setBodyMatches(null);
       return;
     }
@@ -427,49 +547,58 @@ export function NotebookWorkspace({
     searchRequest.current = request;
     setSearching(true);
     try {
+      // Search the just-written text as well as already persisted notes. Keep
+      // cancellation live while saving so an old query cannot replace a new one.
+      await saveAll();
+      if (!mounted.current || request.signal.aborted) return;
       const matches = await client.listNotes({
         ...options,
-        query: search.trim(),
+        query,
         signal: request.signal,
       });
-      if (!request.signal.aborted) setBodyMatches(new Set(matches.map((item) => item.id)));
+      if (mounted.current && !request.signal.aborted) setBodyMatches(new Set(matches.map((item) => item.id)));
     } catch (cause) {
-      if (!request.signal.aborted) report(cause);
+      if (mounted.current && !request.signal.aborted) {
+        setBodyMatches(null);
+        void report("笔记正文搜索失败", cause);
+      }
     } finally {
-      if (!request.signal.aborted) setSearching(false);
+      if (mounted.current && !request.signal.aborted) setSearching(false);
     }
   };
-  const filtered = useMemo(
-    () =>
-      notes
-        .filter((item) =>
-          search.trim() && bodyMatches
-            ? bodyMatches.has(item.id)
-            : item.title.toLowerCase().includes(search.trim().toLowerCase()),
-        )
-        .sort((a, b) => b.updatedAt - a.updatedAt || a.title.localeCompare(b.title)),
-    [notes, search, bodyMatches],
-  );
+  const filtered = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    return notes
+      .filter(item => !query || notebookFilename(item).toLowerCase().includes(query) || bodyMatches?.has(item.id))
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.title.localeCompare(b.title));
+  }, [notes, search, bodyMatches]);
   const summaries = useMemo(() => new Map(notes.map(row => [row.id, row])), [notes]);
+  const foldersById = useMemo(() => new Map(tree.folders.map(folder => [folder.id, folder])), [tree.folders]);
+  const matchingFolders = useMemo(() => {
+    const needle = search.trim().toLocaleLowerCase();
+    return needle ? tree.folders.filter(folder => folder.name.toLocaleLowerCase().includes(needle)).length : 0;
+  }, [search, tree.folders]);
   const openTabs = (layout.current?.ids ?? []).map(id => {
     const entry = sessions.current.get(id);
     const item = entry?.note ?? summaries.get(id);
-    return { id, title: item?.title || "无标题", format: item?.format ?? "markdown", status: entry?.status };
+    return { id, title: item?.title || "无标题", format: item?.format ?? "markdown", originalFilename: item?.originalFilename,
+      parentName: foldersById.get(tree.noteParents[id])?.name, status: entry?.status, appearance: tree.appearances?.[id] };
   });
   const breadcrumb = useMemo(() => {
-    const folders = new Map(tree.folders.map(folder => [folder.id, folder]));
     const path: { name: string; id: string | null }[] = [];
     const visited = new Set<string>();
     let id: string | null = selectedId ? tree.noteParents[selectedId] ?? null : folderId;
     while (id && !visited.has(id)) {
-      const folder = folders.get(id);
+      const folder = foldersById.get(id);
       if (!folder) break;
       visited.add(id);
       path.unshift({ name: folder.name, id: folder.id });
       id = folder.parentId;
     }
     return [{ name: "笔记库", id: null }, ...path];
-  }, [tree, folderId, selectedId]);
+  }, [tree.noteParents, foldersById, folderId, selectedId]);
+  const parentCrumb = breadcrumb[breadcrumb.length - 1];
+  const crumbAppearance = parentCrumb.id ? tree.appearances?.[parentCrumb.id] : undefined;
   const tabStrip = (
     <NotebookTabStrip
       tabs={openTabs}
@@ -490,25 +619,18 @@ export function NotebookWorkspace({
     <div className="notebook-workspace" ref={workspace}>
       {sidebarTarget && createPortal(
         <aside className="notebook-index" aria-label="笔记列表">
-          <header>
-            <h1>笔记</h1>
-            <span aria-label={notes.length + " 篇笔记"}>{notes.length}</span>
-            <div className="notebook-create" role="group" aria-label="新建笔记">
-              <button type="button" disabled={!!busy || !loaded} aria-label="新建 Markdown 笔记" title="新建 Markdown 笔记" onClick={() => create("markdown")}><icons.Pencil size={16} /></button>
-              <button type="button" disabled={!!busy || !loaded} aria-label="新建 HTML 笔记" title="新建 HTML 笔记" onClick={() => create("html")}><icons.FileCode2 size={16} /></button>
-            </div>
-          </header>
           <form
             className="notebook-search"
             role="search"
             title="输入时筛选标题，回车搜索正文"
             onSubmit={(event) => {
               event.preventDefault();
-              void searchBody();
+              if (!searching && !busy && loaded) void searchBody();
             }}
           >
-            <button type="submit" aria-label="搜索标题和正文" disabled={searching}>
-              <icons.Search size={15} />
+            <button type="submit" aria-label="搜索正文" title="搜索正文（Enter）"
+              disabled={!search.trim() || searching || !!busy || !loaded}>
+              <icons.Search size={15} aria-hidden="true" />
             </button>
             <input
               aria-label="搜索笔记，回车搜索正文"
@@ -516,20 +638,41 @@ export function NotebookWorkspace({
               ref={searchInput}
               value={search}
               onChange={(e) => changeSearch(e.target.value)}
+              onKeyDown={event => {
+                if (event.key !== "Escape" || !search || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                event.preventDefault();
+                event.stopPropagation();
+                changeSearch("");
+              }}
             />
             {search && (
-              <button type="button" aria-label="清空搜索" onClick={() => changeSearch("")}>
+              <button type="button" aria-label="清空搜索" title="清空搜索" onClick={() => {
+                changeSearch("");
+                searchInput.current?.focus();
+              }}>
                 <icons.X size={13} />
               </button>
             )}
             {!search && <kbd>Ctrl K</kbd>}
           </form>
-          {searching && <span role="status">正在搜索正文…</span>}
+          {search.trim() && <div className="notebook-search-feedback">
+            <span role="status" aria-live="polite">{searching ? "正在搜索正文…" :
+              `${bodyMatches ? "标题和正文" : "标题"} · ${filtered.length} 篇${matchingFolders ? " · " + matchingFolders + " 个文件夹" : ""}`}</span>
+          </div>}
           <NotebookIndex
+            noteCount={notes.length}
+            canAdd={loaded && sidebarOpen}
+            addCommands={{ createNote: create, importFiles: () => chooser.current?.click(), importFolder: () => folderChooser.current?.click() }}
+            onNotify={notify}
             rows={filtered}
             selected={selectedId}
             busy={!!busy}
-            choose={choose}
+            choose={id => {
+              if (bodyMatches && search.trim()) setEditorSearch(previous => ({
+                noteId: id, query: search.trim(), stamp: (previous?.stamp ?? 0) + 1,
+              }));
+              choose(id);
+            }}
             tree={tree}
             folderId={folderId}
             selectFolder={setFolderId}
@@ -538,34 +681,17 @@ export function NotebookWorkspace({
             refresh={refresh}
             search={search}
             clearSearch={() => changeSearch("")}
-            emptyMessage={loaded && search && !filtered.length ? "没有匹配的笔记" : undefined}
+            emptyMessage={loaded && search && !filtered.length ?
+              (bodyMatches ? "标题和正文中没有匹配的笔记" : "标题中没有匹配，试试搜索正文") : undefined}
           />
-          <footer>
-            <span>导入</span>
-            <button
-              onClick={() => chooser.current?.click()}
-              disabled={!!busy || !loaded}
-              aria-label="导入文件"
-              title="导入文件，可同时选择正文和引用的图片"
-            >
-              <icons.Download size={16} />
-            </button>
-            <button
-              disabled={!!busy || !loaded}
-              aria-label="导入文件夹"
-              onClick={() => folderChooser.current?.click()}
-              title="导入文件夹，保留笔记的目录层次"
-            >
-              <icons.FolderOpen size={16} />
-            </button>
-          </footer>
         </aside>, sidebarTarget
       )}
-      <main className="notebook-document" aria-busy={!!busy}>
+      <NotebookReadingArea active={!!note} busy={!!busy}>
         {titlebarTarget === undefined ? tabStrip : titlebarTarget && createPortal(tabStrip, titlebarTarget)}
         <div className="notebook-statusbar">
           <nav aria-label="笔记路径" className="notebook-breadcrumb">
-            <icons.FolderOpen size={14} aria-hidden="true" />
+            <NotebookItemGlyph item={parentCrumb} parentName={breadcrumb.length > 2 ? breadcrumb.at(-2)?.name : undefined}
+              icon={crumbAppearance?.icon} color={crumbAppearance?.color} open size={14} motion="static" />
             {breadcrumb.map((part, index) => <span key={part.id ?? "root"}>{index > 0 && <icons.ChevronRight size={11} aria-hidden="true" />}
               <button type="button" disabled={!!busy} title={"在目录中定位：" + part.name} onClick={() => {
                 changeSearch(""); onSidebarOpenChange(true);
@@ -574,61 +700,33 @@ export function NotebookWorkspace({
             </span>)}
           </nav>
           <div className="notebook-save-state" data-status={active?.status} aria-live="polite">
-            {busy ? <icons.Loader2 size={13} /> : active?.status === "saved" ? <icons.Check size={13} /> : null}
-            {busy || (active ? statusLabel[active.status] : "")}
+            {busy ? <icons.Loader2 className="spin" size={13} /> : active?.status === "saved" ? <icons.Check size={13} /> : null}
+            <span title={busy || undefined}>{busy || (active ? statusLabel[active.status] : "")}</span>
           </div>
+          {importRequest.current && <button className="nb-icon" type="button" disabled={importStopping}
+            aria-label="停止导入" title={importStopping ? "正在停止…" : "停止导入，保留已完成的文件"} onClick={() => {
+              importRequest.current?.abort(); setImportStopping(true);
+            }}><icons.Square size={15} aria-hidden="true" /></button>}
           {active && (
-            <button
-              className="nb-icon"
-              title="导出正文和附件"
-              aria-label="导出笔记"
-              disabled={!!busy}
-              onClick={() =>
-                void run("正在导出…", async () => {
-                  await Promise.all([...inserts.current]);
-                  await exportNote(active.note, options);
-                })
-              }
-            >
-              <icons.Download size={15} />
-            </button>
-          )}
-          {original && (
-            <button className="notebook-mode-button" disabled={!!busy} onClick={() => {
-              if (tabView) void run("正在切换…", async () => {
-                await waitForInsertions();
-                tabView.annotating = !annotating;
-                redraw(i => i + 1);
-              });
-            }}>
-              <span data-button-content>{annotating ? "查看原件" : "编辑批注"}</span>
-            </button>
-          )}
-          {active && (
-            <button
-              className="nb-icon"
-              aria-label="删除当前笔记"
-              title="删除笔记"
-              disabled={!!busy}
-              onClick={() => setConfirmDelete(true)}
-            >
-              <icons.Trash2 size={15} />
+            <button type="button" className="nb-icon" ref={noteActionsTrigger} title="笔记操作" aria-label="笔记操作"
+              aria-haspopup="menu" aria-expanded={noteActionsOpen} aria-controls={noteActionsOpen ? "notebook-note-actions" : undefined} disabled={!!busy}
+              onClick={() => setNoteActionsOpen(open => !open)} onKeyDown={event => {
+                if (event.key === "ArrowDown") { event.preventDefault(); setNoteActionsOpen(true); }
+              }}>
+              <icons.MoreHorizontal size={17} />
             </button>
           )}
         </div>
-        {error && (
-          <div className="notebook-message" role="alert">
-            {error}
-            <button
-              onClick={() => {
-                setError("");
-                void refresh().catch(report);
-              }}
-            >
-              <span data-button-content>刷新</span>
-            </button>
-          </div>
-        )}
+        {loadError && <div className="notebook-message" role="alert">
+          {loadError}
+          <button aria-label="重新加载笔记库" title="重新加载笔记库" onClick={() => void refreshInBackground()}><icons.RefreshCw size={15} aria-hidden="true" /></button>
+        </div>}
+        {pendingNotices.length > 0 && <div className="notebook-message" role="alert">
+          {pendingNotices.length === 1
+            ? `「${pendingNotices[0].request.title}」尚未送达通知中心。${pendingNotices[0].request.summary}`
+            : `有 ${pendingNotices.length} 条笔记通知尚未送达通知中心。`}
+          <button aria-label="重试发送" title="重试发送" onClick={() => void retryNotifications()}><icons.RefreshCw size={15} aria-hidden="true" /></button>
+        </div>}
         {orphans
           .filter((item) => !sessions.current.has(item.id))
           .map((draft) => (
@@ -637,7 +735,7 @@ export function NotebookWorkspace({
               <button
                 disabled={!!busy}
                 onClick={() =>
-                  void run("正在恢复…", async () => {
+                  void run("恢复", async () => {
                     await waitForInsertions();
                     const snapshot = await loadDraft(libraryId, draft);
                     const copy = await client.createNote(
@@ -651,7 +749,7 @@ export function NotebookWorkspace({
                     await removeDraft(libraryId, draft.id, draft.key);
                     if (mounted.current) {
                       show(copy);
-                      await refresh();
+                      await refreshInBackground();
                     }
                   })
                 }
@@ -660,7 +758,7 @@ export function NotebookWorkspace({
               </button>
               <button
                 disabled={!!busy}
-                onClick={() => void run("正在处理…", async () => {
+                onClick={() => void run("处理", async () => {
                   await removeDraft(libraryId, draft.id, draft.key);
                   setOrphans((rows) => rows.filter((item) => item.key !== draft.key));
                 })}
@@ -678,13 +776,13 @@ export function NotebookWorkspace({
             </span>
             <button
               disabled={!!busy || active.status !== "saved"}
-              onClick={() => void run("正在恢复…", async () => active.restoreOtherDraft(draft))}
+              onClick={() => void run("恢复", async () => active.restoreOtherDraft(draft))}
             >
               <span data-button-content>恢复此版本</span>
             </button>
             <button
               disabled={!!busy}
-              onClick={() => void run("正在处理…", async () => active.dismissOtherDraft(draft))}
+              onClick={() => void run("处理", async () => active.dismissOtherDraft(draft))}
             >
               <span data-button-content>放弃此版本</span>
             </button>
@@ -695,7 +793,7 @@ export function NotebookWorkspace({
             <button
               disabled={!!busy}
               onClick={() =>
-                void run("正在恢复…", async () => {
+                void run("恢复", async () => {
                   const { title, markdown, styles, format } = active.note;
                   const copy = await client.createNote(
                     { title, markdown, styles, folderId, format: format === "document" ? "markdown" : format },
@@ -705,7 +803,7 @@ export function NotebookWorkspace({
                   if (mounted.current) {
                     setLayout(retainTabs(layout.current!, id => id !== active.note.id));
                     show(copy);
-                    await refresh();
+                    await refreshInBackground();
                   }
                 })
               }
@@ -714,48 +812,39 @@ export function NotebookWorkspace({
             </button>
             <button
               disabled={!!busy}
-              onClick={() => void run("正在处理…", async () => {
+              onClick={() => void run("处理", async () => {
                 await active.clearDraft();
                 if (!mounted.current) return;
                 setLayout(retainTabs(layout.current!, id => id !== active.note.id));
-                await refresh();
+                await refreshInBackground();
               })}
             >
               <span data-button-content>放弃草稿</span>
             </button>
           </div>
         )}
-        {active?.error && (
+        {active?.error && active.status !== "conflict" && (
           <div className="notebook-message" role="status">
             {active.error}
             {active.status === "failed" && (
-              <button onClick={() => void active.flush().catch(report)}><span data-button-content>重试保存</span></button>
+              <button aria-label="重试保存" title="重试保存" onClick={() => void active.flush().catch(() => {})}><icons.RefreshCw size={15} aria-hidden="true" /></button>
             )}
           </div>
         )}
-        {active?.draftError && <div className="notebook-message" role="alert">{active.draftError}</div>}
         {active?.status === "conflict" && (
           <div className="notebook-message" role="alert">
-            另一个版本已保存。选择要保留的正文。
-            <button disabled={!!busy} onClick={() => void run("正在保存…", () => active.resolve(true))}>
-              <span data-button-content>保留本机草稿</span>
+            另一处已保存了更新。本机草稿仍保留，可先比较两份内容。
+            <button disabled={!!busy} onClick={() => setConflictSession(active)}>
+              <span data-button-content>比较版本…</span>
             </button>
-            <button disabled={!!busy} onClick={() => void run("正在打开…", () => active.resolve(false))}>
-              <span data-button-content>使用库中版本</span>
-            </button>
-          </div>
-        )}
-        {confirmDelete && (
-          <div className="notebook-message" role="alert">
-            删除“{note?.title}”及其附件？此操作将随库同步。
-            <button onClick={() => setConfirmDelete(false)}><span data-button-content>取消</span></button>
-            <button disabled={!!busy} onClick={remove}>
-              <span data-button-content>确认删除</span>
+            <button disabled={!!busy} onClick={() => void run("导出", () => exportNote(active.note, options))}>
+              <span data-button-content>导出本机草稿</span>
             </button>
           </div>
         )}
         {note && active ? (
           <div
+            key="writing"
             className="notebook-writing"
             role="tabpanel"
             id="nb-active-document"
@@ -764,15 +853,27 @@ export function NotebookWorkspace({
               if (node) node.inert = Boolean(busy);
             }}
           >
-            <input
-              ref={titleInput}
-              className="notebook-title"
-              aria-label="笔记标题"
-              maxLength={240}
-              placeholder="无标题"
-              value={note.title}
-              onChange={(e) => active.edit({ title: e.target.value })}
-            />
+            <div className="notebook-title-row">
+              <input
+                ref={titleInput}
+                className="notebook-title"
+                aria-label="笔记标题"
+                maxLength={240}
+                placeholder="无标题"
+                value={note.title}
+                onChange={(e) => active.edit({ title: e.target.value })}
+              />
+              {original && <button type="button" className="nb-icon" disabled={!!busy}
+                aria-label={annotating ? "查看原件" : "编辑批注"} title={annotating ? "查看原件" : "编辑批注"} onClick={event => {
+                if (tabView) void run("切换", async () => {
+                  await waitForInsertions();
+                  tabView.annotating = !annotating;
+                  redraw(i => i + 1);
+                }, event.currentTarget);
+              }}>
+                {annotating ? <icons.Eye size={15} aria-hidden="true" /> : <icons.Pencil size={15} aria-hidden="true" />}
+              </button>}
+            </div>
             {original && !annotating ? (
               <div className="notebook-original">
                 <AttachmentView
@@ -781,12 +882,18 @@ export function NotebookWorkspace({
                   options={options}
                   id={original.id}
                   name={original.name}
+                  noteTitle={note.title}
                   view={tabView}
                 />
               </div>
             ) : (
               <NoteEditor
+                onNotify={notify}
                 key={note.id}
+                focusRequest={!busy && editorFocus?.noteId === note.id ? editorFocus.stamp : undefined}
+                focusOrigin={editorFocus?.origin}
+                annotationAttachmentId={original?.id}
+                searchRequest={editorSearch?.noteId === note.id ? editorSearch : undefined}
                 tabView={tabView}
                 onPendingInsert={trackInsert}
                 format={note.format === "html" ? "html" : "markdown"}
@@ -801,23 +908,62 @@ export function NotebookWorkspace({
             )}
           </div>
         ) : (
-          <div className="notebook-empty">
+          <div key="empty" className="notebook-empty">
             <icons.Notepad size={38} />
             <h2>{loaded ? "打开或新建笔记" : "正在打开笔记库…"}</h2>
             {loaded && (
               <div className="notebook-empty-actions">
-              <LiquidGlassButton disabled={!!busy} onClick={() => create("markdown")}>
-                <icons.Plus size={15} />
-                新建 Markdown 笔记
+              <LiquidGlassButton aria-label="新建 Markdown 笔记" title="新建 Markdown 笔记" disabled={!!busy} onClick={() => create("markdown")}>
+                <icons.Plus size={17} aria-hidden="true" />
               </LiquidGlassButton>
-              {notes.length > 0 && <button onClick={() => {
+              {notes.length > 0 && <button aria-label="查找笔记" title="查找笔记" onClick={() => {
                 onSidebarOpenChange(true); requestAnimationFrame(() => searchInput.current?.focus());
-              }}><icons.Search size={15} /><span data-button-content>查找笔记</span></button>}
+              }}><icons.Search size={17} aria-hidden="true" /></button>}
               </div>
             )}
           </div>
         )}
-      </main>
+      </NotebookReadingArea>
+      {active && <AnchoredOverlay id="notebook-note-actions" rootId="plugin-view" role="group" ariaLabel="笔记操作" className="context-menu"
+        anchor={noteActionsTrigger.current} open={noteActionsOpen} onDismiss={() => setNoteActionsOpen(false)}
+        onPresenceChange={setNoteActionsPresent} preferredWidth={192} placement="bottom-end">
+        <OverlayMenuList ariaLabel="笔记操作">
+          <OverlayMenuItem aria-label="导出笔记" title="导出正文和附件" icon={<icons.Download size={15} />} onClick={() => {
+            void run("导出", async () => {
+              await waitForInsertions();
+              await exportNote(active.note, options);
+            });
+          }}>导出笔记</OverlayMenuItem>
+          <OverlayMenuItem aria-label="删除当前笔记" icon={<icons.Trash2 size={15} />} danger onClick={() => {
+            setNoteActionsOpen(false);
+            setDeleteError("");
+            setConfirmDelete(true);
+          }}>删除当前笔记…</OverlayMenuItem>
+        </OverlayMenuList>
+      </AnchoredOverlay>}
+      {confirmDelete && !noteActionsPresent && note && <ModalSurface id="notebook-delete" rootId="file-operation" role="alertdialog"
+        className="file-operation-dialog" open busy={!!busy} ariaLabelledBy="notebook-delete-title"
+        ariaDescribedBy="notebook-delete-description" initialFocusRef={cancelDelete} restoreFocusRef={noteActionsTrigger}
+        onDismiss={() => { if (!busyRef.current) setConfirmDelete(false); }}>
+        <OverlayDialogHeader title="删除笔记？" titleId="notebook-delete-title" />
+        <OverlayDialogBody>
+          <p id="notebook-delete-description" className="overlay-dialog-text">
+            将删除《{note.title || "无标题"}》{note.attachments.length ? `及其 ${note.attachments.length} 个附件` : ""}。此操作将随资料库同步。
+          </p>
+          {deleteError && <OverlayInlineStatus tone="error">{deleteError}</OverlayInlineStatus>}
+          <OverlayDialogActions>
+            <LiquidGlassButton type="button" className="overlay-dialog-button" ref={cancelDelete} disabled={!!busy}
+              onClick={() => setConfirmDelete(false)}><span data-button-content>取消</span></LiquidGlassButton>
+            <LiquidGlassButton type="button" className="overlay-dialog-button" disabled={!!busy}
+              onClick={remove} tone="danger"><span data-button-content>{busy ? "正在删除…" : "确认删除"}</span></LiquidGlassButton>
+          </OverlayDialogActions>
+        </OverlayDialogBody>
+      </ModalSurface>}
+      {conflictSession && <NoteConflictDialog key={conflictSession.note.id} local={conflictSession.note} options={options}
+        onResolve={async (keepDraft, revision) => {
+          await conflictSession.resolve(keepDraft, revision);
+          void refreshInBackground();
+        }} onClose={() => setConflictSession(undefined)} />}
       <input
         hidden
         type="file"

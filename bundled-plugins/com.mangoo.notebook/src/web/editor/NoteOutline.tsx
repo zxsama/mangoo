@@ -20,6 +20,7 @@ export function NoteOutline({ source, cursor, zh, onJump, onClose }: Props) {
   const next = useRef<{ source: string; version: number }>();
   const version = useRef(0);
   const list = useRef<HTMLElement>(null);
+  const followedChapter = useRef(-1);
   useEffect(() => {
     const instance = new Worker(new URL("./outline.worker.ts", import.meta.url), { type: "module" });
     worker.current = instance;
@@ -57,6 +58,12 @@ export function NoteOutline({ source, cursor, zh, onJump, onClose }: Props) {
     if (headings[middle].from <= cursor) low = middle + 1;
     else high = middle;
   }
+  const currentChapter = low - 1;
+  useEffect(() => {
+    if (pending || currentChapter === followedChapter.current) return;
+    followedChapter.current = currentChapter;
+    if (currentChapter >= 0) virtual.scrollToIndex(currentChapter, { align: "auto" });
+  }, [currentChapter, pending, virtual]);
   const label = zh ? "文档大纲" : "Document outline";
   return <aside className="nb-outline" aria-label={label} style={{ "--nb-outline-rows": Math.max(1, headings.length) } as CSSProperties}
     onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } }}>

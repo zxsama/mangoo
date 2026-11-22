@@ -1,16 +1,19 @@
 import { useSyncExternalStore } from "react";
 import { normalizeNoteEditorStyles, type NoteEditorStyles } from "./editor/noteFormat.ts";
+import { defaultReadingWidth, normalizeReadingWidth } from "./readingWidth.ts";
 
 export interface NotebookPreferences {
   markdownMode: "live" | "source";
   htmlMode: "code" | "split" | "preview";
   outlineOpen: boolean;
   wrapSource: boolean;
+  readingWidth: number;
   elementStyles: NoteEditorStyles;
 }
 
 export const defaultNotebookPreferences: NotebookPreferences = {
-  markdownMode: "live", htmlMode: "split", outlineOpen: false, wrapSource: true, elementStyles: {}
+  markdownMode: "live", htmlMode: "split", outlineOpen: false, wrapSource: true,
+  readingWidth: defaultReadingWidth, elementStyles: {}
 };
 
 const storageKey = "mangoo.notebook.preferences.v1";
@@ -23,6 +26,7 @@ export function normalizeNotebookPreferences(value: unknown): NotebookPreference
     htmlMode: raw.htmlMode === "code" || raw.htmlMode === "preview" ? raw.htmlMode : defaultNotebookPreferences.htmlMode,
     outlineOpen: typeof raw.outlineOpen === "boolean" ? raw.outlineOpen : defaultNotebookPreferences.outlineOpen,
     wrapSource: typeof raw.wrapSource === "boolean" ? raw.wrapSource : defaultNotebookPreferences.wrapSource,
+    readingWidth: normalizeReadingWidth(raw.readingWidth),
     elementStyles: normalizeNoteEditorStyles(raw.elementStyles)
   };
 }
