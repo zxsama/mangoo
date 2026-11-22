@@ -1,16 +1,20 @@
+import type { ReactNode } from "react";
 import { IDENTITY_FLUENT_PATHS, type IdentityPath } from "./identityFluentPaths";
 import { resolveIdentityIcon } from "./identityCatalog";
 import { IDENTITY_TYPOGRAPHIC_PATHS } from "./identityTypographicPaths";
+import { MaterialIconArtwork } from "./MaterialThemeGlyph";
 
 export { IDENTITY_CATEGORIES, IDENTITY_ICONS, matchesIdentityIcon, resolveIdentityIcon } from "./identityCatalog";
 export type { IdentityCategory, IdentityIconDescriptor } from "./identityCatalog";
 
 export interface IdentityArtworkProps {
   icon?: string;
-  color?: string;
+  color?: string | null;
+  fallback?: ReactNode;
   size?: number;
   variant?: "library" | "symbol";
   className?: string;
+  motion?: "static";
 }
 
 function Paths({ paths }: { paths: readonly IdentityPath[] }) {
@@ -43,8 +47,12 @@ function ObjectDetails({ icon }: { icon: string }) {
 }
 
 /** Offline, tintable identity artwork; no SVG IDs or renderer-owned selection. */
-export function IdentityArtwork({ icon, color, size = 24, variant = "library", className }: IdentityArtworkProps) {
+export function IdentityArtwork({ icon, color, size = 24, variant = "library", className, fallback, motion }: IdentityArtworkProps) {
   const entry = resolveIdentityIcon(icon);
+  if (fallback !== undefined && entry.key !== icon) return <>{fallback}</>;
+  if (entry.sourceKind === "material") {
+    return <MaterialIconArtwork iconId={entry.source} color={color} size={size} motion={motion} className={className} variant={variant} />;
+  }
   const paths = entry.sourceKind === "typographic"
     ? { filled: IDENTITY_TYPOGRAPHIC_PATHS[entry.key], regular: IDENTITY_TYPOGRAPHIC_PATHS[entry.key] }
     : IDENTITY_FLUENT_PATHS[entry.key];
@@ -58,7 +66,8 @@ export function IdentityArtwork({ icon, color, size = 24, variant = "library", c
       aria-hidden="true"
       focusable="false"
       className={className}
-      style={{ color: color || "#ffffff" }}
+      data-button-motion={motion}
+      style={{ color: color === null ? undefined : color || "#ffffff" }}
       data-identity-icon={entry.key}
       data-identity-variant={variant}
     >

@@ -44,6 +44,7 @@
   font-size: 12px;
   line-height: 1.3;
 }
+.color-picker-body[data-live] { padding-bottom: var(--picker-padding); }
 
 .color-picker-heading {
   display: flex;

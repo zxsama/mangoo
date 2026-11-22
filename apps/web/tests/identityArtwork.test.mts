@@ -20,6 +20,15 @@ await build({
 const artwork: typeof import("../src/features/library/identityArtwork.tsx") & typeof import("../src/features/library/identityFluentPaths.ts") & typeof import("../src/features/library/identityTypographicPaths.ts") & typeof import("../src/features/library/FolderGlyph.tsx") = await import(pathToFileURL(`${outdir}/artwork.js`).href);
 const render = (props: Parameters<typeof artwork.IdentityArtwork>[0] = {}) => renderToStaticMarkup(createElement(artwork.IdentityArtwork, props));
 
+test("Material identity search accepts upstream extensions and exact file names", () => {
+  for (const [term, key] of [["docx", "word"], [".DOCX", "word"], [".xlsx", "table"], [".pptx", "powerpoint"], ["Dockerfile", "docker"]]) {
+    const item = artwork.resolveIdentityIcon(`material-${key}`);
+    assert.equal(item.sourceKind, "material");
+    assert.ok(artwork.matchesIdentityIcon(item, term), term);
+  }
+  assert.equal(artwork.matchesIdentityIcon(artwork.resolveIdentityIcon("material-file"), "unrecognized.xyzzy"), false);
+});
+
 test("identity catalog has unique stable keys, useful categories and bilingual search", () => {
   const { IDENTITY_ICONS: icons, IDENTITY_CATEGORIES: categories, matchesIdentityIcon: matches } = artwork;
   assert.equal(icons.length, 502);

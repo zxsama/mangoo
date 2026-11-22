@@ -449,8 +449,10 @@ export function LibrarySwitcher({
       </AnchoredOverlay>
       {appearanceTarget ? <LibraryAppearanceEditor
         anchor={appearanceRestoreFocusRef.current} color={appearanceTarget.color} icon={appearanceTarget.icon} id="library-appearance-editor" name={appearanceTarget.name} parentId="library-root"
+        targetKey={"library:" + appearanceTarget.libraryUuid}
         onApply={async (icon, color) => {
           ensureDesktopMutationSucceeded(await setLibraryIcon(appearanceTarget.libraryUuid, icon, color), "外观保存失败，请重试。");
+          if (mountedRef.current) setLibs(current => current.map(entry => entry.libraryUuid === appearanceTarget.libraryUuid ? { ...entry, icon, color } : entry));
         }}
         onClose={() => setAppearanceTarget(null)} onFailure={(cause) => reportFailure("library-set-icon", appearanceTarget.libraryUuid, cause)}
         open={open} restoreFocusRef={appearanceRestoreFocusRef} rootId="library"

@@ -1,4 +1,4 @@
-import { useCallback, useId, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
+import { useCallback, useId, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef, type PointerEvent, type ReactNode } from "react";
 import { hexToHsv, hsvToHex, normalizePickerHex, type HsvColor } from "./colorPickerValues";
 import { X } from "./icons";
 import { ParameterSlider } from "./ParameterSlider";
@@ -12,6 +12,8 @@ interface Props {
   value: string;
   onChange(value: string): void;
   onPreview?(value: string | null): void;
+  live?: boolean;
+  renderTrigger?(props: ComponentPropsWithoutRef<"button">): ReactNode;
   disabled?: boolean;
   showValue?: boolean;
   zh?: boolean;
@@ -39,7 +41,7 @@ interface PickerSession {
   parentId?: string;
 }
 
-export function ColorPicker({ id, label, value, onChange, onPreview, disabled = false, showValue = false, zh = true }: Props) {
+export function ColorPicker({ id, label, value, onChange, onPreview, live = false, renderTrigger, disabled = false, showValue = false, zh = true }: Props) {
   const generatedId = useId();
   const popupId = (id ?? generatedId) + "-color-popup";
   const { getContainingLayer } = useOverlayStack();
@@ -85,7 +87,9 @@ export function ColorPicker({ id, label, value, onChange, onPreview, disabled = 
   function preview(hex: string) {
     edited.current = true;
     setDraft(hex);
-    if (onPreview) {
+    if (live) {
+      onChange(hex);
+    } else if (onPreview) {
       previewSent.current = true;
       onPreview(hex);
     }
@@ -107,25 +111,30 @@ export function ColorPicker({ id, label, value, onChange, onPreview, disabled = 
   function confirm() {
     if (!open || !validHex) return;
     close();
-    if (edited.current) onChange(validHex);
+    if (!live && edited.current) onChange(validHex);
   }
   const text = (chinese: string, english: string) => zh ? chinese : english;
   const hexLabel = text("HEX 颜色", "HEX color");
   const hueLabel = text("色相", "Hue");
   const sampleColor = edited.current ? draft : session?.original ?? value;
   const triggerColor = open ? sampleColor : value;
+  const triggerProps: ComponentPropsWithoutRef<"button"> = {
+    id, type: "button", title: label, disabled,
+    "aria-label": label, "aria-description": triggerColor, "aria-haspopup": "dialog",
+    "aria-expanded": open, "aria-controls": open ? popupId : undefined,
+    onClick: event => begin(event.currentTarget),
+  };
 
   return <>
-    <button aria-label={label} aria-description={triggerColor} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? popupId : undefined}
-      className="color-picker-trigger" data-interactive-pointer-target="true" id={id} disabled={disabled}
-      type="button" title={label} data-show-value={showValue || undefined} onClick={event => begin(event.currentTarget)}>
+    {renderTrigger ? renderTrigger(triggerProps) : <button {...triggerProps}
+      className="color-picker-trigger" data-interactive-pointer-target="true" data-show-value={showValue || undefined}>
       <span className="color-picker-chip" style={{ backgroundColor: triggerColor }} />
       {showValue && <span data-button-content className="color-picker-trigger-value">{triggerColor.toUpperCase()}</span>}
-    </button>
+    </button>}
     {session && <AnchoredOverlay key={session.sequence} anchor={session.anchor} ariaLabel={label} autoFocus className="color-picker-popup"
       fitToViewport id={popupId} initialFocusRef={initialFocus} minWidth={232} onDismiss={close} open={open}
       parentId={session.parentId} placement="bottom-end" preferredWidth={344} role="dialog" rootId={session.rootId}>
-      <div className="color-picker-body">
+      <div className="color-picker-body" data-live={live || undefined}>
         <header className="color-picker-heading"><strong>{label}</strong>
           <button className="color-picker-close" type="button" aria-label={text("关闭", "Close")} onClick={close}>
             <X size={16} aria-hidden="true" />
@@ -187,10 +196,10 @@ export function ColorPicker({ id, label, value, onChange, onPreview, disabled = 
             }} /></label>
         </div>
         {!validHex && <small id={popupId + "-error"} className="color-picker-error" role="alert">{text("请输入 3 或 6 位十六进制颜色。", "Enter a 3- or 6-digit HEX color.")}</small>}
-        <footer className="color-picker-actions">
+        {!live && <footer className="color-picker-actions">
           <LiquidGlassButton type="button" onClick={close}>{text("取消", "Cancel")}</LiquidGlassButton>
           <LiquidGlassButton className="color-picker-confirm" type="button" disabled={!validHex} onClick={confirm}>{text("确认", "Confirm")}</LiquidGlassButton>
-        </footer>
+        </footer>}
       </div>
     </AnchoredOverlay>}
   </>;

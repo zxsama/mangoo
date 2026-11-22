@@ -25,6 +25,11 @@ export { SettingRow, SettingsSection, SettingsSegmented, SettingsSwitch, useSett
 export { DisclosureButton, DisclosureSummary } from "../design/SectionDisclosure";
 export { ParameterSlider } from "../design/ParameterSlider";
 export { ColorPicker } from "../design/ColorPicker";
+export { IdentityAppearanceEditor } from "../features/library/LibraryAppearanceEditor";
+export { IdentityArtwork } from "../features/library/identityArtwork";
+export { identityThemeColor } from "../features/library/identityCatalog";
+export { MaterialThemeGlyph } from "../features/library/MaterialThemeGlyph";
+export { materialIconBounds, materialIconColor, resolveMaterialIcon } from "../features/library/materialTheme";
 export * as icons from "../design/icons";
 export type { AppIcon } from "../design/icons";
 export {
@@ -40,6 +45,7 @@ export {
   OverlayProvider,
   pointOverlayAnchor
 } from "../design/overlays";
+export type { OverlayAnchor } from "../design/overlays";
 export { WindowChrome } from "../features/window-chrome/WindowChrome";
 export { MediaLoadingRing } from "../features/loading/MediaLoadingRing";
 export {

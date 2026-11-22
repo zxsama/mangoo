@@ -150,6 +150,21 @@ describe("resolveOverlayPosition", () => {
     assert.equal(result.maxHeight, 200);
   });
 
+  it("lets a filtered side panel grow back above a low anchor", () => {
+    const options = {
+      trigger: rect(100, 500, 40, 32),
+      viewport: { width: 800, height: 600 },
+      preferredPlacement: "right-start" as const,
+      offset: 4, gutter: 12, fitToViewport: true
+    };
+    const filtered = resolveOverlayPosition({ ...options, overlay: { width: 344, height: 240 } });
+    const expanded = resolveOverlayPosition({ ...options, overlay: { width: 344, height: 570 } });
+    assert.equal(filtered.maxHeight, 576);
+    assert.equal(filtered.top, 348);
+    assert.equal(expanded.top, 18);
+    assert.equal(expanded.top + 570, 588);
+  });
+
   it("clamps width and height to the viewport gutter", () => {
     const result = resolveOverlayPosition({
       trigger: rect(8, 8, 20, 20),

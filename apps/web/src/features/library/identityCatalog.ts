@@ -1,4 +1,5 @@
 import { IDENTITY_TYPOGRAPHIC_ICONS } from "./identityTypographicCatalog";
+import { materialIconColor, materialIconIds, materialIconSearchMatches } from "./materialTheme";
 
 /** Stable presentation keys only; unknown persisted keys are never rewritten. */
 export const IDENTITY_CATEGORIES = [
@@ -24,14 +25,15 @@ export const IDENTITY_CATEGORIES = [
   { key: "chinese-numerals", label: "中文数字" },
 ] as const;
 
-export type IdentityCategory = typeof IDENTITY_CATEGORIES[number]["key"];
+export const MATERIAL_CATEGORY = { key: "material", label: "Material Icon Theme" } as const;
+export type IdentityCategory = typeof IDENTITY_CATEGORIES[number]["key"] | typeof MATERIAL_CATEGORY.key;
 export interface IdentityIconDescriptor {
   readonly key: string;
   readonly label: string;
   readonly category: IdentityCategory;
   readonly keywords: string;
   /** Omitted for legacy Fluent pictograms; typography has separate provenance. */
-  readonly sourceKind?: "typographic";
+  readonly sourceKind?: "typographic" | "material";
   /** Official asset directory or pinned font and Unicode codepoint. */
   readonly source: string;
 }
@@ -822,14 +824,37 @@ export const IDENTITY_ICONS = [
   ...IDENTITY_TYPOGRAPHIC_ICONS,
 ] as const satisfies readonly IdentityIconDescriptor[];
 
-const iconsByKey = new Map<string, IdentityIconDescriptor>(IDENTITY_ICONS.map((icon) => [icon.key, icon]));
+export const MATERIAL_IDENTITY_ICONS: readonly IdentityIconDescriptor[] = materialIconIds.map((source) => {
+  const folder = source === "folder" || source.startsWith("folder-");
+  return {
+    key: `material-${source}`,
+    label: `Material ${folder ? "文件夹" : "文件"} · ${source}`,
+    category: "material",
+    sourceKind: "material",
+    source,
+    keywords: `material icon theme ${folder ? "folder directory 目录" : "file"} ${source.replace(/[-_]/g, " ")}`,
+  };
+});
+const iconsByKey = new Map<string, IdentityIconDescriptor>([...IDENTITY_ICONS, ...MATERIAL_IDENTITY_ICONS].map((icon) => [icon.key, icon]));
 
 /** Rendering fallback only; callers keep the original stored key in their draft. */
 export function resolveIdentityIcon(key?: string): IdentityIconDescriptor {
   return (key ? iconsByKey.get(key) : undefined) ?? IDENTITY_ICONS[0];
 }
 
+export function identityThemeColor(key?: string | null) {
+  const entry = key && iconsByKey.get(key);
+  return entry && entry.sourceKind === "material" ? materialIconColor(entry.source) : undefined;
+}
+
+/** Library and directory records store a color even when using a theme's original palette. */
+export function libraryArtworkColor(icon: string | undefined, color?: string | null) {
+  const themeColor = identityThemeColor(icon);
+  return themeColor && (!color || themeColor.toLowerCase() === color.toLowerCase()) ? null : color || undefined;
+}
+
 export function matchesIdentityIcon(icon: IdentityIconDescriptor, query: string): boolean {
   const haystack = `${icon.label} ${icon.key} ${icon.keywords}`.toLocaleLowerCase();
-  return query.trim().toLocaleLowerCase().split(/\s+/).every((term) => haystack.includes(term));
+  return query.trim().toLocaleLowerCase().split(/\s+/).every((term) => haystack.includes(term))
+    || (icon.sourceKind === "material" && materialIconSearchMatches(query).has(icon.source));
 }

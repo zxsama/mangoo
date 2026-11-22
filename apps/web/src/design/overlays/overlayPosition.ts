@@ -19,7 +19,7 @@ export interface ResolveOverlayPositionInput {
   preferredPlacement: OverlayPlacement;
   offset: number;
   gutter: number;
-  /** Slide a menu taller than either side of its anchor into the viewport. */
+  /** Allow the surface to shift within both viewport gutters as its content grows. */
   fitToViewport?: boolean;
 }
 
@@ -171,6 +171,9 @@ export function resolveOverlayPosition(
         Math.max(gutter, viewport.height - gutter - (fitsNeitherSide ? overlay.height : sideOverlayHeight))
       )
     : Math.max(gutter, rawTop);
+  // A side panel with changing search results can grow upward. Capping it
+  // at the space below its current top would lock it to its filtered height.
+  const heightOrigin = isSidePlacement && input.fitToViewport ? gutter : top;
   const maxHeight = Math.max(
     0,
     fitsNeitherSide
@@ -179,7 +182,7 @@ export function resolveOverlayPosition(
         ? trigger.top - offset - gutter
         : placement.startsWith("bottom")
           ? viewport.height - trigger.bottom - offset - gutter
-          : viewport.height - top - gutter
+          : viewport.height - heightOrigin - gutter
   );
 
   return { left, top, maxWidth, maxHeight, placement };

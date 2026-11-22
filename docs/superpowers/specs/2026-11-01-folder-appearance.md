@@ -12,7 +12,7 @@ The catalog database owns the nullable metadata columns through numbered migrati
 
 ## 3. UI and state
 
-The existing folder context menu opens the shared registered popup. Use ordinary Fluent symbols for folders and the distinct layered Library artwork for Library identities. Both use searchable categories, preset swatches, custom color selection and validated HEX input. Preview updates a local draft; Apply performs one paired write. Cancel/Escape discard it; reset changes the draft. Errors retain the chosen draft, and pending/native-color-dialog dismissal locks preserve the registered overlay family.
+The existing folder context menu opens the shared registered popup. Use ordinary Fluent symbols for folders and the distinct layered Library artwork for Library identities. Both use searchable categories, preset swatches, custom color selection and validated HEX input. Selections and reset update the folder immediately. Ordered writes preserve the latest pair. Escape or leaving the panel dismisses it. The nested color picker belongs to the same overlay family.
 
 Apply the authoritative result to folder child, descendant, ancestor and selected-folder caches. Do not refresh media or reset selection, scroll or layout. Fence older folder reads and stale mutation completions across Library/context switches. Sidebar identities, subfolder fallback glyphs and folder preview identity must agree. Existing image covers keep their precedence.
 
@@ -30,6 +30,6 @@ Preserve Library CORS PATCH admission, authentication, existing registry-only Li
 
 ## 7. Examples
 
-Correct: edit an ordinary folder, preview `camera/#a5b6c7`, Apply once, then see the same metadata in the sidebar and folder inspector after reopening.
+Correct: edit an ordinary folder, select `camera/#a5b6c7`, then see the same metadata in the sidebar and folder inspector after reopening.
 
 Wrong: show a larger Library icon grid while claiming each folder can retain its own appearance, or save only renderer-local preferences that disappear in another view.

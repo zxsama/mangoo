@@ -62,7 +62,7 @@ interface LibrarySwitcherLifecycleResult {
   };
   requestOwnership: {
     freshResponseWon: boolean;
-    staleMutationIgnored: boolean;
+    savedAppearanceReconciled: boolean;
     staleResponseIgnored: boolean;
     unmountReports: number;
     unmountUnhandledRejections: number;
@@ -284,7 +284,7 @@ describe("mounted LibrarySwitcher lifecycle", () => {
   it("rejects stale reloads and drops work after unmount", () => {
     assert.deepEqual(result.requestOwnership, {
       freshResponseWon: true,
-      staleMutationIgnored: true,
+      savedAppearanceReconciled: true,
       staleResponseIgnored: true,
       unmountReports: 0,
       unmountUnhandledRejections: 0,

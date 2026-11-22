@@ -79,16 +79,21 @@ try {
   }
   await window.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", { features: [] });
   await run("document.activeElement.blur()");
+  // Focusing the controls below the appearance picker can scroll the glass button out of view.
+  await run("document.getElementById('glass').scrollIntoView({ block: 'center', behavior: 'instant' })");
   window.webContents.sendInputEvent({ type: "mouseMove", x: 760, y: 700 });
   await delay(240);
   const edgeRect = (await sample("#glass")).rect;
   const beforeEdge = await window.webContents.capturePage();
+  const { width, height } = beforeEdge.getSize();
+  assert.ok(edgeRect.left >= 0 && edgeRect.right <= width && edgeRect.top >= 2 && edgeRect.bottom <= height,
+    `glass button must be visible for border sampling: ${JSON.stringify(edgeRect)} in ${width}x${height}`);
   window.webContents.sendInputEvent({ type: "mouseMove", x: Math.round(edgeRect.left + edgeRect.width / 2), y: Math.floor(edgeRect.top) - 2 });
   await delay(240);
   const afterEdge = await window.webContents.capturePage();
   const beforePixels = beforeEdge.toBitmap();
   const afterPixels = afterEdge.toBitmap();
-  const width = afterEdge.getSize().width;
+  assert.deepEqual(afterEdge.getSize(), beforeEdge.getSize(), "pointer samples use the same bitmap dimensions");
   let changedBorderPixels = 0;
   const y = Math.floor(edgeRect.top);
   for (let x = Math.ceil(edgeRect.left + 12); x < Math.floor(edgeRect.right - 12); x++) {

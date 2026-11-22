@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { it } from "node:test";
 import { createServer } from "./viteTestServer.mts";
 
-it("folder appearance drafts persist through typed metadata state and guard Library switches", async () => {
+it("folder appearance selections persist through typed metadata state and guard Library switches", async () => {
   const webRoot = fileURLToPath(new URL("../", import.meta.url));
   const server = await createServer({ root: webRoot, logLevel: "error", server: { host: "127.0.0.1", port: 0 } });
   try {
@@ -29,6 +29,6 @@ it("folder appearance drafts persist through typed metadata state and guard Libr
       });
     });
     assert.equal(result.ok, true, result.error);
-    assert.deepEqual(result.scenarios, ["folder-open-selection-semantics", "unknown-retention", "paired-save-consumers-no-teardown", "reset-cancel-retry", "switch-fence"]);
+    assert.deepEqual(result.scenarios, ["folder-open-selection-semantics", "unknown-retention", "paired-save-consumers-no-teardown", "reset-failure-retry", "switch-fence"]);
   } finally { await server.close(); }
 });

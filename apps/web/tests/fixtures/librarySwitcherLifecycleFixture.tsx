@@ -22,6 +22,7 @@ import { LibraryLoadingOverlay } from "../../src/features/library/LibraryLoading
 import { LibrarySwitcher } from "../../src/features/library/LibrarySwitcher";
 import { LibraryAppearanceEditor } from "../../src/features/library/LibraryAppearanceEditor";
 import { IDENTITY_CATEGORIES, IDENTITY_ICONS, matchesIdentityIcon } from "../../src/features/library/identityArtwork";
+import { MATERIAL_CATEGORY, MATERIAL_IDENTITY_ICONS, identityThemeColor } from "../../src/features/library/identityCatalog";
 import { useShortcuts } from "../../src/features/shortcuts/useShortcuts";
 import type { FileOpsController } from "../../src/features/file-ops/useFileOps";
 import { SettingsPanels } from "../../src/features/settings/settingsPanels";
@@ -32,6 +33,7 @@ import "../../src/styles.css";
 import "../../src/design/overlays/overlay.css";
 
 type NativeInputPayload =
+  | { type: "viewport"; width: number; height: number; zoom: number }
   | { keyCode: string; type: "key" | "cdp-key" }
   | { type: "mouse-click" | "mouse-move"; x: number; y: number };
 type NativeInputRequest = NativeInputPayload & { id: number };
@@ -95,7 +97,7 @@ interface LibrarySwitcherLifecycleResult {
   };
   requestOwnership?: {
     freshResponseWon: boolean;
-    staleMutationIgnored: boolean;
+    savedAppearanceReconciled: boolean;
     staleResponseIgnored: boolean;
     unmountReports: number;
     unmountUnhandledRejections: number;
@@ -357,15 +359,20 @@ const requestNativeClick = async (element: HTMLElement, description?: string) =>
   element.scrollIntoView({ behavior: "instant", block: "nearest", inline: "nearest" });
   let bounds = element.getBoundingClientRect();
   let stable = 0;
+  let hit: Element | null = null;
   for (let attempt = 0; attempt < 30; attempt++) {
     await settle(20);
     const next = element.getBoundingClientRect();
-    const hit = document.elementFromPoint(next.left + next.width / 2, next.top + next.height / 2);
+    hit = document.elementFromPoint(Math.round(next.left + next.width / 2), Math.round(next.top + next.height / 2));
+    // A nested scrollport can clip the click point after the popup settles.
+    if (!element.contains(hit) && attempt === 1) {
+      element.scrollIntoView({ behavior: "instant", block: "center", inline: "nearest" });
+    }
     stable = element.contains(hit) && Math.abs(next.left - bounds.left) < 0.5 && Math.abs(next.top - bounds.top) < 0.5 ? stable + 1 : 0;
     bounds = next;
     if (stable >= 2) break;
   }
-  if (stable < 2) throw new Error(`Native click target is obscured or moving: ${element.dataset.icon ?? element.className}`);
+  if (stable < 2) throw new Error(`Native click target is obscured or moving: ${progress.step}, connected=${element.isConnected}, bounds=${JSON.stringify(bounds)}, hit=${hit?.tagName}.${hit?.getAttribute("class")}`);
   return requestNativePoint(
     Math.round(bounds.left + bounds.width / 2),
     Math.round(bounds.top + bounds.height / 2),
@@ -979,8 +986,7 @@ async function runIconMenuScenario() {
   const focusedRadioItem = document.activeElement?.getAttribute("role") === "radio";
   const checkedItems = radioItems.filter((item) => item.getAttribute("aria-checked") === "true").length;
   const rovingTabStops = radioItems.filter((item) => item.tabIndex === 0).length;
-  await requestNativeKey("ArrowRight");
-  await requestNativeClick(await findElement(".library-appearance-apply", surface));
+  await requestNativeKey("Right");
   await settle(30);
 
   const result = {
@@ -1053,7 +1059,7 @@ async function runRequestOwnershipScenario() {
   await requestNativeClick(await findLibraryAction('button[aria-label="更改图标"]'));
   const iconSurface = await findOpenLayer("library-appearance-editor");
   if (!iconSurface) throw new Error("Icon menu did not open for ownership test");
-  await requestNativeClick(await findElement(".library-icon-picker-cell", iconSurface));
+  await requestNativeClick(await findElement('[data-icon="camera"]', iconSurface));
   await requestNativeKey("Escape");
   await waitForLayerRemoval("library-appearance-editor");
   await requestNativeKey("Escape");
@@ -1063,8 +1069,11 @@ async function runRequestOwnershipScenario() {
   listRequests[2].resolve([{ ...ACTIVE_LIBRARY, name: "Fresh Library" }]);
   await settle(30);
   iconRequest.resolve({ ok: true });
-  await settle(40);
-  const staleMutationIgnored = listRequests.length === 3;
+  await waitFor(() => listRequests.length === 4, "registry refresh after the previous editor's save");
+  listRequests[3].resolve([{ ...ACTIVE_LIBRARY, name: "Fresh Library", icon: "camera" }]);
+  await waitFor(() => !!document.querySelector('.library-switcher-row.active [data-identity-icon="camera"]'), "saved appearance in reopened switcher");
+  const savedAppearanceReconciled = Boolean(document.getElementById('library-root')) &&
+    !document.getElementById('library-appearance-editor') && document.body.textContent!.includes('Fresh Library');
 
   await requestNativeKey("Escape");
   await waitForLayerRemoval("library-root");
@@ -1082,7 +1091,7 @@ async function runRequestOwnershipScenario() {
   window.removeEventListener("unhandledrejection", handleUnhandled);
   return {
     freshResponseWon,
-    staleMutationIgnored,
+    savedAppearanceReconciled,
     staleResponseIgnored,
     unmountReports: reports,
     unmountUnhandledRejections,
@@ -1349,8 +1358,7 @@ async function runMutationFailureScenario() {
   await requestNativeClick(await findLibraryAction('button[aria-label="更改图标"]'));
   const iconSurface = await findOpenLayer("library-appearance-editor");
   if (!iconSurface) throw new Error("Icon menu did not open for icon failure");
-  await requestNativeClick(await findElement(".library-icon-picker-cell", iconSurface));
-  await requestNativeClick(await findElement(".library-appearance-apply", iconSurface));
+  await requestNativeClick(await findElement('[data-icon="camera"]', iconSurface));
   await settle(60);
 
   const result = { reports, unhandledRejections };
@@ -1765,7 +1773,7 @@ async function runFollowupScenario(): Promise<string[]> {
     const appearance = await findLibraryAction('button[aria-label="更改图标"]');
     await requestNativeClick(appearance);
     const appearanceSurface = await findOpenLayer("library-appearance-editor");
-    check((appearanceSurface?.querySelectorAll('.library-icon-picker-cell').length ?? 0) >= 64 && appearanceSurface?.querySelectorAll('.library-icon-picker-swatch').length === 11, "Expanded glyph catalog and all eleven colors remain selectable");
+    check((appearanceSurface?.querySelectorAll('.library-icon-picker-cell').length ?? 0) >= 64, "Expanded glyph catalog remains selectable");
     check(appearanceSurface?.querySelectorAll('[role="radiogroup"]').length === 2, "Appearance has independent icon and color radio groups");
     const whiteSwatch = appearanceSurface?.querySelector<HTMLElement>('.library-icon-picker-swatch[data-color="#ffffff"][aria-checked="true"]');
     const selectionMark = whiteSwatch?.querySelector('svg');
@@ -1779,49 +1787,35 @@ async function runFollowupScenario(): Promise<string[]> {
       Math.abs(markRect.left + markRect.width / 2 - swatchRect.left - swatchRect.width / 2) <= 1 &&
       Math.abs(markRect.top + markRect.height / 2 - swatchRect.top - swatchRect.height / 2) <= 1,
     "Selected swatch check is centered and visibly sized");
-    const beforeChoices = patches.length;
-    const draftChoices = appearanceSurface!.querySelectorAll<HTMLButtonElement>('[role="radio"]');
-    for (const [index, button] of draftChoices.entries()) {
-      const choice = button.dataset.icon ?? button.dataset.color;
-      // requestNativeClick scrolls and verifies two stable, unobscured hit tests.
-      await requestNativeClick(button, `draft choice ${index + 1}/${draftChoices.length} (${choice})`);
-      await waitFor(() => button.getAttribute('aria-checked') === 'true', `draft selection of ${choice}`);
-      check(patches.length === beforeChoices, `Draft choice ${choice} selects without a request`);
-    }
-    check(getComputedStyle(appearanceSurface!.querySelector('.library-appearance-preview svg')!).color === "rgb(229, 231, 235)", "Live preview follows the final rapid draft choice");
-    await requestNativeKey("Escape");
-    await waitForLayerRemoval("library-appearance-editor");
-    check(document.activeElement?.classList.contains('library-switcher-more'), "Appearance Escape restores stable row focus");
-    check(patches.length === beforeChoices, "Cancel discards all draft choices without a request");
-    check(!actionsSurface.textContent?.includes('恢复默认'), 'Reset is absent from the more menu');
-    await openFromTitlebar();
-    await requestNativeClick(await findLibraryAction('button[aria-label="更改图标"]'));
-    const resetSurface = await findOpenLayer("library-appearance-editor");
-    check(Boolean(resetSurface?.textContent?.includes('恢复默认')), 'Reset belongs to the appearance editor');
-    await requestNativeClick(await findElement('[data-icon="camera"]', resetSurface!));
-    await requestNativeClick(await findElement('[data-color="#f06595"]', resetSurface!));
+    const reset = await findElement('[aria-label="恢复默认"]', appearanceSurface!);
+    const name = await findElement('.library-appearance-preview-name', appearanceSurface!);
+    check(!actionsSurface.querySelector('[aria-label="恢复默认"]'), 'Reset is absent from the more menu');
+    check(reset.closest('.library-appearance-preview') === name.closest('.library-appearance-preview') &&
+      reset.getBoundingClientRect().left >= name.getBoundingClientRect().right - 1 && reset.querySelector('svg') &&
+      !reset.textContent?.trim(), 'Reset is a symbol to the right of the name');
+    const colors = [...appearanceSurface!.querySelectorAll('.library-icon-picker-colors button')];
+    check(colors.length === 11 && colors.slice(0, 10).every((color) => color.hasAttribute('data-color')) &&
+      colors.at(-1)?.getAttribute('aria-label') === '自定义颜色', 'Ten presets and the custom color occupy the same row');
+    check(![...appearanceSurface!.querySelectorAll('button')].some((button) => ['应用', '取消'].includes(button.textContent!.trim())), 'Selections have no cancel or apply action');
+    await requestNativeClick(await findElement('[data-icon="camera"]', appearanceSurface!));
+    await waitFor(() => patches.at(-1)?.icon === 'camera', 'immediate Library icon save');
+    await requestNativeClick(await findElement('[data-color="#f06595"]', appearanceSurface!));
+    await waitFor(() => patches.at(-1)?.color === '#f06595', 'immediate Library color save');
     patchFails = true;
-    await requestNativeClick(await findElement('.library-appearance-apply', resetSurface!));
+    await requestNativeClick(reset);
     await waitFor(() => document.body.textContent?.includes("Appearance unavailable") ?? false, "appearance error");
-    check(resetSurface?.querySelector('[data-icon="camera"][aria-checked="true"]') && resetSurface.querySelector('[data-color="#f06595"][aria-checked="true"]'), "Failed apply preserves both draft choices");
+    check(appearanceSurface!.querySelector('[data-icon="camera"][aria-checked="true"]') &&
+      appearanceSurface!.querySelector('[data-color="#f06595"][aria-checked="true"]'), "Failed reset restores both saved choices");
     patchFails = false;
-    const beforeReset = patches.length;
-    await requestNativeClick(await findButton("恢复默认", resetSurface!));
-    check(patches.length === beforeReset, "Reset changes only the draft");
     pendingPatch = deferred<Response>();
-    const apply = await findElement('.library-appearance-apply', resetSurface!);
-    await requestNativeClick(apply);
-    await waitFor(() => patches.length === beforeReset + 1, "appearance apply");
-    check([...resetSurface!.querySelectorAll<HTMLButtonElement>('button')].every((button) => button.disabled), 'Appearance save disables every choice and reset');
-    await act(async () => { apply.click(); resetSurface!.querySelector('form')!.dispatchEvent(new Event('submit', {bubbles:true,cancelable:true})); });
-    await requestNativeKey('Escape');
-    check(patches.length === beforeReset + 1 && resetSurface!.getAttribute('aria-busy') === 'true', 'Busy apply prevents duplicate submissions and dismissal');
+    await requestNativeClick(reset);
+    await waitFor(() => patches.at(-1)?.icon === "library" && patches.at(-1)?.color === "#ffffff", "reset submits both defaults");
     await act(async () => window.dispatchEvent(new Event('blur')));
-    await requestNativePoint(4, 4);
-    check(control.api?.getContainingLayer(resetSurface!)?.id === 'library-appearance-editor' && Boolean(document.getElementById('library-root')), 'Busy child retains registered parent family across blur and outside pointer');
+    await waitForLayerRemoval("library-appearance-editor");
     pendingPatch.resolve(jsonResponse({ library: libraries[0] }));
     pendingPatch = null;
-    await waitForLayerRemoval("library-appearance-editor");
+    await settle(40);
+    check(!document.getElementById("library-appearance-editor"), "Window blur closes the appearance editor during a save");
     check(patches.at(-1)?.icon === "library" && patches.at(-1)?.color === "#ffffff", "Reset applies explicit default glyph and white together");
     await openFromTitlebar();
     await findLibraryAction('button[aria-label="更改图标"]');
@@ -2175,6 +2169,7 @@ async function runAppearanceDraftScenario(): Promise<string[]> {
   const checks: string[] = [];
   const setInput = async (input: HTMLInputElement, value: string) => {
     await act(async () => {
+      input.focus();
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
@@ -2182,8 +2177,7 @@ async function runAppearanceDraftScenario(): Promise<string[]> {
   const check = (value: unknown, label: string) => { if (!value) throw new Error(label); checks.push(label); };
   let setOpen: (open: boolean) => void = () => {};
   let setSaved: (saved: { icon: string; color: string }) => void = () => {};
-  let request = deferred<void>();
-  let calls = 0;
+  let request: Deferred<void> | null = null;
   let closes = 0;
   const submitted: Array<{ icon: string; color: string }> = [];
   function DraftFixture() {
@@ -2191,7 +2185,15 @@ async function runAppearanceDraftScenario(): Promise<string[]> {
     const [saved, updateSaved] = useState({ icon: "unknown-saved-key", color: "#123456" });
     setOpen = updateOpen;
     setSaved = updateSaved;
-    return <><button id="draft-anchor" onClick={() => updateOpen(true)}>外观</button><LibraryAppearanceEditor anchor={document.getElementById("draft-anchor") ?? { getBoundingClientRect: () => ({ left: 40, top: 40, right: 80, bottom: 70, width: 40, height: 30 }) }} {...saved} id="draft-editor" name="Draft Library" onApply={(icon, color) => { calls++; submitted.push({ icon, color }); return request.promise; }} onClose={() => { closes++; updateOpen(false); }} open={open} rootId="managed-library" /></>;
+    return <><button id="draft-anchor" onClick={() => updateOpen(true)}>外观</button>
+      <button id="outside-editor">外部控件</button>
+      <LibraryAppearanceEditor anchor={document.getElementById("draft-anchor") ?? { getBoundingClientRect: () => ({ left: 40, top: 40, right: 80, bottom: 70, width: 40, height: 30 }) }}
+        {...saved} id="draft-editor" name="Fixture Library" onApply={async (icon, color) => {
+          submitted.push({ icon, color });
+          if (request) await request.promise;
+          updateSaved({ icon, color });
+        }} onClose={() => { closes++; updateOpen(false); }} open={open} rootId="managed-library" />
+    </>;
   }
   const mounted = await mountScenario(<OverlayProvider><DraftFixture /></OverlayProvider>);
   try {
@@ -2205,15 +2207,16 @@ async function runAppearanceDraftScenario(): Promise<string[]> {
     check(surface.getAttribute('data-overlay-layer-kind') === 'root' && !surface.closest('.overlay-modal-backdrop'), 'Appearance uses a registered anchored popup without modal scrim');
     const grid = surface.querySelector<HTMLElement>('.library-icon-picker-grid')!;
     const choices = [...grid.querySelectorAll<HTMLButtonElement>('.library-icon-picker-cell')];
-    check(choices.length === IDENTITY_ICONS.length + 1, 'Expanded catalog exposes every identity and preserves the unknown saved choice');
+    check(choices.length === IDENTITY_ICONS.length + MATERIAL_IDENTITY_ICONS.length + 1 && !surface.querySelector('.library-icon-picker-pages, [aria-label="上一页"], [aria-label="下一页"]'), 'All legacy and Material choices share the original scroll grid without pagination');
     const sections = [...grid.querySelectorAll<HTMLElement>('.library-icon-picker-group')];
-    check(sections.map((section) => section.dataset.iconCategory).join(',') === [...IDENTITY_CATEGORIES.map((category) => category.key), 'current'].join(','), 'Visible type groups follow catalog order and retain a separate current group');
+    check(sections.map((section) => section.dataset.iconCategory).join(',') === [...IDENTITY_CATEGORIES.map((category) => category.key), MATERIAL_CATEGORY.key, 'current'].join(','), 'Visible type groups follow catalog order and retain a separate current group');
     check(IDENTITY_CATEGORIES.every((category, index) => {
       const section = sections[index];
       return section.querySelector('h3')?.textContent === category.label
         && [...section.querySelectorAll<HTMLElement>('[data-icon]')].map((button) => button.dataset.icon).join(',')
           === IDENTITY_ICONS.filter((icon) => icon.category === category.key).map((icon) => icon.key).join(',');
-    }) && new Set(choices.map((button) => button.dataset.icon)).size === choices.length, 'Each visible heading contains its exact stable catalog members without duplicate choices');
+    }) && [...sections[IDENTITY_CATEGORIES.length].querySelectorAll<HTMLElement>('[data-icon]')].map((button) => button.dataset.icon).join(',')
+      === MATERIAL_IDENTITY_ICONS.map((icon) => icon.key).join(',') && new Set(choices.map((button) => button.dataset.icon)).size === choices.length, 'Each visible heading contains its exact stable catalog members without duplicate choices');
     check(grid.querySelectorAll('[tabindex="0"]').length === 1 && grid.querySelectorAll('[role="radiogroup"]').length === 0
       && sections.every((section) => section.querySelector('h3')!.tabIndex === -1 && getComputedStyle(section).overflowY === 'visible'), 'Groups keep one radio Tab entry, noninteractive headings and one shared scroll area');
     await act(async () => choices[choices.length - 1].focus());
@@ -2221,7 +2224,28 @@ async function runAppearanceDraftScenario(): Promise<string[]> {
       && grid.scrollTop > 0, 'Unknown saved choice is selected and keyboard reachable in its current group');
     const columns = () => choices.findIndex((button) => button.getBoundingClientRect().top > choices[0].getBoundingClientRect().top + 1);
     check(columns() === 11 && getComputedStyle(sections[0].querySelector('.library-icon-picker-group-grid')!).gap === '0px', 'Normal popup uses eleven compact columns without grid gaps');
-    check(grid.clientHeight === 172, 'Grouped icons retain the fixed compact scroll viewport');
+    const originalWidth = innerWidth, originalHeight = innerHeight;
+    const resize = async (width: number, height: number, zoom: number) => {
+      await requestNativeInput({ type: 'viewport', width, height, zoom });
+      await waitFor(() => Math.abs(innerHeight - height / zoom) <= 1, 'renderer viewport resize');
+    };
+    const body = surface.querySelector<HTMLElement>('.overlay-dialog-body')!;
+    const palette = surface.querySelector<HTMLElement>('.library-icon-picker-colors')!;
+    const paletteFits = () => {
+      const bounds = palette.getBoundingClientRect();
+      const popup = surface!.getBoundingClientRect();
+      return grid.getBoundingClientRect().bottom <= bounds.top + 1 && bounds.bottom <= popup.bottom + 1 &&
+        popup.top >= 0 && popup.bottom <= innerHeight + 1 && body.scrollHeight <= body.clientHeight + 1;
+    };
+    await resize(800, 720, 1);
+    await waitFor(() => grid.clientHeight === 392 && paletteFits(), 'tall viewport shows the expanded grid and palette');
+    await resize(800, 500, 1);
+    await waitFor(() => grid.clientHeight > 0 && grid.clientHeight < 392 && paletteFits(), 'short viewport shrinks the grid above the palette');
+    const shortHeight = grid.clientHeight;
+    await resize(800, 500, 1.25);
+    await waitFor(() => grid.clientHeight > 28 && grid.clientHeight < shortHeight && paletteFits(), 'page zoom shrinks the grid above the palette');
+    check(grid.scrollHeight > grid.clientHeight, 'Tall, short and zoomed windows keep the palette visible and the icon grid independently scrollable');
+    await resize(originalWidth, originalHeight, 1);
     check(choices.every((button) => button.getBoundingClientRect().width >= 28 && button.getBoundingClientRect().height === 28
       && button.querySelector('svg')!.getBoundingClientRect().width === 18), 'Picker has 18px glyphs inside pointer targets of at least 28px');
     for (const [width, expectedColumns] of [[248, 8], [312, 11]]) {
@@ -2282,7 +2306,7 @@ async function runAppearanceDraftScenario(): Promise<string[]> {
       check(document.activeElement === after[0], `ArrowRight follows DOM order across type groups at ${width}px and ${zoom} zoom`);
       await requestNativeKey('Left');
       check(document.activeElement === before[before.length - 1], `ArrowLeft reverses a type-group transition at ${width}px and ${zoom} zoom`);
-      check(grid.scrollWidth === grid.clientWidth && grid.clientHeight === 172, `Grouped geometry remains bounded at ${width}px and ${zoom} zoom`);
+      check(grid.scrollWidth === grid.clientWidth && grid.scrollHeight > grid.clientHeight, `Grouped geometry remains scrollable at ${width}px and ${zoom} zoom`);
     }
     grid.style.removeProperty('width');
     grid.style.removeProperty('zoom');
@@ -2290,24 +2314,30 @@ async function runAppearanceDraftScenario(): Promise<string[]> {
     const newChoice = [...grid.querySelectorAll<HTMLButtonElement>('[data-icon]')].at(-1)!;
     check(document.activeElement === newChoice && newChoice.getAttribute('aria-checked') === 'true'
       && grid.scrollTop > 0 && newChoice.getBoundingClientRect().bottom <= grid.getBoundingClientRect().bottom + 1
-      && surface.querySelector('.library-appearance-preview [data-identity-icon]')?.getAttribute('data-identity-icon') === newChoice.dataset.icon && calls === 0,
-      'Keyboard reaches and reveals a new final-row glyph with draft preview only');
+      && surface.querySelector('.library-appearance-preview [data-identity-icon]')?.getAttribute('data-identity-icon') === newChoice.dataset.icon
+      && submitted.at(-1)?.icon === newChoice.dataset.icon, 'Keyboard reaches, reveals and saves the final-row glyph');
     await requestNativeKey('Right');
     check(document.activeElement === grid.querySelector('[data-icon]'), 'Horizontal navigation wraps from the last type to the first');
     await requestNativeKey('Left');
     check(document.activeElement === newChoice, 'Horizontal navigation wraps from the first type to the last');
     await requestNativeKey('Home');
     check(document.activeElement === grid.querySelector('[data-icon]'), 'Home reaches the first visible identity across all types');
-    await act(async () => setOpen(false));
+    await act(async () => document.getElementById('outside-editor')!.focus());
     await waitForLayerRemoval('draft-editor');
-    await act(async () => setOpen(true));
+    check(document.activeElement?.id === 'outside-editor', 'Moving focus outside closes the editor and retains the new focus');
+    const anchor = document.getElementById('draft-anchor')!;
+    anchor.style.position = 'fixed';
+    anchor.style.bottom = '12px';
+    await act(async () => { setSaved({ icon: 'unknown-saved-key', color: '#123456' }); setOpen(true); });
     surface = await findOpenLayer('draft-editor');
     if (!surface) throw new Error('Draft editor did not reopen');
-    check(Boolean(surface.querySelector('[data-icon="unknown-saved-key"][aria-checked="true"]')), 'Discarding expanded catalog edits restores the unknown saved identity');
+    check(Boolean(surface.querySelector('[data-icon="unknown-saved-key"][aria-checked="true"]')), 'An unknown saved identity remains selected on opening');
     const search = surface.querySelector<HTMLInputElement>('input[aria-label="搜索图标"]')!;
     const checkMatches = (query: string, category = 'all') => {
-      const expectedGroups = IDENTITY_CATEGORIES.filter((entry) => category === 'all' || entry.key === category)
-        .map((entry) => ({ ...entry, icons: IDENTITY_ICONS.filter((icon) => icon.category === entry.key && matchesIdentityIcon(icon, query)) }))
+      const expectedGroups = [...IDENTITY_CATEGORIES, MATERIAL_CATEGORY].filter((entry) => category === 'all' || entry.key === category)
+        .map((entry) => ({ ...entry, icons: entry.key === MATERIAL_CATEGORY.key
+          ? MATERIAL_IDENTITY_ICONS.filter(icon => matchesIdentityIcon(icon, query))
+          : IDENTITY_ICONS.filter((icon) => icon.category === entry.key && matchesIdentityIcon(icon, query)) }))
         .filter((entry) => entry.icons.length > 0);
       const groups = [...surface.querySelectorAll<HTMLElement>('.library-icon-picker-group')];
       check(groups.length === expectedGroups.length && groups.every((group, index) => group.dataset.iconCategory === expectedGroups[index].key
@@ -2318,9 +2348,21 @@ async function runAppearanceDraftScenario(): Promise<string[]> {
     await setInput(search, 'ROBOT');
     checkMatches('ROBOT');
     check(Boolean(surface.querySelector('[data-icon="robot"]')), 'English search reaches a newly bundled identity');
+    const filteredGrid = surface.querySelector<HTMLElement>('.library-icon-picker-grid')!;
     await setInput(search, '露营');
     checkMatches('露营');
     check(Boolean(surface.querySelector('[data-icon="tent"]')), 'Chinese synonym search reaches a newly bundled identity');
+    await waitFor(() => filteredGrid.scrollHeight === filteredGrid.clientHeight && filteredGrid.clientHeight < 100,
+      'short results fit their content beside the bottom anchor');
+    const compactTop = surface.getBoundingClientRect().top;
+    await setInput(search, '');
+    await waitFor(() => filteredGrid.clientHeight > 200 && surface!.getBoundingClientRect().top < compactTop - 100 &&
+      surface!.getBoundingClientRect().bottom <= innerHeight + 1, 'clearing a short result expands the popup upward');
+    check(filteredGrid.scrollHeight > filteredGrid.clientHeight, 'Clearing a short search near the bottom expands the icon grid again');
+    anchor.style.removeProperty('position');
+    anchor.style.removeProperty('bottom');
+    window.dispatchEvent(new Event('resize'));
+    await settle(50);
     await setInput(search, 'camera');
     checkMatches('camera');
     check(surface.querySelectorAll('.library-icon-picker-cell').length > 0 && surface.querySelectorAll('.library-icon-picker-cell').length < 64, 'Search narrows the expanded icon catalog');
@@ -2332,49 +2374,103 @@ async function runAppearanceDraftScenario(): Promise<string[]> {
     check(surface.querySelector('[role="status"]')?.textContent === '未找到图标', 'Empty search shows a status without empty headings');
     await setInput(search, '');
     const category = surface.querySelector<HTMLSelectElement>('select[aria-label="图标分类"]')!;
-    await act(async () => { category.value = category.options[1].value; category.dispatchEvent(new Event('change', { bubbles: true })); });
+    await requestNativeClick(category);
+    const categoryList = await findElement('[role="listbox"][data-overlay-state="open"]');
+    const categoryOption = categoryList.querySelectorAll<HTMLElement>('[role="option"]')[1];
+    await act(async () => categoryOption.focus());
+    check(document.getElementById('draft-editor')?.dataset.overlayState === 'open', 'Portaled category options belong to the appearance family');
+    // Pointer selection keeps focus on the real select while the child list closes.
+    await act(async () => category.focus());
+    await requestNativeClick(categoryOption);
+    await waitForLayerRemoval(categoryList.id);
     checkMatches('', category.value);
     check(surface.querySelectorAll('.library-icon-picker-group').length === 1, 'Category filters to one visible type heading');
     await setInput(search, 'book');
     checkMatches('book', category.value);
     await setInput(search, '');
-    await act(async () => { category.value = 'all'; category.dispatchEvent(new Event('change', { bubbles: true })); });
+    const pickCategory = async (value: string) => {
+      await requestNativeClick(category);
+      const list = await findElement('[role="listbox"][data-overlay-state="open"]');
+      const index = [...category.options].findIndex(option => option.value === value);
+      await requestNativeClick(list.querySelectorAll<HTMLElement>('[role="option"]')[index]);
+      await waitForLayerRemoval(list.id);
+    };
+    await pickCategory(MATERIAL_CATEGORY.key);
+    checkMatches('', MATERIAL_CATEGORY.key);
+    await setInput(search, '.DOCX');
+    checkMatches('.DOCX', MATERIAL_CATEGORY.key);
+    check(Boolean(surface.querySelector('[data-icon="material-word"]')), 'The existing category and search controls find Material file extensions');
+    await setInput(search, '');
+    await pickCategory('all');
     await requestNativeClick(await findElement('.color-picker-trigger', surface));
     const picker = await findElement('.color-picker-popup:not([aria-hidden="true"])');
     const hex = picker.querySelector<HTMLInputElement>('input[aria-label="HEX 颜色"]')!;
-    await setInput(hex, '#abc');
-    check(getComputedStyle(surface.querySelector('.library-appearance-preview svg')!).color === 'rgb(170, 187, 204)' && calls === 0, 'Valid custom HEX previews the draft');
+    const beforeCustom = submitted.length;
+    await act(async () => hex.focus());
     await setInput(hex, '#ab');
-    check(hex.value === '#ab' && hex.getAttribute('aria-invalid') === 'true' && picker.querySelector<HTMLButtonElement>('.color-picker-confirm')!.disabled, 'Partial custom HEX remains editable and disables confirmation');
+    check(hex.value === '#ab' && hex.getAttribute('aria-invalid') === 'true' && submitted.length === beforeCustom,
+      'Partial custom HEX remains editable without a save');
+    await setInput(hex, '#abc');
+    check(getComputedStyle(surface.querySelector('.library-appearance-preview svg')!).color === 'rgb(170, 187, 204)' &&
+      submitted.at(-1)?.color === '#aabbcc', 'Valid custom HEX immediately updates the open editor');
     await requestNativeClick(await findElement('.color-picker-close', picker));
-    check(!surface.querySelector('[data-color="#aabbcc"]') && calls === 0, 'Closing the picker discards its draft');
+    check(surface.querySelector('.color-picker-trigger[data-color="#aabbcc"][aria-checked="true"]'), 'Closing the picker preserves its saved custom color');
     await requestNativeClick(await findElement('[data-color="#f06595"]', surface));
-    await requestNativeClick(await findElement('.library-appearance-apply', surface));
-    check(submitted[0]?.icon === 'unknown-saved-key' && submitted[0]?.color === '#f06595', 'Changing color preserves an unknown saved icon key');
-    request.reject(new Error('retry this draft'));
-    await waitFor(() => Boolean(surface.querySelector('[role="alert"]')), 'draft failure');
-    await requestNativeClick(await findElement('[data-icon="camera"]', surface));
-    await act(async () => setSaved({ icon: 'library', color: '#ffffff' }));
-    check(Boolean(surface.querySelector('[data-icon="camera"][aria-checked="true"]') && surface.querySelector('[data-color="#f06595"][aria-checked="true"]')), 'Registry refresh cannot overwrite the open draft');
-    request = deferred<void>();
-    await requestNativeClick(await findElement('.library-appearance-apply', surface));
-    await act(async () => setOpen(false));
+    check(submitted.at(-1)?.icon === 'unknown-saved-key' && submitted.at(-1)?.color === '#f06595', 'Changing color preserves an unknown saved icon key');
+    await requestNativeClick(await findElement('[aria-label="恢复默认"]', surface));
+    await requestNativeKey('Escape');
     await waitForLayerRemoval('draft-editor');
     await act(async () => setOpen(true));
     const reopened = await findOpenLayer('draft-editor');
     if (!reopened) throw new Error('Fresh editor missing');
-    request.resolve();
-    await settle(60);
-    check(closes === 0 && Boolean(document.getElementById('draft-editor')), 'An old save cannot close a newly opened editor');
     check(Boolean(reopened.querySelector('[data-icon="library"][aria-checked="true"]')), 'Reopening starts from saved metadata');
     check(getComputedStyle(reopened.querySelector('.library-icon-picker-check')!).color === 'rgb(24, 32, 43)', 'White swatch has a contrasting dark check');
+    const materialSearch = reopened.querySelector<HTMLInputElement>('[aria-label="搜索图标"]')!;
+    await setInput(materialSearch, 'material-pdf');
+    await requestNativeClick(await findElement('[data-icon="material-pdf"]', reopened));
+    const materialPreview = () => reopened.querySelector<SVGSVGElement>('.library-appearance-preview [data-material-icon]')!;
+    check(materialPreview().dataset.materialIcon === 'pdf' && !materialPreview().style.getPropertyValue('--material-icon-color') &&
+      reopened.querySelector('[data-color][aria-checked="true"]')?.getAttribute('data-color') === identityThemeColor('material-pdf'),
+      'Selecting a Material identity with the default library color previews the original palette and selects its primary color');
+    await requestNativeClick(await findElement('[data-color="#ffffff"]', reopened));
+    await setInput(materialSearch, 'material-python');
+    await requestNativeClick(await findElement('[data-icon="material-python"]', reopened));
+    check(materialPreview().style.getPropertyValue('--material-icon-color') === '#ffffff', 'An explicitly selected white persists across Material choices');
+    await setInput(materialSearch, '');
+    const reopenedGrid = reopened.querySelector<HTMLElement>('.library-icon-picker-grid')!;
+    await act(async () => reopenedGrid.querySelector<HTMLButtonElement>('[tabindex="0"]')!.focus());
+    await requestNativeKey('End');
+    const finalIcon = MATERIAL_IDENTITY_ICONS.at(-1)!.key;
+    const lastCell = reopenedGrid.querySelector<HTMLButtonElement>(`[data-icon="${finalIcon}"]`)!;
+    check(document.activeElement === lastCell && lastCell.getAttribute('aria-checked') === 'true'
+      && reopenedGrid.scrollTop > 0 && lastCell.getBoundingClientRect().bottom <= reopenedGrid.getBoundingClientRect().bottom + 1,
+      'End reaches the final Material icon in the original scroll grid');
+    await requestNativeClick(await findElement('[data-color="#f06595"]', reopened));
+    const savedMaterial = submitted.at(-1)!;
+    check(savedMaterial.icon === finalIcon && savedMaterial.color === '#f06595', 'Selecting a color saves the final Material key and color');
+    await requestNativeKey('Escape');
+    await waitForLayerRemoval('draft-editor');
+    await act(async () => setOpen(true));
+    const savedEditor = (await findOpenLayer('draft-editor'))!;
+    check(Boolean(savedEditor.querySelector(`[data-icon="${finalIcon}"][aria-checked="true"][tabindex="0"]`))
+      && savedEditor.querySelector<SVGSVGElement>('.library-appearance-preview [data-material-icon]')?.style.getPropertyValue('--material-icon-color') === savedMaterial.color,
+      'Reopening restores the saved Material selection and preview color');
+    const savedSearch = await findElement('[aria-label="搜索图标"]', savedEditor);
+    await act(async () => { savedSearch.focus(); savedSearch.blur(); });
+    await waitForLayerRemoval('draft-editor');
+    await act(async () => setOpen(true));
+    const finalEditor = (await findOpenLayer('draft-editor'))!;
+    await requestNativeClick(await findElement('[aria-label="恢复默认"]', finalEditor));
+    check(Boolean(finalEditor.querySelector('[data-icon="library"][aria-checked="true"]') && finalEditor.querySelector('[data-color="#ffffff"][aria-checked="true"]')),
+      'Restoring defaults resets the selection and color');
     request = deferred<void>();
-    await requestNativeClick(await findElement('[data-icon="camera"]', reopened));
-    await requestNativeClick(await findElement('.library-appearance-apply', reopened));
+    await requestNativeClick(await findElement('[data-icon="camera"]', finalEditor));
+    const writesAtUnmount = submitted.length;
+    const closesAtUnmount = closes;
     await unmountScenario(mounted);
     request.reject(new Error('late save failure'));
     await delay(80);
-    check(calls === 3 && closes === 0, `Unmount retires completion callbacks without duplicate writes (calls=${calls}, closes=${closes})`);
+    check(submitted.length === writesAtUnmount && closes === closesAtUnmount, 'Unmount retires completion callbacks without duplicate writes');
     return checks;
   } finally { if (mounted.container.isConnected) await unmountScenario(mounted); }
 }

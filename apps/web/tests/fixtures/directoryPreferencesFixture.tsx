@@ -192,9 +192,8 @@ async function run() {
     await button('图标与颜色…');
     await waitFor(() => !!document.querySelector('.library-appearance-editor'), 'actual root menu opens editor without sentinel');
     (document.querySelector('[data-icon="camera"]') as HTMLButtonElement).click();
-    await delay();
-    await button('应用');
-    await waitFor(() => !document.querySelector('.library-appearance-editor'), 'root apply closes');
+    await waitFor(() => !!document.querySelector('[data-root-id="1"] [data-identity-icon="camera"]'), 'root icon is saved on selection');
+    await closeMenus();
     check(document.querySelector('[data-root-id="1"] [data-identity-icon="camera"]'), 'custom identity visible on real root');
     check(document.querySelector('[data-root-id="1"] [aria-label="资源库离线"]'), 'offline mark remains separate');
     const offlineLabel = document.querySelector('[data-root-id="1"] .tree-label')!;

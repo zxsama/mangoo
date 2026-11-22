@@ -240,7 +240,7 @@ async function run() {
       check(cell.querySelector('svg')!.getBoundingClientRect().width === 18, '18px glyph preserved');
       check(firstRow.length === (width === 344 ? 11 : 8), 'normal and narrow popups use eleven and eight columns');
       check(scroll.scrollWidth === scroll.clientWidth && popup.scrollWidth === popup.clientWidth, 'no horizontal overflow');
-      check(scroll.clientHeight === 172, 'group viewport remains 172px');
+      check(scroll.clientHeight > 172 && scroll.scrollHeight > scroll.clientHeight, 'expanded group viewport keeps its own scroll range');
       const body = popup.querySelector<HTMLElement>('.overlay-dialog-body')!;
       check(body.scrollHeight <= body.clientHeight + 1, 'no nested body scrollbar at standard height');
       const hit = document.elementFromPoint(bounds.right - 1, bounds.top + 16);

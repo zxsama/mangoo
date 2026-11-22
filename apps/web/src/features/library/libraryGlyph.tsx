@@ -1,11 +1,16 @@
-import { Check } from "../../design/icons";
+import { Check, Plus } from "../../design/icons";
 import { ColorPicker } from "../../design/ColorPicker";
 import { relativeLuminance } from "../../design/themeColors";
 import { OverlaySelect } from "../../design/overlays";
-import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { IDENTITY_ICONS, IDENTITY_CATEGORIES, IdentityArtwork, matchesIdentityIcon, resolveIdentityIcon } from "./identityArtwork";
+import { identityThemeColor, libraryArtworkColor, MATERIAL_CATEGORY, MATERIAL_IDENTITY_ICONS } from "./identityCatalog";
 
-export const LIBRARY_ICONS = IDENTITY_ICONS;
+export const LIBRARY_ICONS = [...IDENTITY_ICONS, ...MATERIAL_IDENTITY_ICONS];
+const iconGroups = [...IDENTITY_CATEGORIES, MATERIAL_CATEGORY].map(category => ({
+  ...category, icons: LIBRARY_ICONS.filter(icon => icon.category === category.key),
+}));
+const PickerArtwork = memo(IdentityArtwork);
 
 export const LIBRARY_COLORS: string[] = [
   "#ffffff",
@@ -17,8 +22,7 @@ export const LIBRARY_COLORS: string[] = [
   "#b197fc",
   "#4dd0e1",
   "#a3e635",
-  "#ff922b",
-  "#e5e7eb"
+  "#ff922b"
 ];
 
 export const DEFAULT_LIBRARY_ICON = "library";
@@ -32,21 +36,23 @@ export function LibraryGlyph({ icon, color, size = 15 }: {
   selected?: boolean;
   size?: number;
 }) {
-  return <IdentityArtwork icon={icon} color={color || DEFAULT_LIBRARY_COLOR} size={size} />;
+  return <IdentityArtwork icon={icon} color={libraryArtworkColor(icon, color)} size={size} />;
 }
 
 // Controlled draft choices shared by all Library appearance entrypoints.
 export interface LibraryIconPickerProps {
   kind?: "library" | "folder";
-  color?: string;
+  identityLabel?: string;
+  useThemeColor?: boolean;
+  color?: string | null;
   disabled?: boolean;
-  icon?: string;
+  icon?: string | null;
   searchRef?: RefObject<HTMLInputElement>;
-  onColorPreview?: (value: string | null) => void;
-  onPick: (icon: string, color: string) => void;
+  resetRevision?: number;
+  onPick: (icon: string, color: string, changed: "icon" | "color") => void;
 }
 
-const COLOR_LABELS = ["白色", "蓝色", "绿色", "黄色", "珊瑚色", "粉色", "紫色", "青色", "黄绿色", "橙色", "灰色"];
+const COLOR_LABELS = ["白色", "蓝色", "绿色", "黄色", "珊瑚色", "粉色", "紫色", "青色", "黄绿色", "橙色"];
 
 /** Presentation only: never normalize or rewrite the saved CSS color. */
 export function libraryColorCheckColor(color: string): string {
@@ -73,31 +79,50 @@ export function libraryColorCheckColor(color: string): string {
   return 1.05 / (luminance + 0.05) > (luminance + 0.05) / 0.0641 ? "#ffffff" : "#18202b";
 }
 
-export function LibraryIconPicker({ icon, color, disabled = false, onPick, onColorPreview, searchRef, kind = "library" }: LibraryIconPickerProps) {
+export function LibraryIconPicker({ icon, color, disabled = false, onPick, searchRef, resetRevision, kind = "library", useThemeColor = true, identityLabel = kind === "folder" ? "文件夹" : "资源库" }: LibraryIconPickerProps) {
   const currentIcon = icon ?? (kind === "folder" ? "folder" : DEFAULT_LIBRARY_ICON);
-  const identityLabel = kind === "folder" ? "文件夹" : "资源库";
+  const selectedIcon = icon === null ? null : currentIcon;
   const currentColor = color ?? DEFAULT_LIBRARY_COLOR;
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("all");
+  const [customFocused, setCustomFocused] = useState(false);
+  const explicitColor = useRef(false);
+  useLayoutEffect(() => {
+    explicitColor.current = false;
+    setQuery("");
+    setCategory("all");
+    setCustomFocused(false);
+  }, [resetRevision]);
   const selectedColorRef = useRef<HTMLSpanElement>(null);
   const [checkColor, setCheckColor] = useState(() => libraryColorCheckColor(currentColor));
   useEffect(() => {
     const swatch = selectedColorRef.current;
     setCheckColor(libraryColorCheckColor(swatch ? getComputedStyle(swatch).backgroundColor : currentColor));
   }, [currentColor]);
-  const groups: Array<{ key: string; label: string; icons: ReadonlyArray<{ key: string; label: string }> }> = IDENTITY_CATEGORIES
-    .filter((entry) => category === "all" || entry.key === category)
-    .map((entry) => ({ ...entry, icons: LIBRARY_ICONS.filter((icon) => icon.category === entry.key && matchesIdentityIcon(icon, query)) }))
-    .filter((entry) => entry.icons.length > 0);
-  if (!LIBRARY_ICONS.some((entry) => entry.key === currentIcon) && !query && category === "all") {
+  const groups: Array<{ key: string; label: string; icons: ReadonlyArray<{ key: string; label: string }> }> = useMemo(() => {
+    const filtered = iconGroups.filter(group => category === "all" || group.key === category);
+    if (!query.trim()) return filtered;
+    return filtered.map(group => ({ ...group, icons: group.icons.filter(icon => matchesIdentityIcon(icon, query)) }))
+      .filter(group => group.icons.length > 0);
+  }, [query, category]).slice();
+  if (resolveIdentityIcon(currentIcon).key !== currentIcon && !query && category === "all") {
     groups.push({ key: "current", label: "当前图标", icons: [{ key: currentIcon, label: "当前图标" }] });
   }
   const icons = groups.flatMap((entry) => entry.icons);
-  const tabIcon = icons.some((entry) => entry.key === currentIcon) ? currentIcon : icons[0]?.key;
+  const tabIcon = icons.some((entry) => entry.key === selectedIcon) ? selectedIcon : icons[0]?.key;
   function selectColor(value: string) {
-    onPick(currentIcon, value);
+    explicitColor.current = true;
+    onPick(currentIcon, value, "color");
   }
-  const tabColor = LIBRARY_COLORS.includes(currentColor) ? currentColor : null;
+  function selectIcon(key: string) {
+    const canUseThemeColor = useThemeColor && !explicitColor.current
+      && (currentColor.toLowerCase() === DEFAULT_LIBRARY_COLOR || currentColor.toLowerCase() === identityThemeColor(currentIcon)?.toLowerCase());
+    const nextColor = canUseThemeColor ? identityThemeColor(key) || DEFAULT_LIBRARY_COLOR : currentColor;
+    onPick(key, nextColor, "icon");
+  }
+  const presetColor = LIBRARY_COLORS.find(value => value === currentColor.toLowerCase());
+  const customSelected = presetColor === undefined;
+  const colorCheck = <Check aria-hidden="true" className="library-icon-picker-check" size={14} style={{ color: checkColor }} />;
 
   function navigate(event: KeyboardEvent<HTMLDivElement>) {
     if (disabled || event.altKey || event.ctrlKey || event.metaKey) return;
@@ -126,7 +151,8 @@ export function LibraryIconPicker({ icon, color, disabled = false, onPick, onCol
       next = targetRow.reduce((nearest, cell) => Math.abs(cell.center - center) < Math.abs(nearest.center - center) ? cell : nearest).index;
     }
     buttons[next].focus();
-    buttons[next].click();
+    // The final swatch opens a dialog. Arrows visit it; Enter or Space opens it.
+    if (!buttons[next].hasAttribute("aria-haspopup")) buttons[next].click();
   }
 
   return <div className="library-icon-picker">
@@ -135,6 +161,7 @@ export function LibraryIconPicker({ icon, color, disabled = false, onPick, onCol
       <OverlaySelect aria-label="图标分类" className="library-icon-category" disabled={disabled} label="图标分类" onChange={(event) => setCategory(event.target.value)} value={category}>
         <option value="all">全部图标</option>
         {IDENTITY_CATEGORIES.map((entry) => <option key={entry.key} value={entry.key}>{entry.label}</option>)}
+        <option value={MATERIAL_CATEGORY.key}>Material 图标</option>
       </OverlaySelect>
     </div>
     <div aria-label={`${identityLabel}图标`} className="library-icon-picker-grid" onKeyDown={navigate} role="radiogroup">
@@ -142,25 +169,29 @@ export function LibraryIconPicker({ icon, color, disabled = false, onPick, onCol
         <h3 className="library-icon-picker-group-heading">{group.label}</h3>
         <div className="library-icon-picker-group-grid">
           {group.icons.map(({ key, label }) => <button
-            aria-checked={key === currentIcon} aria-label={label} className="library-icon-picker-cell"
+            aria-checked={key === selectedIcon} aria-label={label} className="library-icon-picker-cell"
             data-icon={key} data-interactive-pointer-target="true" disabled={disabled} key={key}
-            onClick={() => onPick(key, currentColor)} role="radio" tabIndex={key === tabIcon ? 0 : -1} title={label} type="button"
-          ><IdentityArtwork icon={key} color="currentColor" variant="symbol" size={18} /></button>)}
+            onClick={() => selectIcon(key)} role="radio" tabIndex={key === tabIcon ? 0 : -1} title={label} type="button"
+          ><PickerArtwork icon={key} color={group.key === MATERIAL_CATEGORY.key ? null : "currentColor"} variant="symbol" size={18} /></button>)}
         </div>
       </div>)}
       {icons.length === 0 ? <span className="library-icon-picker-empty" role="status">未找到图标</span> : null}
     </div>
     <div aria-label={`${identityLabel}颜色`} className="library-icon-picker-colors" onKeyDown={navigate} role="radiogroup">
-      <span className="library-appearance-group-label">颜色</span>
-      {[...LIBRARY_COLORS, ...(tabColor === null ? [currentColor] : [])].map((value, index) => <button
-        aria-checked={value === currentColor} aria-label={`${COLOR_LABELS[index] ?? "自定义颜色"} ${value}`} className="library-icon-picker-swatch"
+      {LIBRARY_COLORS.map((value, index) => <button
+        aria-checked={color !== null && value === presetColor} aria-label={`${COLOR_LABELS[index]} ${value}`} className="library-icon-picker-swatch"
         data-color={value} data-interactive-pointer-target="true" disabled={disabled} key={value}
-        onClick={() => selectColor(value)} role="radio" tabIndex={value === currentColor ? 0 : -1} title={`${COLOR_LABELS[index] ?? "自定义颜色"} ${value}`} type="button"
-      ><span className="library-icon-picker-color" ref={value === currentColor ? selectedColorRef : undefined} style={{ backgroundColor: value }} />{value === currentColor ? <Check aria-hidden="true" className="library-icon-picker-check" size={14} style={{ color: checkColor }} /> : null}</button>)}
-    </div>
-    <div className="library-custom-color">
-      <span>自定义颜色</span>
-      <ColorPicker label="自定义颜色" disabled={disabled} value={currentColor} onPreview={onColorPreview} onChange={selectColor} />
+        onClick={() => selectColor(value)} role="radio" tabIndex={value === presetColor && !customFocused ? 0 : -1} title={`${COLOR_LABELS[index]} ${value}`} type="button"
+      ><span className="library-icon-picker-color" ref={value === presetColor ? selectedColorRef : undefined} style={{ backgroundColor: value }} />{color !== null && value === presetColor ? colorCheck : null}</button>)}
+      <ColorPicker label="自定义颜色" disabled={disabled} value={currentColor} onChange={selectColor} live renderTrigger={props =>
+        <button {...props} role="radio" aria-checked={customSelected} tabIndex={customSelected || customFocused ? 0 : -1}
+          onFocus={() => setCustomFocused(true)} onBlur={() => setCustomFocused(false)}
+          className="color-picker-trigger library-icon-picker-swatch" data-interactive-pointer-target="true" data-color={customSelected ? currentColor : undefined}>
+          {customSelected ? <>
+            <span className="library-icon-picker-color" ref={selectedColorRef} style={{ backgroundColor: currentColor }} />
+            {colorCheck}
+          </> : <span className="library-icon-picker-color library-icon-picker-spectrum"><Plus aria-hidden="true" size={13} /></span>}
+        </button>} />
     </div>
   </div>;
 }

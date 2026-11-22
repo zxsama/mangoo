@@ -215,7 +215,28 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!hasLayers) return;
 
-    return bindOverlayDismissalListeners({
+    // A focused input can explicitly blur to the document body without a
+    // subsequent focusin. Allow nested popups to restore focus first.
+    let focusFrame = 0;
+    const handleLostFocus = (event: FocusEvent) => {
+      const previousTarget = event.target;
+      if (event.relatedTarget !== null || !(previousTarget instanceof HTMLElement)) return;
+      const layers = stateRef.current.layers;
+      const familyIndex = layers.findIndex(item => item.dismissOnFamilyExit);
+      if (familyIndex < 0 || !layers.slice(familyIndex).some(item => targetBelongsToLayer(item, event.target))) return;
+      const owner = layers[familyIndex];
+      cancelAnimationFrame(focusFrame);
+      focusFrame = requestAnimationFrame(() => {
+        // Chromium also sends a null-target blur when React removes a focused
+        // option or a closing child popup. Only a still-live control lost focus.
+        if (document.activeElement !== document.body || !previousTarget.isConnected ||
+          previousTarget.closest('[aria-hidden="true"], [data-overlay-state="closing"]')) return;
+        const registered = stateRef.current.layers.find(item => item.id === owner.id && item.surface === owner.surface);
+        if (registered) dismissLayer(registered, "focus-outside");
+      });
+    };
+    document.addEventListener("focusout", handleLostFocus, true);
+    const unbind = bindOverlayDismissalListeners({
       documentTarget: document,
       windowTarget: window,
       getVisibilityState: () => document.visibilityState,
@@ -239,11 +260,25 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
           return true;
         }
 
+        if (reason === "outside-pointer" || reason === "focus-outside") {
+          // An appearance editor and its portaled color/category controls act as
+          // one transient surface. A focus move straight out of a child need
+          // not produce a second event for its parent.
+          const familyIndex = current.layers.findIndex(item => item.dismissOnFamilyExit);
+          if (familyIndex >= 0 && !current.layers.slice(familyIndex).some(item => targetBelongsToLayer(item, event.target))) {
+            return dismissLayer(current.layers[familyIndex], reason);
+          }
+        }
         const targetBelongs = targetBelongsToLayer(layer, event.target);
         if (!shouldDismissOverlayLayer(layer, reason, targetBelongs)) return false;
         return dismissLayer(layer, reason);
       }
     });
+    return () => {
+      cancelAnimationFrame(focusFrame);
+      document.removeEventListener("focusout", handleLostFocus, true);
+      unbind();
+    };
   }, [commitState, dismissLayer, hasLayers]);
 
   const api = useMemo<OverlayStackApi>(() => ({

@@ -14,6 +14,13 @@ window.webContents.on("console-message", (_event, level, message) => { if (level
 let lastSource = "";
 const run = (source) => { lastSource = source; return window.webContents.executeJavaScript(source, true); };
 const settled = async (source) => { const result = await run(source); await delay(90); return result; };
+const waitForAppearanceReturn = async (message) => {
+  const selector = '.managed-library-identity-preview[aria-expanded=false]';
+  const returned = `!document.querySelector('#managed-library-appearance') && document.querySelector('#managed-library-wizard') !== null && document.activeElement.matches(${JSON.stringify(selector)})`;
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline && !(await run(returned))) await delay(25);
+  await check(returned, message);
+};
 const click = (selector) => settled(`document.querySelector(${JSON.stringify(selector)}).click()`);
 const nativeClick = async (selector) => {
   await settled(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({block:"nearest",inline:"nearest"})`);
@@ -140,10 +147,13 @@ try {
     await check("document.activeElement.dataset.icon === 'library'", "Home returns to first icon");
     await key("Tab");
     await check("document.activeElement.matches('.library-icon-picker-swatch')", "Tab skips unselected icons to color group");
-    await key("Tab");
-    await check("document.activeElement.matches('.color-picker-trigger')", "Tab leaves radio groups for custom color selection");
-    await key("Tab", ["shift"]);
-    await check("document.activeElement.matches('.library-icon-picker-swatch')", "Child Shift Tab wraps to selected color");
+    await key("End");
+    await check("document.activeElement.matches('.library-icon-picker-colors button:last-child.color-picker-trigger') && !document.querySelector('.color-picker-popup')", "End focuses the final custom color without opening it");
+    await key("Enter");
+    await check("Boolean(document.querySelector('.color-picker-popup') && document.querySelector('#managed-library-appearance'))", "Custom color opens inside the appearance family");
+    await key("Escape");
+    await check("!document.querySelector('.color-picker-popup:not([aria-hidden=true])') && Boolean(document.querySelector('#managed-library-appearance'))", "Escape dismisses only the custom color popup");
+    await settled("document.querySelector('.library-icon-picker-colors [aria-checked=true]').focus()");
     await key("ArrowRight");
     await check("document.activeElement.dataset.color === '#7cc4ff' && document.activeElement.getAttribute('aria-checked') === 'true'", "Arrow key focuses and selects color");
     await settled("document.querySelector('.library-icon-picker-cell[data-icon=camera]').scrollIntoView({block:'nearest'})");
@@ -160,14 +170,13 @@ try {
     await check("document.querySelector('#managed-library-appearance').getBoundingClientRect().right <= innerWidth - 10 && document.querySelector('#managed-library-appearance').getBoundingClientRect().left >= 10", "Child panel stays inside narrow viewport");
     window.setContentSize(726, 516);
     await delay(220);
-    await nativeClick('.library-appearance-apply');
-    await delay(220);
-    await check("!document.querySelector('#managed-library-appearance') && document.querySelector('#managed-library-wizard') !== null && document.activeElement.matches('.managed-library-identity-preview')", "Apply returns the draft to creation and restores glyph focus");
+    await check("window.wizardFixture.calls.length === 0 && document.querySelector('.managed-library-identity-preview [data-identity-icon=camera]') && getComputedStyle(document.querySelector('.managed-library-identity-preview svg')).color === 'rgb(177, 151, 252)'", "Appearance choices immediately update the creation form before any creation request");
+    await key('Escape');
+    await waitForAppearanceReturn("Escape returns to creation with the chosen appearance");
     await nativeClick('.managed-library-identity-preview');
     await check("document.querySelector('#managed-library-appearance') !== null", "Opening pointer does not dismiss child");
     await key('Escape');
-    await delay(220);
-    await check("!document.querySelector('#managed-library-appearance') && document.querySelector('#managed-library-wizard') !== null", "Escape cancels only the appearance editor");
+    await waitForAppearanceReturn("Escape unmounts the appearance editor and restores focus to the collapsed appearance trigger");
     await click('[aria-label=选择数据库目录]');
     await check("Array.from(document.querySelectorAll('#managed-library-wizard input, #managed-library-wizard button')).every(el => el.disabled)", "Picker freezes every editor and action");
     await key("Escape");

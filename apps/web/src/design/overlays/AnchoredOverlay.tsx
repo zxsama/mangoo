@@ -31,6 +31,7 @@ export interface AnchoredOverlayProps {
   ariaLabel: string;
   autoFocus?: boolean;
   busy?: boolean;
+  dismissOnFamilyExit?: boolean;
   isDismissLocked?: () => boolean;
   trapFocus?: boolean;
   children: ReactNode;
@@ -76,6 +77,7 @@ export function AnchoredOverlay({
   ariaLabel,
   autoFocus = false,
   busy = false,
+  dismissOnFamilyExit,
   isDismissLocked,
   trapFocus = false,
   children,
@@ -194,6 +196,7 @@ export function AnchoredOverlay({
       surface,
       dismissOnEscape: !busy,
       dismissOnFocusOutside: !busy,
+      dismissOnFamilyExit,
       dismissOnOutsidePointer: !busy,
       dismissOnWindowBlur: !busy,
       isDismissLocked,
@@ -203,6 +206,7 @@ export function AnchoredOverlay({
   }, [
     anchor,
     busy,
+    dismissOnFamilyExit,
     isDismissLocked,
     id,
     kind,

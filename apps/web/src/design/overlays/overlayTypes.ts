@@ -69,6 +69,8 @@ export interface OverlayLayerRegistration {
   surface: HTMLElement | null;
   dismissOnEscape: boolean;
   dismissOnFocusOutside: boolean;
+  /** Close this popover together with its nested controls when focus or a press leaves both. */
+  dismissOnFamilyExit?: boolean;
   dismissOnOutsidePointer: boolean;
   dismissOnWindowBlur: boolean;
   /** Consulted before removal, including the synchronous start of an async save. */

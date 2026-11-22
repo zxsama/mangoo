@@ -17,7 +17,7 @@ it("mounted Library switcher preserves safe registration and searchable appearan
       const child = spawn(electron, [fileURLToPath(new URL("./fixtures/runOverlayLifecycle.mjs", import.meta.url)), `http://127.0.0.1:${address.port}/tests/fixtures/library-switcher-lifecycle.html?followup`], { env, stdio: ["ignore", "pipe", "pipe"] });
       let stdout = "";
       let stderr = "";
-      const timeout = setTimeout(() => { child.kill(); reject(new Error(`switcher timed out: ${stderr}`)); }, 150000);
+      const timeout = setTimeout(() => { child.kill(); reject(new Error(`switcher timed out: ${stderr}`)); }, 490_000);
       child.stdout.on("data", (chunk) => { stdout += String(chunk); });
       child.stderr.on("data", (chunk) => { stderr += String(chunk); });
       child.on("error", reject);
@@ -31,11 +31,16 @@ it("mounted Library switcher preserves safe registration and searchable appearan
     for (const check of [
       "Database customization opens through its native pointer disclosure before choosing a directory",
       "New creation submits pure white and default glyph without appearance edits",
+      "All legacy and Material choices share the original scroll grid without pagination",
+      "End reaches the final Material icon in the original scroll grid",
+      "Selecting a color saves the final Material key and color",
+      "Reopening restores the saved Material selection and preview color",
       "Visible type groups follow catalog order and retain a separate current group",
       "Each visible heading contains its exact stable catalog members without duplicate choices",
       "Groups keep one radio Tab entry, noninteractive headings and one shared scroll area",
       "Unknown saved choice is selected and keyboard reachable in its current group",
-      "Grouped icons retain the fixed compact scroll viewport",
+      "Tall, short and zoomed windows keep the palette visible and the icon grid independently scrollable",
+      "Clearing a short search near the bottom expands the icon grid again",
       "ArrowDown clamps to the nearest available partial-row column at 248px and 1.25 zoom",
       "ArrowUp preserves the actual partial-row column at 248px and 1.25 zoom",
       "ArrowUp follows the previous row after clicking its last column at 248px and 1.25 zoom",
@@ -43,7 +48,7 @@ it("mounted Library switcher preserves safe registration and searchable appearan
       "ArrowDown crosses a type heading at 248px and 1.25 zoom",
       "ArrowRight follows DOM order across type groups at 248px and 1.25 zoom",
       "ArrowLeft reverses a type-group transition at 248px and 1.25 zoom",
-      "Keyboard reaches and reveals a new final-row glyph with draft preview only",
+      "Keyboard reaches, reveals and saves the final-row glyph",
       "Horizontal navigation wraps from the last type to the first",
       "Horizontal navigation wraps from the first type to the last",
       "Home reaches the first visible identity across all types",
@@ -68,9 +73,12 @@ it("mounted Library switcher preserves safe registration and searchable appearan
       "Main keyboard focus emphasizes name within row boundary",
       "Inactive Library more never triggers activation",
       "Reset is absent from the more menu",
-      "Reset belongs to the appearance editor",
-      "Appearance save disables every choice and reset",
-      "Busy apply prevents duplicate submissions and dismissal",
+      "Reset is a symbol to the right of the name",
+      "Ten presets and the custom color occupy the same row",
+      "Selections have no cancel or apply action",
+      "Window blur closes the appearance editor during a save",
+      "Moving focus outside closes the editor and retains the new focus",
+      "Portaled category options belong to the appearance family",
       "Reset applies explicit default glyph and white together",
       "Open dialog shares padded creation typography and layout",
       "Open dialog keeps aligned shared glass actions with one thin boundary",

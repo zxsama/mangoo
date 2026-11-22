@@ -54,6 +54,7 @@ import {
   type FileOpsController
 } from "../features/file-ops/useFileOps";
 import { FolderAppearanceEditor } from "../features/library/FolderAppearanceEditor";
+import { reportAppearanceFailure } from "../features/library/libraryOperationError";
 import { DirectorySortMenu } from "../features/library/DirectorySortMenu";
 import { LibraryLoadingOverlay } from "../features/library/LibraryLoadingOverlay";
 import {
@@ -190,7 +191,7 @@ export function App() {
   const [librarySwitcherAutoFocus, setLibrarySwitcherAutoFocus] = useState(false);
   const { activeContextRevision, activeLibraryKind, activeLibraryId, activeLibraryName, activeLibraryIcon, activeLibraryColor } = useActiveLibraryIdentity(libraryPhase, notebookEnabled);
   const [folderAppearance, setFolderAppearance] = useState<{
-    folder: Pick<FolderRecord, "id" | "name" | "icon" | "color">; x: number; y: number; apply: LibraryState["updateFolderAppearance"];
+    kind: "folder" | "root"; folder: Pick<FolderRecord, "id" | "name" | "icon" | "color">; x: number; y: number; apply: LibraryState["updateFolderAppearance"];
   } | null>(null);
   const folderAppearanceFocusRef = useRef<HTMLElement | null>(null);
   useEffect(() => { setFolderAppearance(null); }, [activeLibraryId]);
@@ -862,7 +863,7 @@ export function App() {
           onEditAppearance: (target) => {
             folderAppearanceFocusRef.current = contextMenuReturnFocusRef.current;
             closeContextMenu();
-            setFolderAppearance({ folder: target, x, y, apply: library.updateFolderAppearance });
+            setFolderAppearance({ kind: "folder", folder: target, x, y, apply: library.updateFolderAppearance });
           },
           sortMenu: { id: "folder-sort", label: "排序", renderSubmenu: (anchor, onClose) =>
             <DirectorySortMenu anchor={anchor} onClose={onClose} library={library} target={{ kind: "folder", id: folder.id }} /> },
@@ -903,7 +904,7 @@ export function App() {
           onEditAppearance: (target) => {
             folderAppearanceFocusRef.current = contextMenuReturnFocusRef.current;
             closeContextMenu();
-            setFolderAppearance({ folder: { id: target.id, name: target.displayName, icon: target.icon, color: target.color }, x, y, apply: library.updateRootAppearance });
+            setFolderAppearance({ kind: "root", folder: { id: target.id, name: target.displayName, icon: target.icon, color: target.color }, x, y, apply: library.updateRootAppearance });
           },
           sortMenu: { id: "root-sort", label: "排序", renderSubmenu: (anchor, onClose) =>
             <DirectorySortMenu anchor={anchor} onClose={onClose} library={library} target={{ kind: "root", id: root.id }} /> },
@@ -1100,7 +1101,10 @@ export function App() {
         {folderAppearance ? <FolderAppearanceEditor
           anchor={{ getBoundingClientRect: () => ({ left: folderAppearance.x, top: folderAppearance.y, right: folderAppearance.x, bottom: folderAppearance.y, width: 0, height: 0 }) }}
           folder={folderAppearance.folder} id="folder-appearance-editor" open rootId="context-menu" restoreFocusRef={folderAppearanceFocusRef}
+          targetKey={`${folderAppearance.kind}:${activeLibraryId}:${folderAppearance.folder.id}`}
           onApply={(icon, color) => folderAppearance.apply(folderAppearance.folder.id, { icon, color })}
+          onFailure={cause => reportAppearanceFailure(activeLibraryId ? { libraryId: activeLibraryId, libraryName: activeLibraryName } : null,
+            folderAppearance.kind + "-set-icon", String(folderAppearance.folder.id), cause)}
           onClose={() => setFolderAppearance(null)}
         /> : null}
         <ShellOverlayHost

@@ -11,7 +11,10 @@ const stateExpression = `({
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 async function dispatchNativeInput(window, request) {
-  if (request.type === "window-hidden-cycle") {
+  if (request.type === "viewport") {
+    window.setContentSize(request.width, request.height);
+    window.webContents.setZoomFactor(request.zoom);
+  } else if (request.type === "window-hidden-cycle") {
     window.hide();
     await delay(180);
     window.show();
@@ -88,11 +91,8 @@ async function main() {
   window.show();
   window.focus();
   await delay(100);
-  // The registration follow-up visits all 502 choices with native input plus
-  // grouped navigation, search, custom colors and every appearance entrypoint.
-  // The previous 384-choice sweep took about 80s; keep this larger sweep bounded
-  // without changing the ordinary overlay lifecycle deadline.
-  const deadline = Date.now() + (new URL(fixtureUrl).searchParams.has("followup") ? 140_000 : 30_000);
+  const followup = new URL(fixtureUrl).searchParams.get("followup");
+  const deadline = Date.now() + (followup !== null ? 140_000 : 30_000);
   let result = null;
   let handledInputId = 0;
   while (Date.now() < deadline && result === null) {

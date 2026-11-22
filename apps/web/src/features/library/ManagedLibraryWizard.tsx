@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type RefObject } from "react";
 import { canPickNativeFolder, createLibrary, getDesktopBridge, LibraryCreatedActivationError, pickNativeFolder, preflightLibrary } from "../../core/desktop";
 import { LiquidGlassButton } from "../../design/liquid-glass";
 import { ArrowRight, FolderOpen, Loader2, Pencil, FolderPlus, X } from "../../design/icons";
@@ -59,6 +59,7 @@ export function ManagedLibraryWizard({ kind = "media", onOpenPlugins, onChangeKi
   const [operation, setOperation] = useState<"picking" | "creating" | null>(null);
   const [error, setError] = useState<FormError | null>(null);
   const [appearanceAnchor, setAppearanceAnchor] = useState<HTMLButtonElement | null>(null);
+  const appearanceDraftId = useId();
   const nameRef = useRef<HTMLInputElement>(null);
   const appearanceTriggerRef = useRef<HTMLButtonElement>(null);
   const rootRef = useRef<HTMLElement>(null);
@@ -262,6 +263,7 @@ export function ManagedLibraryWizard({ kind = "media", onOpenPlugins, onChangeKi
     </OverlayDialogActions>
     </form>
     <LibraryAppearanceEditor anchor={appearanceAnchor} color={color} icon={icon} id="managed-library-appearance" name={name} parentId="managed-library-wizard"
+      targetKey={"draft:" + appearanceDraftId} defaultIcon={kind === "notes" ? "notebook" : DEFAULT_LIBRARY_ICON}
       onApply={(nextIcon, nextColor) => { setIcon(nextIcon); setColor(nextColor); }} onClose={() => setAppearanceAnchor(null)}
       open={appearanceOpen} restoreFocusRef={appearanceTriggerRef} rootId="managed-library" />
   </ModalSurface>;

@@ -1,19 +1,18 @@
-import { useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { LiquidGlassButton } from "../../design/liquid-glass";
-import { AnchoredOverlay, OverlayDialogActions, OverlayDialogBody, OverlayDialogHeader, OverlayInlineStatus, type OverlayAnchor, type OverlayRootId } from "../../design/overlays";
+import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { RotateCcw } from "../../design/icons";
+import { AnchoredOverlay, OverlayDialogBody, OverlayInlineStatus, type OverlayAnchor, type OverlayRootId } from "../../design/overlays";
 import { DEFAULT_LIBRARY_COLOR, DEFAULT_LIBRARY_ICON, LibraryGlyph, LibraryIconPicker } from "./libraryGlyph";
 import { libraryOperationError } from "./libraryOperationError";
-
+import { appearanceChanges } from "./appearanceChanges";
 import { DEFAULT_FOLDER_COLOR, DEFAULT_FOLDER_ICON, FolderGlyph } from "./FolderGlyph";
 
-interface LibraryAppearanceEditorProps {
-  kind?: "library" | "folder";
+interface AppearanceEditorProps {
   anchor: OverlayAnchor | null;
   color?: string | null;
   icon?: string | null;
   id: string;
+  targetKey?: string;
   name: string;
-  onApply: (icon: string, color: string) => Promise<void> | void;
   onClose: () => void;
   onFailure?: (cause: unknown) => Promise<void> | void;
   open: boolean;
@@ -22,67 +21,72 @@ interface LibraryAppearanceEditorProps {
   rootId: OverlayRootId;
 }
 
-/** A draft belongs to one opening. Registry refreshes cannot overwrite unsaved choices. */
-export function LibraryAppearanceEditor({ anchor, color, icon, id, name, onApply, onClose, onFailure, open, parentId, restoreFocusRef, rootId, kind = "library" }: LibraryAppearanceEditorProps) {
-  const defaultIcon = kind === "folder" ? DEFAULT_FOLDER_ICON : DEFAULT_LIBRARY_ICON;
-  const defaultColor = kind === "folder" ? DEFAULT_FOLDER_COLOR : DEFAULT_LIBRARY_COLOR;
-  const Glyph = kind === "folder" ? FolderGlyph : LibraryGlyph;
-  const [draft, setDraft] = useState({ icon: icon ?? defaultIcon, color: color ?? defaultColor });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [previewColor, setPreviewColor] = useState<string | null>(null);
+interface IdentityAppearanceEditorProps extends AppearanceEditorProps {
+  defaultIcon?: string | null;
+  defaultColor?: string | null;
+  identityLabel: string;
+  renderGlyph: (icon: string | null, color: string | null, size: number) => ReactNode;
+  onApply: (icon: string | null, color: string | null) => Promise<void> | void;
+}
+
+interface LibraryAppearanceEditorProps extends AppearanceEditorProps {
+  kind?: "library" | "folder";
+  defaultIcon?: string;
+  onApply: (icon: string, color: string) => Promise<void> | void;
+}
+
+export function LibraryAppearanceEditor({ kind = "library", defaultIcon: initialIcon, onApply, ...props }: LibraryAppearanceEditorProps) {
+  const folder = kind === "folder";
+  const defaultIcon = initialIcon ?? (folder ? DEFAULT_FOLDER_ICON : DEFAULT_LIBRARY_ICON);
+  const defaultColor = folder ? DEFAULT_FOLDER_COLOR : DEFAULT_LIBRARY_COLOR;
+  const Glyph = folder ? FolderGlyph : LibraryGlyph;
+  return <IdentityAppearanceEditor {...props} defaultIcon={defaultIcon} defaultColor={defaultColor}
+    identityLabel={folder ? "文件夹" : "资源库"}
+    renderGlyph={(icon, color, size) => <Glyph icon={icon ?? defaultIcon} color={color ?? defaultColor} size={size} />}
+    onApply={(icon, color) => onApply(icon ?? defaultIcon, color ?? defaultColor)} />;
+}
+
+export function IdentityAppearanceEditor({ anchor, color, icon, id, targetKey = id, name, onApply, onClose, onFailure, open, parentId, restoreFocusRef, rootId,
+  defaultIcon = null, defaultColor = null, identityLabel, renderGlyph }: IdentityAppearanceEditorProps) {
+  const initial = useRef({ icon: icon ?? defaultIcon, color: color ?? defaultColor });
+  initial.current = { icon: icon ?? defaultIcon, color: color ?? defaultColor };
+  const changesRef = useRef<ReturnType<typeof appearanceChanges> | null>(null);
+  const [{ appearance, error }, setSnapshot] = useState<{ appearance: typeof initial.current; error: unknown }>({ appearance: initial.current, error: null });
   const [pickerRevision, setPickerRevision] = useState(0);
   const searchRef = useRef<HTMLInputElement>(null);
-  const generation = useRef(0);
-  const pending = useRef(false);
-  const initial = useRef({ icon, color });
-  initial.current = { icon, color };
-
   useLayoutEffect(() => {
-    generation.current += 1;
-    pending.current = false;
-    setBusy(false);
-    setError(null);
-    setPreviewColor(null);
-    setPickerRevision((revision) => revision + 1);
-    if (open) setDraft({ icon: initial.current.icon ?? defaultIcon, color: initial.current.color ?? defaultColor });
-    return () => { generation.current += 1; };
-  }, [id, open, defaultIcon, defaultColor]);
+    if (!open) return;
+    const changes = appearanceChanges(targetKey, initial.current);
+    changesRef.current = changes;
+    const unsubscribe = changes.subscribe(() => setSnapshot(changes.read()));
+    setSnapshot(changes.read());
+    setPickerRevision(revision => revision + 1);
+    return () => { changesRef.current = null; unsubscribe(); };
+  }, [targetKey, open]);
 
-  async function apply() {
-    if (!open || pending.current) return;
-    const owner = generation.current;
-    pending.current = true;
-    setBusy(true);
-    setError(null);
-    try {
-      await onApply(draft.icon, draft.color);
-      if (generation.current === owner) onClose();
-    } catch (cause) {
-      if (generation.current === owner) setError(libraryOperationError(cause));
-      // Reporting must not turn a handled save failure into an unhandled promise.
-      try { await onFailure?.(cause); } catch { /* The editor retains the original actionable error. */ }
-    } finally {
-      if (generation.current === owner) { pending.current = false; setBusy(false); }
-    }
-  }
-
-  return <AnchoredOverlay anchor={anchor} ariaLabel="图标与颜色" autoFocus busy={busy} className="library-appearance-editor" id={id} initialFocusRef={searchRef} isDismissLocked={() => pending.current} onDismiss={() => { if (!pending.current) onClose(); }} open={open} parentId={parentId} placement="right-start" preferredWidth={344} minWidth={280} restoreFocusTarget={restoreFocusRef?.current} role="dialog" rootId={rootId} trapFocus>
-    <OverlayDialogHeader title="图标与颜色" titleId={`${id}-title`} />
-    <form onSubmit={(event) => { event.preventDefault(); event.stopPropagation(); void apply(); }}>
-      <OverlayDialogBody data-overlay-scroll-container>
-        <div aria-label="外观预览" className="library-appearance-preview">
-          <span className="library-appearance-preview-glyph" style={{ color: previewColor ?? draft.color }}><Glyph color={previewColor ?? draft.color} icon={draft.icon} size={28} /></span>
-          <span className="library-appearance-preview-name">{name.trim() || (kind === "folder" ? "文件夹" : "资源库")}</span>
-        </div>
-        <LibraryIconPicker kind={kind} color={draft.color} disabled={busy} icon={draft.icon} key={pickerRevision} onColorPreview={setPreviewColor} searchRef={searchRef} onPick={(nextIcon, nextColor) => { setDraft({ icon: nextIcon, color: nextColor }); setError(null); }} />
-        {error ? <OverlayInlineStatus tone="error">{error}</OverlayInlineStatus> : null}
-      </OverlayDialogBody>
-      <OverlayDialogActions>
-        <LiquidGlassButton className="library-appearance-reset" disabled={busy} onClick={() => { setDraft({ icon: defaultIcon, color: defaultColor }); setPickerRevision((revision) => revision + 1); setError(null); }} type="button">恢复默认</LiquidGlassButton>
-        <LiquidGlassButton disabled={busy} onClick={onClose} type="button">取消</LiquidGlassButton>
-        <LiquidGlassButton className="library-appearance-apply" disabled={busy} type="submit">{busy ? "正在保存…" : "应用"}</LiquidGlassButton>
-      </OverlayDialogActions>
-    </form>
+  return <AnchoredOverlay anchor={anchor} ariaLabel="图标与颜色" autoFocus className="library-appearance-editor" dismissOnFamilyExit fitToViewport id={id} initialFocusRef={searchRef} onDismiss={onClose} open={open} parentId={parentId} placement="right-start" preferredWidth={344} minWidth={280} restoreFocusTarget={restoreFocusRef?.current} role="dialog" rootId={rootId}>
+    <OverlayDialogBody data-overlay-scroll-container>
+      <div aria-label="外观预览" className="library-appearance-preview">
+        <span className="library-appearance-preview-glyph" style={{ color: appearance.color ?? undefined }}>{renderGlyph(appearance.icon, appearance.color, 28)}</span>
+        <span className="library-appearance-preview-name">{name.trim() || identityLabel}</span>
+        <button aria-label="恢复默认" className="library-appearance-reset" data-interactive-pointer-target="true" title="恢复默认" type="button" onClick={event => {
+          // Activation through assistive technology need not focus the button.
+          // Keep focus in the editor if resetting removes a filtered choice.
+          event.currentTarget.focus({ preventScroll: true });
+          changesRef.current?.choose({ icon: defaultIcon, color: defaultColor }, onApply, onFailure);
+          setPickerRevision(revision => revision + 1);
+        }}><RotateCcw aria-hidden="true" size={15} /></button>
+      </div>
+      <LibraryIconPicker identityLabel={identityLabel} color={appearance.color} icon={appearance.icon} resetRevision={pickerRevision} searchRef={searchRef} useThemeColor={defaultColor !== null}
+        onPick={(nextIcon, nextColor, changed) => {
+          const changes = changesRef.current;
+          if (!changes) return;
+          const current = changes.read().appearance;
+          changes.choose(changed === "icon"
+            ? { icon: nextIcon, color: defaultColor === null ? current.color : nextColor }
+            : { ...current, color: nextColor }, onApply, onFailure);
+        }} />
+      {error ? <OverlayInlineStatus tone="error">{libraryOperationError(error)}</OverlayInlineStatus> : null}
+    </OverlayDialogBody>
   </AnchoredOverlay>;
 }

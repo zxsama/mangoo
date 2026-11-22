@@ -78,7 +78,6 @@ const editor = () => document.querySelector<HTMLElement>(".library-appearance-ed
 async function click(selector: string) { const element = document.querySelector<HTMLButtonElement>(selector); check(element, `missing ${selector}`); element.click(); await delay(40); }
 async function input(selector: string, value: string) { const element = document.querySelector<HTMLInputElement>(selector); check(element, `missing ${selector}`); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(element, value); element.dispatchEvent(new Event("input", { bubbles: true })); await delay(30); }
 async function open() { await click("#open"); await waitFor(() => !!editor(), "editor open"); await delay(80); }
-const applySelector = ".library-appearance-apply";
 function finishPatch() { holdPatch = false; releasePatch?.(); releasePatch = null; }
 
 async function run() {
@@ -110,58 +109,58 @@ async function run() {
     await open();
     check(document.querySelector('[aria-label="文件夹图标"]'), "folder-specific group");
     check(document.querySelector('.library-appearance-preview [data-identity-icon="folder"]'), "unknown editor fallback");
+    check(![...editor()!.querySelectorAll("button")].some((button) => ["应用", "取消"].includes(button.textContent!.trim())), "direct choices need no footer actions");
     await click('.color-picker-trigger');
-    await click('.color-picker-confirm');
+    await click('.color-picker-close');
     check(document.querySelector('.library-icon-picker-swatch[aria-checked="true"]')?.getAttribute("data-color") === original.color,
-      "confirming without an edit preserves the saved CSS color and alpha");
+      "opening the picker preserves the saved CSS color and alpha");
+    check(patches.length === 0, "opening the custom color causes no write");
     await click('[data-color="#5ce1a6"]');
-    check(patches.length === 0, "preview does not save");
-    await click(applySelector);
-    await waitFor(() => !editor(), "color-only apply closes");
-    check(patches[0].icon === "future-icon", "untouched unknown key retained");
+    await waitFor(() => saved.color === "#5ce1a6", "preset color saves immediately");
+    check(patches[0].icon === "future-icon" && editor(), "color-only edit keeps the panel and untouched unknown key");
     scenarios.push("unknown-retention");
 
-    await open();
+    const mediaBefore = requests.filter(({ path }) => path === "/api/media").length;
+    const mediaRef = library.media;
+    holdPatch = true;
     await click('[data-icon="camera"]');
+    await waitFor(() => releasePatch !== null, "camera save is in flight");
+    await click('[data-color="#ffd166"]');
+    await click('[data-color="#7cc4ff"]');
+    check(Number(patches.length) === 2, "rapid choices wait for the in-flight save");
+    check(library.folderChildrenByParent[1][0].icon === "future-icon", "consumers wait for confirmation");
+    finishPatch();
+    await waitFor(() => saved.icon === "camera" && saved.color === "#7cc4ff", "latest icon and color survive rapid selection");
     await click('.color-picker-trigger');
     const comparedColors = document.querySelectorAll<HTMLElement>('.color-picker-popup:not([aria-hidden="true"]) .color-picker-sample i');
     check(comparedColors.length === 2, "the picker shows original and draft colors together");
     const originalSample = getComputedStyle(comparedColors[0]).backgroundColor;
     await input('[aria-label="HEX 颜色"]', "#bad-value");
-    check(document.querySelector<HTMLButtonElement>('.color-picker-confirm')?.disabled, "invalid HEX disables confirmation");
+    check(document.querySelector('[aria-label="HEX 颜色"][aria-invalid="true"]') && saved.color === "#7cc4ff", "invalid HEX stays local");
     await input('[aria-label="HEX 颜色"]', "#224466");
     check(getComputedStyle(comparedColors[0]).backgroundColor === originalSample &&
       getComputedStyle(comparedColors[1]).backgroundColor === 'rgb(34, 68, 102)', "only the new swatch follows the draft");
-    check(getComputedStyle(document.querySelector('.library-appearance-preview svg')!).color === 'rgb(34, 68, 102)', "custom color previews before confirmation");
-    await click('.color-picker-confirm');
+    await waitFor(() => saved.color === "#224466", "valid HEX saves while the picker is open");
+    await click('.color-picker-close');
     check(document.querySelector('.library-appearance-preview [data-identity-icon="camera"]'), "camera preview");
-    const mediaBefore = requests.filter(({ path }) => path === "/api/media").length;
-    const mediaRef = library.media;
-    holdPatch = true;
-    await click(applySelector);
-    await click(applySelector);
-    check(Number(patches.length) === 2, "one pending pair");
-    check(library.folderChildrenByParent[1][0].icon === "future-icon", "draft not painted as saved");
-    finishPatch();
-    await waitFor(() => !editor() && library.folderChildrenByParent[1][0].icon === "camera", "authoritative folder updated");
+    await waitFor(() => library.folderChildrenByParent[1][0].color === "#224466", "authoritative folder updated");
     check(library.selectedFolderInfo?.icon === "camera", "selected folder updated");
     check(library.media === mediaRef && requests.filter(({ path }) => path === "/api/media").length === mediaBefore, "appearance does not reload media");
     for (const selector of ['.tree-label', '#card', '.preview-folder-cover-empty']) check(document.querySelector(`${selector} [data-identity-icon="camera"]`), `${selector} shows saved camera`);
-    check(patches[1].color === "#224466" && patches[1].revision === "1", "custom color and captured revision");
+    check(patches.at(-1)?.color === "#224466" && patches.at(-1)?.revision === "1", "custom color and captured revision");
     scenarios.push("paired-save-consumers-no-teardown");
 
-    await open(); await click(".library-appearance-reset");
-    check(document.querySelector('.library-appearance-preview [data-identity-icon="folder"]'), "folder default draft");
-    const cancel = [...editor()!.querySelectorAll("button")].find((button) => button.textContent === "取消")!;
-    cancel.click(); await waitFor(() => !editor(), "cancel closes");
-    check(Number(patches.length) === 2, "reset cancel does not write");
-    await open(); check(document.querySelector('.library-appearance-preview [data-identity-icon="camera"]'), "reopen current saved appearance");
-    await click(".library-appearance-reset"); rejectPatch = true;
-    await click(applySelector); await waitFor(() => !!editor()?.querySelector('[role="status"], [role="alert"]'), "failure visible");
-    check(editor(), "failed draft retained"); rejectPatch = false;
-    await click(applySelector); await waitFor(() => !editor(), "retry succeeds");
-    check(saved.icon === "folder" && saved.color === "#ffffff", "explicit folder reset");
-    scenarios.push("reset-cancel-retry");
+    const resetSelector = '.library-appearance-preview [aria-label="恢复默认"]';
+    rejectPatch = true;
+    await click(resetSelector);
+    await waitFor(() => !!editor()?.querySelector('[role="alert"]'), "failure visible");
+    check(editor()?.querySelector('[data-icon="camera"][aria-checked="true"]') && saved.icon === "camera", "failed reset restores the last saved choice");
+    rejectPatch = false;
+    await click(resetSelector);
+    await waitFor(() => saved.icon === "folder" && saved.color === "#ffffff", "retry saves explicit folder defaults");
+    window.dispatchEvent(new Event("blur"));
+    await waitFor(() => !editor(), "window blur dismisses the editor");
+    scenarios.push("reset-failure-retry");
 
     const oldApply = library.updateFolderAppearance;
     holdPatch = true;

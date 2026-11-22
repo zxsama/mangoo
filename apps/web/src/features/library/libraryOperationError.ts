@@ -1,4 +1,11 @@
 import { CoreApiError } from "../../core/client.ts";
+import { createLibraryErrorReportAttempt, reportLibraryError, type NotificationLibraryContext } from "../../core/notificationReporting.ts";
+
+export async function reportAppearanceFailure(context: NotificationLibraryContext | null, source: string, target: string, cause: unknown) {
+  await reportLibraryError(createLibraryErrorReportAttempt(context), {
+    source, target, code: source + "-failed", message: libraryOperationError(cause),
+  });
+}
 
 const libraryErrorMessages: Record<string, string> = {
   "invalid-path": "位置无效，请选择已有 Mangoo 资源库文件夹。",

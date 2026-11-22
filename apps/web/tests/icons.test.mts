@@ -15,7 +15,7 @@ await mkdir(scratch, { recursive: true });
 const outdir = await mkdtemp(`${scratch}run-`);
 await build({
   stdin: {
-    contents: 'export * from "./features/library/libraryGlyph"; export { OverlayProvider } from "./design/overlays"; export * as icons from "./design/icons";',
+    contents: 'export * from "./features/library/libraryGlyph"; export { IDENTITY_ICONS, MATERIAL_IDENTITY_ICONS } from "./features/library/identityCatalog"; export { OverlayProvider } from "./design/overlays"; export * as icons from "./design/icons";',
     resolveDir: fileURLToPath(new URL("../src/", import.meta.url)),
     loader: "ts",
   },
@@ -27,6 +27,8 @@ await build({
   jsx: "automatic",
 });
 const library: typeof import("../src/features/library/libraryGlyph.tsx") & {
+  IDENTITY_ICONS: typeof import("../src/features/library/identityCatalog.ts").IDENTITY_ICONS;
+  MATERIAL_IDENTITY_ICONS: typeof import("../src/features/library/identityCatalog.ts").MATERIAL_IDENTITY_ICONS;
   icons: typeof import("../src/design/icons.ts");
   OverlayProvider: typeof import("../src/design/overlays/index.ts").OverlayProvider;
 } = await import(pathToFileURL(`${outdir}/components.js`).href);
@@ -118,7 +120,7 @@ test("Library appearance keeps stored identities, fallback and disabled selectio
     "layers", "archive", "box", "bookmark", "star", "heart", "folder-heart", "sparkles",
   ]);
   assert.deepEqual(library.LIBRARY_COLORS, [
-    "#ffffff", "#7cc4ff", "#5ce1a6", "#ffd166", "#ff8c69", "#f06595", "#b197fc", "#4dd0e1", "#a3e635", "#ff922b", "#e5e7eb",
+    "#ffffff", "#7cc4ff", "#5ce1a6", "#ffd166", "#ff8c69", "#f06595", "#b197fc", "#4dd0e1", "#a3e635", "#ff922b",
   ]);
   assert.equal(library.DEFAULT_LIBRARY_ICON, "library");
   assert.equal(library.DEFAULT_LIBRARY_COLOR, "#ffffff");
@@ -130,11 +132,18 @@ test("Library appearance keeps stored identities, fallback and disabled selectio
     const markup = renderToStaticMarkup(createElement(library.OverlayProvider, null, createElement(library.LibraryIconPicker, {
       disabled: true, icon: "heart", color: "#ffd166", onPick: () => assert.fail("render must not select"),
     })));
-    const count = library.LIBRARY_ICONS.length + library.LIBRARY_COLORS.length;
-    assert.ok(library.LIBRARY_ICONS.length >= 48);
-    assert.equal((markup.match(/<button\b/g) ?? []).length, count + 1);
-    assert.equal((markup.match(/<button[^>]* disabled=""/g) ?? []).length, count + 1);
-    assert.match(markup, /<button[^>]*aria-haspopup="dialog"[^>]*class="color-picker-trigger"[^>]*disabled=""/);
+    const visibleIcons = library.LIBRARY_ICONS.length;
+    const count = visibleIcons + library.LIBRARY_COLORS.length + 1;
+    assert.equal(library.IDENTITY_ICONS.length, 502);
+    assert.equal(library.MATERIAL_IDENTITY_ICONS.length, 1256);
+    assert.deepEqual(library.LIBRARY_ICONS, [...library.IDENTITY_ICONS, ...library.MATERIAL_IDENTITY_ICONS]);
+    assert.doesNotMatch(markup, /library-icon-picker-pages|上一页|下一页/);
+    assert.equal((markup.match(/<button\b/g) ?? []).length, count);
+    assert.equal((markup.match(/<button[^>]* disabled=""/g) ?? []).length, count);
+    const customButton = (markup.match(/<button\b[^>]*>/g) ?? []).at(-1)!;
+    assert.match(customButton, /class="[^"]*color-picker-trigger/);
+    assert.match(customButton, /aria-label="自定义颜色"/);
+    assert.match(customButton, /aria-haspopup="dialog"/);
     assert.match(markup, /data-identity-variant="symbol"/);
     assert.match(markup, /style="color:currentColor"/);
     assert.equal((markup.match(/role="radiogroup"/g) ?? []).length, 2);
@@ -142,7 +151,7 @@ test("Library appearance keeps stored identities, fallback and disabled selectio
     assert.equal((markup.match(/aria-checked="true"/g) ?? []).length, 2);
     assert.equal((markup.match(/tabindex="0"/g) ?? []).length, 2);
     assert.equal((markup.match(/tabindex="-1"/g) ?? []).length, count - 2);
-    assert.equal((markup.match(/<svg[^>]*data-identity-variant="symbol"/g) ?? []).length, library.LIBRARY_ICONS.length);
+    assert.equal((markup.match(/<svg[^>]*data-identity-variant="symbol"/g) ?? []).length, visibleIcons);
     assert.equal((markup.match(/<svg[^>]*class="library-icon-picker-check"/g) ?? []).length, 1);
     // Appearance is identity artwork, rather than a selection-dependent command glyph.
     assert.equal(renderToStaticMarkup(createElement(library.LibraryGlyph, { icon: "heart", selected: true })),
@@ -156,6 +165,17 @@ test("Library swatch checks contrast with dark and light saved colors", () => {
   assert.equal(library.libraryColorCheckColor("#000"), "#ffffff");
   assert.equal(library.libraryColorCheckColor("#ffffff"), "#18202b");
   assert.equal(library.libraryColorCheckColor("#ffd166"), "#18202b");
+});
+
+test("saved Material choices reopen in the full picker and keep custom tint", () => {
+  const icon = "material-zip";
+  assert.equal(library.resolveLibraryIcon(icon).sourceKind, "material");
+  const picker = renderToStaticMarkup(createElement(library.OverlayProvider, null, createElement(library.LibraryIconPicker, {
+    icon, color: "#102030", onPick: () => assert.fail("render must not select"),
+  })));
+  assert.match(picker, /aria-checked="true"[^>]*data-icon="material-zip"[^>]*tabindex="0"/);
+  assert.equal((picker.match(/class="library-icon-picker-cell"/g) ?? []).length, library.LIBRARY_ICONS.length);
+  assert.match(renderToStaticMarkup(createElement(library.LibraryGlyph, { icon, color: "#102030" })), /--material-icon-color:#102030/);
 });
 
 test("icon dependencies and central-preview guard remain bounded", async () => {

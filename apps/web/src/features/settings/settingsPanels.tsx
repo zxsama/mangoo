@@ -33,6 +33,7 @@ import { INTERFACE_COLOR_ROLES } from "./interfaceStyle";
 import { thumbnailFailureLogIntentForLibrary } from "../notifications/notificationModel";
 import { LibraryGlyph } from "../library/libraryGlyph";
 import { LibraryAppearanceEditor } from "../library/LibraryAppearanceEditor";
+import { reportAppearanceFailure } from "../library/libraryOperationError";
 import { ManagedLibraryWizard } from "../library/ManagedLibraryWizard";
 import { useHostCapability } from "../plugins/hostPlugins";
 import { PluginContributionsSlot } from "../plugins/PluginContributionsSlot";
@@ -791,7 +792,13 @@ function LibrariesTab() {
     <>
       {appearanceTarget ? <LibraryAppearanceEditor
         anchor={appearanceRestoreFocusRef.current} color={appearanceTarget.color} icon={appearanceTarget.icon} id="settings-library-appearance" name={appearanceTarget.name}
-        onApply={async (icon, color) => { await setLibraryIcon(appearanceTarget.libraryUuid, icon, color); }}
+        targetKey={"library:" + appearanceTarget.libraryUuid}
+        onApply={async (icon, color) => {
+          await setLibraryIcon(appearanceTarget.libraryUuid, icon, color);
+          if (registryMountedRef.current) setLibs(current => current.map(entry => entry.libraryUuid === appearanceTarget.libraryUuid ? { ...entry, icon, color } : entry));
+        }}
+        onFailure={cause => reportAppearanceFailure({ libraryId: appearanceTarget.libraryUuid, libraryName: appearanceTarget.name },
+          "library-set-icon", appearanceTarget.libraryUuid, cause)}
         onClose={() => setAppearanceTarget(null)} open restoreFocusRef={appearanceRestoreFocusRef} rootId="library"
       /> : null}
       {error ? <div className="settings-inline-error">{error}</div> : null}
