@@ -129,6 +129,39 @@ impl NotificationOperation {
 }
 
 impl Database {
+    /// Serialize concurrent retries against the durable head, which remains
+    /// available after Desktop acknowledges and removes the outbox event.
+    pub(crate) fn publish_terminal_notification_once(
+        &self,
+        operation: &mut NotificationOperation,
+    ) -> anyhow::Result<bool> {
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        let previous: Option<String> = transaction
+            .query_row(
+                "SELECT payload_json FROM notification_operation_heads WHERE operation_id = ?1",
+                [&operation.operation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(payload) = previous {
+            let recorded = deserialize_operation(&payload, Some(&operation.operation_id))?;
+            return Ok(recorded.status == operation.status
+                && recorded.origin == operation.origin
+                && recorded.title == operation.title
+                && recorded.summary == operation.summary
+                && recorded.error_detail == operation.error_detail);
+        }
+        let appended = self.publish_notification_operation_in_transaction(
+            &transaction,
+            operation,
+            PublishMode::Terminal,
+        )?;
+        transaction.commit()?;
+        self.notification_operation_committed(appended);
+        Ok(true)
+    }
+
     /// Publishes through an owned writer transaction. Producers that already
     /// hold a writer transaction should use the in-transaction variant.
     pub(crate) fn publish_notification_operation(

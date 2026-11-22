@@ -7,7 +7,7 @@ test("notebook directory reads and moves carry the same library and optimistic p
   t.mock.method(globalThis, "fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(url, init);
     calls.push(req);
-    return req.method === "DELETE" || req.url.endsWith("/folder")
+    return req.method === "DELETE" || req.url.endsWith("/folder") || req.url.includes("/appearances/")
       ? new Response(null, { status: 204 }) : Response.json({});
   });
   const client = createCoreClient({ baseUrl: "http://localhost/api", sessionToken: "local" });
@@ -17,13 +17,39 @@ test("notebook directory reads and moves carry the same library and optimistic p
   await client.updateNotebookFolder("child", { name: "索引", parentId: "parent", expectedRevision: 2 }, scope);
   await client.moveNotebookNote("note", { parentId: "child", expectedParentId: null }, scope);
   await client.deleteNotebookFolder("child", 4, scope);
+  await client.updateNotebookAppearance("note/id", { icon: "star", color: null }, scope);
   assert.ok(calls.every(req => req.headers.get("x-mangoo-context-revision") === "12" &&
     req.headers.get("x-mangoo-session") === "local"));
   assert.deepEqual(calls.map(req => req.method + " " + req.url.split("/api/notebooks/active/")[1]), [
     "GET tree", "POST folders", "PUT folders/child", "PUT notes/note/folder", "DELETE folders/child?expectedRevision=4",
+    "PUT appearances/note%2Fid",
   ]);
   assert.deepEqual(await calls[3].json(), { parentId: "child", expectedParentId: null });
   assert.equal(calls[3].headers.get("content-type"), "application/json");
+  assert.deepEqual(await calls[5].json(), { icon: "star", color: null });
+});
+
+test("Host plugin result pins the captured library and occurrence on each publication", async (t) => {
+  const calls: Request[] = [];
+  const occurrenceId = crypto.randomUUID();
+  const operationId = `plugin:com.mangoo.notebook:${occurrenceId}`;
+  t.mock.method(globalThis, "fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
+    calls.push(new Request(url, init));
+    return Response.json({ operationId });
+  });
+  const client = createCoreClient({ baseUrl: "http://localhost/api", sessionToken: "local" });
+  const context = { libraryId: crypto.randomUUID(), contextRevision: 7 };
+  const input = { occurrenceId, status: "cancelled" as const, origin: "background" as const, title: "导入已停止", summary: "已导入 1 项", detail: "已跳过 2 项" };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.deepEqual(await client.publishPluginNotification("com.mangoo.notebook", input, context), { operationId });
+  }
+  for (const request of calls) {
+    assert.equal(request.method, "POST");
+    assert.equal(new URL(request.url).pathname, "/api/plugin-data/com.mangoo.notebook/notifications");
+    assert.equal(request.headers.get("x-mangoo-context-revision"), "7");
+    assert.equal(request.headers.get("x-mangoo-session"), "local");
+    assert.deepEqual(await request.json(), { ...input, libraryId: context.libraryId });
+  }
 });
 
 test("notebook reads, mutations and original binary bytes share the caller's library fence", async (t) => {

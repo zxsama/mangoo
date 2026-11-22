@@ -123,6 +123,22 @@ for the corresponding local capture, compatibility and acceptance boundaries.
 
 Process manifests cannot declare Host capabilities, permissions or activation.
 
+Bundled Host-engine views can import `IdentityAppearanceEditor` and
+`IdentityArtwork` from `@mangoo/web/plugin-host` to use the Library icon
+catalog, palette and custom color picker. Choosing an icon or a valid color
+immediately applies the new pair. A nullable attribute lets the item use its own default,
+such as the current file format or the open-folder glyph.
+
+An enabled Host plugin with the `library-data` grant may publish an operation
+result through `POST /plugin-data/{pluginId}/notifications`. Pass the
+originating Library UUID and context revision, a stable occurrence UUID per
+action, terminal status (`succeeded`, `failed` or `cancelled`), origin
+(`user` by default, `background` for automatic work), a title
+(1–120 characters), summary (1–1000 characters), and optional details for
+issues (up to 8192 characters). Core owns the source, operation identity and
+timestamps. Identical retries reuse the existing entry. The local Core outbox
+delivers it to desktop notification history and recent important results.
+
 ### Plugin data (all Host plugins)
 
 `library-data` is the single storage contract for plugin content. Records live in the

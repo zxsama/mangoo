@@ -516,6 +516,10 @@ assertEnumMatchesGeneratedType("PluginUiSlot");
 for (const name of ["PluginRecord", "PluginRecordPage", "PluginRecordBatchRequest", "PluginRecordBatchResponse", "PluginRecordChanges"]) {
   assertInterfaceMatchesSchema(name);
 }
+assertInterfaceMatchesSchema("PluginNotificationRequest");
+assertInterfaceMatchesSchema("PluginNotificationReceipt");
+assertOperationRoute("publishPluginNotification", "post", "/plugin-data/{pluginId}/notifications");
+assertOperationRequestSchema("publishPluginNotification", "PluginNotificationRequest");
 assertOperationRoute("listPluginRecords", "get", "/plugin-data/{pluginId}/records");
 assertOperationRoute("getPluginRecord", "get", "/plugin-data/{pluginId}/records/{recordId}");
 assertOperationRoute("applyPluginRecordBatch", "post", "/plugin-data/{pluginId}/batch");
@@ -733,6 +737,7 @@ for (const method of [
   "getImageViewerThumbnail",
   "getImageViewerMetadata",
   "listPluginRecords",
+  "publishPluginNotification",
   "getPluginRecord",
   "applyPluginRecordBatch",
   "waitPluginRecordChanges",
@@ -1089,6 +1094,7 @@ const notesPath = "/notebooks/{libraryId}/notes";
 const notePath = notesPath + "/{noteId}";
 for (const [id, verb, route] of [
   ["getNotebookTree", "get", "/notebooks/{libraryId}/tree"],
+  ["updateNotebookAppearance", "put", "/notebooks/{libraryId}/appearances/{entryId}"],
   ["createNotebookFolder", "post", "/notebooks/{libraryId}/folders"],
   ["updateNotebookFolder", "put", "/notebooks/{libraryId}/folders/{notebookFolderId}"],
   ["deleteNotebookFolder", "delete", "/notebooks/{libraryId}/folders/{notebookFolderId}"],
@@ -1108,6 +1114,7 @@ assertOperationRequestSchema("createNote", "CreateNoteRequest");
 assertOperationRequestSchema("createNotebookFolder", "NotebookFolderInput");
 assertOperationRequestSchema("updateNotebookFolder", "UpdateNotebookFolderRequest");
 assertOperationRequestSchema("moveNotebookNote", "MoveNotebookNoteRequest");
+assertOperationRequestSchema("updateNotebookAppearance", "NotebookAppearance");
 assertOperationRequestSchema("updateNote", "UpdateNoteRequest");
 
 if (!process.exitCode) {

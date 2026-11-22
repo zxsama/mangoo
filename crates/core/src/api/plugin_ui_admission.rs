@@ -287,8 +287,9 @@ pub(super) async fn admit_plugin_ui(
     } else {
         None
     };
-    let is_notebook = route.starts_with("/api/notebooks/");
-    let read_lease = if !is_write && (expected.is_some() || is_view || is_notebook) {
+    let is_host_plugin_operation =
+        route.starts_with("/api/notebooks/") || route == super::plugin_data::NOTIFICATION_ROUTE;
+    let read_lease = if !is_write && (expected.is_some() || is_view || is_host_plugin_operation) {
         Some(gate.read_owned().await)
     } else {
         None

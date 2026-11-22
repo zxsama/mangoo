@@ -4,6 +4,7 @@ use unicode_normalization::UnicodeNormalization;
 
 const FOLDERS: &str = "folders";
 const PLACEMENTS: &str = "placements";
+const APPEARANCES: &str = "appearances";
 pub const DUPLICATE_FOLDER_NAME: &str = "notebook_duplicate_folder_name";
 
 // Match the directory importer's ECMAScript trim, NFC and default lowercase.
@@ -40,6 +41,16 @@ pub struct NotebookFolder {
 pub struct NotebookTree {
     pub folders: Vec<NotebookFolder>,
     pub note_parents: BTreeMap<Uuid, Uuid>,
+    pub appearances: BTreeMap<Uuid, NotebookAppearance>,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NotebookAppearance {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub icon: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub color: Option<String>,
 }
 
 fn folder_missing() -> Error {
@@ -145,7 +156,29 @@ fn read_tree(conn: &Connection) -> Result<NotebookTree> {
     Ok(NotebookTree {
         folders: folders.into_values().collect(),
         note_parents,
+        appearances: load_appearances(conn)?,
     })
+}
+
+fn load_appearances(conn: &Connection) -> Result<BTreeMap<Uuid, NotebookAppearance>> {
+    // Resolve only customized, live entries. A remote appearance can arrive before its owner or after a delete.
+    let mut stmt = conn.prepare(
+        "SELECT e.record_uuid, a.fields_json ->> '$.head.icon', a.fields_json ->> '$.head.color'
+         FROM plugin_records a CROSS JOIN plugin_records e ON e.record_uuid=unhex(a.fields_json ->> '$.head.entryId','-')
+         WHERE a.plugin_id=?1 AND a.collection=?2 AND a.deleted=0 AND e.plugin_id=?1
+           AND e.collection IN (?3,?4) AND e.deleted=0
+           AND (a.fields_json ->> '$.head.icon' IS NOT NULL OR a.fields_json ->> '$.head.color' IS NOT NULL)"
+    )?;
+    let rows = stmt.query_map(params![PLUGIN, APPEARANCES, DOCUMENTS, FOLDERS], |row| {
+        Ok((
+            parse_uuid(row.get(0)?)?,
+            NotebookAppearance {
+                icon: row.get(1)?,
+                color: row.get(2)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn check_folder_revision(folder: &NotebookFolder, revision: i64) -> Result<()> {
@@ -156,6 +189,32 @@ fn check_folder_revision(folder: &NotebookFolder, revision: i64) -> Result<()> {
 }
 
 impl Database {
+    pub fn update_notebook_appearance(
+        &self,
+        id: Uuid,
+        appearance: NotebookAppearance,
+    ) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM plugin_records WHERE record_uuid=?1 AND plugin_id=?2 AND collection IN (?3,?4) AND deleted=0)",
+            params![id.as_bytes(), PLUGIN, DOCUMENTS, FOLDERS], |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(Error::NotFound("笔记或文件夹不存在。".into()));
+        }
+        // The pair travels as a single LWW field on its own record. Open editors retain their document revision.
+        put(
+            &tx,
+            content_id(b"mangoo.notebook.appearance.v1\0", id.as_bytes()),
+            APPEARANCES,
+            "head",
+            serde_json::json!({ "entryId": id, "icon": appearance.icon, "color": appearance.color }),
+        )?;
+        tx.commit()?;
+        plugin_record_wake().notify_waiters();
+        Ok(())
+    }
+
     pub fn notebook_tree(&self) -> Result<NotebookTree> {
         let tx = self.connection.unchecked_transaction()?;
         read_tree(&tx)

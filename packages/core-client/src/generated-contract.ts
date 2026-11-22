@@ -24,6 +24,12 @@ export interface NotebookFolder extends NotebookFolderInput {
 export interface NotebookTree {
   folders: NotebookFolder[];
   noteParents: Record<string, string>;
+  appearances?: Record<string, NotebookAppearance>;
+}
+
+export interface NotebookAppearance {
+  icon: string | null;
+  color: string | null;
 }
 
 export interface UpdateNotebookFolderRequest extends NotebookFolderInput {
@@ -54,6 +60,7 @@ export interface NoteSummary {
   id: string;
   title: string;
   format: NoteFormat;
+  originalFilename?: string;
   revision: number;
   createdAt: number;
   updatedAt: number;
@@ -771,6 +778,20 @@ export interface PluginRecord {
   revision: number;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface PluginNotificationRequest {
+  libraryId: string;
+  occurrenceId: string;
+  status: "succeeded" | "failed" | "cancelled";
+  origin?: "user" | "background";
+  title: string;
+  summary: string;
+  detail?: string | null;
+}
+
+export interface PluginNotificationReceipt {
+  operationId: string;
 }
 
 export interface PluginRecordPage {

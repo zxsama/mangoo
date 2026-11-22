@@ -1,4 +1,6 @@
-use crate::db::notebook::tree::{FolderInput, NotebookFolder, NotebookTree, DUPLICATE_FOLDER_NAME};
+use crate::db::notebook::tree::{
+    FolderInput, NotebookAppearance, NotebookFolder, NotebookTree, DUPLICATE_FOLDER_NAME,
+};
 use axum::{
     body::Body,
     extract::{rejection::JsonRejection, Path, Query, Request, State},
@@ -27,6 +29,10 @@ use crate::host_registry::LibraryKind;
 pub(super) fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/notebooks/:library_id/tree", get(get_tree))
+        .route(
+            "/api/notebooks/:library_id/appearances/:entry_id",
+            axum::routing::put(update_appearance),
+        )
         .route("/api/notebooks/:library_id/folders", post(create_folder))
         .route(
             "/api/notebooks/:library_id/folders/:notebook_folder_id",
@@ -326,6 +332,25 @@ async fn create_folder(
     Ok((StatusCode::CREATED, Json(folder)))
 }
 
+async fn update_appearance(
+    State(state): State<AppState>,
+    Path((library, id)): Path<(String, Uuid)>,
+    input: Result<Json<NotebookAppearance>, JsonRejection>,
+) -> Result<StatusCode, CoreError> {
+    require_notebook(&state, &library)?;
+    let Json(input) = input.map_err(invalid_json)?;
+    if !super::routes::valid_appearance(input.icon.as_deref(), input.color.as_deref()) {
+        return Err(error(PluginRecordError::Invalid(
+            "无效的图标或颜色。".into(),
+        )));
+    }
+    run_authoritative_database(state, move |db| {
+        db.update_notebook_appearance(id, input).map_err(error)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateFolder {
@@ -465,6 +490,34 @@ mod tests {
         http::Request,
     };
     use tower::ServiceExt;
+
+    #[test]
+    fn notebook_appearance_accepts_independent_defaults_and_checks_picker_values() {
+        for json in [
+            serde_json::json!({"icon": null, "color": null}),
+            serde_json::json!({"icon": "book-open", "color": null}),
+            serde_json::json!({"icon": null, "color": "#a1B2C3"}),
+        ] {
+            let appearance: NotebookAppearance = serde_json::from_value(json).unwrap();
+            assert!(super::super::routes::valid_appearance(
+                appearance.icon.as_deref(),
+                appearance.color.as_deref()
+            ));
+        }
+        assert!(
+            serde_json::from_value::<NotebookAppearance>(serde_json::json!({"icon": null}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<NotebookAppearance>(serde_json::json!({"color": null}))
+                .is_err()
+        );
+        assert!(!super::super::routes::valid_appearance(
+            Some("bad/icon"),
+            None
+        ));
+        assert!(!super::super::routes::valid_appearance(None, Some("red")));
+    }
 
     #[tokio::test]
     async fn notebook_document_api_requires_enabled_host_plugin() {

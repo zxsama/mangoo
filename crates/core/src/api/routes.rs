@@ -90,6 +90,7 @@ pub const PHASE1_ROUTE_GROUPS: &[RouteGroup] = &[
 #[allow(dead_code)]
 pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/notebooks/{libraryId}/tree",
+    "/api/notebooks/{libraryId}/appearances/{entryId}",
     "/api/notebooks/{libraryId}/folders",
     "/api/notebooks/{libraryId}/folders/{notebookFolderId}",
     "/api/notebooks/{libraryId}/notes/{noteId}/folder",
@@ -227,6 +228,7 @@ pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/plugin-data/{pluginId}/records",
     "/api/plugin-data/{pluginId}/records/{recordId}",
     "/api/plugin-data/{pluginId}/batch",
+    "/api/plugin-data/{pluginId}/notifications",
     "/api/plugin-data/{pluginId}/changes",
     "/api/plugin-data/{pluginId}/shared/records",
     "/api/plugin-data/{pluginId}/shared/records/{recordId}",
@@ -7172,19 +7174,22 @@ struct UpdateFolderAppearanceRequest {
     color: String,
 }
 
+pub(super) fn valid_appearance(icon: Option<&str>, color: Option<&str>) -> bool {
+    icon.is_none_or(|value| {
+        !value.is_empty()
+            && value.len() <= 64
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    }) && color.is_none_or(|value| {
+        matches!(value.len(), 4 | 7)
+            && value.starts_with('#')
+            && value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+    })
+}
+
 fn validate_directory_appearance(input: &UpdateFolderAppearanceRequest) -> ApiResult<()> {
-    let valid_icon = !input.icon.is_empty()
-        && input.icon.len() <= 64
-        && input
-            .icon
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
-    let valid_color = matches!(input.color.len(), 4 | 7)
-        && input.color.starts_with('#')
-        && input.color.as_bytes()[1..]
-            .iter()
-            .all(u8::is_ascii_hexdigit);
-    if !valid_icon || !valid_color {
+    if !valid_appearance(Some(&input.icon), Some(&input.color)) {
         return Err(CoreError::bad_request(
             "invalid folder appearance".to_string(),
         ));

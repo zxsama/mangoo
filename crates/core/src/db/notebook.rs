@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use uuid::Uuid;
 
@@ -54,6 +55,8 @@ pub struct NoteSummary {
     pub id: Uuid,
     pub title: String,
     pub format: NoteFormat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_filename: Option<String>,
     pub revision: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -353,6 +356,10 @@ fn get_document(conn: &Connection, id: Uuid) -> Result<NotebookNote> {
             id,
             title: head.title,
             format: head.format,
+            original_filename: match head.format {
+                NoteFormat::Document => attachments.first().map(|file| file.name.clone()),
+                _ => None,
+            },
             revision,
             created_at,
             updated_at: head.updated_at,
@@ -393,11 +400,38 @@ fn list_summaries(conn: &Connection, query: Option<&str>) -> Result<Vec<NoteSumm
                 _ => return Err(rusqlite::Error::InvalidQuery),
             },
             revision: row.get(3)?,
+            original_filename: None,
             created_at: row.get(4)?,
             updated_at: row.get(5)?,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut notes = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut documents: HashMap<_, _> = notes
+        .iter_mut()
+        .filter(|note| matches!(note.format, NoteFormat::Document))
+        .map(|note| (note.id.to_string(), note))
+        .collect();
+    if !documents.is_empty() {
+        // The collection index bounds this single metadata scan. Match the
+        // reader's attachment order, including its tie-breaker for sync replay.
+        let ids = serde_json::to_string(&documents.keys().collect::<Vec<_>>())?;
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(fields_json,'$.head.noteId'),json_extract(fields_json,'$.head.name')
+             FROM plugin_records WHERE plugin_id=?1 AND collection=?2 AND deleted=0
+             AND json_extract(fields_json,'$.head.noteId') IN (SELECT value FROM json_each(?3))
+             ORDER BY created_at,record_uuid",
+        )?;
+        let mut files = stmt.query(params![PLUGIN, ATTACHMENTS, ids])?;
+        while let Some(file) = files.next()? {
+            if let Some(note) = documents.remove(&file.get::<_, String>(0)?) {
+                note.original_filename = file.get(1)?;
+                if documents.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(notes)
 }
 
 pub(super) fn project_search_entry(
@@ -524,7 +558,8 @@ fn require_revision(conn: &Connection, id: Uuid, expected: i64) -> Result<()> {
 
 impl Database {
     pub fn list_notes(&self) -> Result<Vec<NoteSummary>> {
-        list_summaries(&self.connection, None)
+        let tx = self.connection.unchecked_transaction()?;
+        list_summaries(&tx, None)
     }
 
     pub fn search_notes(&self, query: &str) -> Result<Vec<NoteSummary>> {
@@ -768,6 +803,60 @@ mod tests {
     }
 
     #[test]
+    fn notebook_original_filename_survives_rename_in_detail_list_and_search() {
+        let db = catalog();
+        let document = |title: &str| NoteInput {
+            title: title.into(),
+            format: NoteFormat::Document,
+            ..input("共同内容")
+        };
+        let note = db.save_note(None, document("报告.PDF")).unwrap();
+        let id = note.summary.id.to_string();
+        assert!(note.summary.original_filename.is_none());
+        for filename in ["报告.PDF", "封面.png"] {
+            db.collect_note_attachment(
+                &id,
+                filename.into(),
+                "application/octet-stream".into(),
+                &b"a"[..],
+            )
+            .unwrap();
+        }
+        let renamed = db
+            .save_note(Some((&id, note.summary.revision)), document("已改名"))
+            .unwrap();
+        let expected = renamed.attachments.first().unwrap().name.as_str();
+        assert_eq!(renamed.summary.original_filename.as_deref(), Some(expected));
+        let empty = db.save_note(None, document("待同步")).unwrap();
+        let markdown = db.save_note(None, input("共同内容")).unwrap();
+        db.collect_note_attachment(
+            &markdown.summary.id.to_string(),
+            "图.png".into(),
+            "image/png".into(),
+            &b"b"[..],
+        )
+        .unwrap();
+        for summaries in [
+            db.list_notes().unwrap(),
+            db.search_notes("共同内容").unwrap(),
+        ] {
+            assert_eq!(summaries.len(), 3);
+            for summary in summaries {
+                if summary.id == note.summary.id {
+                    assert_eq!(summary.title, "已改名");
+                    assert_eq!(summary.original_filename.as_deref(), Some(expected));
+                } else {
+                    assert!(summary.id == empty.summary.id || summary.id == markdown.summary.id);
+                    assert!(serde_json::to_value(summary)
+                        .unwrap()
+                        .get("originalFilename")
+                        .is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn notebook_capture_replays_source_styles_and_original_attachment_bytes() {
         let local = catalog();
         let source = "正文✨ \r\n".repeat(24000);
@@ -793,11 +882,22 @@ mod tests {
             .create_note_in_folder(input(&source), Some(child.id))
             .unwrap();
         let id = note.summary.id.to_string();
+        // The folder appearance is included in the offline baseline; the note's is a later live edit.
+        let appearance = || tree::NotebookAppearance {
+            icon: Some("star".into()),
+            color: Some("#18A".into()),
+        };
+        local
+            .update_notebook_appearance(child.id, appearance())
+            .unwrap();
         // Initial source was created offline. Backfill it on binding.
         local.enable_fake_sync_capture_for_test().unwrap();
         let tx = local.connection.unchecked_transaction().unwrap();
         assert!(super::super::plugin_records::capture_uncaptured_plugin_records(&tx).unwrap() > 0);
         tx.commit().unwrap();
+        local
+            .update_notebook_appearance(note.summary.id, appearance())
+            .unwrap();
         let file = (0..CHUNK_BYTES * 3 + 29)
             .map(|i| (i % 251) as u8)
             .collect::<Vec<_>>();
@@ -824,6 +924,8 @@ mod tests {
         let restored = copy.notebook_note(&id).unwrap();
         let tree = copy.notebook_tree().unwrap();
         assert_eq!(tree.note_parents[&restored.summary.id], child.id);
+        assert_eq!(tree.appearances[&child.id], appearance());
+        assert_eq!(tree.appearances[&restored.summary.id], appearance());
         assert_eq!(
             tree.folders
                 .iter()
@@ -844,6 +946,88 @@ mod tests {
             .unwrap();
         assert_eq!(mime, "application/pdf");
         assert_eq!(data, file);
+    }
+
+    #[test]
+    fn notebook_appearance_preserves_existing_editor_and_folder_revisions_and_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notebook.sqlite");
+        let db = Database::open(&path).unwrap();
+        db.apply_migrations().unwrap();
+        db.initialize_sync_identity(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7())
+            .unwrap();
+        let note = db
+            .save_note(None, input("before customization"))
+            .unwrap()
+            .summary;
+        let folder = db
+            .save_notebook_folder(
+                None,
+                tree::FolderInput {
+                    name: "项目".into(),
+                    parent_id: None,
+                },
+            )
+            .unwrap();
+        let make_appearance = |icon: Option<&str>, color: Option<&str>| tree::NotebookAppearance {
+            icon: icon.map(String::from),
+            color: color.map(String::from),
+        };
+        assert!(db.notebook_tree().unwrap().appearances.is_empty());
+        db.update_notebook_appearance(note.id, make_appearance(None, Some("#abc")))
+            .unwrap();
+        db.update_notebook_appearance(folder.id, make_appearance(Some("star"), None))
+            .unwrap();
+        let saved = db
+            .save_note(
+                Some((&note.id.to_string(), note.revision)),
+                input("new draft"),
+            )
+            .unwrap();
+        db.move_notebook_note(note.id, None, Some(folder.id))
+            .unwrap();
+        let renamed = db
+            .save_notebook_folder(
+                Some((folder.id, folder.revision)),
+                tree::FolderInput {
+                    name: "归档".into(),
+                    parent_id: None,
+                },
+            )
+            .unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        let tree = db.notebook_tree().unwrap();
+        assert_eq!(
+            tree.appearances[&folder.id],
+            make_appearance(Some("star"), None)
+        );
+        assert_eq!(
+            tree.appearances[&note.id],
+            make_appearance(None, Some("#abc"))
+        );
+        assert_eq!(tree.note_parents[&note.id], folder.id);
+        db.update_notebook_appearance(note.id, make_appearance(None, None))
+            .unwrap();
+        assert!(!db
+            .notebook_tree()
+            .unwrap()
+            .appearances
+            .contains_key(&note.id));
+        db.update_notebook_appearance(note.id, make_appearance(Some("book"), None))
+            .unwrap();
+        let current = db.notebook_note(&note.id.to_string()).unwrap();
+        assert_eq!(current.markdown, "new draft");
+        assert_eq!(current.summary.revision, saved.summary.revision);
+        db.delete_note(&note.id.to_string(), saved.summary.revision)
+            .unwrap();
+        db.delete_notebook_folder(folder.id, renamed.revision)
+            .unwrap();
+        assert!(db.notebook_tree().unwrap().appearances.is_empty());
+        assert!(matches!(
+            db.update_notebook_appearance(folder.id, make_appearance(None, None)),
+            Err(Error::NotFound(_))
+        ));
     }
 
     #[test]

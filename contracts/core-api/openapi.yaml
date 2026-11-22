@@ -38,6 +38,25 @@ paths:
               schema: { $ref: "#/components/schemas/NotebookTree" }
         "403": { description: Notebook plugin disabled. }
         "409": { description: Stale Library context. }
+  /notebooks/{libraryId}/appearances/{entryId}:
+    parameters:
+      - $ref: "#/components/parameters/notebookId"
+      - { name: entryId, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      operationId: updateNotebookAppearance
+      parameters:
+        - $ref: "#/components/parameters/contextRevision"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NotebookAppearance" }
+      responses:
+        "204": { description: Appearance saved independently of document and folder revisions. Null restores the default for that attribute. }
+        "400": { description: Invalid appearance. }
+        "403": { description: Notebook plugin disabled. }
+        "404": { description: Note or folder does not exist. }
+        "409": { description: Stale Library context. }
   /notebooks/{libraryId}/folders:
     parameters:
       - $ref: "#/components/parameters/notebookId"
@@ -2898,6 +2917,27 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /plugin-data/{pluginId}/notifications:
+    post:
+      operationId: publishPluginNotification
+      description: Publish one terminal operation from a granted Host plugin into the active Library's local notification outbox. Identical retries return the original operation ID.
+      parameters:
+        - $ref: "#/components/parameters/pluginId"
+        - $ref: "#/components/parameters/contextRevision"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PluginNotificationRequest" }
+      responses:
+        "200":
+          description: The operation is durably recorded.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PluginNotificationReceipt" }
+        "400": { description: Invalid notification fields. }
+        "403": { description: The Host plugin is not enabled for Library data. }
+        "409": { description: Stale Library identity or context revision, or a reused occurrence ID with different content. }
   /plugin-data/{pluginId}/changes:
     get:
       operationId: waitPluginRecordChanges
@@ -3244,6 +3284,14 @@ components:
       properties:
         folders: { type: array, items: { $ref: "#/components/schemas/NotebookFolder" } }
         noteParents: { type: object, additionalProperties: { type: string, format: uuid }, description: Maps note IDs to live folders. Unlisted notes belong to the root. }
+        appearances: { type: object, additionalProperties: { $ref: "#/components/schemas/NotebookAppearance" }, description: Appearance overrides by live note or folder UUID. Unlisted entries use the defaults. }
+    NotebookAppearance:
+      type: object
+      additionalProperties: false
+      required: [icon, color]
+      properties:
+        icon: { type: [string, "null"], minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9_-]+$' }
+        color: { type: [string, "null"], pattern: '^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$' }
     MoveNotebookNoteRequest:
       type: object
       required: [parentId, expectedParentId]
@@ -3269,6 +3317,7 @@ components:
         id: { type: string, format: uuid }
         title: { type: string }
         format: { $ref: "#/components/schemas/NoteFormat" }
+        originalFilename: { type: string, description: Name of the first collected attachment of a document note when available. }
         revision: { type: integer }
         createdAt: { type: integer, description: Unix milliseconds. }
         updatedAt: { type: integer, description: Unix milliseconds. }
@@ -3320,6 +3369,23 @@ components:
       type: object
       description: Top-level record fields (at most 64; each serialized value at most 160 KiB).
       additionalProperties: true
+    PluginNotificationRequest:
+      type: object
+      additionalProperties: false
+      required: [libraryId, occurrenceId, status, title, summary]
+      properties:
+        libraryId: { type: string, format: uuid }
+        occurrenceId: { type: string, format: uuid }
+        status: { type: string, enum: [succeeded, failed, cancelled] }
+        origin: { type: string, enum: [user, background], default: user }
+        title: { type: string, minLength: 1, maxLength: 120 }
+        summary: { type: string, minLength: 1, maxLength: 1000 }
+        detail: { type: string, nullable: true, maxLength: 8192 }
+    PluginNotificationReceipt:
+      type: object
+      required: [operationId]
+      properties:
+        operationId: { type: string }
     PluginRecordPage:
       type: object
       additionalProperties: false

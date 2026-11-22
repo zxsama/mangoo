@@ -81,9 +81,10 @@ import type {
   UserMetadataUpdate
 } from "./generated-contract.ts";
 import type { ListPluginRecordsParams, ListSharedPluginRecordsParams, PluginRecord, PluginRecordBatchResponse, PluginRecordChanges, PluginRecordOperation, PluginRecordPage, WaitPluginRecordChangesParams } from "./generated-contract.ts";
+import type { PluginNotificationReceipt, PluginNotificationRequest } from "./generated-contract.ts";
 import type {
   CreateNoteRequest, MoveNotebookNoteRequest, NoteAttachment, NotebookFolder, NotebookFolderInput,
-  NotebookNote, NotebookTree, NoteSummary, UpdateNotebookFolderRequest, UpdateNoteRequest,
+  NotebookAppearance, NotebookNote, NotebookTree, NoteSummary, UpdateNotebookFolderRequest, UpdateNoteRequest,
 } from "./generated-contract.ts";
 import type { RemoteLibraryListResponse, RemoteLibraryRootListResponse, SyncCommandRequest, SyncConflictListResponse, SyncConflictResolutionRequest, SyncEnableRequest, SyncOperation, SyncPreflightRequest, SyncPreflightResponse, SyncReconnectCommitRequest, SyncReconnectPlan, SyncReconnectPreflightRequest, SyncRestoreListResponse, SyncRestorePlan, SyncRestorePreflight, SyncRestorePreflightRequest, SyncRestoreStartRequest, SyncStatusSnapshot, SyncUnbindCommitRequest, SyncUnbindPlan } from "./generated-contract.ts";
 import type { RootCommandRequest, RootComparisonItem, RootComparisonItemListResponse, RootComparisonItemResolutionRequest, RootComparisonPlan, RootConflictListResponse, RootEnrollmentCommitRequest, RootLocationConflictResolutionRequest, RootLogicalRenameCommitRequest, RootLogicalRenamePlan, RootLogicalRenameRequest, RootOperation, RootOperationFenceRequest, RootOperationListResponse, RootOperationPageResponse, RootPathPreflightRequest, RootPathPreflightResult, RootRebindCommitRequest, RootRebindPlan, RootRebindPreflightRequest, RootReenableCommitRequest, RootRelocationCommitRequest, RootRelocationPreflightRequest, RootSelectionCommitRequest, RootSelectionPreflightRequest, RootSelectionPreflightResult, RootStopCommitRequest, RootStopPlan, SyncFolderListResponse, SyncFolderRecord, SyncFolderSettings, UpdateSyncFolderSettingsRequest } from "./generated-contract.ts";
@@ -949,6 +950,9 @@ export function createCoreClient(config: CoreClientConfig) {
       }),
     getNotebookTree: (options: NoteRequestOptions) =>
       request<NotebookTree>(`${notebookUrl(options)}/tree`, noteRequest(options)),
+    updateNotebookAppearance: (id: string, input: NotebookAppearance, options: NoteRequestOptions) =>
+      requestNoContent(`${notebookUrl(options)}/appearances/${encodeURIComponent(id)}`,
+        { ...noteRequest(options), method: "PUT", body: JSON.stringify(input) }),
     createNotebookFolder: (input: NotebookFolderInput, options: NoteRequestOptions) =>
       request<NotebookFolder>(`${notebookUrl(options)}/folders`,
         { ...noteRequest(options), method: "POST", body: JSON.stringify(input) }),
@@ -984,6 +988,17 @@ export function createCoreClient(config: CoreClientConfig) {
     getNoteAttachment: (id: string, attachmentId: string, options: NoteRequestOptions) =>
       fetchBlob(`${notesUrl(options, id)}/attachments/${encodeURIComponent(attachmentId)}`, options, options.contextRevision, true),
     // Generic Host-engine plugin data in the active Library (library-data).
+    publishPluginNotification: (
+      pluginId: string,
+      input: Omit<PluginNotificationRequest, "libraryId">,
+      options: CoreRequestOptions & { libraryId: string; contextRevision: number }
+    ) => request<PluginNotificationReceipt>(`/plugin-data/${encodeURIComponent(pluginId)}/notifications`, {
+      method: "POST",
+      headers: { "x-mangoo-context-revision": String(options.contextRevision) },
+      requestPriority: options.requestPriority ?? "interactive",
+      signal: options.signal,
+      body: JSON.stringify({ ...input, libraryId: options.libraryId })
+    }),
     listPluginRecords: (pluginId: string, params: ListPluginRecordsParams, options: CoreRequestOptions = {}) => {
       const search = new URLSearchParams({ collection: params.collection });
       if (params.cursor) search.set("cursor", params.cursor);
