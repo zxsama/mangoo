@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { createWriteStream } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -829,9 +830,85 @@ async function waitForOverlayBlurSettled(client, expectedSigma) {
   throw new Error(`Timed out waiting for overlay regional blur at sigma ${expected}; last=${JSON.stringify(last)}`);
 }
 
+async function setAppearanceFixtureForeground(action) {
+  const script = `
+$ErrorActionPreference = 'Stop'
+$processes = @(Get-CimInstance Win32_Process -Filter "Name = 'electron.exe'" | Where-Object {
+  $_.CommandLine -like '*--mangoo-visual-run-id=${visualRunId}*' -and
+  $_.CommandLine -like '*--mangoo-visual-harness=1*' -and $_.CommandLine -notlike '* --type=*'
+})
+if ($processes.Count -ne 1) { throw "Expected exactly one visual Electron main process, found $($processes.Count)" }
+Add-Type @"
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class AppearanceFixtureWindow {
+  private delegate bool Visitor(IntPtr window, IntPtr arg);
+  [DllImport("user32.dll")] private static extern bool EnumWindows(Visitor callback, IntPtr arg);
+  [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder title, int count);
+  [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr window, int index);
+  [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int cmd);
+  [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+  [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
+  [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr order, int x, int y, int w, int h, int flags);
+  public static string Apply(uint process, bool activate) {
+    var matches = new List<IntPtr>();
+    EnumWindows(delegate(IntPtr window, IntPtr arg) {
+      uint owner;
+      GetWindowThreadProcessId(window, out owner);
+      if (owner == process) {
+        var title = new StringBuilder(256);
+        GetWindowText(window, title, title.Capacity);
+        if (title.ToString() == "Overlay appearance matrix fixture") matches.Add(window);
+      }
+      return true;
+    }, IntPtr.Zero);
+    if (matches.Count != 1) throw new InvalidOperationException("Matching native fixture windows: " + matches.Count);
+    var target = matches[0];
+    if (!activate) {
+      if (!SetWindowPos(target, new IntPtr(-2), 0, 0, 0, 0, 0x13)) throw new Exception("Could not clear temporary topmost state");
+      return "restored";
+    }
+    bool wasTop = (GetWindowLong(target, -20) & 8) != 0;
+    ShowWindow(target, IsIconic(target) ? 9 : 5);
+    if (!SetWindowPos(target, new IntPtr(-1), 0, 0, 0, 0, 0x43)) throw new Exception("Could not raise fixture");
+    SetForegroundWindow(target);
+    if (GetForegroundWindow() != target) {
+      if (!wasTop) SetWindowPos(target, new IntPtr(-2), 0, 0, 0, 0, 0x13);
+      throw new Exception("Fixture is not the foreground window");
+    }
+    return wasTop ? "already-topmost" : "raised";
+  }
+}
+"@
+[AppearanceFixtureWindow]::Apply($processes[0].ProcessId, ${action === "raise" ? "$true" : "$false"})
+`;
+  const { stdout } = await promisify(execFile)("powershell.exe", [
+    "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")
+  ], { windowsHide: true, timeout: 15000 });
+  return stdout.trim();
+}
+
 async function captureOverlayBlurEvidence(client, name, expectedSigma) {
   await client.send("Page.bringToFront");
   await evaluate(client, "window.focus(); true");
+  let undoRaise = false;
+  try {
+    if (osBackdropEvidenceEnabled && process.platform === "win32" &&
+        await evaluate(client, 'document.visibilityState !== "visible"')) {
+      undoRaise = await setAppearanceFixtureForeground("raise") === "raised";
+      await waitFor(client, 'document.visibilityState === "visible"', 5000, "native appearance fixture visibility");
+    }
+    return await captureForegroundOverlayBlurEvidence(client, name, expectedSigma);
+  } finally {
+    if (undoRaise) await setAppearanceFixtureForeground("restore");
+  }
+}
+
+async function captureForegroundOverlayBlurEvidence(client, name, expectedSigma) {
   const trigger = '[data-appearance-blur-trigger="true"]';
   if (await evaluate(client, `document.querySelector('${trigger}')?.getAttribute('aria-expanded') === 'false'`)) {
     await clickSelector(client, trigger);
@@ -2939,7 +3016,19 @@ function notificationAnchorGeometryExpression() {
 }
 
 async function waitForNotificationAnchorGeometry(client, label, timeoutMs = 10000) {
-  return waitFor(client, notificationAnchorGeometryExpression(), timeoutMs, label);
+  try {
+    return await waitFor(client, notificationAnchorGeometryExpression(), timeoutMs, label);
+  } catch (error) {
+    const evidence = await evaluate(client, `(() => {
+      const bounds = (selector) => {
+        const node = document.querySelector(selector);
+        return node ? { rect: node.getBoundingClientRect().toJSON(), visibility: getComputedStyle(node).visibility } : null;
+      };
+      return { focused: document.hasFocus(), visibility: document.visibilityState, viewport: [innerWidth, innerHeight],
+        anchor: bounds('[data-titlebar-control="notifications"]'), popup: bounds('#notifications-root') };
+    })()`);
+    throw new Error(`${String(error)}; geometry=${JSON.stringify(evidence)}`, { cause: error });
+  }
 }
 
 async function notificationMaximizeAnchorEvidence(client) {
