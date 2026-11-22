@@ -909,19 +909,7 @@ export class NotificationService {
       session,
       { signal },
       (headers) => {
-        const libraryId = headers.get("x-mangoo-library-id");
-        const revision = headers.get("x-mangoo-context-revision");
-        // Standalone single-catalog Core has neither header. A Host session must
-        // never silently fall back to that unfenced transport after discovery.
-        if (libraryId === null && revision === null && !this.fencedSessions.has(session)) return;
-        this.fencedSessions.add(session);
-        if (libraryId !== library.id) {
-          throw new Error("Notification outbox belongs to a different active Library");
-        }
-        if (revision === null || !/^\d+$/.test(revision) || !Number.isSafeInteger(Number(revision))) {
-          throw new TypeError("Invalid notification Library context revision");
-        }
-        contextRevision = revision;
+        contextRevision = this.readLibraryRevision(headers, library, session);
       }
     );
     if (!body || typeof body !== "object" || !Array.isArray((body as { items?: unknown }).items)) {
@@ -946,6 +934,26 @@ export class NotificationService {
       }
     }
     return { events, maxSequence, contextRevision };
+  }
+
+  private readLibraryRevision(
+    headers: Headers,
+    library: NotificationLibraryIdentity,
+    session: NotificationCoreSession
+  ): string | null {
+    const libraryId = headers.get("x-mangoo-library-id");
+    const revision = headers.get("x-mangoo-context-revision");
+    // Standalone single-catalog Core has neither header. A Host session must
+    // never silently fall back to that unfenced transport after discovery.
+    if (libraryId === null && revision === null && !this.fencedSessions.has(session)) return null;
+    this.fencedSessions.add(session);
+    if (libraryId !== library.id) {
+      throw new Error("Notification data belongs to a different active Library");
+    }
+    if (revision === null || !/^\d+$/.test(revision) || !Number.isSafeInteger(Number(revision))) {
+      throw new TypeError("Invalid notification Library context revision");
+    }
+    return revision;
   }
 
   private async acknowledge(
@@ -1126,7 +1134,10 @@ export class NotificationService {
     while (!signal.aborted) {
       const query = new URLSearchParams({ limit: String(LEGACY_PAGE_LIMIT) });
       if (cursor) query.set("cursor", cursor);
-      const body = await this.requestJson(`${session.baseUrl}/file-ops?${query}`, session, { signal });
+      const body = await this.requestJson(
+        `${session.baseUrl}/file-ops?${query}`, session, { signal },
+        (headers) => this.readLibraryRevision(headers, library, session)
+      );
       const page = this.parseLegacyPage(body);
       const eligible = page.items.filter((item) => item.createdAt >= cutoff);
       for (const item of eligible) {

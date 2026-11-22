@@ -307,6 +307,9 @@ const fullBridge = {
     copyText: (text) => ipcRenderer.invoke("mangoo:clipboard-write-text", text)
   },
   getLibraryPhase: () => ipcRenderer.invoke("mangoo:get-library-load-phase"),
+  ...(windowRole === "main" || windowRole === "settings" ? {
+    notifyLibraryContextSettled: () => ipcRenderer.invoke("mangoo:library-context-settled")
+  } : {}),
   retryLibraryLoad: () => ipcRenderer.invoke("mangoo:retry-library-load"),
   pickNewLibraryPath: (defaultName) => ipcRenderer.invoke("mangoo:pick-new-library-path", defaultName),
   resolveLibraryCreationPaths: (input) => ipcRenderer.invoke("mangoo:resolve-library-creation-paths", input),

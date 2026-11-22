@@ -1999,6 +1999,10 @@
   grid-column: 1 / -1;
 }
 
+.notification-history-error-detail dd {
+  white-space: pre-wrap;
+}
+
 .notification-row-action-error {
   margin: 2px 0 0;
   color: var(--status-danger);

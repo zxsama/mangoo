@@ -252,6 +252,20 @@ function evaluatePreload(role: "main" | "settings" | "plugins" | "notifications"
   return { bridge: exposed, invokes, listeners, sent, calls };
 }
 
+test("only Library management windows can signal a context change and supply no identity", async () => {
+  const channel = "mangoo:library-context-settled";
+  for (const role of ["main", "settings"] as const) {
+    const harness = evaluatePreload(role);
+    await harness.bridge.notifyLibraryContextSettled("untrusted-id");
+    assert.deepEqual(harness.calls, [[channel]]);
+    assert.equal(permissionsModule.canAccessDesktopIpc(role, channel), true);
+  }
+  for (const role of ["plugins", "notifications", "unknown"] as const) {
+    assert.equal(evaluatePreload(role).bridge.notifyLibraryContextSettled, undefined);
+    assert.equal(permissionsModule.canAccessDesktopIpc(role, channel), false);
+  }
+});
+
 test("preload log setup survives StrictMode cleanup, rapid filters, and late invoke completion", async () => {
   const harness = evaluatePreload("notifications");
   const notifications = harness.bridge.notifications as {

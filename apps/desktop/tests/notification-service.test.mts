@@ -605,6 +605,25 @@ describe("notification service", () => {
     await service.close();
   });
 
+  it("does not import legacy history under the old Library during a Host switch", async () => {
+    const store = new FakeStore();
+    const service = await createNotificationService({
+      store, now: () => NOW,
+      fetch: async () => new Response(JSON.stringify({
+        items: [fileOperationRecord({ operationGroupId: "belongs-to-b" })], nextCursor: null
+      }), { headers: { "x-mangoo-library-id": LIBRARY_B.id, "x-mangoo-context-revision": "18" } })
+    });
+    try {
+      await assert.rejects(service.runLegacyImportForTest(LIBRARY_A, SESSION_A), /different active Library/);
+      assert.equal(store.imported.has(LIBRARY_A.id), false);
+      assert.equal(store.operations.size, 0);
+      await service.runLegacyImportForTest(LIBRARY_B, SESSION_A);
+      assert.ok(store.operations.has(`${LIBRARY_B.id}/belongs-to-b`));
+    } finally {
+      await service.close();
+    }
+  });
+
   it("persists and acknowledges ordinary Core scan JSON with a null action without degrading", async () => {
     const databasePath = testDatabasePath();
     const store = await createNotificationStore({ databasePath, workerUrl: TEST_WORKER_URL });

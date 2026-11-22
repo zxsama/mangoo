@@ -6,6 +6,7 @@ it("safe registration wrappers share context reconciliation while inactive forge
   const previousChannel = globalThis.BroadcastChannel;
   const previousFetch = globalThis.fetch;
   const sent: unknown[] = [];
+  let desktopContextChanges = 0;
   let receive: ((event: { data: unknown }) => void) | undefined;
   class Channel {
     constructor(name: string) { assert.equal(name, "mangoo-library-context:http://registration.test/api"); }
@@ -14,7 +15,10 @@ it("safe registration wrappers share context reconciliation while inactive forge
     close() {}
   }
   Object.defineProperty(globalThis, "window", { configurable: true, value: {
-    mangooDesktop: { coreUrl: "http://registration.test/api", sessionToken: "fixture" },
+    mangooDesktop: {
+      coreUrl: "http://registration.test/api", sessionToken: "fixture",
+      notifyLibraryContextSettled: async () => { desktopContextChanges++; }
+    },
     addEventListener() {},
   } });
   globalThis.BroadcastChannel = Channel as unknown as typeof BroadcastChannel;
@@ -23,6 +27,7 @@ it("safe registration wrappers share context reconciliation while inactive forge
   let partialOpen = false;
   let rejectForget = false;
   let rejectAppearance = false;
+  let delayActivationReply: (() => Promise<void>) | undefined;
   const calls: Array<{ path: string; revision: string | null; body: unknown }> = [];
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -37,13 +42,20 @@ it("safe registration wrappers share context reconciliation while inactive forge
       if (rejectForget) return json({ message: "registry conflict" }, 409);
       return json({ library: null, contextRevision: 18 });
     }
+    if (url.pathname.endsWith("/local-copy")) return new Response(null, { status: 204 });
+    if (url.pathname.endsWith("/activate")) {
+      active = url.pathname.split("/").at(-2)!;
+      const snapshot = { library: { libraryUuid: active }, contextRevision: 18 };
+      await delayActivationReply?.();
+      return json(snapshot);
+    }
     if (init?.method === "PATCH") {
       if (rejectAppearance) return json({ message: "appearance unavailable" }, 500);
       return json({ library: { libraryUuid: active } });
     }
     throw new Error(`Unexpected endpoint ${url.pathname}`);
   };
-  const { openExistingLibrary, forgetLibraryEntry, setLibraryIcon, subscribeLibraryPhase, subscribeLibraryRegistry } = await import("../src/core/desktop.ts");
+  const { openExistingLibrary, forgetLibraryEntry, deleteLibraryFile, switchLibrary, setLibraryIcon, subscribeLibraryPhase, subscribeLibraryRegistry } = await import("../src/core/desktop.ts");
   const phases: unknown[] = [];
   let registryEvents = 0;
   const stopPhase = subscribeLibraryPhase((phase) => phases.push(phase));
@@ -54,6 +66,7 @@ it("safe registration wrappers share context reconciliation while inactive forge
     assert.equal(registryEvents, 1);
     assert.deepEqual(calls.at(-1), { path: "/api/libraries/open", revision: "17", body: { databasePath: "C:/Existing" } });
     assert.deepEqual(sent, ["context-settled"]);
+    assert.equal(desktopContextChanges, 1);
     phases.length = 0;
     partialOpen = true;
     await assert.rejects(openExistingLibrary("C:/Existing"), /已添加到列表.*storage unavailable/);
@@ -65,6 +78,7 @@ it("safe registration wrappers share context reconciliation while inactive forge
     assert.deepEqual(phases, ["starting-core", "loading-media"]);
     phases.length = 0;
     await forgetLibraryEntry("other");
+    assert.equal(desktopContextChanges, 3);
     assert.deepEqual(phases, []);
     assert.equal(sent.at(-1), "registry-settled");
     assert.deepEqual(calls.at(-1), { path: "/api/libraries/other/registration", revision: "17", body: null });
@@ -80,6 +94,7 @@ it("safe registration wrappers share context reconciliation while inactive forge
     assert.equal(sent.at(-1), "registry-settled");
     rejectForget = false;
     await forgetLibraryEntry("active");
+    assert.equal(desktopContextChanges, 4);
     assert.deepEqual(phases, ["starting-core", "loading-media"]);
     assert.equal(sent.at(-1), "context-settled");
     phases.length = 0;
@@ -100,6 +115,24 @@ it("safe registration wrappers share context reconciliation while inactive forge
     assert.equal(registryEvents, beforeAppearance + 1);
     assert.equal(sent.length, sentBeforeFailure);
     assert.deepEqual(phases, []);
+    await deleteLibraryFile("other");
+    assert.equal(desktopContextChanges, 4);
+    await deleteLibraryFile("active");
+    assert.equal(desktopContextChanges, 5);
+
+    // B has been activated but its response is delayed until after C settles.
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    delayActivationReply = () => { started.resolve(); return release.promise; };
+    const switchToB = switchLibrary("library-b");
+    await started.promise;
+    delayActivationReply = undefined;
+    await switchLibrary("library-c");
+    assert.equal(desktopContextChanges, 5);
+    release.resolve();
+    await switchToB;
+    assert.equal(desktopContextChanges, 6);
+    assert.equal(active, "library-c");
   } finally {
     stopPhase(); stopRegistry();
     globalThis.fetch = previousFetch;

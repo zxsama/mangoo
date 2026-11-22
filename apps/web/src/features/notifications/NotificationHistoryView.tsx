@@ -444,7 +444,7 @@ function OperationDetails({ operation }: { operation: DesktopNotificationOperati
         <div><dt>完成</dt><dd>{formatDateTime(operation.completedAt)}</dd></div>
       )}
       {operation.errorDetail ? (
-        <div className="notification-history-error-detail"><dt>错误</dt><dd>{operation.errorDetail}</dd></div>
+        <div className="notification-history-error-detail"><dt>详情</dt><dd>{operation.errorDetail}</dd></div>
       ) : null}
     </dl>
   );

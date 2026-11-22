@@ -132,6 +132,7 @@ export interface MangooDesktopBridge {
   windowControls?: DesktopWindowControls;
   shell?: DesktopShellActions;
   getLibraryPhase?: () => Promise<LibraryLoadPhase>;
+  notifyLibraryContextSettled?: () => Promise<void>;
   retryLibraryLoad?: () => Promise<{ ok: boolean; error?: string }>;
   resolveLibraryCreationPaths?: (input: ResolveLibraryCreationPathsRequest) => Promise<LibraryCreationPaths>;
   pickNewLibraryPath?: (defaultName?: string) => Promise<string | null>;
@@ -386,9 +387,13 @@ export async function setLibraryIcon(libraryId: string, icon: string, color: str
   return { ok: true };
 }
 export async function deleteLibraryFile(libraryId: string): Promise<{ ok: boolean; error?: string }> {
-  const { contextRevision } = await createCoreClient().getActiveLibrary();
-  await createCoreClient().removeLocalLibrary(libraryId, contextRevision);
-  return { ok: true };
+  const client = createCoreClient();
+  const { library, contextRevision } = await client.getActiveLibrary();
+  const remove = async () => {
+    await client.removeLocalLibrary(libraryId, contextRevision);
+    return { ok: true };
+  };
+  return library?.libraryUuid === libraryId ? withLibraryContextChange(remove) : remove();
 }
 export async function pickNewLibraryPath(defaultName?: string): Promise<string | null> {
   return (await getDesktopBridge()?.pickNewLibraryPath?.(defaultName)) ?? null;
@@ -482,6 +487,11 @@ async function withLibraryContextChange<T>(change: () => Promise<T>): Promise<T>
       publishLibraryPhase("loading-media");
       publishLibraryRegistryChange();
       libraryContextChannel?.postMessage("context-settled");
+      // Only the window that initiated the mutation signals Desktop. The Host
+      // reads the active identity itself, including after partial activation.
+      await getDesktopBridge()?.notifyLibraryContextSettled?.().catch((error) => {
+        console.warn("Desktop Library notification sync failed", error);
+      });
     }
   }
 }

@@ -31,7 +31,7 @@ const COMMON_WINDOW_CHANNELS = new Set([
   "mangoo:window-end-drag"
 ]);
 const MAIN_ONLY_CHANNELS = new Set(["mangoo:shell-ready"]);
-const LIBRARY_CREATION_CHANNELS = new Set(["mangoo:resolve-library-creation-paths"]);
+const LIBRARY_MANAGEMENT_CHANNELS = new Set(["mangoo:resolve-library-creation-paths", "mangoo:library-context-settled"]);
 const PRIVILEGED_CHANNELS = new Set([
   "mangoo:pick-folder",
   "mangoo:diagnostics",
@@ -70,7 +70,7 @@ export function canAccessDesktopIpc(
   if (NOTIFICATION_PLUGIN_CHANNELS.has(channel)) return role === "notifications";
   if (COMMON_WINDOW_CHANNELS.has(channel)) return ALL_WINDOW_ROLES.has(role);
   if (MAIN_ONLY_CHANNELS.has(channel)) return MAIN_WINDOW_ONLY.has(role);
-  if (LIBRARY_CREATION_CHANNELS.has(channel)) return role === "main" || role === "settings";
+  if (LIBRARY_MANAGEMENT_CHANNELS.has(channel)) return role === "main" || role === "settings";
   if (PRIVILEGED_CHANNELS.has(channel)) return PRIVILEGED_WINDOW_ROLES.has(role);
   return false;
 }

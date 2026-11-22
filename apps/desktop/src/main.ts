@@ -370,14 +370,19 @@ async function attachNotificationServiceForSession(
   if (coreSession !== session) {
     throw new LifecycleCancelledError("Core session changed before notification attach");
   }
-  const active = await activeHostLibrary(session);
-  if (!active) return;
+  const active = await activeHostLibrary(session, signal);
   assertCurrentCoreGeneration(generation, signal);
-  await service.attachLibrary(
-    active,
-    { baseUrl: session.baseUrl, sessionToken: session.sessionToken }
+  if (active) await service.attachLibrary(active, session);
+  else await service.detachLibrary();
+  assertCurrentCoreGeneration(generation, signal);
+}
+
+function refreshActiveLibraryNotifications(session: CoreSession): Promise<void> {
+  // A hot switch keeps the same Host session. Resolve its current Library inside
+  // the lifecycle queue so a delayed lookup cannot overwrite a later switch.
+  return coreLifecycleQueue.enqueue((signal) =>
+    attachNotificationServiceForSession(session, coreLifecycleQueue.currentGeneration, signal)
   );
-  assertCurrentCoreGeneration(generation, signal);
 }
 
 async function quiesceNotificationRuntime(): Promise<void> {
@@ -418,10 +423,7 @@ async function restoreNotificationsAfterFailedCoreStop(
   }
   const active = await activeHostLibrary(session);
   if (!active) return;
-  await service.attachLibrary(
-    { id: active.id, name: active.name },
-    { baseUrl: session.baseUrl, sessionToken: session.sessionToken }
-  );
+  await service.attachLibrary(active, session);
   if (
     coreLifecycleQueue.currentGeneration !== generation ||
     coreSession !== session
@@ -431,10 +433,12 @@ async function restoreNotificationsAfterFailedCoreStop(
 }
 
 async function activeHostLibrary(
-  session: CoreSession
+  session: CoreSession,
+  signal?: AbortSignal
 ): Promise<{ id: string; name: string } | null> {
   const response = await fetch(`${session.baseUrl}/libraries/active`, {
-    headers: { "x-mangoo-session": session.sessionToken }
+    headers: { "x-mangoo-session": session.sessionToken },
+    signal
   });
   if (!response.ok) throw new Error(`Core active Library lookup failed: ${response.status}`);
   const body = await response.json() as {
@@ -872,14 +876,11 @@ ipcMain.handle(NOTIFICATION_IPC_CHANNELS.reviewManagedRoot, async (event, input:
       }
     );
     if (!response.ok) return { ok: false, message: "The Library is no longer available" };
+    await refreshActiveLibraryNotifications(session);
     const activated = await activeHostLibrary(session);
     if (!activated || activated.id !== target.libraryId) {
       return { ok: false, message: "The Library could not be activated" };
     }
-    await service.attachLibrary(activated, {
-      baseUrl: session.baseUrl,
-      sessionToken: session.sessionToken
-    });
   }
   const rootResponse = await fetch(
     `${session.baseUrl}/libraries/${encodeURIComponent(target.libraryId)}/sync-folders/${encodeURIComponent(target.rootUuid)}`,
@@ -1065,6 +1066,11 @@ ipcMain.handle("mangoo:visual-capture-page", async (event) => {
 ipcMain.handle("mangoo:get-library-load-phase", (event) => {
   requireDesktopIpcAccess(event, "mangoo:get-library-load-phase");
   return libraryLoadState.snapshot();
+});
+ipcMain.handle("mangoo:library-context-settled", async (event) => {
+  requireDesktopIpcAccess(event, "mangoo:library-context-settled");
+  const session = coreSession ?? await ensureCoreReady();
+  await refreshActiveLibraryNotifications(session);
 });
 ipcMain.handle("mangoo:retry-library-load", async (event) => {
   requireDesktopIpcAccess(event, "mangoo:retry-library-load");
@@ -2364,6 +2370,12 @@ if (app.isPackaged) {
 
 ipcMain.handle("mangoo:plugins-changed", async (event) => {
   requireDesktopIpcAccess(event, "mangoo:plugins-changed");
+  // Disabling a plugin that owns the active Library kind can close that Library.
+  if (coreSession) {
+    await refreshActiveLibraryNotifications(coreSession).catch((error) =>
+      desktopLogger.warn("main", "[mangoo] notification Library refresh failed:", error)
+    );
+  }
   await imageViewerHost?.refresh();
   await todoNotesHost?.refresh();
   return true;
