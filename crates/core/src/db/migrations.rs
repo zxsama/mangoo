@@ -79,3 +79,11 @@ pub const NOTEBOOK_SEARCH_MIGRATION: &str =
     include_str!("../../migrations/0041_notebook_search.sql");
 pub const NOTEBOOK_SEARCH_PARTS_MIGRATION: &str =
     include_str!("../../migrations/0042_notebook_search_parts.sql");
+pub const FILE_CACHE_REVISION_MIGRATION: &str =
+    include_str!("../../migrations/0043_file_cache_revision.sql");
+pub const FOLDER_FILE_COUNTS_MIGRATION: &str =
+    include_str!("../../migrations/0044_folder_file_counts.sql");
+pub const THUMBNAIL_WORKER_QUEUES_MIGRATION: &str =
+    include_str!("../../migrations/0045_thumbnail_worker_queues.sql");
+pub const THUMBNAIL_METADATA_MIGRATION: &str =
+    include_str!("../../migrations/0046_thumbnail_metadata.sql");

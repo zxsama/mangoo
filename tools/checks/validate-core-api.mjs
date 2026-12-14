@@ -523,6 +523,10 @@ for (const value of ['operationId: retryTask', '"202"', '"404"', '"409"', "Error
     fail(`OpenAPI POST /tasks/{taskId}/retry missing ${value}`);
   }
 }
+const browseStatus = operationBlock("/browse/status", "get");
+for (const field of ["getBrowseStatus", "rootId", "folderIdQuery", "includeDescendants", "BrowseStatus"]) {
+  if (!browseStatus.includes(field)) fail(`OpenAPI GET /browse/status missing ${field}`);
+}
 const mediaOperation = operationBlock("/media", "get");
 if (!mediaOperation.includes('"400"') || !mediaOperation.includes("ErrorResponse")) {
   fail("OpenAPI GET /media must document invalid query/cursor 400 ErrorResponse");
@@ -567,6 +571,7 @@ for (const name of [
   "list_media",
   "get_media",
   "get_thumbnail_blob",
+  "get_thumbnail_blobs",
   "get_preview",
   "list_tasks",
   "search_media"
@@ -575,13 +580,12 @@ for (const name of [
     fail(`${name} route must use the read database spawn_blocking helper`);
   }
 }
-for (const name of ["get_thumbnail", "enqueue_interactive_folder_scan", "sync_thumbnail_priority_scope"]) {
+for (const name of ["get_thumbnail_responses", "enqueue_interactive_folder_scan", "sync_thumbnail_priority_scope"]) {
   const body = functionBody(name);
   // All writes go through the single writer actor. A route may submit writes
   // via the `run_shared_database`/`run_dedicated_or_shared_database` helpers
   // (which now route to the writer) or call `state.writer.write` directly.
-  // get_thumbnail reads on the read connection first, then submits only the
-  // pending-path enqueue through `writer.write`.
+  // Single and batched thumbnail reads share one enqueue path.
   if (
     !body.includes("run_shared_database") &&
     !body.includes("run_dedicated_or_shared_database") &&
@@ -599,10 +603,15 @@ for (const name of ["get_thumbnail_cache_stats"]) {
   // not cancel the spawn_blocking query, so without single-flight + a TTL cache
   // concurrent polls pile up and pin the WAL checkpoint (the WAL then grows to
   // gigabytes and the whole DB crawls). Keep the single-flight cache in place.
-  if (!functionBody(name).includes("THUMBNAIL_CACHE_STATS_CACHE")) {
-    fail(
-      `${name} must single-flight + TTL-cache the aggregate (THUMBNAIL_CACHE_STATS_CACHE) so polled requests cannot pile up and pin the WAL`
-    );
+  const stats = functionBody(name);
+  if (
+    !libraryManagerRs.includes("pub(crate) thumbnail_stats: Arc<AsyncMutex<") ||
+    !stats.includes("runtime.thumbnail_stats.clone().lock_owned().await") ||
+    !stats.includes("THUMBNAIL_CACHE_STATS_TTL") || !stats.includes("THUMBNAIL_CACHE_STATS_LIMIT") ||
+    !/run_read_database\(state, move \|database\|[\s\S]*?cache\.push_back/.test(stats) ||
+    !functionBody("clear_thumbnail_cache").includes("cache.clear()")
+  ) {
+    fail(`${name} must bound statistics per runtime, keep one blocking read in flight, and invalidate after clearing thumbnails`);
   }
 }
 for (const name of ["enqueue_thumbnail_cache", "clear_thumbnail_cache"]) {
@@ -623,6 +632,13 @@ for (const [name, action] of [
     fail(`${name} route must call database.${action}`);
   }
 }
+const stateLoader = functionBody("get_thumbnail_responses");
+for (const value of ["run_read_database", "get_thumbnail_snapshots", "needs_request", "request_thumbnail_batch", "enqueue_thumbnail_task_wakeup"]) {
+  if (!stateLoader.includes(value)) fail(`Shared thumbnail loader missing ${value}`);
+}
+for (const name of ["get_thumbnail", "get_thumbnail_states"]) {
+  if (!functionBody(name).includes("get_thumbnail_responses")) fail(`${name} must use the shared thumbnail loader`);
+}
 const thumbnailBody = functionBody("get_thumbnail");
 for (const value of ["Json<ThumbnailResponse>", "get_thumbnail", "target", "StatusCode::OK", "StatusCode::ACCEPTED"]) {
   if (!thumbnailBody.includes(value)) {
@@ -630,13 +646,37 @@ for (const value of ["Json<ThumbnailResponse>", "get_thumbnail", "target", "Stat
   }
 }
 const thumbnailBlobBody = functionBody("get_thumbnail_blob");
-for (const value of ["get_thumb_blob", "target", "db_blob"]) {
+for (const value of ["get_thumb_blobs_for_display", "target", "db_blob", "is_thumbnail_content_version", "version.as_deref()", "thumbnail_cache_control"]) {
   if (!thumbnailBlobBody.includes(value)) {
     fail(`GET /api/media/{fileId}/thumbnail/blob implementation missing ${value}`);
   }
 }
+const thumbnailBlobsOperation = operationBlock("/thumbnails/blobs", "get");
+for (const value of [
+  "getThumbnailBlobs", "fileIds", "versions", "maxItems: 12", "uniqueItems: true",
+  "multipart/form-data", "format: binary", "target", '"400"', "ErrorResponse"
+]) {
+  if (!thumbnailBlobsOperation.includes(value)) fail(`OpenAPI GET /thumbnails/blobs missing ${value}`);
+}
+const thumbnailBlobsBody = functionBody("get_thumbnail_blobs");
+const thumbnailCacheControl = functionBody("thumbnail_cache_control");
+if (!thumbnailCacheControl.includes("no-store") || !thumbnailCacheControl.includes("private, max-age=31536000, immutable")) {
+  fail("Thumbnail responses must limit immutable caching to verified content versions");
+}
+for (const value of ["get_thumb_blobs_for_display", "versions", "multipart/form-data", "thumbnail_cache_control(complete)"]) {
+  if (!thumbnailBlobsBody.includes(value)) fail(`GET /api/thumbnails/blobs missing ${value}`);
+}
+const thumbnailStatesOperation = operationBlock("/thumbnails/states", "get");
+for (const value of [
+  "getThumbnailStates", "fileIds", "maxItems: 64", "explode: false", "target",
+  "thumbnailPriority", "waitMs", "maximum: 200", "ThumbnailStateBatchResponse", '"400"', "ErrorResponse"
+]) {
+  if (!thumbnailStatesOperation.includes(value)) {
+    fail(`OpenAPI GET /thumbnails/states missing ${value}`);
+  }
+}
 const thumbnailBlobOperation = operationBlock("/media/{fileId}/thumbnail/blob", "get");
-for (const value of ["target", "image/webp", "x-mangoo-served-by", "db_blob"]) {
+for (const value of ["target", "name: v", "image/webp", "x-mangoo-served-by", "db_blob"]) {
   if (!thumbnailBlobOperation.includes(value)) {
     fail(`OpenAPI GET /media/{fileId}/thumbnail/blob missing ${value}`);
   }
@@ -736,6 +776,8 @@ if (/run_shared_database[\s\S]{0,400}generate_preview_webp/.test(serveBody)) {
   fail("preview tier generation must not decode inside the writer closure");
 }
 for (const value of [
+  '"/api/thumbnails/blobs"',
+  '"/api/thumbnails/states"',
   '"/api/thumbnails/cache/stats"',
   '"/api/thumbnails/cache/failures"',
   '"/api/thumbnails/cache/clear"',

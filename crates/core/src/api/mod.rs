@@ -1272,9 +1272,9 @@ async fn sweep_transient_retries(state: &AppState) -> anyhow::Result<usize> {
             .open_read_database()?
             .ok_or_else(|| anyhow::anyhow!("read database unexpectedly unavailable"))?;
         Ok(database
-            .list_roots()?
+            .enabled_root_paths()?
             .into_iter()
-            .map(|root| root.id)
+            .map(|(id, _)| id)
             .collect())
     })
     .await??;
@@ -1342,7 +1342,7 @@ pub(crate) fn run_transient_retry_sweep(
     database: &Database,
     reachability: &RootReachability,
 ) -> anyhow::Result<usize> {
-    let roots = database.list_roots()?;
+    let roots = database.enabled_root_paths()?;
     // Snapshot the cache once up front rather than holding the lock across the
     // enqueue loop below (which can run one write transaction per root).
     let reachable_by_root_id: HashMap<i64, bool> = reachability
@@ -1351,12 +1351,12 @@ pub(crate) fn run_transient_retry_sweep(
         .unwrap_or_default();
 
     let mut enqueued_count = 0usize;
-    for root in roots {
-        let is_reachable = *reachable_by_root_id.get(&root.id).unwrap_or(&true);
+    for (root_id, _) in roots {
+        let is_reachable = *reachable_by_root_id.get(&root_id).unwrap_or(&true);
         if !is_reachable {
             continue;
         }
-        enqueued_count += enqueue_transient_retry_for_root(database, root.id)?;
+        enqueued_count += enqueue_transient_retry_for_root(database, root_id)?;
     }
     Ok(enqueued_count)
 }
@@ -1370,24 +1370,14 @@ async fn enabled_root_paths(state: AppState) -> anyhow::Result<Vec<(i64, String)
         return state
             .writer()
             .expect("active library writer")
-            .write(|database| {
-                Ok(database
-                    .list_roots()?
-                    .into_iter()
-                    .map(|root| (root.id, root.path))
-                    .collect())
-            })
+            .write(|database| database.enabled_root_paths())
             .await;
     }
     tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(i64, String)>> {
         let database = state
             .open_read_database()?
             .ok_or_else(|| anyhow::anyhow!("read database unexpectedly unavailable"))?;
-        Ok(database
-            .list_roots()?
-            .into_iter()
-            .map(|root| (root.id, root.path))
-            .collect())
+        database.enabled_root_paths()
     })
     .await?
 }

@@ -43,6 +43,7 @@ import type {
   ListNotificationOutboxParams,
   ListFileOperationsParams,
   ListFolderChildrenParams,
+  BrowseStatus,
   ListMediaParams,
   MediaRecord,
   MediaPositionResponse,
@@ -78,6 +79,7 @@ import type {
   ThumbnailPriorityScopeSyncRequest,
   UpdateLibraryRequest,
   ThumbnailResponse,
+  ThumbnailStateBatchResponse,
   UserMetadataRecord,
   UserMetadataUpdate
 } from "./generated-contract.ts";
@@ -216,6 +218,9 @@ type QueuedCoreRequest = {
 };
 
 type QueryParams = Partial<ListMediaParams & ListFolderChildrenParams> & {
+  fileIds?: string;
+  versions?: string;
+  waitMs?: number;
   priority?: ThumbnailPriority;
   target?: "grid_320";
   v?: number | string | null;
@@ -769,6 +774,13 @@ export function createCoreClient(config: CoreClientConfig) {
         requestPriority: options.requestPriority ?? "navigation",
         signal: options.signal
       }),
+    getBrowseStatus: (
+      params: { rootId: number; folderId?: number; includeDescendants?: boolean },
+      options: CoreRequestOptions = {}
+    ) => request<BrowseStatus>(`/browse/status${query(params)}`, {
+      requestPriority: options.requestPriority ?? "background",
+      signal: options.signal
+    }),
     listMedia: (params: ListMediaParams = {}, options: CoreRequestOptions = {}) =>
       request<Page<MediaRecord>>(`/media${query(params)}`, {
         requestPriority: options.requestPriority ?? "navigation",
@@ -797,6 +809,38 @@ export function createCoreClient(config: CoreClientConfig) {
         requestPriority: options.requestPriority ?? thumbnailPriorityCoreRequestPriority(priority),
         signal: options.signal
       }),
+    getThumbnailStates: (
+      fileIds: readonly number[],
+      target: "grid_320" = "grid_320",
+      priority: ThumbnailPriority = "background",
+      options: CoreRequestOptions & { waitMs?: number } = {}
+    ) =>
+      request<ThumbnailStateBatchResponse>(
+        `/thumbnails/states${query({ fileIds: fileIds.join(","), target, priority, waitMs: options.waitMs })}`,
+        {
+          requestPriority: options.requestPriority ?? thumbnailPriorityCoreRequestPriority(priority),
+          signal: options.signal
+        }
+      ),
+    getThumbnailBlobs: async (
+      files: ReadonlyMap<number, string>,
+      target: "grid_320" = "grid_320",
+      options: CoreRequestOptions = {}
+    ): Promise<Map<number, Blob>> => {
+      const fileIds = [...files.keys()].join(",");
+      const versions = [...files.values()].join(",");
+      const response = await fetchBlob(
+        `/thumbnails/blobs${query({ fileIds, versions, target })}`,
+        { requestPriority: options.requestPriority ?? "resource", signal: options.signal }
+      );
+      const parts = await new Response(response).formData();
+      const blobs = new Map<number, Blob>();
+      for (const id of files.keys()) {
+        const file = parts.get(String(id));
+        if (file instanceof Blob && file.type === "image/webp" && file.size) blobs.set(id, file);
+      }
+      return blobs;
+    },
     getThumbnailBlob: async (
       fileId: number,
       target: "grid_320" = "grid_320",
@@ -1378,6 +1422,8 @@ function resolveUrl(baseUrl: string, path: string): string {
 
 function query(params: QueryParams): string {
   const search = new URLSearchParams();
+  if (params.fileIds !== undefined) search.set("fileIds", params.fileIds);
+  if (params.versions !== undefined) search.set("versions", params.versions);
   if ("rootId" in params && params.rootId) search.set("rootId", String(params.rootId));
   if ("folderId" in params && params.folderId) search.set("folderId", String(params.folderId));
   if ("includeDescendants" in params && typeof params.includeDescendants === "boolean") {
@@ -1393,6 +1439,7 @@ function query(params: QueryParams): string {
   if ("state" in params && params.state) search.set("state", params.state);
   if ("target" in params && params.target) search.set("target", params.target);
   if ("priority" in params && params.priority) search.set("priority", params.priority);
+  if (params.waitMs !== undefined) search.set("waitMs", String(params.waitMs));
   if ("v" in params && params.v !== null && params.v !== undefined) {
     search.set("v", String(params.v));
   }

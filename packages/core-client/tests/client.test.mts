@@ -569,6 +569,18 @@ describe("createCoreClient", () => {
     await Promise.all(followUps);
   });
 
+  test("getBrowseStatus scopes live counts to the requested folder and recursion mode", async () => {
+    const status = { revision: 3, counting: true, fileCount: 2400, coveredByWatch: false };
+    mockFetch(status);
+    const result = await client().getBrowseStatus({ rootId: 7, folderId: 23, includeDescendants: false });
+    const url = new URL(recorded[0].url);
+    assert.ok(url.pathname.endsWith("/browse/status"));
+    assert.equal(url.searchParams.get("rootId"), "7");
+    assert.equal(url.searchParams.get("folderId"), "23");
+    assert.equal(url.searchParams.get("includeDescendants"), "false");
+    assert.deepEqual(result, status);
+  });
+
   test("listMedia serializes filters, offset window, and sort", async () => {
     mockFetch({ items: [], nextCursor: null, totalCount: 1234 });
     const page = await client().listMedia({
@@ -1161,6 +1173,47 @@ describe("createCoreClient", () => {
       recorded[0].url,
       `${BASE_URL}/media/42/thumbnail?target=grid_320&priority=background`
     );
+  });
+
+  test("getThumbnailStates sends ordered IDs with one priority and a shared abort signal", async () => {
+    const batch = { items: [{ fileId: 9, state: "queued" }] };
+    mockFetch(batch);
+    const controller = new AbortController();
+    const result = await client().getThumbnailStates([9, 5], "grid_320", "visible", {
+      waitMs: 120, signal: controller.signal
+    });
+    assert.deepEqual(result, batch);
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].method, "GET");
+    assert.equal(
+      recorded[0].url,
+      `${BASE_URL}/thumbnails/states?fileIds=9%2C5&target=grid_320&priority=visible&waitMs=120`
+    );
+    assertBoundedFetchSignal(recorded[0].signal, controller.signal);
+  });
+
+  test("getThumbnailBlobs maps versioned WebP parts by file ID, skipping missing and unrelated files", async () => {
+    const a = "a".repeat(64);
+    const b = "b".repeat(64);
+    const files = new Map([[7, a], [2, b], [6, b]]);
+    const controller = new AbortController();
+    let requested = "";
+    let signal: AbortSignal | null | undefined;
+    globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) => {
+      requested = input instanceof Request ? input.url : String(input);
+      signal = init?.signal;
+      const data = new FormData();
+      for (const id of [6, 5, 7]) {
+        data.append(String(id), new Blob([new Uint8Array([0, 255, id])], { type: "image/webp" }), id + ".webp");
+      }
+      return new Response(data);
+    }) as typeof fetch;
+    const blobs = await client().getThumbnailBlobs(files, "grid_320", { signal: controller.signal });
+    assert.equal(requested,
+      `${BASE_URL}/thumbnails/blobs?fileIds=7%2C2%2C6&versions=${a}%2C${b}%2C${b}&target=grid_320`);
+    assertBoundedFetchSignal(signal ?? null, controller.signal);
+    assert.deepEqual([...blobs.keys()], [7, 6]);
+    assert.deepEqual(new Uint8Array(await blobs.get(6)!.arrayBuffer()), new Uint8Array([0, 255, 6]));
   });
 
   test("getThumbnail forwards explicit thumbnail priority", async () => {

@@ -1287,6 +1287,28 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /browse/status:
+    get:
+      operationId: getBrowseStatus
+      description: Per-library, per-root change revision and transient unfiltered file count for a browsing scope.
+      parameters:
+        - name: rootId
+          in: query
+          required: true
+          schema:
+            type: integer
+        - $ref: "#/components/parameters/folderIdQuery"
+        - name: includeDescendants
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Current inventory and index progress. Null fileCount means use the indexed page total.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BrowseStatus"
   /media:
     get:
       operationId: listMedia
@@ -1413,6 +1435,12 @@ paths:
       parameters:
         - $ref: "#/components/parameters/fileId"
         - $ref: "#/components/parameters/target"
+        - name: v
+          in: query
+          required: false
+          description: Media contentVersion. A lowercase 64-digit hex fingerprint must match the current file. Unversioned reads and legacy cache hints do not receive immutable caching.
+          schema:
+            type: string
       responses:
         "200":
           description: Generated thumbnail bytes (WebP).
@@ -1433,7 +1461,97 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
-          description: Media item or thumbnail BLOB not found.
+          description: Media item or thumbnail BLOB not found, or the requested content version is stale.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /thumbnails/blobs:
+    get:
+      operationId: getThumbnailBlobs
+      description: Read up to 12 cached WebP thumbnails in one read snapshot. Each file ID must have its corresponding content version. Missing or stale files are omitted. Only a complete response is cacheable.
+      parameters:
+        - name: fileIds
+          in: query
+          required: true
+          style: form
+          explode: false
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 12
+            uniqueItems: true
+            items:
+              type: integer
+              format: int64
+              minimum: 1
+        - name: versions
+          in: query
+          required: true
+          style: form
+          explode: false
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 12
+            items:
+              type: string
+              pattern: '^[a-f0-9]{64}$'
+        - $ref: "#/components/parameters/target"
+      responses:
+        "200":
+          description: One image/webp file part per matching ID, named by decimal file ID.
+          content:
+            multipart/form-data:
+              schema:
+                type: object
+                additionalProperties:
+                  type: string
+                  format: binary
+        "400":
+          description: Invalid file IDs, versions or target.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /thumbnails/states:
+    get:
+      operationId: getThumbnailStates
+      description: Read thumbnail states and request missing thumbnails at a shared priority. Returns active files in request order, omitting missing files and duplicate IDs.
+      parameters:
+        - name: fileIds
+          in: query
+          required: true
+          style: form
+          explode: false
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 64
+            items:
+              type: integer
+              format: int64
+              minimum: 1
+        - $ref: "#/components/parameters/target"
+        - $ref: "#/components/parameters/thumbnailPriority"
+        - name: waitMs
+          in: query
+          required: false
+          description: For visible items only, wait briefly for the first committed thumbnail when none are ready. A timeout returns the pending states.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 200
+            default: 0
+      responses:
+        "200":
+          description: Current states including pending and queued items.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ThumbnailStateBatchResponse"
+        "400":
+          description: Invalid file IDs, target, priority or wait duration.
           content:
             application/json:
               schema:
@@ -5166,6 +5284,22 @@ components:
           minimum: 0
           maximum: 9007199254740991
           description: Local decoder capability snapshot generation; built-ins start at zero.
+    BrowseStatus:
+      type: object
+      required: [revision, counting, fileCount, coveredByWatch]
+      properties:
+        revision:
+          type: integer
+          description: Changes after indexed writes, filesystem updates and scan completion in this runtime.
+        counting:
+          type: boolean
+        fileCount:
+          type: integer
+          nullable: true
+          description: Files discovered so far in this scope, including records awaiting indexing.
+        coveredByWatch:
+          type: boolean
+          description: This scope has completed a scan under the current filesystem watch.
     MediaRecord:
       type: object
       required: [id, rootId, folderId, name, ext, size, mtime]
@@ -5184,6 +5318,9 @@ components:
           type: integer
         mtime:
           type: integer
+        contentVersion:
+          type: string
+          description: Opaque local cache identity, including same-size rewrites within one second.
         kind:
           type: string
           nullable: true
@@ -5248,6 +5385,15 @@ components:
         byteSize:
           type: integer
           minimum: 1
+    ThumbnailStateBatchResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/ThumbnailResponse"
     ThumbnailResponse:
       type: object
       required: [fileId, target, state, shortSidePx, outputFormat, width, height, byteSize, servedBy, asset, error, updatedAt]

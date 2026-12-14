@@ -123,11 +123,27 @@ pub fn record_identity(
     identity: &LocalFileIdentity,
     path: &str,
 ) -> anyhow::Result<()> {
-    transaction.execute(
+    record_identity_with_stamp(transaction, identity, path, None)
+}
+
+pub(crate) fn record_identity_with_stamp(
+    transaction: &Transaction<'_>,
+    identity: &LocalFileIdentity,
+    path: &str,
+    source_stamp: Option<&[u8]>,
+) -> anyhow::Result<()> {
+    transaction.prepare_cached(
         "DELETE FROM sync_local_file_identities WHERE asset_uuid=?1 AND (volume_identity!=?2 OR file_identity!=?3)",
-        params![identity.asset_uuid.as_bytes().as_slice(),identity.volume_identity,identity.file_identity],
-    )?;
-    transaction.execute("INSERT INTO sync_local_file_identities(volume_identity,file_identity,asset_uuid,last_path,content_fingerprint,last_seen_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(asset_uuid) DO UPDATE SET volume_identity=excluded.volume_identity,file_identity=excluded.file_identity,last_path=excluded.last_path,content_fingerprint=COALESCE(excluded.content_fingerprint,sync_local_file_identities.content_fingerprint),last_seen_at=excluded.last_seen_at,source_stamp=NULL", params![identity.volume_identity,identity.file_identity,identity.asset_uuid.as_bytes().as_slice(),path,identity.content_fingerprint,now_ms()])?;
+    )?.execute(params![identity.asset_uuid.as_bytes().as_slice(),identity.volume_identity,identity.file_identity])?;
+    transaction.prepare_cached(
+        "INSERT INTO sync_local_file_identities(volume_identity,file_identity,asset_uuid,last_path,content_fingerprint,last_seen_at,source_stamp)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(asset_uuid) DO UPDATE SET
+             volume_identity=excluded.volume_identity, file_identity=excluded.file_identity,
+             last_path=excluded.last_path,
+             content_fingerprint=COALESCE(excluded.content_fingerprint,sync_local_file_identities.content_fingerprint),
+             last_seen_at=excluded.last_seen_at, source_stamp=excluded.source_stamp"
+    )?.execute(params![identity.volume_identity,identity.file_identity,identity.asset_uuid.as_bytes().as_slice(),path,identity.content_fingerprint,now_ms(),source_stamp])?;
     Ok(())
 }
 

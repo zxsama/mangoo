@@ -1,10 +1,13 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::VecDeque;
+#[cfg(windows)]
+mod windows;
 use std::fs::Metadata;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use walkdir::WalkDir;
+mod activity;
+pub(crate) use activity::{BrowseActivity, BrowseStatus};
 
 use crate::db::{
     Database, ExternalFileIdentity, FileUpsert, FolderUpsert, RootRecord, ScanFileUpsert,
@@ -161,255 +164,15 @@ pub fn scan_root_with_options(
     let root_result = commit_scan_batch_with_optional_task_guard(database, root_batch, &options)?;
     let root_folder_id = root_result.folder_ids[0];
 
-    let mut folder_ids = HashMap::new();
-    folder_ids.insert(root_path.clone(), root_folder_id);
-    let mut pending_files = Vec::new();
-    let write_batch_size = options.write_batch_size.max(1);
-
-    let mut summary = ScanSummary {
-        folders_seen: 1,
-        media_files_seen: 0,
-        files_seen: 0,
-        skipped_files: 0,
-    };
-    let mut items_seen = 0_i64;
-    emit_progress(&mut options, items_seen, &summary);
-    check_scan_cancelled(&mut options)?;
-
-    // Structure-first pass: commit the whole folder tree up front (batched),
-    // BREADTH-FIRST, before indexing any files. This makes the directory tree —
-    // especially the top-level folders the user first sees — materialize in the
-    // sidebar within seconds. WalkDir is depth-first, so it (and even a
-    // dir-only WalkDir) commits one top-level folder's entire deep subtree before
-    // the next sibling — the sidebar filled in ~1 folder/second (minutes for a
-    // 300-folder root). A manual BFS queue commits every folder at depth N before
-    // descending to N+1, so all 300 top-level folders appear almost immediately.
-    // Folder upserts are idempotent, so the main pass below reuses these ids.
-    {
-        let mut pending_folders: Vec<(PathBuf, FolderUpsert)> = Vec::new();
-        let folder_batch_size = write_batch_size.max(256);
-        // Queue of directories to enumerate, in breadth-first order. The root's
-        // children are enumerated first, then their children, and so on.
-        let mut queue: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
-        queue.push_back(root_path.clone());
-        while let Some(dir) = queue.pop_front() {
-            check_scan_cancelled(&mut options)?;
-            let read_dir = match std::fs::read_dir(&dir) {
-                Ok(read_dir) => read_dir,
-                Err(error) => {
-                    tracing::warn!(%error, path = %dir.display(), "scan could not read directory during structure pass");
-                    continue;
-                }
-            };
-            let mut child_dirs: Vec<PathBuf> = Vec::new();
-            for entry in read_dir {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(_) => continue,
-                };
-                let file_type = match entry.file_type() {
-                    Ok(file_type) => file_type,
-                    Err(_) => continue,
-                };
-                if file_type.is_dir()
-                    && !database.is_owned_collection_path(&root_path, &entry.path())?
-                    && !crate::sync::file_policy::is_link(&entry.metadata()?)
-                {
-                    child_dirs.push(entry.path());
-                }
-            }
-            // Stable order so the sidebar list is deterministic.
-            child_dirs.sort();
-            for path in child_dirs {
-                // The parent (`dir`) is committed before its children are
-                // enqueued: flush the buffer if the parent id is not resolved yet.
-                if parent_folder_id(&path, &folder_ids).is_err() {
-                    flush_scan_folders(
-                        database,
-                        root.id,
-                        Some(scan_generation),
-                        &mut options,
-                        &mut pending_folders,
-                        &mut folder_ids,
-                        &mut summary,
-                        &mut items_seen,
-                    )?;
-                }
-                let parent_id = parent_folder_id(&path, &folder_ids)?;
-                let metadata = std::fs::metadata(&path).ok();
-                pending_folders.push((
-                    path.clone(),
-                    FolderUpsert {
-                        root_id: root.id,
-                        parent_id: Some(parent_id),
-                        name: crate::sync::file_policy::unicode_name(&path)?,
-                        path_hash: hash_path(&path),
-                        mtime: metadata_time(metadata.as_ref(), TimeField::Modified),
-                    },
-                ));
-                queue.push_back(path);
-                if pending_folders.len() >= folder_batch_size {
-                    flush_scan_folders(
-                        database,
-                        root.id,
-                        Some(scan_generation),
-                        &mut options,
-                        &mut pending_folders,
-                        &mut folder_ids,
-                        &mut summary,
-                        &mut items_seen,
-                    )?;
-                }
-            }
-            // Flush at the end of each directory level's children so a folder's
-            // ids are committed before we descend into it on the next iteration.
-            flush_scan_folders(
-                database,
-                root.id,
-                Some(scan_generation),
-                &mut options,
-                &mut pending_folders,
-                &mut folder_ids,
-                &mut summary,
-                &mut items_seen,
-            )?;
-        }
-    }
-
-    let mut entries = WalkDir::new(&root_path)
-        .follow_root_links(false)
-        .min_depth(1)
-        .into_iter();
-    while let Some(entry) = entries.next() {
-        check_scan_cancelled(&mut options)?;
-        let entry = entry?;
-        let path = entry.path();
-        let metadata = entry.metadata()?;
-        if database.is_owned_collection_path(&root_path, path)?
-            || crate::sync::file_policy::is_link(&metadata)
-        {
-            if entry.file_type().is_dir() {
-                entries.skip_current_dir();
-            }
-            continue;
-        }
-        items_seen += 1;
-
-        if metadata.is_dir() {
-            // Already committed in the structure-first pass; just ensure it is
-            // known (defensive — a folder created between passes falls through
-            // to a single-folder commit).
-            if !folder_ids.contains_key(path) {
-                let parent_id = parent_folder_id(path, &folder_ids)?;
-                let batch = ScanWriteBatch {
-                    folders: vec![FolderUpsert {
-                        root_id: root.id,
-                        parent_id: Some(parent_id),
-                        name: crate::sync::file_policy::unicode_name(path)?,
-                        path_hash: hash_path(path),
-                        mtime: metadata_time(Some(&metadata), TimeField::Modified),
-                    }],
-                    files: Vec::new(),
-                    scan_generation: Some(scan_generation),
-                };
-                observe_scan_batch(&options, batch.folders.len(), batch.files.len());
-                check_scan_cancelled(&mut options)?;
-                ensure_root_enabled(database, root.id)?;
-                let result = commit_scan_batch_with_optional_task_guard(database, batch, &options)?;
-                let folder_id = result.folder_ids[0];
-                folder_ids.insert(path.to_path_buf(), folder_id);
-                summary.folders_seen += 1;
-                emit_progress(&mut options, items_seen, &summary);
-            }
-            check_scan_cancelled(&mut options)?;
-            continue;
-        }
-
-        if !metadata.is_file() {
-            summary.skipped_files += 1;
-            emit_progress(&mut options, items_seen, &summary);
-            check_scan_cancelled(&mut options)?;
-            continue;
-        }
-
-        // One `lowercase_extension` allocation per file, not two: the guard and
-        // the stored `files.ext` are the same string. This runs once per file on
-        // multi-million-file libraries.
-        let ext = extension(path);
-        let kind = media_kind_for_extension(ext.as_str());
-        if kind.is_none() && !all_files {
-            summary.skipped_files += 1;
-            emit_progress(&mut options, items_seen, &summary);
-            check_scan_cancelled(&mut options)?;
-            continue;
-        }
-
-        let folder_id = parent_folder_id(path, &folder_ids)?;
-        crate::sync::file_policy::require_no_links(&root_path, path)?;
-        let file_identity = crate::library_path::local_file_identity(path)?;
-        let volume_identity = crate::library_path::local_file_identity(&root_path)?.into_bytes();
-        let (fingerprint, source_stamp) = crate::sync::identity::observed_fingerprint(
-            database,
-            path,
-            &volume_identity,
-            file_identity.as_bytes(),
-            || check_scan_cancelled(&mut options).map_err(std::io::Error::other),
-        )?;
-        let rename_candidates = database.absent_external_identity_candidates(
-            root.id,
-            &volume_identity,
-            file_identity.as_bytes(),
-            Some(&fingerprint),
-            path,
-        )?;
-        pending_files.push(ScanFileUpsert {
-            file: FileUpsert {
-                root_id: root.id,
-                folder_id,
-                name: crate::sync::file_policy::unicode_name(path)?,
-                ext,
-                size: i64::try_from(metadata.len())?,
-                mtime: metadata_time(Some(&metadata), TimeField::Modified).unwrap_or(0),
-                ctime: metadata_time(Some(&metadata), TimeField::Created),
-                file_key: (!file_identity.is_empty()).then(|| file_identity.clone()),
-            },
-            media_kind: kind.map(ToOwned::to_owned),
-            external_identity: Some(ExternalFileIdentity {
-                volume_identity,
-                rename_candidates,
-                file_identity: file_identity.into_bytes(),
-                content_fingerprint: Some(fingerprint),
-                source_stamp: Some(source_stamp),
-                path: path.to_path_buf(),
-            }),
-        });
-        summary.media_files_seen += usize::from(kind.is_some());
-        summary.files_seen += 1;
-        emit_progress(&mut options, items_seen, &summary);
-        check_scan_cancelled(&mut options)?;
-
-        if pending_files.len() >= write_batch_size {
-            flush_scan_files(
-                database,
-                root.id,
-                Some(scan_generation),
-                &mut options,
-                &mut pending_files,
-            )?;
-        }
-    }
-
-    flush_scan_files(
+    scan_tree(
         database,
-        root.id,
+        root,
+        &root_path,
+        root_folder_id,
         Some(scan_generation),
+        all_files,
         &mut options,
-        &mut pending_files,
-    )?;
-    check_scan_cancelled(&mut options)?;
-    ensure_root_enabled(database, root.id)?;
-    reconcile_scan_completion_with_optional_writer(database, root.id, scan_generation, &options)?;
-    Ok(summary)
+    )
 }
 
 /// Reconcile+mark-scanned the completed scan, routing through the single
@@ -587,137 +350,15 @@ pub fn scan_folder_with_options(
         ));
     }
 
-    let mut folder_ids = HashMap::new();
-    folder_ids.insert(folder_path.to_path_buf(), selected_folder_id);
-    let mut pending_files = Vec::new();
-    let write_batch_size = options.write_batch_size.max(1);
-
-    let mut summary = ScanSummary {
-        folders_seen: 1,
-        media_files_seen: 0,
-        files_seen: 0,
-        skipped_files: 0,
-    };
-    let mut items_seen = 0_i64;
-    emit_progress(&mut options, items_seen, &summary);
-    check_scan_cancelled(&mut options)?;
-
-    let mut entries = WalkDir::new(folder_path)
-        .follow_root_links(false)
-        .min_depth(1)
-        .into_iter();
-    while let Some(entry) = entries.next() {
-        check_scan_cancelled(&mut options)?;
-        let entry = entry?;
-        let path = entry.path();
-        let metadata = entry.metadata()?;
-        if database.is_owned_collection_path(&root_path, path)?
-            || crate::sync::file_policy::is_link(&metadata)
-        {
-            if entry.file_type().is_dir() {
-                entries.skip_current_dir();
-            }
-            continue;
-        }
-        items_seen += 1;
-
-        if metadata.is_dir() {
-            let parent_id = parent_folder_id(path, &folder_ids)?;
-            let batch = ScanWriteBatch {
-                folders: vec![FolderUpsert {
-                    root_id: root.id,
-                    parent_id: Some(parent_id),
-                    name: crate::sync::file_policy::unicode_name(path)?,
-                    path_hash: hash_path(path),
-                    mtime: metadata_time(Some(&metadata), TimeField::Modified),
-                }],
-                files: Vec::new(),
-                scan_generation: None,
-            };
-            observe_scan_batch(&options, batch.folders.len(), batch.files.len());
-            check_scan_cancelled(&mut options)?;
-            ensure_root_enabled(database, root.id)?;
-            let result = commit_scan_batch_with_optional_task_guard(database, batch, &options)?;
-            let nested_folder_id = result.folder_ids[0];
-            folder_ids.insert(path.to_path_buf(), nested_folder_id);
-            summary.folders_seen += 1;
-            emit_progress(&mut options, items_seen, &summary);
-            check_scan_cancelled(&mut options)?;
-            continue;
-        }
-
-        if !metadata.is_file() {
-            summary.skipped_files += 1;
-            emit_progress(&mut options, items_seen, &summary);
-            check_scan_cancelled(&mut options)?;
-            continue;
-        }
-
-        // One `lowercase_extension` allocation per file, not two: the guard and
-        // the stored `files.ext` are the same string. This runs once per file on
-        // multi-million-file libraries.
-        let ext = extension(path);
-        let kind = media_kind_for_extension(ext.as_str());
-        if kind.is_none() && !all_files {
-            summary.skipped_files += 1;
-            emit_progress(&mut options, items_seen, &summary);
-            check_scan_cancelled(&mut options)?;
-            continue;
-        }
-
-        let parent_id = parent_folder_id(path, &folder_ids)?;
-        crate::sync::file_policy::require_no_links(&root_path, path)?;
-        let file_identity = crate::library_path::local_file_identity(path)?;
-        let volume_identity = crate::library_path::local_file_identity(&root_path)?.into_bytes();
-        let (fingerprint, source_stamp) = crate::sync::identity::observed_fingerprint(
-            database,
-            path,
-            &volume_identity,
-            file_identity.as_bytes(),
-            || check_scan_cancelled(&mut options).map_err(std::io::Error::other),
-        )?;
-        let rename_candidates = database.absent_external_identity_candidates(
-            root.id,
-            &volume_identity,
-            file_identity.as_bytes(),
-            Some(&fingerprint),
-            path,
-        )?;
-        pending_files.push(ScanFileUpsert {
-            file: FileUpsert {
-                root_id: root.id,
-                folder_id: parent_id,
-                name: crate::sync::file_policy::unicode_name(path)?,
-                ext,
-                size: i64::try_from(metadata.len())?,
-                mtime: metadata_time(Some(&metadata), TimeField::Modified).unwrap_or(0),
-                ctime: metadata_time(Some(&metadata), TimeField::Created),
-                file_key: (!file_identity.is_empty()).then(|| file_identity.clone()),
-            },
-            media_kind: kind.map(ToOwned::to_owned),
-            external_identity: Some(ExternalFileIdentity {
-                volume_identity,
-                rename_candidates,
-                file_identity: file_identity.into_bytes(),
-                content_fingerprint: Some(fingerprint),
-                source_stamp: Some(source_stamp),
-                path: path.to_path_buf(),
-            }),
-        });
-        summary.media_files_seen += usize::from(kind.is_some());
-        summary.files_seen += 1;
-        emit_progress(&mut options, items_seen, &summary);
-        check_scan_cancelled(&mut options)?;
-
-        if pending_files.len() >= write_batch_size {
-            flush_scan_files(database, root.id, None, &mut options, &mut pending_files)?;
-        }
-    }
-
-    flush_scan_files(database, root.id, None, &mut options, &mut pending_files)?;
-    check_scan_cancelled(&mut options)?;
-    ensure_root_enabled(database, root.id)?;
-    Ok(summary)
+    scan_tree(
+        database,
+        root,
+        folder_path,
+        selected_folder_id,
+        None,
+        all_files,
+        &mut options,
+    )
 }
 
 fn commit_scan_batch_with_optional_task_guard(
@@ -750,9 +391,21 @@ fn commit_scan_batch_with_optional_task_guard(
 /// `None` (inline on the caller's connection) branches above.
 fn commit_scan_batch(
     database: &mut Database,
-    batch: ScanWriteBatch,
+    mut batch: ScanWriteBatch,
     guard: Option<TaskAttemptGuard>,
 ) -> anyhow::Result<crate::db::ScanWriteBatchResult> {
+    // Check on the writer so a completed watch update wins over observations
+    // buffered before a replacement or removal, including a whole subtree.
+    if let Some(first) = batch.files.first() {
+        let newer = database.browse.take_watched_paths(first.file.root_id);
+        if !newer.is_empty() {
+            batch.files.retain(|file| {
+                file.external_identity
+                    .as_ref()
+                    .is_none_or(|entry| !entry.path.ancestors().any(|path| newer.contains(path)))
+            });
+        }
+    }
     if let Some(guard) = guard {
         return database.commit_scan_batch_for_task_attempt(
             batch,
@@ -763,55 +416,357 @@ fn commit_scan_batch(
     database.commit_scan_batch(batch)
 }
 
-/// Commit a batch of folder rows (the structure-first pass) in one transaction
-/// and record their assigned ids by path so descendant folders/files resolve
-/// their parent. `commit_scan_batch` returns folder ids in the same order as the
-/// input folders, so we zip the buffered paths back to the returned ids.
-#[allow(clippy::too_many_arguments)]
-fn flush_scan_folders(
-    database: &mut Database,
-    root_id: i64,
-    scan_generation: Option<i64>,
-    options: &mut ScanOptions<'_>,
-    pending_folders: &mut Vec<(PathBuf, FolderUpsert)>,
-    folder_ids: &mut HashMap<PathBuf, i64>,
-    summary: &mut ScanSummary,
-    items_seen: &mut i64,
+struct EntryInfo {
+    identity: String,
+    size: i64,
+    mtime: i64,
+    ctime: Option<i64>,
+    stamp: Vec<u8>,
+}
+
+enum DirectoryEntry {
+    Folder(Option<i64>),
+    File(Option<EntryInfo>),
+    Other,
+}
+
+fn visit_directory(
+    directory: &Path,
+    network: bool,
+    mut accept: impl FnMut(&Path, DirectoryEntry) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    if pending_folders.is_empty() {
+    #[cfg(windows)]
+    if network && windows::visit(directory, &mut accept)? {
         return Ok(());
     }
-    let drained: Vec<(PathBuf, FolderUpsert)> = std::mem::take(pending_folders);
-    let (paths, folders): (Vec<PathBuf>, Vec<FolderUpsert>) = drained.into_iter().unzip();
-    let batch = ScanWriteBatch {
-        folders,
-        files: Vec::new(),
-        scan_generation,
-    };
-    observe_scan_batch(options, batch.folders.len(), 0);
-    check_scan_cancelled(options)?;
-    ensure_root_enabled(database, root_id)?;
-    let result = commit_scan_batch_with_optional_task_guard(database, batch, options)?;
-    for (path, folder_id) in paths.into_iter().zip(result.folder_ids.into_iter()) {
-        folder_ids.insert(path, folder_id);
-        summary.folders_seen += 1;
+    #[cfg(not(windows))]
+    let _ = network;
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink()
+            || (cfg!(windows) && crate::sync::file_policy::is_link(&entry.metadata()?))
+        {
+            continue;
+        }
+        let kind = if kind.is_dir() {
+            DirectoryEntry::Folder(metadata_time(
+                entry.metadata().ok().as_ref(),
+                TimeField::Modified,
+            ))
+        } else if kind.is_file() {
+            DirectoryEntry::File(None)
+        } else {
+            DirectoryEntry::Other
+        };
+        accept(&entry.path(), kind)?;
     }
-    // `items_seen` is counted once per walked entry by the main file pass (which
-    // still walks every folder); the structure-first pass must NOT also count
-    // folders here or they would be double-counted.
-    emit_progress(options, *items_seen, summary);
-    check_scan_cancelled(options)?;
     Ok(())
 }
 
-fn parent_folder_id(path: &Path, folder_ids: &HashMap<PathBuf, i64>) -> anyhow::Result<i64> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("scan path has no parent: {}", path.display()))?;
-    folder_ids
-        .get(parent)
-        .copied()
-        .ok_or_else(|| anyhow::anyhow!("missing scanned parent folder id for {}", parent.display()))
+const FIRST_PAGE_FILES: usize = 96;
+// Reuse directory entries for typical trees. Larger trees retain only the first screen.
+const MAX_STAGED_FILES: usize = 32_768;
+
+#[derive(Default)]
+struct OrderedFiles {
+    entries: std::collections::BTreeMap<(String, usize), Option<EntryInfo>>,
+    truncated: bool,
+}
+
+impl OrderedFiles {
+    fn stage(&mut self, key: (String, usize), entry: Option<EntryInfo>, cold: bool) {
+        if self.truncated {
+            if self
+                .entries
+                .last_key_value()
+                .is_none_or(|(last, _)| &key >= last)
+            {
+                return;
+            }
+            self.entries.pop_last();
+        }
+        self.entries.insert(key, entry);
+        if self.entries.len() > MAX_STAGED_FILES {
+            self.truncated = true;
+            let keep = if cold { FIRST_PAGE_FILES } else { 0 };
+            self.entries = std::mem::take(&mut self.entries)
+                .into_iter()
+                .take(keep)
+                .collect();
+        }
+    }
+}
+
+fn scan_tree(
+    database: &mut Database,
+    root: &RootRecord,
+    scope: &Path,
+    scope_id: i64,
+    generation: Option<i64>,
+    all_files: bool,
+    options: &mut ScanOptions<'_>,
+) -> anyhow::Result<ScanSummary> {
+    let root_path = Path::new(&root.path);
+    let volume = crate::library_path::local_file_identity(root_path)?.into_bytes();
+    let activity = database
+        .browse
+        .begin(root.id, scope_id, generation.is_some());
+    let mut summary = ScanSummary {
+        folders_seen: 1,
+        media_files_seen: 0,
+        files_seen: 0,
+        skipped_files: 0,
+    };
+    let mut seen = 0;
+    emit_progress(options, seen, None, &summary);
+    #[cfg(windows)]
+    let network = windows::is_remote(root_path)
+        && options.root_binding_guard.is_none()
+        && database
+            .sync_root_binding_token_for_root_id(root.id)?
+            .is_none();
+    #[cfg(not(windows))]
+    let network = false;
+    let mut ordered = OrderedFiles::default();
+    let mut queue = VecDeque::from([(scope.to_path_buf(), scope_id, None)]);
+    let mut directories = Vec::new();
+    let mut total_files = 0;
+    while let Some((dir, folder_id, parent)) = queue.pop_front() {
+        check_scan_cancelled(options)?;
+        crate::sync::file_policy::require_no_links(root_path, &dir)?;
+        let mut children = Vec::new();
+        let mut count = 0;
+        visit_directory(&dir, network, |path, kind| {
+            check_scan_cancelled(options)?;
+            match kind {
+                DirectoryEntry::Folder(mtime) => {
+                    if !database.is_owned_collection_path(root_path, path)? {
+                        children.push((path.to_path_buf(), mtime));
+                    }
+                }
+                DirectoryEntry::File(entry)
+                    if all_files || media_kind_for_extension(&extension(path)).is_some() =>
+                {
+                    if database.is_collection_control(root_path, path)? {
+                        return Ok(());
+                    }
+                    count += 1;
+                    if count % 512 == 0 {
+                        activity.count(folder_id, parent, 512);
+                    }
+                    // Match SQLite's name + id order so later batches only append to the grid.
+                    if !ordered.truncated || root.last_scan_at.is_none() {
+                        let key = (
+                            crate::sync::file_policy::unicode_name(path)?,
+                            directories.len(),
+                        );
+                        ordered.stage(key, entry, root.last_scan_at.is_none());
+                    }
+                }
+                _ => {
+                    if !database.is_collection_control(root_path, path)? {
+                        summary.skipped_files += 1;
+                        seen += 1;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        activity.count(folder_id, parent, count % 512);
+        if count > 0 {
+            directories.push((dir, folder_id));
+            total_files += count;
+        }
+        children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for chunk in children.chunks(options.write_batch_size.max(256)) {
+            let folders = chunk
+                .iter()
+                .map(|(path, mtime)| {
+                    Ok(FolderUpsert {
+                        root_id: root.id,
+                        parent_id: Some(folder_id),
+                        name: crate::sync::file_policy::unicode_name(path)?,
+                        path_hash: hash_path(path),
+                        mtime: *mtime,
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            observe_scan_batch(options, folders.len(), 0);
+            check_scan_cancelled(options)?;
+            ensure_root_enabled(database, root.id)?;
+            let result = commit_scan_batch_with_optional_task_guard(
+                database,
+                ScanWriteBatch {
+                    folders,
+                    files: Vec::new(),
+                    scan_generation: generation,
+                },
+                options,
+            )?;
+            for ((path, _), id) in chunk.iter().zip(result.folder_ids) {
+                queue.push_back((path.clone(), id, Some(folder_id)));
+            }
+            summary.folders_seen += chunk.len();
+            seen += chunk.len() as i64;
+            emit_progress(options, seen, None, &summary);
+        }
+    }
+
+    let total = seen + total_files;
+    activity.finish_count();
+    emit_progress(options, seen, Some(total), &summary);
+    check_scan_cancelled(options)?;
+    let mut pending = Vec::new();
+    let batch_size = options.write_batch_size.max(1);
+    let mut accept = |database: &mut Database,
+                      options: &mut ScanOptions<'_>,
+                      folder_id: i64,
+                      path: &Path,
+                      entry: Option<EntryInfo>|
+     -> anyhow::Result<()> {
+        check_scan_cancelled(options)?;
+        if database.is_collection_control(root_path, path)? {
+            return Ok(());
+        }
+        let ext = extension(path);
+        let kind = media_kind_for_extension(&ext);
+        if kind.is_none() && !all_files {
+            return Ok(());
+        }
+        let name = crate::sync::file_policy::unicode_name(path)?;
+        let fast_entry = match entry {
+            Some(entry)
+                if database.can_defer_network_fingerprint(
+                    folder_id,
+                    &name,
+                    &volume,
+                    &entry.identity,
+                    &entry.stamp,
+                )? =>
+            {
+                Some(entry)
+            }
+            _ => None,
+        };
+        let (entry, fingerprint) = match fast_entry {
+            Some(entry) => (entry, None),
+            None => {
+                crate::sync::file_policy::require_no_links(root_path, path)?;
+                let metadata = match std::fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_file() => metadata,
+                    Ok(_) => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) => return Err(error.into()),
+                };
+                let identity = crate::library_path::local_file_identity(path)?;
+                let (hash, stamp) = crate::sync::identity::observed_fingerprint(
+                    database,
+                    path,
+                    &volume,
+                    identity.as_bytes(),
+                    || check_scan_cancelled(options).map_err(std::io::Error::other),
+                )?;
+                (
+                    EntryInfo {
+                        identity,
+                        size: i64::try_from(metadata.len())?,
+                        mtime: metadata_time(Some(&metadata), TimeField::Modified).unwrap_or(0),
+                        ctime: metadata_time(Some(&metadata), TimeField::Created),
+                        stamp,
+                    },
+                    Some(hash),
+                )
+            }
+        };
+        let rename_candidates = database.absent_external_identity_candidates(
+            root.id,
+            &volume,
+            entry.identity.as_bytes(),
+            fingerprint.as_deref(),
+            path,
+        )?;
+        pending.push(ScanFileUpsert {
+            file: FileUpsert {
+                root_id: root.id,
+                folder_id,
+                name,
+                ext,
+                size: entry.size,
+                mtime: entry.mtime,
+                ctime: entry.ctime,
+                file_key: (!entry.identity.is_empty()).then(|| entry.identity.clone()),
+            },
+            media_kind: kind.map(ToOwned::to_owned),
+            external_identity: Some(ExternalFileIdentity {
+                volume_identity: volume.clone(),
+                rename_candidates,
+                file_identity: entry.identity.into_bytes(),
+                content_fingerprint: fingerprint,
+                source_stamp: Some(entry.stamp),
+                path: path.to_path_buf(),
+            }),
+        });
+        summary.media_files_seen += usize::from(kind.is_some());
+        summary.files_seen += 1;
+        seen += 1;
+        emit_progress(options, seen, Some(total.max(seen)), &summary);
+        check_scan_cancelled(options)?;
+        // Publish the first screen promptly. Subsequent writes amortize
+        // transaction cost, including in a large interactive subtree.
+        let limit = if summary.files_seen <= 16 {
+            batch_size.min(16)
+        } else if summary.files_seen == FIRST_PAGE_FILES {
+            1
+        } else if batch_size == INTERACTIVE_SCAN_WRITE_BATCH_SIZE {
+            32
+        } else {
+            batch_size
+        };
+        if pending.len() >= limit {
+            flush_scan_files(database, root.id, generation, options, &mut pending)?;
+        }
+        Ok(())
+    };
+    let mut published = std::collections::HashSet::new();
+    for ((name, index), entry) in ordered.entries {
+        if activity.invalidated() {
+            break;
+        }
+        let (dir, folder_id) = &directories[index];
+        accept(database, options, *folder_id, &dir.join(&name), entry)?;
+        published.insert((name, index));
+    }
+    if total_files > published.len() as i64 {
+        for (index, (dir, folder_id)) in directories.into_iter().enumerate() {
+            check_scan_cancelled(options)?;
+            ensure_root_binding_current(database, options)?;
+            crate::sync::file_policy::require_no_links(root_path, &dir)?;
+            if database.is_owned_collection_path(root_path, &dir)? {
+                continue;
+            }
+            visit_directory(&dir, network, |path, kind| {
+                if let DirectoryEntry::File(entry) = kind {
+                    if published.is_empty()
+                        || !published
+                            .contains(&(crate::sync::file_policy::unicode_name(path)?, index))
+                    {
+                        accept(database, options, folder_id, path, entry)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+    flush_scan_files(database, root.id, generation, options, &mut pending)?;
+    check_scan_cancelled(options)?;
+    ensure_root_enabled(database, root.id)?;
+    ensure_root_binding_current(database, options)?;
+    if let Some(generation) = generation {
+        reconcile_scan_completion_with_optional_writer(database, root.id, generation, options)?;
+    }
+    activity.complete();
+    Ok(summary)
 }
 
 fn flush_scan_files(
@@ -825,6 +780,7 @@ fn flush_scan_files(
         return Ok(());
     }
 
+    ensure_root_binding_current(database, options)?;
     observe_scan_batch(options, 0, pending_files.len());
     check_scan_cancelled(options)?;
     ensure_root_enabled(database, root_id)?;
@@ -837,6 +793,7 @@ fn flush_scan_files(
         },
         options,
     )?;
+    database.browse.batch_published(root_id);
     Ok(())
 }
 
@@ -874,11 +831,16 @@ fn check_scan_cancelled(options: &mut ScanOptions<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn emit_progress(options: &mut ScanOptions<'_>, items_seen: i64, summary: &ScanSummary) {
+fn emit_progress(
+    options: &mut ScanOptions<'_>,
+    items_seen: i64,
+    items_total: Option<i64>,
+    summary: &ScanSummary,
+) {
     if let Some(callback) = options.progress_callback.as_deref_mut() {
         callback(TaskScanProgress {
             items_seen,
-            items_total: None,
+            items_total,
             folders_seen: summary.folders_seen as i64,
             media_files_seen: summary.media_files_seen as i64,
             files_seen: summary.files_seen as i64,
@@ -1008,6 +970,138 @@ mod tests {
     #[test]
     fn scan_options_interactive_profile_uses_single_file_write_batch() {
         assert_eq!(ScanOptions::interactive().write_batch_size, 1);
+    }
+
+    #[test]
+    fn scan_counts_direct_and_recursive_files_before_publishing_the_name_sorted_first_page() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("root");
+        let child = dir.join("child");
+        fs::create_dir_all(child.join("nested")).unwrap();
+        fs::write(child.join("nested/alpha.png"), b"image").unwrap();
+        fs::write(child.join("notes.txt"), b"text").unwrap();
+        for number in 0..100 {
+            fs::write(dir.join(format!("z{number:03}.jpg")), b"image").unwrap();
+        }
+        let mut db = Database::open(&temp.path().join("library.sqlite")).unwrap();
+        db.apply_migrations().unwrap();
+        let root_id = add_test_root(&db, &dir, "inventory");
+        db.browse.set_watching(root_id, true);
+        let child_id = db
+            .ensure_folder_chain_for_path(root_id, &dir, &child)
+            .unwrap();
+        let root = test_root(&db, root_id);
+        let reader = db.reopen().unwrap().unwrap();
+        let mut counted = false;
+        let mut first_page = false;
+        let mut progress = |p: TaskScanProgress| {
+            if !counted && p.items_total.is_some() {
+                assert_eq!(p.files_seen, 0);
+                assert_eq!(p.items_total, Some(104));
+                let status = reader.browse.status(root_id, None, true);
+                assert!(!status.counting);
+                assert_eq!(status.file_count, Some(102));
+                assert_eq!(
+                    reader
+                        .browse
+                        .status(root_id, root.root_folder_id, false)
+                        .file_count,
+                    Some(100)
+                );
+                assert_eq!(
+                    reader
+                        .browse
+                        .status(root_id, Some(child_id), false)
+                        .file_count,
+                    Some(1)
+                );
+                assert_eq!(
+                    reader
+                        .browse
+                        .status(root_id, Some(child_id), true)
+                        .file_count,
+                    Some(2)
+                );
+                assert_eq!(test_root(&reader, root_id).file_count, 0);
+                counted = true;
+            }
+            if p.files_seen == 17 {
+                let page = reader
+                    .list_media_page(MediaPageQuery {
+                        root_id: Some(root_id),
+                        folder_id: None,
+                        include_descendants: true,
+                        limit: 16,
+                        offset: None,
+                        cursor: None,
+                        sort: "name_asc".to_string(),
+                        kind: None,
+                    })
+                    .unwrap();
+                assert_eq!(page.items.len(), 16);
+                assert_eq!(page.items[0].name, "alpha.png");
+                first_page = true;
+            }
+        };
+        let summary = scan_root_with_progress(&mut db, &root, &mut progress).unwrap();
+        assert!(counted && first_page);
+        assert_eq!(summary.files_seen, 102);
+        assert_eq!(test_root(&db, root_id).file_count, 102);
+        let settled = reader.browse.status(root_id, None, true);
+        assert!(!settled.counting);
+        assert!(settled.file_count.is_none() && settled.revision > 0);
+        assert!(
+            reader
+                .browse
+                .status(root_id, Some(child_id), true)
+                .covered_by_watch
+        );
+        db.browse.set_watching(root_id, false);
+        assert!(
+            !reader
+                .browse
+                .status(root_id, Some(child_id), true)
+                .covered_by_watch
+        );
+    }
+
+    #[test]
+    fn large_tree_stages_only_the_first_page_even_when_names_arrive_in_reverse() {
+        let mut files = OrderedFiles::default();
+        for i in (0..MAX_STAGED_FILES + 100).rev() {
+            files.stage((format!("{i:06}.jpg"), i % 3), None, true);
+        }
+        assert!(files.truncated);
+        assert_eq!(files.entries.len(), FIRST_PAGE_FILES);
+        for (i, (name, index)) in files.entries.keys().enumerate() {
+            assert_eq!(name, &format!("{i:06}.jpg"));
+            assert_eq!(*index, i % 3);
+        }
+    }
+
+    #[test]
+    fn watch_change_during_count_rechecks_the_directory_listing() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("root");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old.png"), b"old").unwrap();
+        let mut db = Database::open(&temp.path().join("library.sqlite")).unwrap();
+        db.apply_migrations().unwrap();
+        let root_id = add_test_root(&db, &dir, "inventory");
+        let root = test_root(&db, root_id);
+        let browse = db.browse.clone();
+        let mut changed = false;
+        let mut progress = |p: TaskScanProgress| {
+            if !changed && p.items_total.is_some() {
+                fs::rename(dir.join("old.png"), dir.join("new.png")).unwrap();
+                browse.watch_changed(root_id, Some(&dir.join("old.png")));
+                changed = true;
+            }
+        };
+        let summary = scan_root_with_progress(&mut db, &root, &mut progress).unwrap();
+        assert!(changed);
+        assert_eq!(summary.files_seen, 1);
+        assert_eq!(test_root(&db, root_id).file_count, 1);
     }
 
     #[test]
@@ -1670,6 +1764,8 @@ mod tests {
         )
         .expect_err("cancelled task should stop scan");
         assert!(error.to_string().contains("cancelled"));
+        let status = database.browse.status(root_id, None, true);
+        assert!(!status.counting && status.file_count.is_none());
 
         let media = database
             .list_media_page(MediaPageQuery {
@@ -1872,7 +1968,37 @@ mod tests {
             .expect("get thumbnail")
             .expect("thumbnail exists");
         assert_eq!(thumbnail.state, "ready");
-
+        let before = database.get_media(file_id).unwrap().unwrap();
+        assert_eq!(before.content_version, media.items[0].content_version);
+        let mtime = fs::metadata(&image_path).unwrap().modified().unwrap();
+        let mut bytes = fs::read(&image_path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&image_path, bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&image_path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        scan_root(&mut database, &root_record).unwrap();
+        let after = database.get_media(file_id).unwrap().unwrap();
+        assert_eq!((before.size, before.mtime), (after.size, after.mtime));
+        assert_ne!(before.content_version, after.content_version);
+        let reset = database
+            .get_thumbnail(file_id, crate::thumbnails::GRID_320_PROFILE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reset.state, "pending");
+        assert!(reset.source_fingerprint.is_none());
+        let cached: bool = database
+            .connection_for_fsops()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM thumbs WHERE file_id=?1)",
+                [file_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!cached);
         fs::remove_dir_all(temp_root).expect("cleanup temp root");
     }
 

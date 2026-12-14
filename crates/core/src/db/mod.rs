@@ -72,6 +72,7 @@ fn hex_string(bytes: &[u8]) -> String {
 }
 
 pub struct Database {
+    pub(crate) browse: crate::scan::BrowseActivity,
     storage_policy: crate::sync::file_policy::StoragePathPolicy,
     decoder_context: Option<(
         crate::plugins::decoder::DecoderManager,
@@ -201,6 +202,7 @@ pub struct ThumbnailStateUpsert {
     pub source_fingerprint: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct ThumbnailTaskRequest {
     pub thumbnail: ThumbnailRecord,
@@ -217,7 +219,7 @@ pub struct ThumbnailPriorityScopeSyncResult {
     pub promoted_pending_task_ids: Vec<i64>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThumbnailCacheScope {
     pub root_id: Option<i64>,
     pub folder_id: Option<i64>,
@@ -317,6 +319,7 @@ pub const THUMBNAIL_AHEAD_PRIORITY: i64 = 20;
 pub const THUMBNAIL_VISIBLE_PRIORITY: i64 = 30;
 pub const THUMBNAIL_SELECTED_PRIORITY: i64 = 40;
 pub const INTERACTIVE_FOLDER_SCAN_TASK_PRIORITY: i64 = 50;
+pub const WATCH_FOLDER_SCAN_TASK_PRIORITY: i64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThumbnailTaskPriority {
@@ -481,6 +484,7 @@ pub struct MediaRecord {
     pub ext: String,
     pub size: i64,
     pub mtime: i64,
+    pub content_version: String,
     pub kind: Option<String>,
     pub presentation: FilePresentation,
     pub width: Option<i64>,
@@ -523,6 +527,54 @@ pub struct ThumbnailRecord {
     pub source_fingerprint: Option<String>,
     pub served_by: Option<String>,
     pub updated_at: Option<i64>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ThumbBlobMetadata {
+    pub width: i64,
+    pub height: i64,
+    pub byte_size: i64,
+    pub output_format: String,
+}
+
+#[derive(Debug)]
+struct ActiveThumbnailTask {
+    id: i64,
+    attempt: i64,
+    priority: i64,
+    pending: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct ThumbnailSnapshot {
+    pub thumbnail: ThumbnailRecord,
+    pub blob: Option<ThumbBlobMetadata>,
+    task: Option<ActiveThumbnailTask>,
+}
+
+impl ThumbnailSnapshot {
+    pub fn needs_request(&self, priority: ThumbnailTaskPriority) -> bool {
+        crate::thumbnails::is_pending_status(&self.thumbnail.state)
+            && !self
+                .task
+                .as_ref()
+                .is_some_and(|task| task.priority >= priority.task_priority())
+    }
+
+    pub fn pending_wakeup(&self) -> Option<(i64, i64, i64)> {
+        let task = self.task.as_ref()?;
+        (task.pending && crate::thumbnails::is_pending_status(&self.thumbnail.state)).then_some((
+            task.id,
+            task.attempt,
+            task.priority,
+        ))
+    }
+}
+
+pub(crate) struct DisplayThumbBlob {
+    pub file_id: i64,
+    pub output_format: String,
+    pub data: Vec<u8>,
 }
 
 #[allow(dead_code)]
@@ -762,17 +814,12 @@ impl From<rusqlite::Error> for TagError {
     }
 }
 
-/// Decision returned by [`Database::request_thumbnail_task_in_transaction`] so
-/// the same logic can run standalone or batched inside one transaction.
-/// `terminal_thumbnail` is `Some` only on the no-op terminal path, letting the
-/// non-batched wrapper reproduce its exact original return without a second
-/// query.
 struct ThumbnailTaskRequestOutcome {
     task_id: Option<i64>,
+    #[cfg(test)]
     queued: bool,
     accepted: bool,
     should_enqueue: bool,
-    terminal_thumbnail: Option<ThumbnailRecord>,
 }
 
 /// Outcome of [`Database::mark_root_for_purge`].
@@ -921,8 +968,12 @@ impl Database {
             configure_file_database_wal(&connection)?;
         }
         connection.pragma_update(None, "foreign_keys", "ON")?;
+        // Keep a complete scan batch's recurring statements resident alongside
+        // task progress and browsing queries on the shared writer.
+        connection.set_prepared_statement_cache_capacity(64);
         register_thumbnail_cache_sql_functions(&connection)?;
         Ok(Self {
+            browse: Default::default(),
             storage_policy: Default::default(),
             catalog_pin: None,
             connection,
@@ -967,6 +1018,18 @@ impl Database {
         database.catalog_pin = Some((directory, file));
         database.decoder_context = self.decoder_context.clone();
         database.storage_policy.source = self.storage_policy.source.clone();
+        database.browse = self.browse.clone();
+        Ok(Some(database))
+    }
+
+    pub(crate) fn reopen_for_thumbnail_worker(&self) -> anyhow::Result<Option<Self>> {
+        let Some(database) = self.reopen()? else {
+            return Ok(None);
+        };
+        // These connections perform point lookups, with a separate page cache per decoder.
+        database
+            .connection
+            .pragma_update(None, "cache_size", -4096)?;
         Ok(Some(database))
     }
 
@@ -986,6 +1049,11 @@ impl Database {
     pub fn is_internal_storage_path(&self, root: &Path, path: &Path) -> anyhow::Result<bool> {
         self.storage_policy.excludes(root, path)
     }
+    // The parent directory has already passed the storage and link checks.
+    pub(crate) fn is_collection_control(&self, root: &Path, path: &Path) -> anyhow::Result<bool> {
+        crate::sync::file_policy::is_owned_path(&self.connection, root, path)
+    }
+
     pub fn is_owned_collection_path(&self, root: &Path, path: &Path) -> anyhow::Result<bool> {
         Ok(self.is_internal_storage_path(root, path)?
             || crate::sync::file_policy::is_owned_path(&self.connection, root, path)?)
@@ -1915,6 +1983,22 @@ impl Database {
             self.connection
                 .execute_batch(migrations::NOTEBOOK_SEARCH_PARTS_MIGRATION)?;
         }
+        if !self.migration_applied(43)? {
+            self.connection
+                .execute_batch(migrations::FILE_CACHE_REVISION_MIGRATION)?;
+        }
+        if !self.migration_applied(44)? {
+            self.connection
+                .execute_batch(migrations::FOLDER_FILE_COUNTS_MIGRATION)?;
+        }
+        if !self.migration_applied(45)? {
+            self.connection
+                .execute_batch(migrations::THUMBNAIL_WORKER_QUEUES_MIGRATION)?;
+        }
+        if !self.migration_applied(46)? {
+            self.connection
+                .execute_batch(migrations::THUMBNAIL_METADATA_MIGRATION)?;
+        }
         self.backfill_media_fts_if_empty()?;
         self.checkpoint_wal_if_larger_than(WAL_TRUNCATE_THRESHOLD_BYTES)?;
         Ok(())
@@ -2245,18 +2329,23 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn enabled_root_paths(&self) -> anyhow::Result<Vec<(i64, String)>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id, path FROM roots WHERE enabled=1 AND pending_delete_at IS NULL ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn list_roots(&self) -> anyhow::Result<Vec<RootRecord>> {
         let mut statement = self.connection.prepare(
             r#"
             SELECT roots.id, roots.path, roots.display_name, roots.enabled, roots.created_at,
                    roots.last_scan_at,
                    root_folder.id AS root_folder_id,
-                   (
-                       SELECT COUNT(*)
-                       FROM files
-                       WHERE files.root_id = roots.id AND files.status = 'active' AND files.browse_visible=1
-                   ) AS media_count,
-                   (SELECT COUNT(*) FROM files WHERE files.root_id=roots.id AND files.status='active') AS file_count, roots.icon, roots.color
+                   (SELECT COALESCE(SUM(media_count), 0) FROM folder_file_counts WHERE root_id=roots.id) AS media_count,
+                   (SELECT COALESCE(SUM(file_count), 0) FROM folder_file_counts WHERE root_id=roots.id) AS file_count,
+                   roots.icon, roots.color
             FROM roots
             LEFT JOIN folders root_folder
               ON root_folder.root_id = roots.id
@@ -2281,12 +2370,9 @@ impl Database {
             SELECT roots.id, roots.path, roots.display_name, roots.enabled, roots.created_at,
                    roots.last_scan_at,
                    root_folder.id AS root_folder_id,
-                   (
-                       SELECT COUNT(*)
-                       FROM files
-                       WHERE files.root_id = roots.id AND files.status = 'active' AND files.browse_visible=1
-                   ) AS media_count,
-                   (SELECT COUNT(*) FROM files WHERE files.root_id=roots.id AND files.status='active') AS file_count, roots.icon, roots.color
+                   (SELECT COALESCE(SUM(media_count), 0) FROM folder_file_counts WHERE root_id=roots.id) AS media_count,
+                   (SELECT COALESCE(SUM(file_count), 0) FROM folder_file_counts WHERE root_id=roots.id) AS file_count,
+                   roots.icon, roots.color
             FROM roots
             LEFT JOIN folders root_folder
               ON root_folder.root_id = roots.id
@@ -2911,6 +2997,62 @@ impl Database {
         )
     }
 
+    pub(crate) fn queue_watched_folder_scan(
+        &self,
+        root_id: i64,
+        folder_id: i64,
+        token: Option<&SyncRootBindingToken>,
+    ) -> anyhow::Result<Option<i64>> {
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        if let Some(token) = token {
+            Self::require_sync_root_binding_token_in_transaction(&transaction, token)?;
+        }
+        ensure_root_enabled_in_transaction(&transaction, root_id)?;
+        // A pending parent already covers new descendants. A running scan may have passed them.
+        let covered: bool = transaction.query_row(
+            "WITH RECURSIVE ancestors(id) AS (
+                SELECT ?1 UNION ALL
+                SELECT folders.parent_id FROM folders JOIN ancestors ON folders.id=ancestors.id
+                WHERE folders.parent_id IS NOT NULL
+             )
+             SELECT EXISTS(SELECT 1 FROM tasks WHERE root_id=?2 AND status='pending'
+              AND (kind='root_scan' OR (kind='interactive_folder_scan' AND priority=?3
+                   AND folder_id IN (SELECT id FROM ancestors))))",
+            (folder_id, root_id, WATCH_FOLDER_SCAN_TASK_PRIORITY),
+            |row| row.get(0),
+        )?;
+        if covered {
+            return Ok(None);
+        }
+        transaction.execute(
+            "INSERT INTO tasks(kind,priority,status,root_id,folder_id,created_at,updated_at,
+                               root_uuid,local_binding_uuid,binding_generation)
+             VALUES('interactive_folder_scan',?1,'pending',?2,?3,?4,?4,?5,?6,?7)",
+            rusqlite::params![
+                WATCH_FOLDER_SCAN_TASK_PRIORITY,
+                root_id,
+                folder_id,
+                unix_timestamp(),
+                token.map(|t| t.root_uuid.as_slice()),
+                token.map(|t| t.local_binding_uuid.as_slice()),
+                token
+                    .map(|t| i64::try_from(t.binding_generation))
+                    .transpose()?
+            ],
+        )?;
+        let task_id = transaction.last_insert_rowid();
+        let appended = self.publish_task_notification_in_transaction(
+            &transaction,
+            task_id,
+            Some(NotificationOrigin::Background),
+            notification_outbox::PublishMode::Phase,
+        )?;
+        transaction.commit()?;
+        self.publish_task_notification_after_commit(appended);
+        Ok(Some(task_id))
+    }
+
     pub fn create_interactive_folder_scan_task_with_origin(
         &self,
         folder_id: i64,
@@ -2937,11 +3079,13 @@ impl Database {
             FROM tasks
             WHERE kind = 'interactive_folder_scan'
               AND root_id = ?1
-              AND status = 'pending'
+              AND status = 'pending' AND priority != ?2
             ORDER BY created_at DESC, id DESC
             "#,
         )?;
-        let rows = statement.query_map([root_id], |row| row.get::<_, i64>(0))?;
+        let rows = statement.query_map([root_id, WATCH_FOLDER_SCAN_TASK_PRIORITY], |row| {
+            row.get::<_, i64>(0)
+        })?;
         let mut pending_task_ids = Vec::new();
         for row in rows {
             pending_task_ids.push(row?);
@@ -3118,7 +3262,7 @@ impl Database {
     }
 
     pub fn list_pending_root_scan_task_ids(&self) -> anyhow::Result<Vec<i64>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             r#"
             SELECT tasks.id
             FROM tasks
@@ -3141,7 +3285,7 @@ impl Database {
     /// `enabled = 0` (see `mark_root_for_purge`), so requiring enabled=1 would
     /// exclude the very tasks this drain exists to resume.
     pub fn list_pending_root_purge_task_ids(&self) -> anyhow::Result<Vec<i64>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             r#"
             SELECT id FROM tasks
             WHERE kind = 'root_purge' AND status = 'pending'
@@ -3157,7 +3301,7 @@ impl Database {
     }
 
     pub fn list_pending_interactive_folder_scan_task_ids(&self) -> anyhow::Result<Vec<i64>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             r#"
             SELECT tasks.id
             FROM tasks
@@ -3189,10 +3333,10 @@ impl Database {
               JOIN roots ON roots.id = folders.root_id AND roots.enabled = 1
               WHERE tasks.kind = 'interactive_folder_scan'
                 AND tasks.root_id = ?1
-                AND tasks.status = 'pending'
+                AND tasks.status = 'pending' AND tasks.priority != ?2
             )
             "#,
-            [root_id],
+            [root_id, WATCH_FOLDER_SCAN_TASK_PRIORITY],
             |row| row.get(0),
         )?;
         Ok(exists != 0)
@@ -3223,71 +3367,46 @@ impl Database {
         Ok(task_ids)
     }
 
-    pub fn list_pending_foreground_thumbnail_task_ids(&self) -> anyhow::Result<Vec<i64>> {
-        let mut statement = self.connection.prepare(
+    pub(crate) fn list_pending_foreground_thumbnail_task_ids(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<i64>> {
+        let mut statement = self.connection.prepare_cached(
             r#"
             SELECT tasks.id
-            FROM tasks
-            JOIN files ON files.id = tasks.file_id AND files.status = 'active' AND files.browse_visible=1
+            FROM tasks INDEXED BY idx_tasks_pending_thumb_foreground
+            JOIN files ON files.id = tasks.file_id AND files.status = 'active' AND files.browse_visible = 1
             JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
-            WHERE tasks.kind = 'thumbnail'
-              AND tasks.status = 'pending'
-              AND tasks.priority > ?1
-            ORDER BY
-              tasks.priority DESC,
-              tasks.attempt_generation DESC,
-              tasks.updated_at DESC,
-              tasks.id DESC
+            WHERE tasks.kind = 'thumbnail' AND tasks.status = 'pending' AND tasks.priority > 0
+            ORDER BY tasks.priority DESC, tasks.attempt_generation DESC, tasks.updated_at DESC, tasks.id DESC
+            LIMIT ?1
             "#,
         )?;
-        let rows = statement.query_map([THUMBNAIL_BACKGROUND_PRIORITY], |row| row.get(0))?;
-
-        let mut task_ids = Vec::new();
-        for row in rows {
-            task_ids.push(row?);
-        }
-        Ok(task_ids)
+        let rows = statement.query_map([limit], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub fn list_pending_background_thumbnail_task_ids(&self) -> anyhow::Result<Vec<i64>> {
-        let mut statement = self.connection.prepare(
+    pub(crate) fn list_pending_background_thumbnail_task_ids(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<i64>> {
+        let mut statement = self.connection.prepare_cached(
             r#"
             SELECT tasks.id
-            FROM tasks
-            JOIN files ON files.id = tasks.file_id AND files.status = 'active' AND files.browse_visible=1
+            FROM tasks INDEXED BY idx_tasks_pending_thumb_background
+            JOIN files ON files.id = tasks.file_id AND files.status = 'active' AND files.browse_visible = 1
             JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
-            WHERE tasks.kind = 'thumbnail'
-              AND tasks.status = 'pending'
-              AND tasks.priority <= ?1
-            ORDER BY tasks.priority DESC, tasks.created_at ASC, tasks.id ASC
+            WHERE tasks.kind = 'thumbnail' AND tasks.status = 'pending' AND tasks.priority <= 0
+            ORDER BY tasks.priority DESC, tasks.created_at, tasks.id
+            LIMIT ?1
             "#,
         )?;
-        let rows = statement.query_map([THUMBNAIL_BACKGROUND_PRIORITY], |row| row.get(0))?;
-
-        let mut task_ids = Vec::new();
-        for row in rows {
-            task_ids.push(row?);
-        }
-        Ok(task_ids)
+        let rows = statement.query_map([limit], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub(crate) fn has_pending_foreground_thumbnail_task(&self) -> anyhow::Result<bool> {
-        let exists: i64 = self.connection.query_row(
-            r#"
-            SELECT EXISTS(
-              SELECT 1
-              FROM tasks
-              JOIN files ON files.id = tasks.file_id AND files.status = 'active' AND files.browse_visible=1
-              JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
-              WHERE tasks.kind = 'thumbnail'
-                AND tasks.status = 'pending'
-                AND tasks.priority > ?1
-            )
-            "#,
-            [THUMBNAIL_BACKGROUND_PRIORITY],
-            |row| row.get(0),
-        )?;
-        Ok(exists != 0)
+        self.has_pending_thumbnail_task_higher_priority(THUMBNAIL_BACKGROUND_PRIORITY)
     }
 
     pub(crate) fn has_pending_foreground_thumbnail_task_for_root(
@@ -3317,7 +3436,7 @@ impl Database {
         &self,
         priority: i64,
     ) -> anyhow::Result<bool> {
-        let exists: i64 = self.connection.query_row(
+        let exists: i64 = self.connection.prepare_cached(
             r#"
             SELECT EXISTS(
               SELECT 1
@@ -3329,6 +3448,7 @@ impl Database {
                 AND tasks.priority > ?1
             )
             "#,
+        )?.query_row(
             [priority],
             |row| row.get(0),
         )?;
@@ -3441,7 +3561,7 @@ impl Database {
     }
 
     pub fn get_task(&self, task_id: i64) -> anyhow::Result<Option<TaskRecord>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             r#"
             SELECT id, kind, priority, status, root_id, folder_id, file_id, created_at, updated_at,
                    items_seen, items_total, folders_seen, media_files_seen, skipped_files,
@@ -3569,8 +3689,10 @@ impl Database {
         attempt_generation: i64,
         source_fingerprint: &str,
     ) -> anyhow::Result<()> {
-        let updated = self.connection.execute(
-            r#"
+        let updated = self
+            .connection
+            .prepare_cached(
+                r#"
             UPDATE tasks
             SET status = 'running',
                 updated_at = ?1,
@@ -3581,13 +3703,13 @@ impl Database {
               AND status = 'pending'
               AND attempt_generation = ?4
             "#,
-            (
+            )?
+            .execute((
                 unix_timestamp(),
                 source_fingerprint,
                 task_id,
                 attempt_generation,
-            ),
-        )?;
+            ))?;
         if updated == 0 {
             let Some(task) = self.get_task(task_id)? else {
                 return Err(anyhow::anyhow!("task not found: {task_id}"));
@@ -4024,7 +4146,7 @@ impl Database {
                         error = NULL
                     WHERE id = ?3 AND status IN ('failed', 'cancelled')
                     "#,
-                    (ROOT_SCAN_TASK_PRIORITY, now, task.id),
+                    (task.priority, now, task.id),
                 )?;
                 if updated != 1 {
                     return Err(anyhow::anyhow!(
@@ -4110,9 +4232,8 @@ impl Database {
         // a single-column check.
         let status: Option<String> = self
             .connection
-            .query_row("SELECT status FROM tasks WHERE id = ?1", [task_id], |row| {
-                row.get(0)
-            })
+            .prepare_cached("SELECT status FROM tasks WHERE id = ?1")?
+            .query_row([task_id], |row| row.get(0))
             .optional()?;
         Ok(status.as_deref() == Some("cancelled"))
     }
@@ -4242,164 +4363,137 @@ impl Database {
     pub fn list_media_page(&self, query: MediaPageQuery) -> anyhow::Result<Page<MediaRecord>> {
         let limit = query.limit.clamp(1, 500);
         let sort = normalize_media_sort(&query.sort);
-        let offset = query.offset.unwrap_or(0).max(0);
-        let use_offset = query.offset.is_some();
-        let sort_clause = match sort {
-            "mtime_asc" => "files.mtime ASC, files.id ASC",
-            "name_asc" => "files.name ASC, files.id ASC",
-            "name_desc" => "files.name DESC, files.id DESC",
-            _ => "files.mtime DESC, files.id DESC",
+        let offset = query.offset.map(|offset| offset.max(0));
+        let folder_id = self.media_folder_scope(&query)?;
+        let recursive = folder_id.is_some() && query.include_descendants;
+        let by_name = matches!(sort, "name_asc" | "name_desc");
+        let ascending = matches!(sort, "name_asc" | "mtime_asc");
+        let key = if by_name { "files.name" } else { "files.mtime" };
+        let direction = if ascending { "ASC" } else { "DESC" };
+        let order = format!("{key} {direction}, files.id {direction}");
+        let index = match (folder_id, query.root_id, by_name) {
+            (Some(_), _, true) => "idx_files_folder_status_name_id",
+            (Some(_), _, false) => "idx_files_folder_status_mtime_id",
+            (None, Some(_), true) => "idx_files_root_status_name_id",
+            (None, Some(_), false) => "idx_files_root_status_mtime_id",
+            (None, None, true) => "idx_files_global_name_id",
+            (None, None, false) => "idx_files_global_mtime_id",
         };
-        let mut predicates = vec!["files.status = 'active'".to_string()];
+        let index = file_browse_index(index, query.kind.as_deref());
         let mut parameters = Vec::new();
-        let mut folder_scoped = false;
-        if let Some(root_id) = query.root_id {
-            predicates.push("files.root_id = ?".to_string());
-            parameters.push(Value::Integer(root_id));
+        let mut predicates = vec!["files.status = 'active'".to_owned()];
+        let mut source = format!("files INDEXED BY {index}");
+        let mut prefix = "";
+        if let Some(id) = folder_id.filter(|_| recursive) {
+            prefix = r#"
+                WITH RECURSIVE descendant_folders(id) AS (
+                    SELECT id FROM folders WHERE id = ? AND status = 'active'
+                    UNION ALL
+                    SELECT folders.id FROM folders
+                    JOIN descendant_folders ON folders.parent_id = descendant_folders.id
+                    WHERE folders.status = 'active'
+                )
+            "#;
+            parameters.push(Value::Integer(id));
+            source = format!("descendant_folders CROSS JOIN {source}");
+            predicates.push("files.folder_id = descendant_folders.id".to_owned());
         }
-        if let Some(folder_id) = query.folder_id {
-            let root_folder_descendant_scope = if query.include_descendants {
-                match query.root_id {
-                    Some(root_id) => self
-                        .connection
-                        .query_row(
-                            "SELECT 1 FROM folders WHERE id = ?1 AND root_id = ?2 AND parent_id IS NULL",
-                            (folder_id, root_id),
-                            |_| Ok(()),
-                        )
-                        .optional()?
-                        .is_some(),
-                    None => false,
-                }
-            } else {
-                false
-            };
-            if query.include_descendants && !root_folder_descendant_scope {
-                return self
-                    .list_descendant_media_page(query, folder_id, sort, offset, use_offset, limit);
-            } else {
-                if !root_folder_descendant_scope {
-                    predicates.push("files.folder_id = ?".to_string());
-                    parameters.push(Value::Integer(folder_id));
-                    folder_scoped = true;
-                }
-            }
+        if let Some(id) = query.root_id {
+            predicates.push("files.root_id = ?".to_owned());
+            parameters.push(Value::Integer(id));
+        }
+        if let Some(id) = folder_id.filter(|_| !recursive) {
+            predicates.push("files.folder_id = ?".to_owned());
+            parameters.push(Value::Integer(id));
         }
         if let Some(kind) = query.kind.as_deref() {
             append_media_kind_predicate(&mut predicates, &mut parameters, kind);
         }
-        // Only the first page pays for COUNT(*); later pages of the same scroll
-        // reuse the client's retained total. On million-row folders this count
-        // is the dominant per-page cost.
-        let is_first_media_page = if use_offset {
-            offset == 0
+
+        let media_join = "LEFT JOIN media ON media.file_id = files.id";
+        let roots = if query.root_id.is_some() {
+            "JOIN roots ON roots.id = files.root_id AND roots.enabled = 1"
         } else {
-            query.cursor.is_none()
+            "CROSS JOIN roots ON roots.id = files.root_id AND roots.enabled = 1"
         };
-        let total_count: Option<i64> = if is_first_media_page {
-            let count_requires_media_join = query.kind.is_some();
-            let count_sql = media_count_sql(&predicates.join(" AND "), count_requires_media_join);
-            Some(self.connection.query_row(
-                &count_sql,
-                params_from_iter(parameters.clone()),
-                |row| row.get(0),
-            )?)
-        } else {
-            None
-        };
-        let cursor = if use_offset {
-            None
-        } else {
-            query
-                .cursor
-                .as_deref()
-                .map(|cursor| decode_media_cursor(cursor, sort))
-                .transpose()?
-        };
-        if let Some(cursor) = &cursor {
-            let predicate = match sort {
-                "name_asc" => "files.name > ? OR (files.name = ? AND files.id > ?)",
-                "name_desc" => "files.name < ? OR (files.name = ? AND files.id < ?)",
-                "mtime_asc" => "files.mtime > ? OR (files.mtime = ? AND files.id > ?)",
-                _ => "files.mtime < ? OR (files.mtime = ? AND files.id < ?)",
+        let is_first_media_page = offset.map_or(query.cursor.is_none(), |start| start == 0);
+        let total_count = if is_first_media_page {
+            let filter = query.kind.as_ref().map(|_| predicates.join(" AND "));
+            let count_sql = match (recursive, filter.as_deref()) {
+                (false, filter) => {
+                    media_count_sql(filter, query.root_id.is_some(), folder_id.is_some())
+                }
+                (true, Some(filter)) => format!(
+                    "{prefix} SELECT COUNT(*) FROM {source} {media_join} {roots} WHERE {filter}"
+                ),
+                (true, None) => {
+                    let root_filter = if query.root_id.is_some() {
+                        "AND c.root_id=?"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{prefix} SELECT COALESCE(SUM(c.file_count),0) FROM descendant_folders d
+                         CROSS JOIN folder_file_counts c
+                         JOIN roots ON roots.id=c.root_id AND roots.enabled=1
+                         WHERE c.folder_id=d.id {root_filter}"
+                    )
+                }
             };
-            predicates.push(format!("({predicate})"));
-            match &cursor.key {
-                MediaCursorKey::Name(name) => {
-                    parameters.push(Value::Text(name.clone()));
-                    parameters.push(Value::Text(name.clone()));
-                }
-                MediaCursorKey::Mtime(mtime) => {
-                    parameters.push(Value::Integer(*mtime));
-                    parameters.push(Value::Integer(*mtime));
-                }
-            }
+            Some(
+                self.connection
+                    .prepare_cached(&count_sql)?
+                    .query_row(params_from_iter(parameters.iter()), |row| row.get(0))?,
+            )
+        } else {
+            None
+        };
+
+        if let Some(cursor) = query.cursor.as_deref().filter(|_| offset.is_none()) {
+            let cursor = decode_media_cursor(cursor, sort)?;
+            let comparison = if ascending { ">" } else { "<" };
+            predicates.push(format!("({key}, files.id) {comparison} (?, ?)"));
+            parameters.push(match cursor.key {
+                MediaCursorKey::Name(name) => Value::Text(name),
+                MediaCursorKey::Mtime(mtime) => Value::Integer(mtime),
+            });
             parameters.push(Value::Integer(cursor.id));
         }
+        let where_clause = predicates.join(" AND ");
         parameters.push(Value::Integer(limit + 1));
-        if use_offset {
+        let offset_clause = if let Some(offset) = offset {
             parameters.push(Value::Integer(offset));
-        }
-
-        // Pin the index that already matches the scope + sort so SQLite scans it
-        // in order instead of materializing a TEMP B-TREE sort over the whole
-        // scope. Without this, a root-scoped browse (the default whole-library
-        // view) picks the mtime index and sorts ~1M rows by name per page.
-        let files_index = if folder_scoped {
-            match sort {
-                "mtime_asc" => Some("idx_files_folder_status_mtime_id"),
-                "name_asc" => Some("idx_files_folder_status_name_id"),
-                "name_desc" => Some("idx_files_folder_status_name_id"),
-                _ => Some("idx_files_folder_status_mtime_id"),
-            }
-        } else if query.root_id.is_some() {
-            match sort {
-                "mtime_asc" => Some("idx_files_root_status_mtime_id"),
-                "name_asc" => Some("idx_files_root_status_name_id"),
-                "name_desc" => Some("idx_files_root_status_name_id"),
-                _ => Some("idx_files_root_status_mtime_id"),
-            }
+            "OFFSET ?"
         } else {
-            Some(match sort {
-                "name_asc" | "name_desc" => "idx_files_global_name_id",
-                _ => "idx_files_global_mtime_id",
-            })
+            ""
         };
-        let files_index = files_index.map(|index| file_browse_index(index, query.kind.as_deref()));
-        let files_from = match files_index {
-            Some(index) => format!("files INDEXED BY {index}"),
-            None => "files".to_string(),
+        let fields = r#"
+            files.id, files.root_id, files.folder_id, files.name, files.ext,
+            files.size, files.mtime, media.kind, media.width, media.height,
+            media.duration_ms, media.codec, media.preview_placeholder, media.preview_placeholder_format,
+            media.metadata_status, files.cache_file_key,
+            thumbs.profile, thumbs.state, thumbs.short_side_px, thumbs.output_format, thumbs.cache_key,
+            thumbs.width, thumbs.height, thumbs.byte_size, thumbs.error, thumbs.source_fingerprint,
+            thumbs.served_by, thumbs.updated_at"#;
+        let thumbs_join =
+            "LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'";
+        let range = format!("WHERE {where_clause} ORDER BY {order} LIMIT ? {offset_clause}");
+        // Resolve the window by file ID before fetching metadata. The subtree sort
+        // then holds just the sort key and ID, and skipped rows never read thumbs.
+        let sql = if recursive || offset.unwrap_or(0) >= 2 * limit {
+            let filter_join = if query.kind.is_some() { media_join } else { "" };
+            format!(
+                "{prefix} SELECT {fields} FROM (
+                     SELECT files.id FROM {source} {filter_join} {roots} {range}
+                 ) page CROSS JOIN files ON files.id = page.id
+                 {media_join} {thumbs_join} ORDER BY {order}"
+            )
+        } else {
+            format!("SELECT {fields} FROM {source} {media_join} {thumbs_join} {roots} {range}")
         };
 
-        let sql = format!(
-            r#"
-            SELECT files.id, files.root_id, files.folder_id, files.name, files.ext,
-                   files.size, files.mtime, media.kind, media.width, media.height,
-                   media.duration_ms, media.codec,
-                   media.preview_placeholder, media.preview_placeholder_format,
-                   media.metadata_status, files.file_key,
-                   thumbs.profile, thumbs.state, thumbs.short_side_px,
-                   thumbs.output_format, thumbs.cache_key, thumbs.width, thumbs.height,
-                   thumbs.byte_size, thumbs.error, thumbs.source_fingerprint, thumbs.served_by,
-                   thumbs.updated_at
-            FROM {files_from}
-            LEFT JOIN media ON media.file_id = files.id
-            LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'
-            CROSS JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
-            WHERE {where_clause}
-            ORDER BY {sort_clause}
-            LIMIT ?
-            {offset_clause}
-            "#,
-            files_from = files_from,
-            where_clause = predicates.join(" AND "),
-            sort_clause = sort_clause,
-            offset_clause = if use_offset { "OFFSET ?" } else { "" },
-        );
-
-        let mut statement = self.connection.prepare(&sql)?;
+        let mut statement = self.connection.prepare_cached(&sql)?;
         let rows = statement.query_map(params_from_iter(parameters), media_from_row)?;
-
         let mut items = Vec::new();
         for row in rows {
             let mut item = row?;
@@ -4419,6 +4513,21 @@ impl Database {
         })
     }
 
+    fn media_folder_scope(&self, query: &MediaPageQuery) -> anyhow::Result<Option<i64>> {
+        // Browsing all descendants of the root can use its ordered files index directly.
+        if let (Some(folder), Some(root), true) =
+            (query.folder_id, query.root_id, query.include_descendants)
+        {
+            let is_root: bool = self.connection.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND root_id = ?2 AND parent_id IS NULL)"
+            )?.query_row((folder, root), |row| row.get(0))?;
+            if is_root {
+                return Ok(None);
+            }
+        }
+        Ok(query.folder_id)
+    }
+
     pub fn media_position(
         &self,
         file_id: i64,
@@ -4427,13 +4536,14 @@ impl Database {
         let Some(target) = self.get_media(file_id)? else {
             return Ok(None);
         };
+        let folder_id = self.media_folder_scope(query)?;
         if query
             .root_id
             .is_some_and(|root_id| root_id != target.root_id)
         {
             return Ok(None);
         }
-        if let Some(folder_id) = query.folder_id {
+        if let Some(folder_id) = folder_id {
             let in_scope = if query.include_descendants {
                 self.list_folder_ancestors(target.folder_id)?
                     .is_some_and(|path| path.iter().any(|folder| folder.id == folder_id))
@@ -4452,7 +4562,7 @@ impl Database {
             predicates.push("files.root_id = ?".to_string());
             parameters.push(Value::Integer(root_id));
         }
-        if let Some(folder_id) = query.folder_id {
+        if let Some(folder_id) = folder_id {
             if query.include_descendants {
                 predicates.push(
                     r#"files.folder_id IN (
@@ -4482,202 +4592,32 @@ impl Database {
             }
             append_media_kind_predicate(&mut predicates, &mut parameters, kind);
         }
-        match sort {
-            "name_asc" => {
-                predicates
-                    .push("(files.name < ? OR (files.name = ? AND files.id < ?))".to_string());
-                parameters.push(Value::Text(target.name.clone()));
-                parameters.push(Value::Text(target.name.clone()));
-                parameters.push(Value::Integer(target.id));
-            }
-            "name_desc" => {
-                predicates
-                    .push("(files.name > ? OR (files.name = ? AND files.id > ?))".to_string());
-                parameters.push(Value::Text(target.name.clone()));
-                parameters.push(Value::Text(target.name.clone()));
-                parameters.push(Value::Integer(target.id));
-            }
-            "mtime_asc" => {
-                predicates
-                    .push("(files.mtime < ? OR (files.mtime = ? AND files.id < ?))".to_string());
-                parameters.push(Value::Integer(target.mtime));
-                parameters.push(Value::Integer(target.mtime));
-                parameters.push(Value::Integer(target.id));
-            }
-            _ => {
-                predicates
-                    .push("(files.mtime > ? OR (files.mtime = ? AND files.id > ?))".to_string());
-                parameters.push(Value::Integer(target.mtime));
-                parameters.push(Value::Integer(target.mtime));
-                parameters.push(Value::Integer(target.id));
-            }
-        }
+        let (key, value) = match sort {
+            "name_asc" | "name_desc" => ("files.name", Value::Text(target.name)),
+            _ => ("files.mtime", Value::Integer(target.mtime)),
+        };
+        let before = if matches!(sort, "name_asc" | "mtime_asc") {
+            "<"
+        } else {
+            ">"
+        };
+        predicates.push(format!("({key}, files.id) {before} (?, ?)"));
+        parameters.extend([value, Value::Integer(target.id)]);
+        let media_join = if query.kind.is_some() {
+            "LEFT JOIN media ON media.file_id=files.id"
+        } else {
+            ""
+        };
         let sql = format!(
-            "SELECT COUNT(*) FROM files LEFT JOIN media ON media.file_id=files.id CROSS JOIN roots ON roots.id = files.root_id AND roots.enabled = 1 WHERE {}",
+            "SELECT COUNT(*) FROM files {media_join}
+             JOIN roots ON roots.id = files.root_id AND roots.enabled = 1 WHERE {}",
             predicates.join(" AND ")
         );
         let index = self
             .connection
-            .query_row(&sql, params_from_iter(parameters), |row| row.get(0))?;
+            .prepare_cached(&sql)?
+            .query_row(params_from_iter(parameters), |row| row.get(0))?;
         Ok(Some(index))
-    }
-
-    fn list_descendant_media_page(
-        &self,
-        query: MediaPageQuery,
-        folder_id: i64,
-        sort: &str,
-        offset: i64,
-        use_offset: bool,
-        limit: i64,
-    ) -> anyhow::Result<Page<MediaRecord>> {
-        let sort_clause = match sort {
-            "mtime_asc" => "files.mtime ASC, files.id ASC",
-            "name_asc" => "files.name ASC, files.id ASC",
-            "name_desc" => "files.name DESC, files.id DESC",
-            _ => "files.mtime DESC, files.id DESC",
-        };
-        let folder_index = match sort {
-            "mtime_asc" => "idx_files_folder_status_mtime_id",
-            "name_asc" => "idx_files_folder_status_name_id",
-            "name_desc" => "idx_files_folder_status_name_id",
-            _ => "idx_files_folder_status_mtime_id",
-        };
-        let folder_index = file_browse_index(folder_index, query.kind.as_deref());
-        let descendant_cte = r#"
-            WITH RECURSIVE descendant_folders(id) AS (
-                SELECT id FROM folders WHERE id = ? AND status = 'active'
-                UNION ALL
-                SELECT folders.id
-                FROM folders
-                JOIN descendant_folders ON folders.parent_id = descendant_folders.id
-                WHERE folders.status = 'active'
-            )
-        "#;
-        let mut predicates = vec![
-            "files.folder_id = descendant_folders.id".to_string(),
-            "files.status = 'active'".to_string(),
-        ];
-        let mut base_parameters = vec![Value::Integer(folder_id)];
-        if let Some(root_id) = query.root_id {
-            predicates.push("files.root_id = ?".to_string());
-            base_parameters.push(Value::Integer(root_id));
-        }
-        if let Some(kind) = query.kind.as_deref() {
-            append_media_kind_predicate(&mut predicates, &mut base_parameters, kind);
-        }
-
-        // First page only: the recursive-CTE COUNT(*) over the whole subtree is
-        // the dominant cost of paging a large folder tree; later pages reuse the
-        // client's retained total.
-        let is_first_media_page = if use_offset {
-            offset == 0
-        } else {
-            query.cursor.is_none()
-        };
-        let total_count: Option<i64> = if is_first_media_page {
-            let count_sql = format!(
-                r#"
-                {descendant_cte}
-                SELECT COUNT(*)
-                FROM descendant_folders
-                CROSS JOIN files INDEXED BY {folder_index}
-                LEFT JOIN media ON media.file_id = files.id
-                JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
-                WHERE {where_clause}
-                "#,
-                where_clause = predicates.join(" AND "),
-            );
-            Some(self.connection.query_row(
-                &count_sql,
-                params_from_iter(base_parameters.clone()),
-                |row| row.get(0),
-            )?)
-        } else {
-            None
-        };
-
-        let cursor = if use_offset {
-            None
-        } else {
-            query
-                .cursor
-                .as_deref()
-                .map(|cursor| decode_media_cursor(cursor, sort))
-                .transpose()?
-        };
-        let mut parameters = base_parameters;
-        if let Some(cursor) = &cursor {
-            let predicate = match sort {
-                "name_asc" => "files.name > ? OR (files.name = ? AND files.id > ?)",
-                "name_desc" => "files.name < ? OR (files.name = ? AND files.id < ?)",
-                "mtime_asc" => "files.mtime > ? OR (files.mtime = ? AND files.id > ?)",
-                _ => "files.mtime < ? OR (files.mtime = ? AND files.id < ?)",
-            };
-            predicates.push(format!("({predicate})"));
-            match &cursor.key {
-                MediaCursorKey::Name(name) => {
-                    parameters.push(Value::Text(name.clone()));
-                    parameters.push(Value::Text(name.clone()));
-                }
-                MediaCursorKey::Mtime(mtime) => {
-                    parameters.push(Value::Integer(*mtime));
-                    parameters.push(Value::Integer(*mtime));
-                }
-            }
-            parameters.push(Value::Integer(cursor.id));
-        }
-        parameters.push(Value::Integer(limit + 1));
-        if use_offset {
-            parameters.push(Value::Integer(offset));
-        }
-
-        let sql = format!(
-            r#"
-            {descendant_cte}
-            SELECT files.id, files.root_id, files.folder_id, files.name, files.ext,
-                   files.size, files.mtime, media.kind, media.width, media.height,
-                   media.duration_ms, media.codec,
-                   media.preview_placeholder, media.preview_placeholder_format,
-                   media.metadata_status, files.file_key,
-                   thumbs.profile, thumbs.state, thumbs.short_side_px,
-                   thumbs.output_format, thumbs.cache_key, thumbs.width, thumbs.height,
-                   thumbs.byte_size, thumbs.error, thumbs.source_fingerprint, thumbs.served_by,
-                   thumbs.updated_at
-            FROM descendant_folders
-            CROSS JOIN files INDEXED BY {folder_index}
-            LEFT JOIN media ON media.file_id = files.id
-            LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'
-            CROSS JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
-            WHERE {where_clause}
-            ORDER BY {sort_clause}
-            LIMIT ?
-            {offset_clause}
-            "#,
-            where_clause = predicates.join(" AND "),
-            offset_clause = if use_offset { "OFFSET ?" } else { "" },
-        );
-
-        let mut statement = self.connection.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(parameters), media_from_row)?;
-
-        let mut items = Vec::new();
-        for row in rows {
-            let mut item = row?;
-            self.project_decoder_media(&mut item)?;
-            items.push(item);
-        }
-        let next_cursor = if items.len() > limit as usize {
-            items.pop();
-            items.last().map(|item| encode_media_cursor(sort, item))
-        } else {
-            None
-        };
-        Ok(Page {
-            items,
-            next_cursor,
-            total_count,
-        })
     }
 
     pub fn get_media(&self, file_id: i64) -> anyhow::Result<Option<MediaRecord>> {
@@ -4688,7 +4628,7 @@ impl Database {
                        files.size, files.mtime, media.kind, media.width, media.height,
                        media.duration_ms, media.codec,
                        media.preview_placeholder, media.preview_placeholder_format,
-                       media.metadata_status, files.file_key,
+                       media.metadata_status, files.cache_file_key,
                        thumbs.profile, thumbs.state, thumbs.short_side_px,
                        thumbs.output_format, thumbs.cache_key, thumbs.width, thumbs.height,
                        thumbs.byte_size, thumbs.error, thumbs.source_fingerprint, thumbs.served_by,
@@ -4721,13 +4661,81 @@ impl Database {
         Ok(Some(media))
     }
 
+    /// A viewport needs metadata from the actual blob, never its compressed bytes.
+    /// Resolve the current task in the same snapshot so polling an already queued
+    /// file can wake it without taking the writer or changing its attempt.
+    pub(crate) fn get_thumbnail_snapshots(
+        &self,
+        file_ids: &[i64],
+        profile: &str,
+    ) -> anyhow::Result<Vec<ThumbnailSnapshot>> {
+        let mut statement = self.connection.prepare_cached(
+            r#"
+            SELECT f.id, t.profile, t.state, t.short_side_px, t.output_format,
+                   t.cache_key, t.width, t.height, t.byte_size, t.error,
+                   t.source_fingerprint, t.served_by, t.updated_at,
+                   f.id, f.root_id, f.folder_id, f.name, f.size, f.mtime, f.cache_file_key,
+                   m.kind, m.width, m.height, m.metadata_status,
+                   b.width, b.height, b.byte_size, b.output_format,
+                   task.id, task.attempt_generation, task.priority, task.status = 'pending'
+            FROM json_each(?1) ids
+            JOIN files f ON f.id = ids.value AND f.status = 'active'
+            JOIN roots r ON r.id = f.root_id AND r.enabled = 1
+            LEFT JOIN media m ON m.file_id = f.id
+            LEFT JOIN thumbs t ON t.file_id = f.id AND t.profile = ?2
+            LEFT JOIN thumb_blobs b INDEXED BY idx_thumb_blobs_metadata
+              ON t.state = 'ready' AND b.file_id = f.id AND b.profile = ?2
+            LEFT JOIN tasks task ON task.id = CASE WHEN t.state = 'queued' THEN (
+                SELECT id FROM tasks
+                WHERE kind = 'thumbnail' AND file_id = f.id AND status IN ('pending', 'running')
+                  AND (thumbnail_source_fingerprint = t.source_fingerprint
+                       OR (status = 'pending' AND thumbnail_source_fingerprint IS NULL))
+                ORDER BY priority DESC, status, created_at, id LIMIT 1
+            ) END
+            ORDER BY ids.key
+            "#,
+        )?;
+        let mut rows = statement.query((serde_json::to_string(file_ids)?, profile))?;
+        let mut snapshots = Vec::with_capacity(file_ids.len());
+        while let Some(row) = rows.next()? {
+            let mut thumbnail = thumbnail_from_row(row, profile)?;
+            let source = thumbnail_source_from_row_at(row, 13)?;
+            normalize_thumbnail_record_for_source(&mut thumbnail, &source);
+            self.project_decoder_thumbnail(&mut thumbnail, &source)?;
+            let blob = match row.get::<_, Option<i64>>(24)? {
+                Some(width) if thumbnail.state == "ready" => Some(ThumbBlobMetadata {
+                    width,
+                    height: row.get(25)?,
+                    byte_size: row.get(26)?,
+                    output_format: row.get(27)?,
+                }),
+                _ => None,
+            };
+            let task = match row.get::<_, Option<i64>>(28)? {
+                Some(id) if thumbnail.state == "queued" => Some(ActiveThumbnailTask {
+                    id,
+                    attempt: row.get(29)?,
+                    priority: row.get(30)?,
+                    pending: row.get(31)?,
+                }),
+                _ => None,
+            };
+            snapshots.push(ThumbnailSnapshot {
+                thumbnail,
+                blob,
+                task,
+            });
+        }
+        Ok(snapshots)
+    }
+
     pub fn get_thumbnail(
         &self,
         file_id: i64,
         profile: &str,
     ) -> anyhow::Result<Option<ThumbnailRecord>> {
         let mut thumbnail = {
-            let mut statement = self.connection.prepare(
+            let mut statement = self.connection.prepare_cached(
                 r#"
                 SELECT files.id, thumbs.profile, thumbs.state, thumbs.short_side_px,
                        thumbs.output_format, thumbs.cache_key, thumbs.width, thumbs.height,
@@ -4918,10 +4926,10 @@ impl Database {
         &self,
         file_id: i64,
     ) -> anyhow::Result<Option<ThumbnailSourceRecord>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             r#"
             SELECT files.id, files.root_id, files.folder_id, files.name, files.size,
-                   files.mtime, files.file_key, media.kind, media.width, media.height,
+                   files.mtime, files.cache_file_key, media.kind, media.width, media.height,
                    media.metadata_status
             FROM files
             JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
@@ -4984,7 +4992,7 @@ impl Database {
                 files.name,
                 files.size,
                 files.mtime,
-                files.file_key,
+                files.cache_file_key,
                 media.kind,
                 media.width,
                 media.height,
@@ -5007,7 +5015,8 @@ impl Database {
             JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
             LEFT JOIN media ON media.file_id = files.id
             LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = '{GRID_320_PROFILE}'
-            LEFT JOIN thumb_blobs ON thumb_blobs.file_id = files.id AND thumb_blobs.profile = '{GRID_320_PROFILE}'
+            LEFT JOIN thumb_blobs INDEXED BY idx_thumb_blobs_metadata
+              ON thumb_blobs.file_id = files.id AND thumb_blobs.profile = '{GRID_320_PROFILE}'
             WHERE files.status = 'active'
               AND COALESCE(media.kind, '') IN ('image', 'video')
               AND files.id IN ({placeholders})
@@ -5063,7 +5072,7 @@ impl Database {
                 files.name,
                 files.size,
                 files.mtime,
-                files.file_key,
+                files.cache_file_key,
                 media.kind,
                 media.width,
                 media.height,
@@ -5086,7 +5095,8 @@ impl Database {
             JOIN roots ON roots.id = files.root_id
             LEFT JOIN media ON media.file_id = files.id
             LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = '{GRID_320_PROFILE}'
-            LEFT JOIN thumb_blobs ON thumb_blobs.file_id = files.id AND thumb_blobs.profile = '{GRID_320_PROFILE}'
+            LEFT JOIN thumb_blobs INDEXED BY idx_thumb_blobs_metadata
+              ON thumb_blobs.file_id = files.id AND thumb_blobs.profile = '{GRID_320_PROFILE}'
             WHERE {where_clause}
               AND files.id > ?{cursor_param}
             ORDER BY files.id ASC
@@ -5111,6 +5121,7 @@ impl Database {
         Ok(entries)
     }
 
+    #[cfg(test)]
     pub fn request_thumbnail_task(
         &self,
         file_id: i64,
@@ -5132,14 +5143,9 @@ impl Database {
         )?;
         transaction.commit()?;
 
-        // Reproduce the original return exactly: the terminal no-op path used the
-        // in-transaction record; every other path re-reads the committed row.
-        let thumbnail = match outcome.terminal_thumbnail {
-            Some(thumbnail) => thumbnail,
-            None => self
-                .get_thumbnail(file_id, profile)?
-                .ok_or_else(|| anyhow::anyhow!("media item not found: {file_id}"))?,
-        };
+        let thumbnail = self
+            .get_thumbnail(file_id, profile)?
+            .ok_or_else(|| anyhow::anyhow!("media item not found: {file_id}"))?;
         Ok(ThumbnailTaskRequest {
             thumbnail,
             task_id: outcome.task_id,
@@ -5148,10 +5154,37 @@ impl Database {
         })
     }
 
-    /// Core of [`Database::request_thumbnail_task`] operating on a caller-owned
-    /// transaction so a batch enqueue can run many requests under a single
-    /// `BEGIN IMMEDIATE`/`COMMIT` instead of one transaction (plus one trailing
-    /// `get_thumbnail`) per file.
+    pub(crate) fn request_thumbnail_batch(
+        &self,
+        file_ids: &[i64],
+        profile: &str,
+        priority: ThumbnailTaskPriority,
+    ) -> anyhow::Result<Vec<ThumbnailSnapshot>> {
+        if profile != GRID_320_PROFILE {
+            return Err(anyhow::anyhow!("unsupported thumbnail profile: {profile}"));
+        }
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        let decoders = self.decoder_snapshot();
+        for &file_id in file_ids {
+            // A watch event or root removal may have won the race with the read pool.
+            let Some(source) = thumbnail_source_in_transaction(&transaction, file_id)? else {
+                continue;
+            };
+            Self::request_thumbnail_for_source(
+                &transaction,
+                source,
+                profile,
+                priority,
+                &decoders,
+                false,
+            )?;
+        }
+        let snapshots = self.get_thumbnail_snapshots(file_ids, profile)?;
+        transaction.commit()?;
+        Ok(snapshots)
+    }
+
     fn request_thumbnail_task_in_transaction(
         transaction: &Transaction<'_>,
         file_id: i64,
@@ -5164,6 +5197,18 @@ impl Database {
         }
         let source = thumbnail_source_in_transaction(transaction, file_id)?
             .ok_or_else(|| anyhow::anyhow!("media item not found: {file_id}"))?;
+        Self::request_thumbnail_for_source(transaction, source, profile, priority, decoders, true)
+    }
+
+    fn request_thumbnail_for_source(
+        transaction: &Transaction<'_>,
+        source: ThumbnailSourceRecord,
+        profile: &str,
+        priority: ThumbnailTaskPriority,
+        decoders: &crate::plugins::decoder::DecoderSnapshot,
+        refresh_recency: bool,
+    ) -> anyhow::Result<ThumbnailTaskRequestOutcome> {
+        let file_id = source.file_id;
         let source_fingerprint = source.source_fingerprint(profile);
         let extension = Path::new(&source.name)
             .extension()
@@ -5211,49 +5256,35 @@ impl Database {
                 let task_id = latest_thumbnail_task_id_in_transaction(transaction, file_id)?;
                 return Ok(ThumbnailTaskRequestOutcome {
                     task_id,
+                    #[cfg(test)]
                     queued: false,
                     accepted: false,
                     should_enqueue: false,
-                    terminal_thumbnail: Some(current),
                 });
             }
         }
         if FilePresentation::builtin(source.media_kind.as_deref()).thumbnail == "unavailable"
             && decoder.is_none()
         {
-            let mut thumbnail = ThumbnailRecord {
-                file_id,
-                profile: profile.to_string(),
-                state: "unavailable".to_string(),
-                short_side_px: GRID_320_SHORT_SIDE_PX,
-                output_format: GENERATED_FORMAT.to_string(),
-                cache_key: None,
-                width: None,
-                height: None,
-                byte_size: None,
-                error: None,
-                source_fingerprint: None,
-                served_by: None,
-                updated_at: None,
-            };
-            derive_unavailable_thumbnail(&mut thumbnail, &source);
             return Ok(ThumbnailTaskRequestOutcome {
                 task_id: None,
+                #[cfg(test)]
                 queued: false,
                 accepted: false,
                 should_enqueue: false,
-                terminal_thumbnail: Some(thumbnail),
             });
         }
-        let existing_pending_task = pending_thumbnail_task(transaction, file_id)?;
-        let existing_running_task = running_thumbnail_task(transaction, file_id)?;
+        let existing_task = thumbnail_task_for_update(transaction, file_id)?;
         let mut queued = false;
         let mut accepted = false;
         let mut should_enqueue = false;
-        let task_id = if let Some(existing_pending_task) = existing_pending_task {
+        let task_id = if let Some(existing_pending_task) =
+            existing_task.as_ref().filter(|task| task.pending)
+        {
             if existing_pending_task.priority < requested_priority {
-                transaction.execute(
-                    r#"
+                transaction
+                    .prepare_cached(
+                        r#"
                     UPDATE tasks
                     SET priority = ?1,
                         updated_at = ?2
@@ -5262,21 +5293,22 @@ impl Database {
                       AND status = 'pending'
                       AND priority < ?1
                     "#,
-                    (
+                    )?
+                    .execute((
                         requested_priority,
                         unix_timestamp(),
                         existing_pending_task.id,
-                    ),
-                )?;
+                    ))?;
                 accepted = true;
                 should_enqueue = true;
             } else if existing_pending_task.priority == requested_priority
                 && requested_priority <= THUMBNAIL_BULK_PRIORITY
             {
                 should_enqueue = true;
-            } else if requested_priority > THUMBNAIL_BACKGROUND_PRIORITY {
-                transaction.execute(
-                    r#"
+            } else if refresh_recency && requested_priority > THUMBNAIL_BACKGROUND_PRIORITY {
+                transaction
+                    .prepare_cached(
+                        r#"
                     UPDATE tasks
                     SET updated_at = ?1,
                         attempt_generation = attempt_generation + 1
@@ -5284,53 +5316,33 @@ impl Database {
                       AND kind = 'thumbnail'
                       AND status = 'pending'
                     "#,
-                    (unix_timestamp(), existing_pending_task.id),
-                )?;
+                    )?
+                    .execute((unix_timestamp(), existing_pending_task.id))?;
                 should_enqueue = true;
             }
             existing_pending_task.id
-        } else if let Some(existing_running_task) = existing_running_task {
-            if existing_running_task.priority >= requested_priority {
-                existing_running_task.id
-            } else {
-                let now = unix_timestamp();
-                transaction.execute(
-                    r#"
-                    INSERT INTO tasks(
-                        kind, priority, status, root_id, folder_id, file_id, created_at, updated_at,
-                        thumbnail_source_fingerprint, error
-                    )
-                    VALUES ('thumbnail', ?1, 'pending', NULL, NULL, ?2, ?3, ?3, ?4, NULL)
-                    "#,
-                    (
-                        requested_priority,
-                        file_id,
-                        now,
-                        source_fingerprint.as_str(),
-                    ),
-                )?;
-                queued = true;
-                accepted = true;
-                should_enqueue = true;
-                transaction.last_insert_rowid()
-            }
+        } else if let Some(running) =
+            existing_task.filter(|task| task.priority >= requested_priority)
+        {
+            running.id
         } else {
             let now = unix_timestamp();
-            transaction.execute(
-                r#"
+            transaction
+                .prepare_cached(
+                    r#"
                 INSERT INTO tasks(
                     kind, priority, status, root_id, folder_id, file_id, created_at, updated_at,
                     thumbnail_source_fingerprint, error
                 )
                 VALUES ('thumbnail', ?1, 'pending', NULL, NULL, ?2, ?3, ?3, ?4, NULL)
                 "#,
-                (
+                )?
+                .execute((
                     requested_priority,
                     file_id,
                     now,
                     source_fingerprint.as_str(),
-                ),
-            )?;
+                ))?;
             queued = true;
             accepted = true;
             should_enqueue = true;
@@ -5361,10 +5373,10 @@ impl Database {
         }
         Ok(ThumbnailTaskRequestOutcome {
             task_id: Some(task_id),
+            #[cfg(test)]
             queued,
             accepted,
             should_enqueue,
-            terminal_thumbnail: None,
         })
     }
 
@@ -5429,13 +5441,17 @@ impl Database {
         let transaction = self.connection.unchecked_transaction()?;
         let stats = get_thumbnail_cache_stats_for_scope_on_connection(&transaction, scope)?;
         after_stats();
-        let mut failure_details = thumbnail_failures_on_connection(
-            &transaction,
-            profile,
-            None,
-            scope,
-            failure_limit.saturating_add(1),
-        )?;
+        let mut failure_details = if stats.failed_count == 0 {
+            Vec::new()
+        } else {
+            thumbnail_failures_on_connection(
+                &transaction,
+                profile,
+                None,
+                scope,
+                failure_limit.saturating_add(1),
+            )?
+        };
         let failure_details_truncated = failure_details.len() > failure_limit;
         failure_details.truncate(failure_limit);
         transaction.commit()?;
@@ -5606,6 +5622,14 @@ impl Database {
         refresh_mode: ThumbnailCacheRefreshMode,
         accept_limit: usize,
     ) -> anyhow::Result<(usize, Option<i64>)> {
+        if accept_limit == 0
+            || !entries
+                .iter()
+                .any(|entry| thumbnail_cache_entry_matches_refresh_mode(entry, refresh_mode))
+        {
+            return Ok((0, None));
+        }
+        let decoders = self.decoder_snapshot();
         let mut accepted_count = 0usize;
         let mut task_id_to_wake = None;
         let transaction =
@@ -5632,7 +5656,7 @@ impl Database {
                 file_id,
                 GRID_320_PROFILE,
                 ThumbnailTaskPriority::Bulk,
-                &self.decoder_snapshot(),
+                &decoders,
             )?;
             if outcome.accepted {
                 accepted_count += 1;
@@ -5652,49 +5676,8 @@ impl Database {
         limit: usize,
     ) -> anyhow::Result<ThumbnailCacheEnqueueResult> {
         let entries = self.list_thumbnail_cache_entries_for_file_ids(file_ids)?;
-        let mut accepted_count = 0usize;
-        let mut task_id_to_wake = None;
-        // One transaction for the whole batch: this path runs on every browse
-        // "seen" persist (~every 500ms), so collapsing N per-file commits plus
-        // trailing get_thumbnail reads into a single commit keeps the global
-        // write lock held only briefly.
-        let transaction =
-            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        for entry in &entries {
-            if accepted_count >= limit {
-                break;
-            }
-            if !thumbnail_cache_entry_matches_refresh_mode(entry, refresh_mode) {
-                continue;
-            }
-            let file_id = entry.source.file_id;
-            let status = thumbnail_cache_status(entry);
-            if refresh_mode.requeues_transient_failures() && status == ThumbnailCacheStatus::Failed
-            {
-                Self::reset_failed_thumbnail_for_manual_retry_in_transaction(
-                    &transaction,
-                    file_id,
-                    GRID_320_PROFILE,
-                )?;
-            }
-            let outcome = Self::request_thumbnail_task_in_transaction(
-                &transaction,
-                file_id,
-                GRID_320_PROFILE,
-                ThumbnailTaskPriority::Bulk,
-                &self.decoder_snapshot(),
-            )?;
-            if outcome.accepted {
-                accepted_count += 1;
-            }
-            if outcome.should_enqueue && task_id_to_wake.is_none() {
-                task_id_to_wake = outcome.task_id;
-            }
-            if accepted_count >= limit {
-                break;
-            }
-        }
-        transaction.commit()?;
+        let (accepted_count, task_id_to_wake) =
+            self.enqueue_thumbnail_cache_entries(&entries, refresh_mode, limit)?;
         // Reuse the candidate entries already fetched above instead of
         // re-querying them; this path runs on every browse "seen" batch.
         let stats = build_thumbnail_cache_stats_for_file_ids(self, file_ids, &entries);
@@ -6119,12 +6102,10 @@ impl Database {
             );
         }
 
+        let counts = self.folder_subtree_media_counts(first.id)?;
         for folder in &mut ancestors {
-            (folder.media_count, folder.file_count) = self
-                .folder_subtree_media_counts(folder.id)?
-                .get(&folder.id)
-                .copied()
-                .unwrap_or((0, 0));
+            (folder.media_count, folder.file_count) =
+                counts.get(&folder.id).copied().unwrap_or((0, 0));
         }
         Ok(Some(ancestors))
     }
@@ -6193,11 +6174,10 @@ impl Database {
                  AND child.status = 'active'
             )
             SELECT folder_scope.id, folder_scope.parent_id, folder_scope.depth,
-                   COALESCE(SUM(files.browse_visible),0) AS direct_media_count, COUNT(files.id) AS direct_file_count
+                   COALESCE(SUM(counts.media_count),0) AS direct_media_count,
+                   COALESCE(SUM(counts.file_count),0) AS direct_file_count
             FROM folder_scope
-            LEFT JOIN files
-              ON files.folder_id = folder_scope.id
-             AND files.status = 'active'
+            LEFT JOIN folder_file_counts counts ON counts.folder_id = folder_scope.id
             GROUP BY folder_scope.id, folder_scope.parent_id, folder_scope.depth
             ORDER BY folder_scope.depth DESC
             "#,
@@ -6235,10 +6215,7 @@ impl Database {
         root_path: &Path,
         folder_path: &Path,
     ) -> anyhow::Result<Option<i64>> {
-        let root = self
-            .get_root(root_id)?
-            .ok_or_else(|| anyhow::anyhow!("root not found: {root_id}"))?;
-        let Some(mut folder_id) = root.root_folder_id else {
+        let Some(mut folder_id) = self.find_folder_id(root_id, None, "")? else {
             return Ok(None);
         };
         let Ok(relative) = folder_path.strip_prefix(root_path) else {
@@ -6343,15 +6320,9 @@ impl Database {
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or_default();
-        let updated = transaction.execute(
-            "UPDATE files SET status = 'missing' WHERE root_id = ?1 AND folder_id = ?2 AND name = ?3 AND status = 'active'",
-            (root_id, folder_id, file_name),
-        )?;
-        if updated != 0 {
-            cleanup_inactive_thumbnail_artifacts_in_transaction(&transaction)?;
-        }
+        let removed = mark_single_file_missing(&transaction, root_id, folder_id, file_name)?;
         transaction.commit()?;
-        Ok(updated != 0)
+        Ok(removed)
     }
 
     pub(crate) fn mark_folder_subtree_missing_by_path_for_root_token(
@@ -6370,29 +6341,7 @@ impl Database {
             transaction.commit()?;
             return Ok(false);
         };
-        transaction.execute(
-            r#"
-            WITH RECURSIVE subtree(id) AS (
-              SELECT id FROM folders WHERE id = ?1
-              UNION ALL
-              SELECT folders.id FROM folders JOIN subtree ON folders.parent_id = subtree.id
-            )
-            UPDATE folders SET status = 'missing' WHERE id IN (SELECT id FROM subtree)
-            "#,
-            [folder_id],
-        )?;
-        transaction.execute(
-            r#"
-            WITH RECURSIVE subtree(id) AS (
-              SELECT id FROM folders WHERE id = ?1
-              UNION ALL
-              SELECT folders.id FROM folders JOIN subtree ON folders.parent_id = subtree.id
-            )
-            UPDATE files SET status = 'missing' WHERE folder_id IN (SELECT id FROM subtree)
-            "#,
-            [folder_id],
-        )?;
-        cleanup_inactive_thumbnail_artifacts_in_transaction(&transaction)?;
+        mark_folder_subtree_missing(&transaction, folder_id)?;
         transaction.commit()?;
         Ok(true)
     }
@@ -6423,17 +6372,16 @@ impl Database {
         task_id: i64,
     ) -> anyhow::Result<Option<SyncRootBindingToken>> {
         self.connection
-            .query_row(
+            .prepare_cached(
                 "SELECT root_uuid,local_binding_uuid,binding_generation FROM tasks WHERE id=?1",
-                [task_id],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<Vec<u8>>>(0)?,
-                        row.get::<_, Option<Vec<u8>>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                    ))
-                },
-            )
+            )?
+            .query_row([task_id], |row| {
+                Ok((
+                    row.get::<_, Option<Vec<u8>>>(0)?,
+                    row.get::<_, Option<Vec<u8>>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })
             .optional()?
             .map(|(root_uuid, local_binding_uuid, binding_generation)| {
                 match (root_uuid, local_binding_uuid, binding_generation) {
@@ -6473,15 +6421,9 @@ impl Database {
             .and_then(|value| value.to_str())
             .unwrap_or_default();
         let transaction = self.connection.unchecked_transaction()?;
-        let updated = transaction.execute(
-            "UPDATE files SET status = 'missing' WHERE root_id = ?1 AND folder_id = ?2 AND name = ?3 AND status = 'active'",
-            (root_id, folder_id, file_name),
-        )?;
-        if updated != 0 {
-            cleanup_inactive_thumbnail_artifacts_in_transaction(&transaction)?;
-        }
+        let removed = mark_single_file_missing(&transaction, root_id, folder_id, file_name)?;
         transaction.commit()?;
-        Ok(updated != 0)
+        Ok(removed)
     }
 
     /// Production watcher/scan reconciliation boundary. The stable platform
@@ -6498,37 +6440,7 @@ impl Database {
             return Ok(false);
         };
         let transaction = self.connection.unchecked_transaction()?;
-        transaction.execute(
-            r#"
-            WITH RECURSIVE subtree(id) AS (
-              SELECT id FROM folders WHERE id = ?1
-              UNION ALL
-              SELECT folders.id
-              FROM folders
-              JOIN subtree ON folders.parent_id = subtree.id
-            )
-            UPDATE folders
-            SET status = 'missing'
-            WHERE id IN (SELECT id FROM subtree)
-            "#,
-            [folder_id],
-        )?;
-        transaction.execute(
-            r#"
-            WITH RECURSIVE subtree(id) AS (
-              SELECT id FROM folders WHERE id = ?1
-              UNION ALL
-              SELECT folders.id
-              FROM folders
-              JOIN subtree ON folders.parent_id = subtree.id
-            )
-            UPDATE files
-            SET status = 'missing'
-            WHERE folder_id IN (SELECT id FROM subtree)
-            "#,
-            [folder_id],
-        )?;
-        cleanup_inactive_thumbnail_artifacts_in_transaction(&transaction)?;
+        mark_folder_subtree_missing(&transaction, folder_id)?;
         transaction.commit()?;
         Ok(true)
     }
@@ -6602,32 +6514,7 @@ impl Database {
                 active_scan_generation
             ));
         }
-        transaction.execute(
-            r#"
-            UPDATE files
-            SET status = 'missing'
-            WHERE root_id = ?1
-              AND status = 'active'
-              AND COALESCE(scan_seen_at, 0) != ?2
-            "#,
-            (root_id, scan_generation),
-        )?;
-        transaction.execute(
-            r#"
-            UPDATE folders
-            SET status = 'missing'
-            WHERE root_id = ?1
-              AND parent_id IS NOT NULL
-              AND status = 'active'
-              AND COALESCE(scan_seen_at, 0) != ?2
-            "#,
-            (root_id, scan_generation),
-        )?;
-        transaction.execute(
-            "UPDATE roots SET active_scan_generation = NULL, file_collection_scanned_version=file_collection_version WHERE id = ?1 AND active_scan_generation = ?2",
-            (root_id, scan_generation),
-        )?;
-        cleanup_inactive_thumbnail_artifacts_in_transaction(&transaction)?;
+        reconcile_scanned_entries(&transaction, root_id, scan_generation)?;
         transaction.commit()?;
         Ok(())
     }
@@ -6660,32 +6547,7 @@ impl Database {
                 active_scan_generation
             ));
         }
-        transaction.execute(
-            r#"
-            UPDATE files
-            SET status = 'missing'
-            WHERE root_id = ?1
-              AND status = 'active'
-              AND COALESCE(scan_seen_at, 0) != ?2
-            "#,
-            (root_id, scan_generation),
-        )?;
-        transaction.execute(
-            r#"
-            UPDATE folders
-            SET status = 'missing'
-            WHERE root_id = ?1
-              AND parent_id IS NOT NULL
-              AND status = 'active'
-              AND COALESCE(scan_seen_at, 0) != ?2
-            "#,
-            (root_id, scan_generation),
-        )?;
-        transaction.execute(
-            "UPDATE roots SET active_scan_generation = NULL, file_collection_scanned_version=file_collection_version WHERE id = ?1 AND active_scan_generation = ?2",
-            (root_id, scan_generation),
-        )?;
-        cleanup_inactive_thumbnail_artifacts_in_transaction(&transaction)?;
+        reconcile_scanned_entries(&transaction, root_id, scan_generation)?;
         transaction.commit()?;
         Ok(true)
     }
@@ -6728,8 +6590,10 @@ impl Database {
             scan_generation,
             crate::sync::capture::MutationOrigin::ExternalFs,
             None,
+            true,
         )?
         .id;
+        sync_media_fts_for_file_in_transaction(&transaction, file_id)?;
         transaction.commit()?;
         Ok(file_id)
     }
@@ -6759,8 +6623,9 @@ impl Database {
         fingerprint: Option<&[u8]>,
         path: &Path,
     ) -> anyhow::Result<ExternalRenameCandidates> {
-        let same_path: bool = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sync_local_file_identities i JOIN files f ON f.asset_uuid=i.asset_uuid WHERE f.root_id=?1 AND i.last_path=?2)",
+        let same_path: bool = self.connection.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sync_local_file_identities i JOIN files f ON f.asset_uuid=i.asset_uuid WHERE f.root_id=?1 AND i.last_path=?2)"
+        )?.query_row(
             rusqlite::params![root_id, path.to_string_lossy()], |row| row.get(0))?;
         if same_path {
             return Ok(ExternalRenameCandidates::default());
@@ -6780,7 +6645,7 @@ impl Database {
             } else {
                 fingerprint.unwrap()
             };
-            let mut statement = self.connection.prepare(sql)?;
+            let mut statement = self.connection.prepare_cached(sql)?;
             let rows = statement
                 .query_map(
                     rusqlite::params![root_id, volume, key, MAX_EXTERNAL_RENAME_CANDIDATES + 1],
@@ -6810,6 +6675,25 @@ impl Database {
             }
         }
         Ok(candidates)
+    }
+
+    pub(crate) fn can_defer_network_fingerprint(
+        &self,
+        folder: i64,
+        name: &str,
+        volume: &[u8],
+        identity: &str,
+        stamp: &[u8],
+    ) -> anyhow::Result<bool> {
+        // Keep prior hashes intact and verify changed files through the normal reader.
+        let eligible = self.connection.prepare_cached(
+            "SELECT COALESCE((
+                SELECT COALESCE(f.status='active' AND i.volume_identity=?3 AND i.file_identity=?4 AND i.source_stamp=?5, 0)
+                FROM files f LEFT JOIN sync_local_file_identities i ON i.asset_uuid=f.asset_uuid
+                WHERE f.folder_id=?1 AND f.name=?2
+             ), NOT EXISTS(SELECT 1 FROM sync_local_file_identities WHERE volume_identity=?3 AND file_identity=?4))"
+        )?.query_row(rusqlite::params![folder, name, volume, identity.as_bytes(), stamp], |row| row.get(0))?;
+        Ok(eligible)
     }
 
     pub(crate) fn cached_external_fingerprint(
@@ -6849,6 +6733,7 @@ impl Database {
             volume_identity,
             file_identity,
             fingerprint,
+            None,
             path,
             scan_generation,
             crate::sync::capture::MutationOrigin::ExternalFs,
@@ -6865,6 +6750,7 @@ impl Database {
         volume_identity: &[u8],
         file_identity: &[u8],
         fingerprint: Option<&[u8]>,
+        source_stamp: Option<&[u8]>,
         path: &Path,
         scan_generation: Option<i64>,
         origin: crate::sync::capture::MutationOrigin,
@@ -6888,8 +6774,7 @@ impl Database {
             .iter()
             .take(MAX_EXTERNAL_RENAME_CANDIDATES)
         {
-            let matched: Option<(bool,bool)> = transaction.query_row(
-                "SELECT i.volume_identity=?2 AND i.file_identity=?3, i.content_fingerprint=?4 FROM sync_local_file_identities i JOIN files f ON f.asset_uuid=i.asset_uuid WHERE f.id=?1 AND f.root_id=?5 AND i.last_path=?6",
+            let matched: Option<(bool,bool)> = transaction.prepare_cached("SELECT i.volume_identity=?2 AND i.file_identity=?3, i.content_fingerprint=?4 FROM sync_local_file_identities i JOIN files f ON f.asset_uuid=i.asset_uuid WHERE f.id=?1 AND f.root_id=?5 AND i.last_path=?6")?.query_row(
                 rusqlite::params![candidate.file_id,volume_identity,file_identity,fingerprint,file.root_id,candidate.last_path],
                 |row| Ok((row.get(0)?, row.get::<_,Option<bool>>(1)?.unwrap_or(false))),
             ).optional()?;
@@ -6911,73 +6796,58 @@ impl Database {
         } else {
             None
         };
-        let previous_asset: Option<Vec<u8>> = if let Some(file_id) = forced_reuse {
-            transaction
-                .query_row(
-                    "SELECT asset_uuid FROM files WHERE id=?1",
-                    [file_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-        } else {
-            transaction
-                .query_row(
-                    "SELECT asset_uuid FROM files WHERE folder_id=?1 AND name=?2",
-                    rusqlite::params![file.folder_id, file.name],
-                    |row| row.get(0),
-                )
-                .optional()?
-        };
-        let previous_fingerprint = if let Some(asset_uuid) = previous_asset {
-            transaction
-                .query_row(
-                    "SELECT content_fingerprint FROM sync_local_file_identities WHERE asset_uuid=?1",
-                    [asset_uuid],
-                    |row| row.get::<_, Option<Vec<u8>>>(0),
-                )
-                .optional()?
-                .flatten()
-        } else {
+        let previous_fingerprint: Option<Vec<u8>> = if fingerprint.is_none() {
             None
+        } else if let Some(file_id) = forced_reuse {
+            transaction.prepare_cached(
+                "SELECT i.content_fingerprint FROM files f JOIN sync_local_file_identities i ON i.asset_uuid=f.asset_uuid WHERE f.id=?1",
+            )?.query_row([file_id], |row| row.get(0)).optional()?.flatten()
+        } else {
+            transaction.prepare_cached(
+                "SELECT i.content_fingerprint FROM files f JOIN sync_local_file_identities i ON i.asset_uuid=f.asset_uuid WHERE f.folder_id=?1 AND f.name=?2",
+            )?.query_row(rusqlite::params![file.folder_id, file.name], |row| row.get(0)).optional()?.flatten()
         };
         let source_size = file.size;
         let source_mtime_ms = file.mtime.saturating_mul(1000);
-        let result =
-            upsert_file_in_transaction(transaction, file, scan_generation, origin, forced_reuse)?;
-        set_media_presentation_in_transaction(
+        let result = upsert_file_in_transaction(
             transaction,
-            result.id,
-            media_kind,
-            result.identity_changed,
+            file,
+            scan_generation,
+            origin,
+            forced_reuse,
+            false,
         )?;
-        let asset: Vec<u8> = transaction.query_row(
-            "SELECT asset_uuid FROM files WHERE id=?1",
-            [result.id],
-            |row| row.get(0),
-        )?;
+        let asset: Vec<u8> = transaction
+            .prepare_cached("SELECT asset_uuid FROM files WHERE id=?1")?
+            .query_row([result.id], |row| row.get(0))?;
         let asset = uuid::Uuid::from_slice(&asset)?;
         let content_changed = fingerprint.map_or(result.identity_changed, |value| {
             previous_fingerprint.as_deref() != Some(value)
         });
-        if media_kind.is_none() && content_changed && !result.identity_changed {
-            // A same-size write can preserve coarse mtime. The full local
-            // content fingerprint still invalidates a decoder presentation.
-            set_media_presentation_in_transaction(transaction, result.id, None, true)?;
+        if content_changed && !result.identity_changed {
+            transaction
+                .prepare_cached("UPDATE files SET cache_revision=cache_revision+1 WHERE id=?1")?
+                .execute([result.id])?;
+            discard_file_cache(transaction, result.id)?;
         }
+        set_media_presentation_in_transaction(
+            transaction,
+            result.id,
+            media_kind,
+            result.identity_changed || content_changed,
+        )?;
         if rename_candidates.incomplete {
-            transaction.execute("INSERT INTO sync_identity_conflicts(conflict_uuid,new_asset_uuid,reason,state,created_at) VALUES (?1,?2,'incomplete-rename-candidates','open',?3)",rusqlite::params![uuid::Uuid::now_v7().as_bytes().as_slice(),asset.as_bytes().as_slice(),unix_timestamp_millis()])?;
+            transaction.prepare_cached("INSERT INTO sync_identity_conflicts(conflict_uuid,new_asset_uuid,reason,state,created_at) VALUES (?1,?2,'incomplete-rename-candidates','open',?3)")?.execute(rusqlite::params![uuid::Uuid::now_v7().as_bytes().as_slice(),asset.as_bytes().as_slice(),unix_timestamp_millis()])?;
         }
         if fingerprint_candidates.len() > 1 {
             for old_id in fingerprint_candidates {
-                let old: Vec<u8> = transaction.query_row(
-                    "SELECT asset_uuid FROM files WHERE id=?1",
-                    [old_id],
-                    |row| row.get(0),
-                )?;
-                transaction.execute("INSERT INTO sync_identity_conflicts(conflict_uuid,old_asset_uuid,new_asset_uuid,reason,state,created_at) VALUES (?1,?2,?3,'ambiguous-fingerprint','open',?4)",rusqlite::params![uuid::Uuid::now_v7().as_bytes().as_slice(),old,asset.as_bytes().as_slice(),unix_timestamp_millis()])?;
+                let old: Vec<u8> = transaction
+                    .prepare_cached("SELECT asset_uuid FROM files WHERE id=?1")?
+                    .query_row([old_id], |row| row.get(0))?;
+                transaction.prepare_cached("INSERT INTO sync_identity_conflicts(conflict_uuid,old_asset_uuid,new_asset_uuid,reason,state,created_at) VALUES (?1,?2,?3,'ambiguous-fingerprint','open',?4)")?.execute(rusqlite::params![uuid::Uuid::now_v7().as_bytes().as_slice(),old,asset.as_bytes().as_slice(),unix_timestamp_millis()])?;
             }
         }
-        crate::sync::identity::record_identity(
+        crate::sync::identity::record_identity_with_stamp(
             transaction,
             &crate::sync::capture::LocalFileIdentity {
                 asset_uuid: asset,
@@ -6986,12 +6856,11 @@ impl Database {
                 content_fingerprint: fingerprint.map(ToOwned::to_owned),
             },
             &path.to_string_lossy(),
+            source_stamp,
         )?;
-        let sync_initialized = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sync_local_state LIMIT 1)",
-            [],
-            |row| row.get::<_, bool>(0),
-        )?;
+        let sync_initialized = transaction
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM sync_local_state LIMIT 1)")?
+            .query_row([], |row| row.get::<_, bool>(0))?;
         if content_changed
             && origin == crate::sync::capture::MutationOrigin::ExternalFs
             && sync_initialized
@@ -7070,7 +6939,7 @@ impl Database {
         // round-trip in pathological cases.
         const FOLDER_WALK_DEPTH_CAP: usize = 4096;
 
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             r#"
             SELECT roots.path, files.folder_id, files.name
             FROM files
@@ -7089,7 +6958,7 @@ impl Database {
         let mut segments: Vec<String> = Vec::new();
         let mut folder_statement = self
             .connection
-            .prepare("SELECT name, parent_id FROM folders WHERE id = ?1")?;
+            .prepare_cached("SELECT name, parent_id FROM folders WHERE id = ?1")?;
         let mut depth = 0usize;
         loop {
             if depth >= FOLDER_WALK_DEPTH_CAP {
@@ -7177,7 +7046,7 @@ impl Database {
         let mut segments: Vec<String> = Vec::new();
         let mut folder_statement = self
             .connection
-            .prepare("SELECT name, parent_id FROM folders WHERE id = ?1")?;
+            .prepare_cached("SELECT name, parent_id FROM folders WHERE id = ?1")?;
         let mut depth = 0usize;
         loop {
             if depth >= FOLDER_WALK_DEPTH_CAP {
@@ -7216,76 +7085,7 @@ impl Database {
         &mut self,
         batch: ScanWriteBatch,
     ) -> anyhow::Result<ScanWriteBatchResult> {
-        // Use BEGIN IMMEDIATE rather than the default DEFERRED transaction
-        // so the SQLite busy handler is engaged on transaction start. With
-        // multiple writer connections (API, scan worker, watcher) on the
-        // same WAL file, an in-flight DEFERRED transaction that later
-        // escalates to a write can return SQLITE_BUSY without honoring
-        // `busy_timeout`. Acquiring the write lock up front lets the busy
-        // handler retry transparently and prevents transient "database is
-        // locked" failures.
-        //
-        // A scan batch is a long background write (folders + files + media). It
-        // runs on the single writer connection, so it never contends with other
-        // writes; the writer actor checkpoints between batches.
-        let transaction =
-            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        let root_ids = scan_batch_root_ids(&batch);
-        for root_id in root_ids {
-            ensure_root_enabled_in_transaction(&transaction, root_id)?;
-        }
-        let mut folder_ids = Vec::with_capacity(batch.folders.len());
-        let mut file_ids = Vec::with_capacity(batch.files.len());
-
-        let scan_generation = batch.scan_generation;
-
-        for folder in batch.folders {
-            folder_ids.push(upsert_folder_in_transaction(
-                &transaction,
-                folder,
-                scan_generation,
-            )?);
-        }
-
-        for file in batch.files {
-            if let Some(identity) = file.external_identity {
-                let file_id = Self::upsert_external_media_file_in_transaction(
-                    &transaction,
-                    file.file,
-                    file.media_kind.as_deref(),
-                    &identity.volume_identity,
-                    &identity.file_identity,
-                    identity.content_fingerprint.as_deref(),
-                    &identity.path,
-                    scan_generation,
-                    crate::sync::capture::MutationOrigin::ExternalFs,
-                    &identity.rename_candidates,
-                )?;
-                transaction.execute("UPDATE sync_local_file_identities SET source_stamp=?1 WHERE asset_uuid=(SELECT asset_uuid FROM files WHERE id=?2)", rusqlite::params![identity.source_stamp,file_id])?;
-                file_ids.push(file_id);
-            } else {
-                let result = upsert_file_in_transaction(
-                    &transaction,
-                    file.file,
-                    scan_generation,
-                    crate::sync::capture::MutationOrigin::ExternalFs,
-                    None,
-                )?;
-                set_media_presentation_in_transaction(
-                    &transaction,
-                    result.id,
-                    file.media_kind.as_deref(),
-                    result.identity_changed,
-                )?;
-                file_ids.push(result.id);
-            }
-        }
-
-        transaction.commit()?;
-        Ok(ScanWriteBatchResult {
-            folder_ids,
-            file_ids,
-        })
+        self.write_scan_batch(batch, None)
     }
 
     pub fn commit_scan_batch_for_task_attempt(
@@ -7294,19 +7094,20 @@ impl Database {
         task_id: i64,
         attempt_generation: i64,
     ) -> anyhow::Result<ScanWriteBatchResult> {
-        // Use BEGIN IMMEDIATE rather than the default DEFERRED transaction
-        // so the SQLite busy handler is engaged on transaction start; see
-        // `commit_scan_batch` for the full rationale.
-        //
-        // This is the batch-commit path taken by the real root-scan *task*
-        // worker. It runs on the single writer connection, so its back-to-back
-        // 256-row batches never contend with browsing writes; the writer actor
-        // checkpoints between batches to keep the WAL bounded.
+        self.write_scan_batch(batch, Some((task_id, attempt_generation)))
+    }
+
+    fn write_scan_batch(
+        &mut self,
+        batch: ScanWriteBatch,
+        attempt: Option<(i64, i64)>,
+    ) -> anyhow::Result<ScanWriteBatchResult> {
         let transaction =
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        ensure_task_attempt_running_in_transaction(&transaction, task_id, attempt_generation)?;
-        let root_ids = scan_batch_root_ids(&batch);
-        for root_id in root_ids {
+        if let Some((task, generation)) = attempt {
+            ensure_task_attempt_running_in_transaction(&transaction, task, generation)?;
+        }
+        for root_id in scan_batch_root_ids(&batch) {
             ensure_root_enabled_in_transaction(&transaction, root_id)?;
         }
         let mut folder_ids = Vec::with_capacity(batch.folders.len());
@@ -7323,7 +7124,25 @@ impl Database {
         }
 
         for file in batch.files {
+            let scan_generation = match scan_generation {
+                Some(value) => Some(value),
+                None => active_scan_generation_in_transaction(&transaction, file.file.root_id)?,
+            };
             if let Some(identity) = file.external_identity {
+                if let Some(id) = unchanged_scan_file(
+                    &transaction,
+                    &file.file,
+                    file.media_kind.as_deref(),
+                    &identity,
+                )? {
+                    if let Some(generation) = scan_generation {
+                        transaction
+                            .prepare_cached("UPDATE files SET scan_seen_at=?1 WHERE id=?2")?
+                            .execute((generation, id))?;
+                    }
+                    file_ids.push(id);
+                    continue;
+                }
                 let file_id = Self::upsert_external_media_file_in_transaction(
                     &transaction,
                     file.file,
@@ -7331,12 +7150,12 @@ impl Database {
                     &identity.volume_identity,
                     &identity.file_identity,
                     identity.content_fingerprint.as_deref(),
+                    identity.source_stamp.as_deref(),
                     &identity.path,
                     scan_generation,
                     crate::sync::capture::MutationOrigin::ExternalFs,
                     &identity.rename_candidates,
                 )?;
-                transaction.execute("UPDATE sync_local_file_identities SET source_stamp=?1 WHERE asset_uuid=(SELECT asset_uuid FROM files WHERE id=?2)", rusqlite::params![identity.source_stamp,file_id])?;
                 file_ids.push(file_id);
                 continue;
             }
@@ -7346,6 +7165,7 @@ impl Database {
                 scan_generation,
                 crate::sync::capture::MutationOrigin::ExternalFs,
                 None,
+                true,
             )?;
             set_media_presentation_in_transaction(
                 &transaction,
@@ -7538,15 +7358,57 @@ impl Database {
             );
         }
         transaction.commit()?;
+        self.browse.thumbnail_published(file_id);
         Ok(true)
     }
 
+    pub(crate) fn get_thumb_blobs_for_display(
+        &self,
+        files: &[(i64, Option<&str>)],
+        profile: &str,
+    ) -> anyhow::Result<Vec<DisplayThumbBlob>> {
+        let mut statement = self.connection.prepare_cached(
+            r#"
+            SELECT b.file_id, m.kind, b.output_format, b.data
+            FROM json_each(?1) requested
+            CROSS JOIN thumb_blobs b ON b.file_id = json_extract(requested.value, '$[0]') AND b.profile = ?2
+            JOIN files f ON f.id = b.file_id AND f.status = 'active'
+            JOIN roots r ON r.id = f.root_id AND r.enabled = 1
+            JOIN thumbs t ON t.file_id = f.id AND t.profile = b.profile AND t.state = 'ready'
+            LEFT JOIN media m ON m.file_id = f.id
+            WHERE t.source_fingerprint = coalesce(json_extract(requested.value, '$[1]'), t.source_fingerprint)
+              AND t.source_fingerprint = mangoo_thumb_fingerprint(
+                  f.id, f.root_id, f.folder_id, f.name, f.size, f.mtime, f.cache_file_key, t.profile)
+            "#,
+        )?;
+        let mut rows = statement.query((serde_json::to_string(files)?, profile))?;
+        let mut blobs = Vec::with_capacity(files.len());
+        while let Some(row) = rows.next()? {
+            let file_id = row.get(0)?;
+            let kind = row.get::<_, Option<String>>(1)?;
+            if !matches!(kind.as_deref(), Some("image" | "video"))
+                && !self
+                    .get_thumbnail(file_id, profile)?
+                    .is_some_and(|thumbnail| thumbnail.state == "ready")
+            {
+                continue;
+            }
+            blobs.push(DisplayThumbBlob {
+                file_id,
+                output_format: row.get(2)?,
+                data: row.get(3)?,
+            });
+        }
+        Ok(blobs)
+    }
+
+    #[cfg(test)]
     pub fn get_thumb_blob(
         &self,
         file_id: i64,
         profile: &str,
     ) -> anyhow::Result<Option<ThumbBlobRecord>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             r#"
             SELECT file_id, profile, data, width, height, byte_size, output_format, created_at, updated_at
             FROM thumb_blobs
@@ -8032,8 +7894,10 @@ impl Database {
     }
 
     pub(crate) fn current_task_attempt_generation(&self, task_id: i64) -> anyhow::Result<i64> {
-        self.get_task(task_id)?
-            .map(|task| task.attempt_generation)
+        self.connection
+            .prepare_cached("SELECT attempt_generation FROM tasks WHERE id = ?1")?
+            .query_row([task_id], |row| row.get(0))
+            .optional()?
             .ok_or_else(|| anyhow::anyhow!("task not found: {task_id}"))
     }
 
@@ -8042,31 +7906,26 @@ impl Database {
         task_id: i64,
         attempt_generation: i64,
     ) -> anyhow::Result<bool> {
-        // Read only `attempt_generation` (not a full `get_task` row): the scan
-        // hot path calls this per-file; a whole-row SELECT + deserialization is
-        // wasted work for a single-column comparison.
-        let current: Option<(i64, bool)> = self
-            .connection
-            .query_row(
-                r#"
-                SELECT attempt_generation,
-                       root_uuid IS NULL OR EXISTS (
-                         SELECT 1 FROM sync_root_local_bindings binding
-                         WHERE binding.root_uuid = tasks.root_uuid
-                           AND binding.local_binding_uuid = tasks.local_binding_uuid
-                           AND binding.binding_generation = tasks.binding_generation
-                           AND binding.state IN (
-                             'materializing','active','local-only-fork','reconcile-required',
-                             'relocating','local-rename-required'
-                           )
-                       )
-                FROM tasks WHERE id = ?1
-                "#,
-                [task_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        Ok(current == Some((attempt_generation, true)))
+        Ok(
+            task_attempt_state(&self.connection, task_id, attempt_generation)?
+                .is_some_and(|state| state.current),
+        )
+    }
+
+    pub(crate) fn running_thumbnail_priority(
+        &self,
+        task_id: i64,
+        attempt_generation: i64,
+    ) -> anyhow::Result<i64> {
+        // Read cancellation, root binding, attempt and any priority change in one snapshot.
+        let state = task_attempt_state(&self.connection, task_id, attempt_generation)?
+            .ok_or_else(|| anyhow::anyhow!("task not found: {task_id}"))?;
+        anyhow::ensure!(!state.cancelled, "task cancelled: {task_id}");
+        anyhow::ensure!(
+            state.current && state.running,
+            "task {task_id} attempt superseded during thumbnail processing"
+        );
+        Ok(state.priority)
     }
 
     pub fn list_tags(&self) -> anyhow::Result<Vec<TagRecord>> {
@@ -8764,7 +8623,7 @@ impl Database {
                    files.size, files.mtime, media.kind, media.width, media.height,
                    media.duration_ms, media.codec,
                    media.preview_placeholder, media.preview_placeholder_format,
-                   media.metadata_status, files.file_key,
+                   media.metadata_status, files.cache_file_key,
                    thumbs.profile, thumbs.state, thumbs.short_side_px,
                    thumbs.output_format, thumbs.cache_key, thumbs.width, thumbs.height,
                    thumbs.byte_size, thumbs.error, thumbs.source_fingerprint, thumbs.served_by,
@@ -8865,37 +8724,62 @@ fn upsert_folder_in_transaction(
     if let Some(existing_id) =
         find_folder_id_in_transaction(transaction, folder.root_id, folder.parent_id, &folder.name)?
     {
-        transaction.execute(
-            r#"
+        transaction
+            .prepare_cached(
+                r#"
             UPDATE folders
             SET path_hash = ?1, mtime = ?2, status = 'active', scan_seen_at = ?3
             WHERE id = ?4
             "#,
-            (
+            )?
+            .execute((
                 &folder.path_hash,
                 folder.mtime,
                 scan_generation,
                 existing_id,
-            ),
-        )?;
+            ))?;
         return Ok(existing_id);
     }
 
-    transaction.execute(
-        r#"
+    transaction
+        .prepare_cached(
+            r#"
         INSERT INTO folders(root_id, parent_id, name, path_hash, mtime, status, scan_seen_at)
         VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6)
         "#,
-        (
+        )?
+        .execute((
             folder.root_id,
             folder.parent_id,
             &folder.name,
             &folder.path_hash,
             folder.mtime,
             scan_generation,
-        ),
-    )?;
+        ))?;
     Ok(transaction.last_insert_rowid())
+}
+
+fn unchanged_scan_file(
+    transaction: &rusqlite::Transaction<'_>,
+    file: &FileUpsert,
+    kind: Option<&str>,
+    identity: &ExternalFileIdentity,
+) -> anyhow::Result<Option<i64>> {
+    let Some(stamp) = identity.source_stamp.as_deref() else {
+        return Ok(None);
+    };
+    let id = transaction.prepare_cached(
+        "SELECT f.id FROM files f JOIN sync_local_file_identities i ON i.asset_uuid=f.asset_uuid
+         LEFT JOIN media m ON m.file_id=f.id
+         WHERE f.folder_id=?1 AND f.name=?2 AND f.root_id=?3 AND f.status='active'
+           AND f.size=?4 AND f.mtime=?5 AND f.file_key IS ?6 AND f.ext=?7 AND m.kind IS ?8
+           AND i.volume_identity=?9 AND i.file_identity=?10 AND i.last_path=?11 AND i.source_stamp=?12
+           AND (?13 IS NULL OR i.content_fingerprint=?13)"
+    )?.query_row(rusqlite::params![
+        file.folder_id,file.name,file.root_id,file.size,file.mtime,file.file_key,file.ext,kind,
+        identity.volume_identity,identity.file_identity,identity.path.to_string_lossy(),stamp,identity.content_fingerprint
+    ], |row| row.get(0)).optional()?;
+    Ok(id)
 }
 
 fn scan_batch_root_ids(batch: &ScanWriteBatch) -> Vec<i64> {
@@ -8973,36 +8857,56 @@ fn next_root_scan_generation_in_transaction(
     Ok(unix_timestamp_millis().max(next_after_existing))
 }
 
+struct TaskAttemptState {
+    current: bool,
+    running: bool,
+    cancelled: bool,
+    priority: i64,
+}
+
+fn task_attempt_state(
+    connection: &Connection,
+    task_id: i64,
+    attempt_generation: i64,
+) -> anyhow::Result<Option<TaskAttemptState>> {
+    let mut statement = connection.prepare_cached(
+        r#"
+        SELECT attempt_generation = ?2 AND (
+                   root_uuid IS NULL OR EXISTS (
+                     SELECT 1 FROM sync_root_local_bindings binding
+                     WHERE binding.root_uuid = tasks.root_uuid
+                       AND binding.local_binding_uuid = tasks.local_binding_uuid
+                       AND binding.binding_generation = tasks.binding_generation
+                       AND binding.state IN (
+                         'materializing','active','local-only-fork','reconcile-required',
+                         'relocating','local-rename-required'
+                       )
+                   )
+               ),
+               status = 'running', status = 'cancelled', priority
+        FROM tasks WHERE id = ?1
+        "#,
+    )?;
+    Ok(statement
+        .query_row((task_id, attempt_generation), |row| {
+            Ok(TaskAttemptState {
+                current: row.get(0)?,
+                running: row.get(1)?,
+                cancelled: row.get(2)?,
+                priority: row.get(3)?,
+            })
+        })
+        .optional()?)
+}
+
 fn task_attempt_running_in_transaction(
     transaction: &rusqlite::Transaction<'_>,
     task_id: i64,
     attempt_generation: i64,
 ) -> anyhow::Result<bool> {
-    let mut statement = transaction.prepare(
-        r#"
-        SELECT status, attempt_generation,
-               root_uuid IS NULL OR EXISTS (
-                 SELECT 1 FROM sync_root_local_bindings binding
-                 WHERE binding.root_uuid = tasks.root_uuid
-                   AND binding.local_binding_uuid = tasks.local_binding_uuid
-                   AND binding.binding_generation = tasks.binding_generation
-                   AND binding.state IN (
-                     'materializing','active','local-only-fork','reconcile-required',
-                     'relocating','local-rename-required'
-                   )
-               )
-        FROM tasks
-        WHERE id = ?1
-        "#,
-    )?;
-    let mut rows = statement.query([task_id])?;
-    let Some(row) = rows.next()? else {
-        return Err(anyhow::anyhow!("task not found: {task_id}"));
-    };
-    let status: String = row.get(0)?;
-    let current_attempt: i64 = row.get(1)?;
-    let root_binding_current: bool = row.get(2)?;
-    Ok(status == "running" && current_attempt == attempt_generation && root_binding_current)
+    let state = task_attempt_state(transaction, task_id, attempt_generation)?
+        .ok_or_else(|| anyhow::anyhow!("task not found: {task_id}"))?;
+    Ok(state.current && state.running)
 }
 
 fn get_folder_id_by_path_in_transaction(
@@ -9236,25 +9140,24 @@ fn create_sync_publication_intent_in_transaction(
     if byte_size < 0 {
         anyhow::bail!("publication source size cannot be negative");
     }
-    let asset_uuid: Vec<u8> = transaction.query_row(
-        "SELECT asset_uuid FROM files WHERE id=?1",
-        [file_id],
-        |row| row.get(0),
-    )?;
-    let generation: i64 = transaction.query_row(
-        "SELECT next_local_mutation_generation FROM sync_local_state WHERE singleton=1",
-        [],
-        |row| row.get(0),
-    )?;
-    transaction.execute(
-        "UPDATE sync_local_state SET next_local_mutation_generation=?1 WHERE singleton=1",
-        [generation + 1],
-    )?;
+    let asset_uuid: Vec<u8> = transaction
+        .prepare_cached("SELECT asset_uuid FROM files WHERE id=?1")?
+        .query_row([file_id], |row| row.get(0))?;
+    let generation: i64 = transaction
+        .prepare_cached(
+            "SELECT next_local_mutation_generation FROM sync_local_state WHERE singleton=1",
+        )?
+        .query_row([], |row| row.get(0))?;
+    transaction
+        .prepare_cached(
+            "UPDATE sync_local_state SET next_local_mutation_generation=?1 WHERE singleton=1",
+        )?
+        .execute([generation + 1])?;
     let revision = uuid::Uuid::now_v7();
     let intent = uuid::Uuid::now_v7();
     let now = unix_timestamp_millis();
     let superseded_revisions = {
-        let mut statement = transaction.prepare(
+        let mut statement = transaction.prepare_cached(
             "SELECT h.content_revision_uuid FROM asset_content_heads h JOIN asset_content_revisions r ON r.content_revision_uuid=h.content_revision_uuid WHERE h.asset_uuid=?1 AND r.event_uuid IS NOT NULL UNION SELECT s.observed_content_revision_uuid FROM asset_content_heads h JOIN asset_content_revisions r ON r.content_revision_uuid=h.content_revision_uuid JOIN asset_content_supersedes s ON s.content_revision_uuid=h.content_revision_uuid WHERE h.asset_uuid=?1 AND r.event_uuid IS NULL ORDER BY 1",
         )?;
         let revisions = statement
@@ -9263,11 +9166,10 @@ fn create_sync_publication_intent_in_transaction(
         revisions
     };
     let expected_content_hash: Option<Vec<u8>> = transaction
-        .query_row(
+        .prepare_cached(
             "SELECT content_fingerprint FROM sync_local_file_identities WHERE asset_uuid=?1",
-            [&asset_uuid],
-            |row| row.get(0),
-        )
+        )?
+        .query_row([&asset_uuid], |row| row.get(0))
         .optional()?
         .flatten();
     if expected_content_hash
@@ -9276,38 +9178,30 @@ fn create_sync_publication_intent_in_transaction(
     {
         anyhow::bail!("captured content fingerprint must be SHA-256");
     }
-    transaction.execute(
-        "UPDATE sync_publication_intents SET state='cancelled',error_code='superseded_local_revision',updated_at=?1 WHERE asset_uuid=?2 AND event_uuid IS NULL AND state IN ('pending-hash','pending-manifest','ready','failed')",
+    transaction.prepare_cached("UPDATE sync_publication_intents SET state='cancelled',error_code='superseded_local_revision',updated_at=?1 WHERE asset_uuid=?2 AND event_uuid IS NULL AND state IN ('pending-hash','pending-manifest','ready','failed')")?.execute(
         rusqlite::params![now,&asset_uuid],
     )?;
-    transaction.execute(
-        "UPDATE media_publication_jobs SET phase='cancelled',owner_token=NULL,lease_expires_at=NULL,error_code='superseded_local_revision',updated_at=?1 WHERE intent_uuid IN (SELECT intent_uuid FROM sync_publication_intents WHERE asset_uuid=?2 AND state='cancelled' AND event_uuid IS NULL) AND phase NOT IN ('event-published','archived')",
+    transaction.prepare_cached("UPDATE media_publication_jobs SET phase='cancelled',owner_token=NULL,lease_expires_at=NULL,error_code='superseded_local_revision',updated_at=?1 WHERE intent_uuid IN (SELECT intent_uuid FROM sync_publication_intents WHERE asset_uuid=?2 AND state='cancelled' AND event_uuid IS NULL) AND phase NOT IN ('event-published','archived')")?.execute(
         rusqlite::params![now,&asset_uuid],
     )?;
-    transaction.execute(
-        "INSERT INTO asset_content_revisions(content_revision_uuid,asset_uuid,byte_size,local_mutation_generation,source_mtime_ms,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+    transaction.prepare_cached("INSERT INTO asset_content_revisions(content_revision_uuid,asset_uuid,byte_size,local_mutation_generation,source_mtime_ms,created_at) VALUES (?1,?2,?3,?4,?5,?6)")?.execute(
         rusqlite::params![revision.as_bytes().as_slice(),&asset_uuid,byte_size,generation,source_mtime_ms,now],
     )?;
     for observed_revision in superseded_revisions {
-        transaction.execute(
-            "INSERT OR IGNORE INTO asset_content_supersedes(content_revision_uuid,observed_content_revision_uuid) VALUES (?1,?2)",
+        transaction.prepare_cached("INSERT OR IGNORE INTO asset_content_supersedes(content_revision_uuid,observed_content_revision_uuid) VALUES (?1,?2)")?.execute(
             rusqlite::params![revision.as_bytes().as_slice(),observed_revision],
         )?;
     }
-    transaction.execute(
-        "DELETE FROM asset_content_heads WHERE asset_uuid=?1",
-        [&asset_uuid],
-    )?;
-    transaction.execute(
-        "INSERT INTO asset_content_heads(asset_uuid,content_revision_uuid,is_display_winner) VALUES (?1,?2,1)",
+    transaction
+        .prepare_cached("DELETE FROM asset_content_heads WHERE asset_uuid=?1")?
+        .execute([&asset_uuid])?;
+    transaction.prepare_cached("INSERT INTO asset_content_heads(asset_uuid,content_revision_uuid,is_display_winner) VALUES (?1,?2,1)")?.execute(
         rusqlite::params![&asset_uuid,revision.as_bytes().as_slice()],
     )?;
-    transaction.execute(
-        "INSERT INTO sync_publication_intents(intent_uuid,asset_uuid,content_revision_uuid,binding_epoch,local_mutation_generation,source_path,state,attempt_count,created_at,updated_at) SELECT ?1,?2,?3,active_binding_epoch,?4,?5,'pending-hash',0,?6,?6 FROM sync_local_state WHERE singleton=1",
+    transaction.prepare_cached("INSERT INTO sync_publication_intents(intent_uuid,asset_uuid,content_revision_uuid,binding_epoch,local_mutation_generation,source_path,state,attempt_count,created_at,updated_at) SELECT ?1,?2,?3,active_binding_epoch,?4,?5,'pending-hash',0,?6,?6 FROM sync_local_state WHERE singleton=1")?.execute(
         rusqlite::params![intent.as_bytes().as_slice(),&asset_uuid,revision.as_bytes().as_slice(),generation,source_path,now],
     )?;
-    transaction.execute(
-        "INSERT INTO media_publication_jobs(intent_uuid,phase,source_identity_json,binding_epoch,created_at,updated_at) SELECT ?1,'pending-hash',CASE WHEN ?2 IS NULL THEN NULL ELSE json_object('expectedContentSha256',lower(hex(?2))) END,active_binding_epoch,?3,?3 FROM sync_local_state WHERE singleton=1",
+    transaction.prepare_cached("INSERT INTO media_publication_jobs(intent_uuid,phase,source_identity_json,binding_epoch,created_at,updated_at) SELECT ?1,'pending-hash',CASE WHEN ?2 IS NULL THEN NULL ELSE json_object('expectedContentSha256',lower(hex(?2))) END,active_binding_epoch,?3,?3 FROM sync_local_state WHERE singleton=1")?.execute(
         rusqlite::params![intent.as_bytes().as_slice(),expected_content_hash,now],
     )?;
     Ok(intent)
@@ -9370,6 +9264,7 @@ fn upsert_file_in_transaction(
     scan_generation: Option<i64>,
     origin: crate::sync::capture::MutationOrigin,
     forced_reusable_file_id: Option<i64>,
+    store_path_identity: bool,
 ) -> anyhow::Result<FileUpsertResult> {
     let root_id = file.root_id;
     let folder_id = file.folder_id;
@@ -9378,11 +9273,12 @@ fn upsert_file_in_transaction(
     let mtime = file.mtime;
     let file_key = file.file_key.clone();
     let previous_identity: Option<(i64, i64, Option<String>)> = transaction
-        .query_row(
+        .prepare_cached(
             "SELECT size, mtime, file_key FROM files WHERE folder_id = ?1 AND name = ?2",
-            (folder_id, &name),
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        )?
+        .query_row((folder_id, &name), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()?;
     let identity_changed = previous_identity
         .as_ref()
@@ -9406,8 +9302,9 @@ fn upsert_file_in_transaction(
         None
     };
     let (id, identity_changed) = if let Some(reusable_file_id) = reusable_file_id {
-        transaction.execute(
-            r#"
+        transaction
+            .prepare_cached(
+                r#"
             UPDATE files
             SET folder_id = ?1,
                 name = ?2,
@@ -9420,7 +9317,8 @@ fn upsert_file_in_transaction(
                 scan_seen_at = ?8
             WHERE id = ?9
             "#,
-            (
+            )?
+            .execute((
                 file.folder_id,
                 &file.name,
                 &file.ext,
@@ -9430,12 +9328,10 @@ fn upsert_file_in_transaction(
                 &file.file_key,
                 scan_generation,
                 reusable_file_id,
-            ),
-        )?;
+            ))?;
         (reusable_file_id, false)
     } else {
-        transaction.execute(
-            r#"
+        let id = transaction.prepare_cached(r#"
             INSERT INTO files(root_id, folder_id, name, ext, size, mtime, ctime, file_key, status, scan_seen_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9)
             ON CONFLICT(folder_id, name) DO UPDATE SET
@@ -9446,7 +9342,8 @@ fn upsert_file_in_transaction(
               file_key = excluded.file_key,
               status = 'active',
               scan_seen_at = excluded.scan_seen_at
-            "#,
+            RETURNING id
+            "#)?.query_row(
             (
                 file.root_id,
                 file.folder_id,
@@ -9458,36 +9355,34 @@ fn upsert_file_in_transaction(
                 &file.file_key,
                 scan_generation,
             ),
-        )?;
-        let id = transaction.query_row(
-            "SELECT id FROM files WHERE folder_id = ?1 AND name = ?2",
-            (file.folder_id, &file.name),
             |row| row.get(0),
         )?;
         (id, identity_changed)
     };
-    if let Some(file_key) = file_key.as_deref().filter(|value| !value.is_empty()) {
-        let asset_uuid: Vec<u8> =
-            transaction.query_row("SELECT asset_uuid FROM files WHERE id=?1", [id], |row| {
-                row.get(0)
-            })?;
-        crate::sync::identity::record_identity(
-            transaction,
-            &crate::sync::capture::LocalFileIdentity {
-                asset_uuid: uuid::Uuid::from_slice(&asset_uuid)?,
-                volume_identity: root_id.to_be_bytes().to_vec(),
-                file_identity: file_key.as_bytes().to_vec(),
-                content_fingerprint: None,
-            },
-            &format!("{folder_id}/{name}"),
-        )?;
+    if let Some(file_key) = file_key
+        .as_deref()
+        .filter(|value| !value.is_empty() && (store_path_identity || reusable_file_id.is_some()))
+    {
+        let asset_uuid: Vec<u8> = transaction
+            .prepare_cached("SELECT asset_uuid FROM files WHERE id=?1")?
+            .query_row([id], |row| row.get(0))?;
+        if store_path_identity {
+            crate::sync::identity::record_identity(
+                transaction,
+                &crate::sync::capture::LocalFileIdentity {
+                    asset_uuid: uuid::Uuid::from_slice(&asset_uuid)?,
+                    volume_identity: root_id.to_be_bytes().to_vec(),
+                    file_identity: file_key.as_bytes().to_vec(),
+                    content_fingerprint: None,
+                },
+                &format!("{folder_id}/{name}"),
+            )?;
+        }
         if reusable_file_id.is_some() && origin == crate::sync::capture::MutationOrigin::ExternalFs
         {
-            let parent_uuid: Vec<u8> = transaction.query_row(
-                "SELECT folder_uuid FROM folders WHERE id=?1",
-                [folder_id],
-                |row| row.get(0),
-            )?;
+            let parent_uuid: Vec<u8> = transaction
+                .prepare_cached("SELECT folder_uuid FROM folders WHERE id=?1")?
+                .query_row([folder_id], |row| row.get(0))?;
             let mut supersedes = std::collections::BTreeSet::new();
             let mut statement = transaction
                 .prepare("SELECT revision_uuid FROM sync_location_heads WHERE entity_uuid=?1")?;
@@ -9509,19 +9404,23 @@ fn upsert_file_in_transaction(
             )?;
         }
     }
-    invalidate_stale_thumbnail_states_in_transaction(
-        transaction,
-        CacheIdentity {
-            file_id: id,
-            root_id,
-            folder_id,
-            name: &name,
-            size,
-            mtime,
-            file_key: file_key.as_deref(),
-        },
-    )?;
-    sync_media_fts_for_file_in_transaction(transaction, id)?;
+    if previous_identity.is_some() || reusable_file_id.is_some() {
+        let cache_file_key: Option<String> = transaction
+            .prepare_cached("SELECT cache_file_key FROM files WHERE id=?1")?
+            .query_row([id], |row| row.get(0))?;
+        invalidate_stale_thumbnail_states_in_transaction(
+            transaction,
+            CacheIdentity {
+                file_id: id,
+                root_id,
+                folder_id,
+                name: &name,
+                size,
+                mtime,
+                file_key: cache_file_key.as_deref(),
+            },
+        )?;
+    }
     Ok(FileUpsertResult {
         id,
         identity_changed,
@@ -9537,11 +9436,19 @@ pub(crate) fn set_media_presentation_in_transaction(
     if let Some(kind) = kind {
         upsert_media_kind_in_transaction(transaction, file_id, kind, reset_metadata)?;
     } else {
-        let removed = transaction.execute("DELETE FROM media WHERE file_id=?1", [file_id])?;
+        let removed = transaction
+            .prepare_cached("DELETE FROM media WHERE file_id=?1")?
+            .execute([file_id])?;
         if reset_metadata || removed > 0 {
-            transaction.execute("DELETE FROM thumbs WHERE file_id=?1", [file_id])?;
-            transaction.execute("DELETE FROM preview_blobs WHERE file_id=?1", [file_id])?;
-            transaction.execute("DELETE FROM preview_failures WHERE file_id=?1", [file_id])?;
+            transaction
+                .prepare_cached("DELETE FROM thumbs WHERE file_id=?1")?
+                .execute([file_id])?;
+            transaction
+                .prepare_cached("DELETE FROM preview_blobs WHERE file_id=?1")?
+                .execute([file_id])?;
+            transaction
+                .prepare_cached("DELETE FROM preview_failures WHERE file_id=?1")?
+                .execute([file_id])?;
         }
     }
     sync_media_fts_for_file_in_transaction(transaction, file_id)?;
@@ -9555,8 +9462,7 @@ fn upsert_media_kind_in_transaction(
     reset_metadata: bool,
 ) -> anyhow::Result<()> {
     let reset_metadata = i64::from(reset_metadata);
-    transaction.execute(
-        r#"
+    transaction.prepare_cached(r#"
         INSERT INTO media(file_id, kind, metadata_status)
         VALUES (?1, ?2, 'pending')
         ON CONFLICT(file_id) DO UPDATE SET
@@ -9572,7 +9478,7 @@ fn upsert_media_kind_in_transaction(
           preview_placeholder = CASE WHEN ?3 != 0 OR kind IS NOT excluded.kind THEN NULL ELSE preview_placeholder END,
           preview_placeholder_format = CASE WHEN ?3 != 0 OR kind IS NOT excluded.kind THEN 'image/webp' ELSE preview_placeholder_format END,
           metadata_status = CASE WHEN ?3 != 0 OR kind IS NOT excluded.kind THEN 'pending' ELSE metadata_status END
-        "#,
+        "#)?.execute(
         (file_id, kind, reset_metadata),
     )?;
     Ok(())
@@ -9596,8 +9502,9 @@ fn invalidate_stale_thumbnail_states(
     profile: &str,
     source_fingerprint: &str,
 ) -> anyhow::Result<()> {
-    let updated = connection.execute(
-        r#"
+    let updated = connection
+        .prepare_cached(
+            r#"
         UPDATE thumbs
         SET state = 'pending',
             cache_key = NULL,
@@ -9613,13 +9520,12 @@ fn invalidate_stale_thumbnail_states(
           AND state NOT IN ('pending', 'queued')
           AND (source_fingerprint IS NULL OR source_fingerprint <> ?4)
         "#,
-        (unix_timestamp(), file_id, profile, source_fingerprint),
-    )?;
+        )?
+        .execute((unix_timestamp(), file_id, profile, source_fingerprint))?;
     if updated != 0 {
-        connection.execute(
-            "DELETE FROM thumb_blobs WHERE file_id = ?1 AND profile = ?2",
-            (file_id, profile),
-        )?;
+        connection
+            .prepare_cached("DELETE FROM thumb_blobs WHERE file_id = ?1 AND profile = ?2")?
+            .execute((file_id, profile))?;
     }
     Ok(())
 }
@@ -9672,8 +9578,9 @@ fn upsert_thumbnail_state_in_transaction(
     transaction: &rusqlite::Transaction<'_>,
     state: ThumbnailStateUpsert,
 ) -> anyhow::Result<()> {
-    transaction.execute(
-        r#"
+    transaction
+        .prepare_cached(
+            r#"
         INSERT INTO thumbs(
             file_id, profile, state, cache_key, width, height, byte_size,
             short_side_px, output_format, error, source_fingerprint, served_by, updated_at
@@ -9696,7 +9603,8 @@ fn upsert_thumbnail_state_in_transaction(
             served_by = excluded.served_by,
             updated_at = excluded.updated_at
         "#,
-        (
+        )?
+        .execute((
             state.file_id,
             &state.profile,
             &state.state,
@@ -9707,70 +9615,35 @@ fn upsert_thumbnail_state_in_transaction(
             state.error.as_deref(),
             state.source_fingerprint.as_deref(),
             unix_timestamp(),
-        ),
-    )?;
+        ))?;
     Ok(())
 }
 
-struct PendingThumbnailTaskRecord {
-    id: i64,
-    priority: i64,
-}
-
-fn pending_thumbnail_task(
+fn thumbnail_task_for_update(
     transaction: &rusqlite::Transaction<'_>,
     file_id: i64,
-) -> anyhow::Result<Option<PendingThumbnailTaskRecord>> {
-    let mut statement = transaction.prepare(
+) -> anyhow::Result<Option<ActiveThumbnailTask>> {
+    // Prefer an existing pending task for promotion even when a lower-priority
+    // generation is already running.
+    let mut statement = transaction.prepare_cached(
         r#"
-        SELECT id, priority
+        SELECT id, attempt_generation, priority, status = 'pending'
         FROM tasks
-        WHERE kind = 'thumbnail'
-          AND file_id = ?1
-          AND status = 'pending'
-        ORDER BY
-          priority DESC,
-          created_at ASC,
-          id ASC
+        WHERE kind = 'thumbnail' AND file_id = ?1 AND status IN ('pending', 'running')
+        ORDER BY status, priority DESC, created_at, id
         LIMIT 1
         "#,
     )?;
-    let mut rows = statement.query([file_id])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    Ok(Some(PendingThumbnailTaskRecord {
-        id: row.get(0)?,
-        priority: row.get(1)?,
-    }))
-}
-
-fn running_thumbnail_task(
-    transaction: &rusqlite::Transaction<'_>,
-    file_id: i64,
-) -> anyhow::Result<Option<PendingThumbnailTaskRecord>> {
-    let mut statement = transaction.prepare(
-        r#"
-        SELECT id, priority
-        FROM tasks
-        WHERE kind = 'thumbnail'
-          AND file_id = ?1
-          AND status = 'running'
-        ORDER BY
-          priority DESC,
-          created_at ASC,
-          id ASC
-        LIMIT 1
-        "#,
-    )?;
-    let mut rows = statement.query([file_id])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    Ok(Some(PendingThumbnailTaskRecord {
-        id: row.get(0)?,
-        priority: row.get(1)?,
-    }))
+    Ok(statement
+        .query_row([file_id], |row| {
+            Ok(ActiveThumbnailTask {
+                id: row.get(0)?,
+                attempt: row.get(1)?,
+                priority: row.get(2)?,
+                pending: row.get(3)?,
+            })
+        })
+        .optional()?)
 }
 
 fn latest_thumbnail_task_id_in_transaction(
@@ -9795,7 +9668,7 @@ fn thumbnail_for_update_in_transaction(
     file_id: i64,
     profile: &str,
 ) -> anyhow::Result<Option<ThumbnailRecord>> {
-    let mut statement = transaction.prepare(
+    let mut statement = transaction.prepare_cached(
         r#"
         SELECT files.id, thumbs.profile, thumbs.state, thumbs.short_side_px,
                thumbs.output_format, thumbs.cache_key, thumbs.width, thumbs.height,
@@ -9817,10 +9690,10 @@ fn thumbnail_source_in_transaction(
     transaction: &rusqlite::Transaction<'_>,
     file_id: i64,
 ) -> anyhow::Result<Option<ThumbnailSourceRecord>> {
-    let mut statement = transaction.prepare(
+    let mut statement = transaction.prepare_cached(
         r#"
         SELECT files.id, files.root_id, files.folder_id, files.name, files.size,
-               files.mtime, files.file_key, media.kind, media.width, media.height,
+               files.mtime, files.cache_file_key, media.kind, media.width, media.height,
                media.metadata_status
         FROM files
         JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
@@ -10040,6 +9913,7 @@ fn media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
         ext,
         size,
         mtime,
+        content_version: source.source_fingerprint(GRID_320_PROFILE),
         presentation: FilePresentation::builtin(kind.as_deref()),
         kind,
         width,
@@ -10090,18 +9964,25 @@ fn media_thumbnail_summary_from_row(
 }
 
 fn thumbnail_source_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThumbnailSourceRecord> {
+    thumbnail_source_from_row_at(row, 0)
+}
+
+fn thumbnail_source_from_row_at(
+    row: &rusqlite::Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<ThumbnailSourceRecord> {
     Ok(ThumbnailSourceRecord {
-        file_id: row.get(0)?,
-        root_id: row.get(1)?,
-        folder_id: row.get(2)?,
-        name: row.get(3)?,
-        size: row.get(4)?,
-        mtime: row.get(5)?,
-        file_key: row.get(6)?,
-        media_kind: row.get(7)?,
-        width: row.get(8)?,
-        height: row.get(9)?,
-        metadata_status: row.get(10)?,
+        file_id: row.get(offset)?,
+        root_id: row.get(offset + 1)?,
+        folder_id: row.get(offset + 2)?,
+        name: row.get(offset + 3)?,
+        size: row.get(offset + 4)?,
+        mtime: row.get(offset + 5)?,
+        file_key: row.get(offset + 6)?,
+        media_kind: row.get(offset + 7)?,
+        width: row.get(offset + 8)?,
+        height: row.get(offset + 9)?,
+        metadata_status: row.get(offset + 10)?,
     })
 }
 
@@ -10247,6 +10128,7 @@ fn thumbnail_from_row(
     })
 }
 
+#[cfg(test)]
 fn thumb_blob_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThumbBlobRecord> {
     Ok(ThumbBlobRecord {
         file_id: row.get(0)?,
@@ -10412,6 +10294,108 @@ fn invalidate_legacy_thumbnail_import_candidate(
         (file_id, profile),
     )?;
     Ok(())
+}
+
+fn discard_file_cache(transaction: &rusqlite::Transaction<'_>, id: i64) -> anyhow::Result<()> {
+    for sql in [
+        "DELETE FROM thumb_blobs WHERE file_id=?1",
+        "DELETE FROM thumbs WHERE file_id=?1",
+        "DELETE FROM preview_blobs WHERE file_id=?1",
+        "DELETE FROM preview_failures WHERE file_id=?1",
+    ] {
+        transaction.prepare_cached(sql)?.execute([id])?;
+    }
+    Ok(())
+}
+fn reconcile_scanned_entries(
+    transaction: &rusqlite::Transaction<'_>,
+    root_id: i64,
+    scan_generation: i64,
+) -> anyhow::Result<()> {
+    mark_files_missing(
+        transaction,
+        r#"
+        UPDATE files
+        SET status = 'missing'
+        WHERE root_id = ?1
+          AND status = 'active'
+          AND COALESCE(scan_seen_at, 0) != ?2 RETURNING id
+        "#,
+        (root_id, scan_generation),
+    )?;
+    transaction.execute(
+        r#"
+        UPDATE folders
+        SET status = 'missing'
+        WHERE root_id = ?1
+          AND parent_id IS NOT NULL
+          AND status = 'active'
+          AND COALESCE(scan_seen_at, 0) != ?2
+        "#,
+        (root_id, scan_generation),
+    )?;
+    transaction.execute(
+        "UPDATE roots SET active_scan_generation = NULL, file_collection_scanned_version=file_collection_version WHERE id = ?1 AND active_scan_generation = ?2",
+        (root_id, scan_generation),
+    )?;
+    Ok(())
+}
+
+fn mark_folder_subtree_missing(
+    transaction: &rusqlite::Transaction<'_>,
+    folder_id: i64,
+) -> anyhow::Result<()> {
+    transaction.execute(
+        r#"
+        WITH RECURSIVE subtree(id) AS (
+          SELECT id FROM folders WHERE id = ?1
+          UNION ALL
+          SELECT folders.id FROM folders JOIN subtree ON folders.parent_id = subtree.id
+        )
+        UPDATE folders SET status = 'missing' WHERE id IN (SELECT id FROM subtree)
+        "#,
+        [folder_id],
+    )?;
+    mark_files_missing(
+        transaction,
+        r#"
+        WITH RECURSIVE subtree(id) AS (
+          SELECT id FROM folders WHERE id = ?1
+          UNION ALL
+          SELECT folders.id FROM folders JOIN subtree ON folders.parent_id = subtree.id
+        )
+        UPDATE files SET status = 'missing' WHERE status='active' AND folder_id IN (SELECT id FROM subtree) RETURNING id
+        "#,
+        [folder_id],
+    )?;
+    Ok(())
+}
+
+fn mark_files_missing(
+    transaction: &rusqlite::Transaction<'_>,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> anyhow::Result<bool> {
+    let mut statement = transaction.prepare_cached(sql)?;
+    let mut rows = statement.query(params)?;
+    let mut removed = false;
+    while let Some(row) = rows.next()? {
+        discard_file_cache(transaction, row.get(0)?)?;
+        removed = true;
+    }
+    Ok(removed)
+}
+
+fn mark_single_file_missing(
+    transaction: &rusqlite::Transaction<'_>,
+    root: i64,
+    folder: i64,
+    name: &str,
+) -> anyhow::Result<bool> {
+    mark_files_missing(transaction,
+        "UPDATE files SET status='missing' WHERE root_id=?1 AND folder_id=?2 AND name=?3 AND status='active' RETURNING id",
+        (root,folder,name)
+    )
 }
 
 pub(crate) fn cleanup_inactive_thumbnail_artifacts_in_transaction(
@@ -10622,7 +10606,7 @@ fn thumbnail_cache_active_task_scope_query_parts(
 
 fn thumbnail_cache_current_fingerprint_sql() -> String {
     format!(
-        "mangoo_thumb_fingerprint(files.id, files.root_id, files.folder_id, files.name, files.size, files.mtime, files.file_key, COALESCE(thumbs.profile, '{GRID_320_PROFILE}'))"
+        "mangoo_thumb_fingerprint(files.id, files.root_id, files.folder_id, files.name, files.size, files.mtime, files.cache_file_key, COALESCE(thumbs.profile, '{GRID_320_PROFILE}'))"
     )
 }
 
@@ -10633,72 +10617,16 @@ fn thumbnail_cache_skipped_small_sql() -> String {
 }
 
 fn thumbnail_cache_status_sql_expression() -> String {
-    thumbnail_cache_status_sql_expression_with_columns(&ThumbnailCacheStatusColumns::direct())
-}
-
-/// The column references the cache-status CASE expression reads. Callers that
-/// precompute the current fingerprint once per row (the stats query) supply
-/// aliased column names pointing at an inner subquery; the default uses the live
-/// table columns and the per-row UDF.
-struct ThumbnailCacheStatusColumns {
-    thumb_state: String,
-    thumb_source_fingerprint: String,
-    thumb_blob_present: String,
-    current_fingerprint: String,
-    skipped_small: String,
-}
-
-impl ThumbnailCacheStatusColumns {
-    /// Read directly from the joined tables, computing the fingerprint UDF inline
-    /// (re-invoked per comparison). Used by the candidate/pending queries which
-    /// are already bounded (LIMIT / single row) so the repeated UDF is cheap.
-    fn direct() -> Self {
-        Self {
-            thumb_state: "thumbs.state".to_string(),
-            thumb_source_fingerprint: "thumbs.source_fingerprint".to_string(),
-            thumb_blob_present: "thumb_blobs.file_id IS NOT NULL".to_string(),
-            current_fingerprint: thumbnail_cache_current_fingerprint_sql(),
-            skipped_small: thumbnail_cache_skipped_small_sql(),
-        }
-    }
-}
-
-fn thumbnail_cache_status_sql_expression_with_columns(
-    columns: &ThumbnailCacheStatusColumns,
-) -> String {
-    let ThumbnailCacheStatusColumns {
-        thumb_state,
-        thumb_source_fingerprint,
-        thumb_blob_present,
-        current_fingerprint,
-        skipped_small,
-    } = columns;
+    let skipped_small = thumbnail_cache_skipped_small_sql();
+    let fingerprint = thumbnail_cache_current_fingerprint_sql();
     format!(
         r#"
         CASE
           WHEN {skipped_small} THEN 'skipped'
-          WHEN {thumb_state} IS NULL THEN 'missing'
-          WHEN {thumb_state} = 'ready' THEN
-            CASE
-              WHEN {thumb_source_fingerprint} = {current_fingerprint} AND {thumb_blob_present} THEN 'cached'
-              WHEN {thumb_source_fingerprint} = {current_fingerprint} THEN 'missing'
-              ELSE 'stale'
-            END
-          WHEN {thumb_state} = 'failed' THEN
-            CASE
-              WHEN {thumb_source_fingerprint} = {current_fingerprint} THEN 'failed'
-              ELSE 'stale'
-            END
-          WHEN {thumb_state} = 'skipped_small' THEN
-            CASE
-              WHEN {thumb_source_fingerprint} = {current_fingerprint} AND {skipped_small} THEN 'skipped'
-              ELSE 'stale'
-            END
-          WHEN {thumb_state} IN ('pending', 'queued') THEN
-            CASE
-              WHEN {thumb_source_fingerprint} = {current_fingerprint} THEN 'missing'
-              ELSE 'stale'
-            END
+          WHEN thumbs.state IS NULL THEN 'missing'
+          WHEN thumbs.state = 'skipped_small' OR thumbs.source_fingerprint IS NOT {fingerprint} THEN 'stale'
+          WHEN thumbs.state = 'ready' AND thumb_blobs.file_id IS NOT NULL THEN 'cached'
+          WHEN thumbs.state = 'failed' THEN 'failed'
           ELSE 'missing'
         END
         "#
@@ -10810,7 +10738,7 @@ fn thumbnail_cache_candidate_query(
                 files.name AS name,
                 files.size AS size,
                 files.mtime AS mtime,
-                files.file_key AS file_key,
+                files.cache_file_key AS file_key,
                 media.kind AS media_kind,
                 media.width AS media_width,
                 media.height AS media_height,
@@ -10836,7 +10764,8 @@ fn thumbnail_cache_candidate_query(
             JOIN roots ON roots.id = files.root_id
             LEFT JOIN media ON media.file_id = files.id
             LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = '{GRID_320_PROFILE}'
-            LEFT JOIN thumb_blobs ON thumb_blobs.file_id = files.id AND thumb_blobs.profile = '{GRID_320_PROFILE}'
+            LEFT JOIN thumb_blobs INDEXED BY idx_thumb_blobs_metadata
+              ON thumb_blobs.file_id = files.id AND thumb_blobs.profile = '{GRID_320_PROFILE}'
             WHERE {where_clause}
         ) scoped_entries
         WHERE {refresh_condition}
@@ -10898,52 +10827,29 @@ fn thumbnail_cache_pending_bulk_task_query(
 
 fn thumbnail_cache_stats_query(scope: ThumbnailCacheScope) -> (String, Vec<Value>) {
     let parts = thumbnail_cache_scope_query_parts(scope);
-    // Compute the current source fingerprint exactly ONCE per row (only for rows
-    // that actually have a thumb row — `missing` rows, the overwhelming majority
-    // in a cold library, skip the UDF entirely via the CASE guard). The status
-    // CASE then compares against this precomputed column instead of re-invoking
-    // the SHA256 UDF ~3-6 times per row. On a 650k-file library this turned a
-    // ~53s whole-library stats query (237k+ UDF calls) into a ~0.5s scan.
-    let fingerprint_column = format!(
-        "CASE WHEN thumbs.state IS NOT NULL THEN {} END",
-        thumbnail_cache_current_fingerprint_sql()
-    );
-    let status_columns = ThumbnailCacheStatusColumns {
-        thumb_state: "thumb_state".to_string(),
-        thumb_source_fingerprint: "thumb_source_fingerprint".to_string(),
-        thumb_blob_present: "thumb_blob_present".to_string(),
-        current_fingerprint: "current_source_fingerprint".to_string(),
-        skipped_small: "is_skipped_small".to_string(),
-    };
-    let status_expression = thumbnail_cache_status_sql_expression_with_columns(&status_columns);
-    let skipped_small = thumbnail_cache_skipped_small_sql();
+    let status_expression = thumbnail_cache_status_sql_expression();
+    // LIMIT -1 keeps SQLite from flattening the subquery into four SUMs.
+    // Stream each status once so each thumbnail needs at most one fingerprint.
     let select = format!(
         r#"
         SELECT
-            COALESCE(SUM(CASE WHEN cache_status = 'cached' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN cache_status = 'missing' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN cache_status = 'stale' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN cache_status = 'failed' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(cache_status = 'cached'), 0),
+            COALESCE(SUM(cache_status = 'missing'), 0),
+            COALESCE(SUM(cache_status = 'stale'), 0),
+            COALESCE(SUM(cache_status = 'failed'), 0),
             COALESCE(SUM(blob_byte_size), 0)
         FROM (
             SELECT
                 {status_expression} AS cache_status,
-                blob_byte_size
-            FROM (
-                SELECT
-                    thumbs.state AS thumb_state,
-                    thumbs.source_fingerprint AS thumb_source_fingerprint,
-                    (thumb_blobs.file_id IS NOT NULL) AS thumb_blob_present,
-                    ({skipped_small}) AS is_skipped_small,
-                    {fingerprint_column} AS current_source_fingerprint,
-                    COALESCE(thumb_blobs.byte_size, 0) AS blob_byte_size
-                FROM files
-                JOIN roots ON roots.id = files.root_id
-                LEFT JOIN media ON media.file_id = files.id
-                LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = '{GRID_320_PROFILE}'
-                LEFT JOIN thumb_blobs ON thumb_blobs.file_id = files.id AND thumb_blobs.profile = '{GRID_320_PROFILE}'
-                WHERE {where_clause}
-            ) scoped_rows
+                thumb_blobs.byte_size AS blob_byte_size
+            FROM files
+            JOIN roots ON roots.id = files.root_id
+            LEFT JOIN media ON media.file_id = files.id
+            LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = '{GRID_320_PROFILE}'
+            LEFT JOIN thumb_blobs INDEXED BY idx_thumb_blobs_metadata
+              ON thumb_blobs.file_id = files.id AND thumb_blobs.profile = '{GRID_320_PROFILE}'
+            WHERE {where_clause}
+            LIMIT -1
         ) scoped_entries
         "#,
         where_clause = parts.where_clause
@@ -11215,6 +11121,7 @@ fn thumbnail_failures_on_connection(
         JOIN folder_paths ON folder_paths.id = files.folder_id
         WHERE {where_clause}
           AND thumbs.profile = ?{profile_parameter}
+          AND thumbs.state = 'failed'
           AND ({status_expression}) = 'failed'
           AND (?{file_parameter} IS NULL OR files.id = ?{file_parameter})
         ORDER BY thumbs.updated_at DESC, files.id ASC
@@ -11683,21 +11590,26 @@ fn append_media_kind_predicate(
     }
 }
 
-fn media_count_sql(where_clause: &str, include_media_join: bool) -> String {
-    let media_join = if include_media_join {
-        "LEFT JOIN media ON media.file_id = files.id"
-    } else {
-        ""
-    };
-    format!(
-        r#"
-        SELECT COUNT(*)
-        FROM files
-        {media_join}
-        JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
-        WHERE {where_clause}
-        "#
-    )
+fn media_count_sql(kind_predicate: Option<&str>, root_scoped: bool, folder_scoped: bool) -> String {
+    if let Some(predicate) = kind_predicate {
+        return format!(
+            "SELECT COUNT(*) FROM files
+             LEFT JOIN media ON media.file_id = files.id
+             JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
+             WHERE {predicate}"
+        );
+    }
+    let mut sql = String::from(
+        "SELECT COALESCE(SUM(c.file_count),0) FROM folder_file_counts c
+         JOIN roots ON roots.id=c.root_id AND roots.enabled=1",
+    );
+    if root_scoped {
+        sql.push_str(" AND c.root_id=?");
+    }
+    if folder_scoped {
+        sql.push_str(" AND c.folder_id=?");
+    }
+    sql
 }
 
 fn encode_media_cursor(sort: &str, item: &MediaRecord) -> String {
@@ -11839,38 +11751,26 @@ fn sync_media_fts_for_file_in_transaction(
     transaction: &rusqlite::Transaction<'_>,
     file_id: i64,
 ) -> anyhow::Result<()> {
-    let row = transaction
-        .query_row(
+    transaction
+        .prepare_cached("DELETE FROM media_fts WHERE rowid = ?1")?
+        .execute([file_id])?;
+    transaction
+        .prepare_cached(
             r#"
-            SELECT files.name,
-                   COALESCE(user_metadata.note, ''),
-                   COALESCE((
-                     SELECT GROUP_CONCAT(tags.name, ' ')
-                     FROM file_tags
-                     JOIN tags ON tags.id = file_tags.tag_id
-                     WHERE file_tags.file_id = files.id
-                   ), '')
-            FROM files
-            LEFT JOIN user_metadata ON user_metadata.file_id = files.id
-            WHERE files.id = ?1
-            "#,
-            [file_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-    transaction.execute("DELETE FROM media_fts WHERE rowid = ?1", [file_id])?;
-    if let Some((name, note, tags)) = row {
-        transaction.execute(
-            "INSERT INTO media_fts(rowid, name, note, tags) VALUES (?1, ?2, ?3, ?4)",
-            (file_id, name, note, tags),
-        )?;
-    }
+        INSERT INTO media_fts(rowid, name, note, tags)
+        SELECT files.id, files.name, COALESCE(user_metadata.note, ''),
+               COALESCE((
+                 SELECT GROUP_CONCAT(tags.name, ' ')
+                 FROM file_tags
+                 JOIN tags ON tags.id = file_tags.tag_id
+                 WHERE file_tags.file_id = files.id
+               ), '')
+        FROM files
+        LEFT JOIN user_metadata ON user_metadata.file_id = files.id
+        WHERE files.id = ?1
+        "#,
+        )?
+        .execute([file_id])?;
     Ok(())
 }
 
@@ -12737,9 +12637,48 @@ mod tests {
             .unwrap();
         assert!(binding.is_none(), "local-only capture remains unbound");
 
+        let stamped = || {
+            let mut batch = scan(&[0xa1; 32]);
+            batch.files[0]
+                .external_identity
+                .as_mut()
+                .unwrap()
+                .source_stamp = Some(b"source stamp".to_vec());
+            batch
+        };
+        let path = PathBuf::from("D:/Pictures/same-size.jpg");
+        let captured = |database: &Database| {
+            database
+                .cached_external_fingerprint(
+                    &path,
+                    b"stable-volume",
+                    b"stable-file-id",
+                    b"source stamp",
+                )
+                .unwrap()
+        };
+        let observed_id = database.commit_scan_batch(stamped()).unwrap().file_ids[0];
+        assert_eq!(captured(&database), Some(vec![0xa1; 32]));
+        assert_eq!(
+            database.commit_scan_batch(stamped()).unwrap().file_ids,
+            [observed_id]
+        );
+
         database
             .commit_scan_batch(scan(&[0xa1; 32]))
             .expect("unchanged rescan");
+        assert_eq!(captured(&database), None);
+        assert_eq!(
+            database
+                .connection
+                .query_row(
+                    "SELECT COUNT(*) FROM media_fts WHERE rowid=?1 AND name MATCH 'same AND size AND jpg'",
+                    [observed_id],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
         let unchanged_count: i64 = database
             .connection
             .query_row("SELECT COUNT(*) FROM sync_publication_intents", [], |row| {
@@ -12899,9 +12838,8 @@ mod tests {
 
     #[test]
     fn file_database_configures_bounded_wal_settings() {
-        let db_dir = unique_db_temp_dir("bounded-wal-settings");
-        std::fs::create_dir_all(&db_dir).expect("create db dir");
-        let db_path = db_dir.join("mangoo.sqlite");
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("mangoo.sqlite");
         let database = Database::open(&db_path).expect("open database");
         database.apply_migrations().expect("apply migrations");
 
@@ -12921,15 +12859,12 @@ mod tests {
         assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
         assert_eq!(wal_autocheckpoint_pages, WAL_AUTOCHECKPOINT_PAGES);
         assert_eq!(journal_size_limit_bytes, WAL_JOURNAL_SIZE_LIMIT_BYTES);
-
-        let _ = std::fs::remove_dir_all(db_dir);
     }
 
     #[test]
     fn brand_new_empty_file_migrates_and_lists_no_roots() {
-        let db_dir = unique_db_temp_dir("fresh-empty-migrate");
-        std::fs::create_dir_all(&db_dir).expect("create db dir");
-        let db_path = db_dir.join("fresh.sqlite");
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("fresh.sqlite");
         let database = Database::open(&db_path).expect("open database");
         database
             .apply_migrations()
@@ -12946,9 +12881,8 @@ mod tests {
 
         // File-backed DB in WAL mode: after a write (no checkpoint), the -wal
         // sidecar exists and is non-empty.
-        let dir = unique_db_temp_dir("wal-size");
-        std::fs::create_dir_all(&dir).expect("create db dir");
-        let db_path = dir.join("wal.sqlite");
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("wal.sqlite");
         let db = Database::open(&db_path).expect("open file db");
         db.apply_migrations().expect("apply migrations");
         db.create_tag("t", None).expect("write");
@@ -12956,14 +12890,12 @@ mod tests {
             db.wal_size_bytes() > 0,
             "expected a non-empty -wal after a write in WAL mode"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn file_database_can_truncate_oversized_wal_on_startup_maintenance() {
-        let db_dir = unique_db_temp_dir("truncate-oversized-wal");
-        std::fs::create_dir_all(&db_dir).expect("create db dir");
-        let db_path = db_dir.join("mangoo.sqlite");
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("mangoo.sqlite");
         let database = Database::open(&db_path).expect("open database");
         database.apply_migrations().expect("apply migrations");
         database
@@ -13020,8 +12952,6 @@ mod tests {
             after_bytes < before_bytes,
             "checkpoint should shrink WAL: before={before_bytes}, after={after_bytes}"
         );
-
-        let _ = std::fs::remove_dir_all(db_dir);
     }
 
     #[test]
@@ -13154,9 +13084,8 @@ mod tests {
 
     #[test]
     fn legacy_thumbnail_cache_import_persists_blob_and_removes_file() {
-        let db_dir = unique_db_temp_dir("legacy-cache-import");
-        std::fs::create_dir_all(&db_dir).expect("create db dir");
-        let db_path = db_dir.join("mangoo.sqlite");
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("mangoo.sqlite");
         let database = Database::open(&db_path).expect("open database");
         database.apply_migrations().expect("apply migrations");
         let (root_id, folder_id) = seed_media_page_fixture(&database);
@@ -13231,15 +13160,12 @@ mod tests {
         assert!(!orphan_path.exists());
         assert!(!corrupt_path.exists());
         assert!(!database.default_thumbnail_cache_dir().exists());
-
-        let _ = std::fs::remove_dir_all(db_dir);
     }
 
     #[test]
     fn legacy_thumbnail_cache_import_invalidates_ready_row_when_referenced_webp_is_undecodable() {
-        let db_dir = unique_db_temp_dir("legacy-cache-corrupt");
-        std::fs::create_dir_all(&db_dir).expect("create db dir");
-        let db_path = db_dir.join("mangoo.sqlite");
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("mangoo.sqlite");
         let database = Database::open(&db_path).expect("open database");
         database.apply_migrations().expect("apply migrations");
         let (root_id, folder_id) = seed_media_page_fixture(&database);
@@ -13300,8 +13226,6 @@ mod tests {
             .expect("get thumbnail")
             .expect("thumbnail exists");
         assert_ne!(thumbnail.state, "ready");
-
-        let _ = std::fs::remove_dir_all(db_dir);
     }
 
     fn seed_media_page_fixture(database: &Database) -> (i64, i64) {
@@ -13497,6 +13421,40 @@ mod tests {
 
     fn seed_single_media_file(database: &Database) -> i64 {
         seed_media_files(database, 1)[0]
+    }
+
+    #[test]
+    fn removing_a_subtree_reclaims_its_cache_and_keeps_sibling_counts() {
+        let db = Database::open_in_memory().unwrap();
+        db.apply_migrations().unwrap();
+        let (root, parent) = seed_thumbnail_cache_scope_fixture(&db, "subtree");
+        let child = db
+            .upsert_folder(FolderUpsert {
+                root_id: root,
+                parent_id: Some(parent),
+                name: "child".into(),
+                path_hash: "subtree-child".into(),
+                mtime: None,
+            })
+            .unwrap();
+        let seed = |folder, name| {
+            seed_thumbnail_cache_candidate(&db, root, folder, name, None, "ready", true, None, None)
+        };
+        let kept = seed(parent, "kept.jpg");
+        let removed = [seed(child, "a.jpg"), seed(child, "b.jpg")];
+        let counts = || db.folder_subtree_media_counts(parent).unwrap()[&parent];
+        assert_eq!(counts(), (3, 3));
+        let transaction = db.connection.unchecked_transaction().unwrap();
+        mark_folder_subtree_missing(&transaction, child).unwrap();
+        transaction.commit().unwrap();
+        assert_eq!(counts(), (1, 1));
+        let cached = |id| {
+            db.get_thumb_blob(id, crate::thumbnails::GRID_320_PROFILE)
+                .unwrap()
+                .is_some()
+        };
+        assert!(cached(kept));
+        assert!(removed.into_iter().all(|id| !cached(id)));
     }
 
     #[test]
@@ -14928,6 +14886,99 @@ mod tests {
     }
 
     #[test]
+    fn media_windows_match_cursors_and_positions_with_tied_keys_and_kind_filters() {
+        let db = migrated_database();
+        let (root, top) = seed_media_page_fixture(&db);
+        let mut parent = top;
+        let mut child = top;
+        for level in 1..=2 {
+            let folder = db
+                .upsert_folder(FolderUpsert {
+                    root_id: root,
+                    parent_id: Some(parent),
+                    name: format!("level{level}"),
+                    path_hash: format!("level{level}"),
+                    mtime: Some(1),
+                })
+                .unwrap();
+            if level == 1 {
+                child = folder;
+            }
+            parent = folder;
+            for (name, ext) in [
+                ("alpha.jpg", ".jpg"),
+                ("delta.jpg", ".jpg"),
+                ("notes.txt", ".txt"),
+                ("other.txt", ".txt"),
+            ] {
+                let id = db
+                    .upsert_file(FileUpsert {
+                        root_id: root,
+                        folder_id: folder,
+                        name: name.to_string(),
+                        ext: ext.to_string(),
+                        size: 10,
+                        mtime: 100,
+                        ctime: None,
+                        file_key: None,
+                    })
+                    .unwrap();
+                if ext == ".jpg" {
+                    db.upsert_media_kind(id, "image").unwrap();
+                }
+            }
+        }
+        for sort in ["mtime_asc", "mtime_desc", "name_asc", "name_desc"] {
+            for (root_id, folder_id, descendants, kind, expected) in [
+                (Some(root), Some(top), true, None, 12),
+                (Some(root), Some(top), false, Some("image"), 4),
+                (Some(root), Some(child), true, None, 8),
+                (None, Some(child), true, Some("image"), 4),
+                (Some(root), Some(child), true, Some("other"), 4),
+                (None, None, false, None, 12),
+            ] {
+                let mut query = MediaPageQuery {
+                    root_id,
+                    folder_id,
+                    include_descendants: descendants,
+                    limit: 2,
+                    sort: sort.to_owned(),
+                    kind: kind.map(str::to_owned),
+                    cursor: None,
+                    offset: None,
+                };
+                let all = db
+                    .list_media_page(MediaPageQuery {
+                        limit: 50,
+                        ..query.clone()
+                    })
+                    .unwrap();
+                assert_eq!(all.total_count, Some(expected));
+                assert_eq!(all.items.len() as i64, expected);
+                let ids = |records: &[MediaRecord]| {
+                    records.iter().map(|item| item.id).collect::<Vec<_>>()
+                };
+                for (page_index, chunk) in all.items.chunks(2).enumerate() {
+                    let start = (2 * page_index) as i64;
+                    let by_cursor = db.list_media_page(query.clone()).unwrap();
+                    let by_offset = db
+                        .list_media_page(MediaPageQuery {
+                            offset: Some(start),
+                            ..query.clone()
+                        })
+                        .unwrap();
+                    assert_eq!(ids(&by_cursor.items), ids(chunk));
+                    assert_eq!(ids(&by_offset.items), ids(chunk));
+                    assert_eq!(by_cursor.next_cursor, by_offset.next_cursor);
+                    assert_eq!(db.media_position(chunk[0].id, &query).unwrap(), Some(start));
+                    query.cursor = by_cursor.next_cursor;
+                }
+                assert!(query.cursor.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn list_media_page_reports_total_count_on_first_page_only() {
         let database = migrated_database();
         let (root_id, folder_id) = seed_media_page_fixture(&database);
@@ -14991,11 +15042,17 @@ mod tests {
 
     #[test]
     fn list_media_count_sql_joins_media_only_for_kind_filter() {
-        let without_kind = media_count_sql("files.status = 'active'", false);
+        let without_kind = media_count_sql(None, true, true);
+        assert!(without_kind.contains("FROM folder_file_counts"));
+        assert!(without_kind.contains("c.root_id=? AND c.folder_id=?"));
         assert!(!without_kind.contains("JOIN media"));
         assert!(!without_kind.contains("media.file_id"));
 
-        let with_kind = media_count_sql("files.status = 'active' AND media.kind = ?", true);
+        let with_kind = media_count_sql(
+            Some("files.status = 'active' AND media.kind = ?"),
+            false,
+            false,
+        );
         assert!(with_kind.contains("LEFT JOIN media ON media.file_id = files.id"));
     }
 
@@ -16056,8 +16113,8 @@ mod tests {
 
     #[test]
     fn task_progress_clock_seam_emits_exactly_once_per_second() {
-        const PROGRESS_UPDATES: i64 = 10_000;
         const EXPECTED_PROGRESS_EVENTS: usize = 10;
+        const DURATION_MS: i64 = EXPECTED_PROGRESS_EVENTS as i64 * 1_000;
         let database = migrated_database();
         let root_id = database
             .add_root(NewRoot {
@@ -16081,20 +16138,24 @@ mod tests {
             .cloned()
             .expect("running phase event");
 
-        for index in 0..PROGRESS_UPDATES {
+        // Exercise a dense first second, then sample both sides of every boundary.
+        for elapsed_ms in 1..=DURATION_MS {
+            if elapsed_ms > 1_000 && !matches!(elapsed_ms % 1_000, 0 | 1 | 500 | 999) {
+                continue;
+            }
             database
                 .update_task_scan_progress_for_attempt_at_millis_for_test(
                     task_id,
                     attempt_generation,
                     TaskScanProgress {
-                        items_seen: index + 1,
-                        items_total: Some(PROGRESS_UPDATES),
-                        folders_seen: index / 10,
-                        media_files_seen: index + 1,
-                        files_seen: index + 1,
+                        items_seen: elapsed_ms,
+                        items_total: Some(DURATION_MS),
+                        folders_seen: (elapsed_ms - 1) / 10,
+                        media_files_seen: elapsed_ms,
+                        files_seen: elapsed_ms,
                         skipped_files: 0,
                     },
-                    baseline.operation.updated_at + index + 1,
+                    baseline.operation.updated_at + elapsed_ms,
                 )
                 .expect("publish scheduled progress");
         }
@@ -17955,11 +18016,7 @@ mod tests {
 
     #[test]
     fn task_is_cancelled_and_attempt_is_current_read_minimal_columns() {
-        // Behavior guard for the lightweight `task_is_cancelled` /
-        // `task_attempt_is_current` (they read only `status` /
-        // `attempt_generation` instead of a full `get_task` row, because the
-        // scan hot path calls them per-file). Semantics must be identical to a
-        // full-row read.
+        // The scan and thumbnail checks must match the full task record.
         let database = Database::open_in_memory().expect("open in-memory db");
         database.apply_migrations().expect("apply migrations");
         let root_id = database
@@ -19415,6 +19472,67 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_stats_hash_once_per_record_and_use_the_blob_metadata_index() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let db = migrated_database();
+        let (root, folder) = seed_thumbnail_cache_scope_fixture(&db, "stats-work");
+        for (name, state) in [
+            ("one.jpg", "ready"),
+            ("two.jpg", "ready"),
+            ("three.jpg", "absent"),
+        ] {
+            seed_thumbnail_cache_candidate(
+                &db,
+                root,
+                folder,
+                name,
+                Some(name),
+                state,
+                state == "ready",
+                Some(10),
+                None,
+            );
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        db.connection
+            .create_scalar_function(
+                "mangoo_thumb_fingerprint",
+                8,
+                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+                move |_| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Ok("different".to_string())
+                },
+            )
+            .unwrap();
+        let scope = ThumbnailCacheScope {
+            root_id: None,
+            folder_id: None,
+            include_descendants: false,
+        };
+        let stats = db.get_thumbnail_cache_stats(scope).unwrap();
+        assert_eq!((stats.stale_count, stats.missing_count), (2, 1));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let (sql, _) = thumbnail_cache_stats_query(scope);
+        let mut statement = db
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let plan = statement
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" ");
+        assert!(
+            plan.contains("COVERING INDEX idx_thumb_blobs_metadata"),
+            "{plan}"
+        );
+    }
+
+    #[test]
     fn thumbnail_cache_stats_use_current_status_semantics() {
         let database = migrated_database();
         let (root_id, folder_id) = seed_thumbnail_cache_scope_fixture(&database, "cache-stats");
@@ -20605,9 +20723,8 @@ mod tests {
     #[test]
     fn thumbnail_task_attempt_state_update_waits_for_concurrent_writer_instead_of_returning_locked()
     {
-        let db_dir = unique_db_temp_dir("thumbnail-attempt-lock");
-        std::fs::create_dir_all(&db_dir).expect("create temp db dir");
-        let db_path = db_dir.join("mangoo.sqlite");
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("mangoo.sqlite");
         let database = Database::open(&db_path).expect("open database");
         database.apply_migrations().expect("apply migrations");
         let (root_id, folder_id) = seed_media_page_fixture(&database);
@@ -20719,8 +20836,6 @@ mod tests {
             .expect("thumbnail exists");
         assert_eq!(thumbnail.state, "failed");
         assert_eq!(thumbnail.error.as_deref(), Some("locked failure"));
-
-        let _ = std::fs::remove_dir_all(db_dir);
     }
 
     #[test]
@@ -21717,7 +21832,7 @@ mod tests {
         );
         assert_eq!(
             database
-                .list_pending_foreground_thumbnail_task_ids()
+                .list_pending_foreground_thumbnail_task_ids(2)
                 .expect("list foreground thumbnails")
                 .into_iter()
                 .take(2)
@@ -22362,8 +22477,22 @@ mod tests {
         database
             .mark_thumbnail_task_running_for_attempt(task_id, old_attempt, &source_fingerprint)
             .expect("mark old thumbnail running");
+        assert_eq!(
+            database
+                .running_thumbnail_priority(task_id, old_attempt)
+                .unwrap(),
+            THUMBNAIL_VISIBLE_PRIORITY
+        );
         database.cancel_task(task_id).expect("cancel task");
+        assert!(database
+            .running_thumbnail_priority(task_id, old_attempt)
+            .unwrap_err()
+            .to_string()
+            .contains("cancelled"));
         database.retry_task(task_id).expect("retry task");
+        assert!(database
+            .running_thumbnail_priority(task_id, old_attempt)
+            .is_err());
 
         let published = database
             .upsert_thumbnail_state_if_source_fingerprint_and_task_attempt_current(
@@ -23465,9 +23594,8 @@ mod tests {
 
     #[test]
     fn migration_0018_backfills_failure_kind_from_error_text() {
-        let dir = unique_db_temp_dir("failkind-backfill");
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("bf.sqlite");
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("bf.sqlite");
         // Open + migrate through 0017 by applying migrations, then manually insert
         // failed rows WITHOUT failure_kind (simulating pre-0018 data) is hard once
         // 0018 is auto-applied; instead: open, apply_migrations (adds column), then
@@ -23494,7 +23622,6 @@ mod tests {
             read_failure_kind(&db, fmt_fid),
             Some("permanent".to_string())
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Builds an in-memory database migrated through version 17 only — i.e.
@@ -23799,6 +23926,8 @@ mod tests {
             "idx_tasks_status_priority",
             "idx_tasks_kind_file_status",
             "idx_tasks_kind_status_priority",
+            "idx_tasks_pending_thumb_foreground",
+            "idx_tasks_pending_thumb_background",
         ] {
             let exists: bool = database
                 .connection

@@ -220,24 +220,23 @@ pub fn cache_key_for(identity: &CacheIdentity<'_>, profile: &str) -> String {
 
 pub fn source_fingerprint_for(identity: &CacheIdentity<'_>, profile: &str) -> String {
     let mut hasher = Sha256::new();
-    let reliable_file_key = identity.file_key.filter(|value| !value.is_empty());
-    let mut parts = vec!["v3".to_string()];
-    if let Some(file_key) = reliable_file_key {
-        parts.push("content".to_string());
-        parts.push(file_key.to_string());
-    } else {
-        parts.push("path".to_string());
-        parts.push(identity.root_id.to_string());
-        parts.push(identity.folder_id.to_string());
-        parts.push(identity.name.to_string());
-    }
-    parts.push(identity.size.to_string());
-    parts.push(identity.mtime.to_string());
-    parts.push(profile.to_string());
-    for part in parts {
+    let mut add_part = |part: &str| {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part.as_bytes());
+    };
+    add_part("v3");
+    if let Some(file_key) = identity.file_key.filter(|value| !value.is_empty()) {
+        add_part("content");
+        add_part(file_key);
+    } else {
+        add_part("path");
+        add_part(&identity.root_id.to_string());
+        add_part(&identity.folder_id.to_string());
+        add_part(identity.name);
     }
+    add_part(&identity.size.to_string());
+    add_part(&identity.mtime.to_string());
+    add_part(profile);
     format!("{:x}", hasher.finalize())
 }
 
@@ -920,6 +919,10 @@ mod tests {
 
         assert_eq!(
             source_fingerprint_for(&original, GRID_320_PROFILE),
+            "ba5c34f0c4e1844725732a590670a80f79284ea87035262176534a27db25d073"
+        );
+        assert_eq!(
+            source_fingerprint_for(&original, GRID_320_PROFILE),
             source_fingerprint_for(&renamed, GRID_320_PROFILE)
         );
     }
@@ -941,6 +944,10 @@ mod tests {
             ..original
         };
 
+        assert_eq!(
+            source_fingerprint_for(&original, GRID_320_PROFILE),
+            "2a7e607fdea77b13e9021c96ad079fb0289228cbd347ffbad690035d595e90c0"
+        );
         assert_ne!(
             source_fingerprint_for(&original, GRID_320_PROFILE),
             source_fingerprint_for(&renamed, GRID_320_PROFILE)

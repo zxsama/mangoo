@@ -551,6 +551,13 @@ export interface FilePresentation {
   generation: number;
 }
 
+export interface BrowseStatus {
+  revision: number;
+  counting: boolean;
+  fileCount: number | null;
+  coveredByWatch: boolean;
+}
+
 export interface MediaRecord {
   id: number;
   rootId: number;
@@ -559,6 +566,7 @@ export interface MediaRecord {
   ext: string;
   size: number;
   mtime: number;
+  contentVersion?: string;
   kind?: string | null;
   presentation?: FilePresentation;
   width?: number | null;
@@ -630,6 +638,10 @@ export interface ThumbnailAsset {
   width: number;
   height: number;
   byteSize: number;
+}
+
+export interface ThumbnailStateBatchResponse {
+  items: ThumbnailResponse[];
 }
 
 export interface ThumbnailResponse {

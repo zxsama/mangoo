@@ -416,8 +416,8 @@ pub(super) fn page_folder_counts_sql(count: usize) -> String {
         SELECT id,id FROM page_roots
         UNION ALL SELECT scope.owner, child.id FROM scope JOIN folders child ON child.parent_id=scope.id AND child.status='active'
     )
-    SELECT scope.owner,COALESCE(SUM(files.browse_visible),0),COUNT(files.id)
-    FROM scope LEFT JOIN files ON files.folder_id=scope.id AND files.status='active'
+    SELECT scope.owner,COALESCE(SUM(counts.media_count),0),COALESCE(SUM(counts.file_count),0)
+    FROM scope LEFT JOIN folder_file_counts counts ON counts.folder_id=scope.id
     GROUP BY scope.owner")
 }
 

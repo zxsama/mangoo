@@ -1195,10 +1195,8 @@ mod tests {
         // Reproduces Core's real setup: a FILE-backed db where the writer actor
         // owns one connection while another connection (like the worker) also
         // writes. A write submitted to the actor must complete, not hang.
-        let dir = std::env::temp_dir().join(format!("mangoo-writer-repro-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let db_path = dir.join("repro.sqlite");
-        let _ = std::fs::remove_file(&db_path);
+        let dir = tempfile::tempdir().expect("create temp directory");
+        let db_path = dir.path().join("repro.sqlite");
         let database = Database::open(&db_path).expect("open file db");
         database.apply_migrations().expect("apply migrations");
         // Seed a root+folder so create_interactive_folder_scan_task-style writes
@@ -1218,8 +1216,10 @@ mod tests {
         )
         .await
         .expect("writer.write must not hang over a file db");
-        assert!(result.is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
+        writer.shutdown().await.expect("shutdown writer");
+        drop(second);
+        dir.close().expect("remove concurrent writer database");
+        assert_eq!(result.expect("list tags"), 1);
     }
 
     #[tokio::test]
@@ -1331,20 +1331,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn sustained_blob_writes_through_writer_keep_wal_bounded() {
         use crate::db::Database;
-        let dir = std::env::temp_dir().join(format!("mangoo-wal-bound-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let db_path = dir.join("bound.sqlite");
-        let _ = std::fs::remove_file(&db_path);
+        let dir = tempfile::tempdir().expect("create temp directory");
+        let db_path = dir.path().join("bound.sqlite");
         let seed = Database::open(&db_path).expect("open");
         seed.apply_migrations().expect("migrate");
-        // Seed enough files to attach blobs to (satisfy FK if any).
-        //
-        // NOTE: N=400 (~25MB) as suggested in the task brief does not clear the
-        // 128MiB bound even with checkpointing fully disabled (writes are
-        // sequential/awaited one at a time, and 25MB alone can't exceed 128MB).
-        // Bumped to 3000 (~192MB of raw blob payload) so the no-checkpoint case
-        // clearly overshoots the bound while the checkpointed case still drains
-        // back near zero after each job.
         let file_ids = seed_files_for_blobs(&seed, 3000);
         let probe = seed.reopen().expect("reopen").expect("probe conn");
         let writer = DbWriter::spawn(seed);
@@ -1372,16 +1362,15 @@ mod tests {
                 .await
                 .expect("blob write");
         }
-        // Give the actor a moment to drain + checkpoint the final batch.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
         let wal = probe.wal_size_bytes();
+        writer.shutdown().await.expect("shutdown writer");
+        drop(probe);
+        dir.close().expect("remove WAL pressure database");
         assert!(
             wal < 128 * 1024 * 1024,
             "WAL must stay bounded well under repeated-blob growth, got {} bytes",
             wal
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

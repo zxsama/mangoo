@@ -74,6 +74,10 @@ MIGRATIONS = [
     ROOT / "crates" / "core" / "migrations" / "0040_plugin_records.sql",
     ROOT / "crates" / "core" / "migrations" / "0041_notebook_search.sql",
     ROOT / "crates" / "core" / "migrations" / "0042_notebook_search_parts.sql",
+    ROOT / "crates" / "core" / "migrations" / "0043_file_cache_revision.sql",
+    ROOT / "crates" / "core" / "migrations" / "0044_folder_file_counts.sql",
+    ROOT / "crates" / "core" / "migrations" / "0045_thumbnail_worker_queues.sql",
+    ROOT / "crates" / "core" / "migrations" / "0046_thumbnail_metadata.sql",
 ]
 
 TASK_PROGRESS_COLUMNS = {
@@ -89,6 +93,7 @@ TASK_PROGRESS_COLUMNS = {
 
 REQUIRED_TABLES = {
     "schema_migrations",
+    "folder_file_counts",
     "plugin_records",
     "notebook_fts",
     "notebook_search_pending",
@@ -171,6 +176,7 @@ REQUIRED_HOST_SYNC_ROOT_TABLES = {
 }
 
 REQUIRED_INDEXES = {
+    "idx_folder_file_counts_folder",
     "idx_notebook_search_parts_record",
     "idx_plugin_records_owner_collection",
     "idx_plugin_records_owner_revision",
@@ -217,8 +223,11 @@ REQUIRED_INDEXES = {
     "idx_tasks_status_priority",
     "idx_tasks_kind_file_status",
     "idx_tasks_kind_status_priority",
+    "idx_tasks_pending_thumb_foreground",
+    "idx_tasks_pending_thumb_background",
     "idx_file_operations_status_created",
     "idx_thumb_blobs_profile_updated_at",
+    "idx_thumb_blobs_metadata",
     "idx_preview_blobs_updated_at",
     "idx_roots_pending_delete",
     "idx_notification_heads_status_updated",
@@ -1523,6 +1532,30 @@ def assert_query_plan_uses(conn: sqlite3.Connection, sql: str, params, expected:
         fail(f"query plan did not use {expected}: {detail}")
 
 
+def verify_thumbnail_worker_queues(conn: sqlite3.Connection) -> None:
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=45").fetchone():
+        fail("thumbnail worker queue migration was not recorded")
+    source = (ROOT / "crates" / "core" / "src" / "db" / "mod.rs").read_text(encoding="utf-8")
+    for tier in ("foreground", "background"):
+        name = f"idx_tasks_pending_thumb_{tier}"
+        method = source.split(f"fn list_pending_{tier}_thumbnail_task_ids(", 1)[1]
+        sql = method.split('r#"', 1)[1].split('"#', 1)[0]
+        plan = " | ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, (10,)))
+        if name not in plan or "TEMP B-TREE" in plan or "LIMIT" not in sql:
+            fail(f"expected bounded ordered thumbnail queue lookup on {name}: {plan}")
+
+
+def verify_thumbnail_metadata_index(conn: sqlite3.Connection) -> None:
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=46").fetchone():
+        fail("thumbnail metadata migration was not recorded")
+    source = (ROOT / "crates" / "core" / "src" / "db" / "mod.rs").read_text(encoding="utf-8")
+    method = source.split("fn get_thumbnail_snapshots(", 1)[1]
+    sql = method.split('r#"', 1)[1].split('"#', 1)[0]
+    plan = " | ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, ("[1,2]", "grid_320")))
+    if "COVERING INDEX idx_thumb_blobs_metadata" not in plan or "b.data" in sql:
+        fail(f"thumbnail state reads must use the covering metadata index: {plan}")
+
+
 def verify_sync_query_plans(conn: sqlite3.Connection) -> None:
     # These plans are independent of row count; validating the covering access
     # paths here is the same planner contract exercised by million-row fixtures
@@ -1610,6 +1643,55 @@ def verify_all_file_collection_upgrade() -> None:
             fail("all-file migration failed reopened integrity checks")
         if conn.execute("SELECT COUNT(*) FROM sync_local_file_identities").fetchone() != (2,):
             fail("reopen lost hardlink directory-entry identities")
+        conn.close()
+
+
+def verify_folder_file_counts() -> None:
+    conn = sqlite3.connect(":memory:")
+    try:
+        for migration in MIGRATIONS:
+            if migration.name == "0044_folder_file_counts.sql":
+                break
+            apply_migration(conn, migration)
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("INSERT INTO roots(id,path,display_name,created_at) VALUES (1,'D:/counts','Counts',1)")
+        conn.execute("INSERT INTO folders(id,root_id,name,path_hash) VALUES (1,1,'','root')")
+        conn.execute("INSERT INTO folders(id,root_id,parent_id,name,path_hash) VALUES (2,1,1,'sub','sub')")
+        conn.execute("""INSERT INTO files(id,root_id,folder_id,name,ext,size,mtime,status)
+            VALUES (1,1,1,'photo.jpg','jpg',3,1,'active'),(2,1,1,'text.txt','txt',4,2,'active'),
+                   (3,1,2,'missing.png','png',2,3,'missing')""")
+        conn.execute("INSERT INTO media(file_id,kind) VALUES (1,'image'),(3,'image')")
+        conn.commit()
+        apply_migration(conn, migration)
+        if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=44").fetchone():
+            fail("migration version 44 was not recorded")
+
+        def check_counts() -> None:
+            actual = conn.execute("""SELECT root_id,folder_id,file_count,media_count FROM folder_file_counts
+                WHERE file_count>0 ORDER BY root_id,folder_id""").fetchall()
+            expected = conn.execute("""SELECT root_id,folder_id,COUNT(*),SUM(browse_visible)
+                FROM files WHERE status='active' GROUP BY root_id,folder_id ORDER BY root_id,folder_id""").fetchall()
+            if expected != actual:
+                fail(f"folder counts differ from active files {expected} vs {actual}")
+
+        check_counts()
+        for sql in [
+            "UPDATE files SET folder_id=2 WHERE id=1",
+            "UPDATE files SET status='active' WHERE id=3",
+            "UPDATE files SET status='missing' WHERE id=2",
+            "INSERT INTO files(root_id,folder_id,name,ext,size,mtime) VALUES (1,1,'x.png','png',8,9)",
+            "INSERT INTO media(file_id,kind) VALUES(4,'image')",
+            "DELETE FROM media WHERE file_id=1",
+            "DELETE FROM files WHERE id=3",
+            "DELETE FROM folders WHERE id=2",
+        ]:
+            conn.execute(sql)
+            check_counts()
+        conn.rollback()
+        check_counts()
+        if conn.execute("PRAGMA foreign_key_check").fetchall():
+            fail("folder counts contain broken references")
+    finally:
         conn.close()
 
 
@@ -1727,6 +1809,7 @@ def verify_plugin_contributions_upgrade():
 
 
 def main() -> None:
+    verify_folder_file_counts()
     verify_all_file_browsing_upgrade()
     verify_plugin_contributions_upgrade()
     for migration in MIGRATIONS:
@@ -1970,6 +2053,8 @@ def main() -> None:
             missing_indexes = REQUIRED_INDEXES - indexes
             if missing_indexes:
                 fail(f"missing indexes: {sorted(missing_indexes)}")
+            verify_thumbnail_worker_queues(conn)
+            verify_thumbnail_metadata_index(conn)
             verify_sync_query_plans(conn)
 
             version = conn.execute(
@@ -2096,6 +2181,16 @@ def main() -> None:
                 fail("migration version 38 was not recorded")
             if conn.execute("SELECT version FROM schema_migrations WHERE version = 39").fetchone() is None:
                 fail("migration version 39 was not recorded")
+            if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=43").fetchone():
+                fail("migration version 43 was not recorded")
+            pending_plan = " ".join(row[3] for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT intent_uuid FROM sync_publication_intents WHERE asset_uuid=? AND event_uuid IS NULL AND state='cancelled'", (bytes(16),)
+            ))
+            if "idx_sync_unpublished_asset" not in pending_plan:
+                fail("file updates must seek unpublished intents by asset")
+            file_columns = {row[1]: row for row in conn.execute("PRAGMA table_xinfo(files)")}
+            if file_columns["cache_revision"][3:5] != (1, "0") or file_columns["cache_file_key"][6] != 2:
+                fail("file cache revisions must preserve existing cache identities by default")
             root_columns = {row[1]: row for row in conn.execute("PRAGMA table_info(roots)")}
             for column in ("icon", "color"):
                 if column not in root_columns or root_columns[column][2] != "TEXT" or root_columns[column][3] != 0:

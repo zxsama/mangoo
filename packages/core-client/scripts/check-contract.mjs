@@ -282,6 +282,7 @@ for (const name of [
   "ThumbnailFailureListResponse",
   "ThumbnailCacheSnapshotResponse",
   "ThumbnailAsset",
+  "ThumbnailStateBatchResponse",
   "ThumbnailResponse",
   "TaskKind",
   "TaskStatus",
@@ -414,6 +415,7 @@ for (const name of [
 for (const workspaceType of ["WorkspaceLeaseOpen", "WorkspaceLeaseFence", "WorkspaceLease", "WorkspaceWindowOutcome", "WorkspaceLeaseRelease", "WorkspaceReleaseReceipt", "WorkspaceReleaseStatus"]) {
   assertInterfaceMatchesSchema(workspaceType);
 }
+assertInterfaceMatchesSchema("BrowseStatus");
 assertInterfaceMatchesSchema("ScanSummary");
 assertInterfaceMatchesSchema("LibrarySummary");
 assertInterfaceMatchesSchema("LibraryListResponse");
@@ -492,6 +494,7 @@ assertInterfaceMatchesSchema("MediaPositionResponse");
 assertInterfaceMatchesSchema("ThumbnailFailureRecord");
 assertInterfaceMatchesSchema("ThumbnailAsset");
 assertInterfaceMatchesSchema("ThumbnailResponse");
+assertInterfaceMatchesSchema("ThumbnailStateBatchResponse");
 assertInterfaceMatchesSchema("TaskRecord");
 assertInterfaceMatchesSchema("NotificationOperationSnapshot");
 assertInterfaceMatchesSchema("NotificationOutboxEvent");
@@ -668,6 +671,7 @@ for (const [name, line] of [
 
 assertOperationParameters("listFolderChildren", ["folderId", "limit", "cursor", "includeDescendants"]);
 assertOperationParameters("listFolderAncestors", ["folderId"]);
+assertOperationParameters("getBrowseStatus", ["rootId", "folderId", "includeDescendants"]);
 assertOperationParameters("listMedia", ["rootId", "folderId", "limit", "offset", "cursor", "sort", "kind"]);
 assertOperationParameters("getMedia", ["fileId"]);
 assertOperationParameters("getMediaPosition", ["fileId", "rootId", "folderId", "includeDescendants", "sort"]);
@@ -680,7 +684,12 @@ assertOperationRoute("activateLibrary", "post", "/libraries/{libraryUuid}/activa
 assertOperationRoute("removeLocalLibrary", "delete", "/libraries/{libraryUuid}/local-copy");
 assertOperationParameters("listThumbnailCacheFailures", ["limit"]);
 assertOperationParameters("getThumbnail", ["fileId", "target", "priority"]);
-assertOperationParameters("getThumbnailBlob", ["fileId", "target"]);
+assertOperationRoute("getThumbnailStates", "get", "/thumbnails/states");
+assertExactOperationParameters("getThumbnailStates", ["fileIds", "target", "priority", "waitMs"]);
+assertIntegerParameterBounds("getThumbnailStates", "waitMs", 0, 200);
+assertExactOperationParameters("getThumbnailBlob", ["fileId", "target", "v"]);
+assertOperationRoute("getThumbnailBlobs", "get", "/thumbnails/blobs");
+assertExactOperationParameters("getThumbnailBlobs", ["fileIds", "versions", "target"]);
 assertOperationParameters("getPreview", ["fileId", "viewportLongPx"]);
 // The declared bounds must stay pinned: the route clamps to the maximum and
 // 400s a non-integer, so a contract that drifted from these numbers would be
@@ -726,11 +735,14 @@ for (const method of [
   "syncThumbnailPriorityScope",
   "listFolderChildren",
   "listFolderAncestors",
+  "getBrowseStatus",
   "listMedia",
   "getMedia",
   "getMediaPosition",
   "getThumbnail",
+  "getThumbnailStates",
   "getThumbnailBlob",
+  "getThumbnailBlobs",
   "listThumbnailCacheFailures",
   "getPreviewBlob",
   "getPreviewResource",

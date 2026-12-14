@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError};
@@ -12,14 +12,13 @@ use std::time::{Duration, Instant};
 use notify::event::{ModifyKind, RenameMode};
 use notify::{recommended_watcher, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::db::{
-    Database, DbWriter, FileUpsert, NotificationOrigin, RootRecord, SyncRootBindingToken,
-};
+use crate::db::{Database, DbWriter, FileUpsert, NotificationOrigin, SyncRootBindingToken};
 use crate::decode::formats::{lowercase_extension as extension, media_kind_for_extension};
 use crate::tasks::TaskSender;
 
 const EVENT_COALESCE_WINDOW: Duration = Duration::from_millis(100);
 const ROOT_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const WATCH_QUEUE_CAPACITY: usize = 4096;
 
 pub struct WatcherHandle {
     cancelled: Arc<AtomicBool>,
@@ -63,6 +62,12 @@ pub fn start_watcher(
 }
 
 impl WatcherHandle {
+    pub fn request_refresh(&self) {
+        if let Some(sender) = &self.command_sender {
+            let _ = sender.send(WatcherCommand::Refresh(std_mpsc::channel().0));
+        }
+    }
+
     pub fn refresh(&self) -> anyhow::Result<()> {
         let (completed, receiver) = std_mpsc::channel();
         self.command_sender
@@ -130,6 +135,14 @@ struct WatcherState {
     pending_events: Vec<notify::Result<Event>>,
 }
 
+impl Drop for WatcherState {
+    fn drop(&mut self) {
+        for &root_id in self.watched_roots.keys() {
+            self.database.browse.set_watching(root_id, false);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WatchedRoot {
     path: PathBuf,
@@ -138,7 +151,8 @@ struct WatchedRoot {
 
 #[derive(Clone, Debug)]
 struct ResolvedWatchedRoot {
-    root: RootRecord,
+    id: i64,
+    path: PathBuf,
     token: Option<SyncRootBindingToken>,
 }
 
@@ -150,9 +164,13 @@ fn run_watcher(
     ready_sender: std_mpsc::Sender<()>,
     cancelled: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    let (event_tx, event_rx) = std_mpsc::channel();
+    let (event_tx, event_rx) = std_mpsc::sync_channel(WATCH_QUEUE_CAPACITY);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let overflow_signal = overflow.clone();
     let watcher = recommended_watcher(move |result| {
-        let _ = event_tx.send(result);
+        if let Err(std_mpsc::TrySendError::Full(_)) = event_tx.try_send(result) {
+            overflow_signal.store(true, Ordering::Release);
+        }
     })?;
     let mut state = WatcherState {
         cancelled,
@@ -185,6 +203,7 @@ fn run_watcher(
                 let result = (|| {
                     for root_id in root_ids {
                         if let Some(root) = state.watched_roots.remove(&root_id) {
+                            state.database.browse.set_watching(root_id, false);
                             state.watcher.unwatch(&root.path)?;
                         }
                     }
@@ -204,23 +223,31 @@ fn run_watcher(
             Err(std_mpsc::TryRecvError::Empty) => {}
             Err(std_mpsc::TryRecvError::Disconnected) => break,
         }
+        if last_refresh.elapsed() >= ROOT_REFRESH_INTERVAL {
+            sync_enabled_roots(&mut state)?;
+            last_refresh = Instant::now();
+        }
+        if overflow.swap(false, Ordering::AcqRel) {
+            // Partial event sequences cannot be replayed reliably after overflow.
+            for _ in event_rx.try_iter().take(WATCH_QUEUE_CAPACITY) {}
+            queue_all_watched_roots_for_rescan(&mut state)?;
+        }
         match event_rx.recv_timeout(EVENT_COALESCE_WINDOW) {
             Ok(result) => {
                 state.pending_events.push(result);
-                while let Ok(next) = event_rx.try_recv() {
+                let deadline = Instant::now() + EVENT_COALESCE_WINDOW;
+                while state.pending_events.len() < 1024 {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let Ok(next) = event_rx.recv_timeout(remaining) else {
+                        break;
+                    };
                     state.pending_events.push(next);
                 }
                 flush_pending_events(&mut state)?;
             }
-            Err(RecvTimeoutError::Timeout) => {
-                if last_refresh.elapsed() >= ROOT_REFRESH_INTERVAL {
-                    sync_enabled_roots(&mut state)?;
-                    last_refresh = Instant::now();
-                }
-                if !state.pending_events.is_empty() {
-                    flush_pending_events(&mut state)?;
-                }
-            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -229,27 +256,74 @@ fn run_watcher(
 }
 
 fn flush_pending_events(state: &mut WatcherState) -> anyhow::Result<()> {
-    let events = std::mem::take(&mut state.pending_events);
-    for result in events {
+    let mut observed = HashSet::new();
+    for result in std::mem::take(&mut state.pending_events) {
         match result {
-            Ok(event) => {
+            Ok(mut event) => {
+                if event.need_rescan() {
+                    observed.clear();
+                    queue_affected_roots(state, &event.paths)?;
+                    continue;
+                }
+                // A save often emits create + repeated data/attribute changes.
+                // A rename or removal is an ordering boundary for the path.
+                match event.kind {
+                    EventKind::Create(_) => {
+                        for path in &event.paths {
+                            observed.insert(path.clone());
+                        }
+                    }
+                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) => {
+                        observed.clear()
+                    }
+                    EventKind::Modify(_) => {
+                        event.paths.retain(|path| observed.insert(path.clone()));
+                        if event.paths.is_empty() {
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                let paths = event.paths.clone();
                 if let Err(error) = handle_event(state, event) {
                     tracing::warn!(%error, "watcher event handling failed; queueing rescan");
-                    queue_all_watched_roots_for_rescan(state)?;
+                    queue_affected_roots(state, &paths)?;
                 }
             }
             Err(error) => {
+                observed.clear();
                 tracing::warn!(%error, "watcher received error; queueing rescan");
-                queue_all_watched_roots_for_rescan(state)?;
+                queue_affected_roots(state, &error.paths)?;
             }
         }
     }
     Ok(())
 }
 
+fn queue_affected_roots(state: &mut WatcherState, paths: &[PathBuf]) -> anyhow::Result<()> {
+    let mut queued = HashSet::new();
+    for path in paths {
+        if let Some(root) = root_for_path(state, path) {
+            if queued.insert(root.id) {
+                state.database.browse.watch_gap(root.id);
+                queue_root_rescan(
+                    &state.database,
+                    &state.task_queue,
+                    root.id,
+                    root.token.as_ref(),
+                )?;
+            }
+        }
+    }
+    if queued.is_empty() {
+        queue_all_watched_roots_for_rescan(state)?;
+    }
+    Ok(())
+}
+
 fn handle_event(state: &mut WatcherState, event: Event) -> anyhow::Result<()> {
     if event.need_rescan() {
-        queue_all_watched_roots_for_rescan(state)?;
+        queue_affected_roots(state, &event.paths)?;
         return Ok(());
     }
 
@@ -278,7 +352,21 @@ fn handle_event(state: &mut WatcherState, event: Event) -> anyhow::Result<()> {
                 }
                 return Ok(());
             }
-            _ => {}
+            _ => {
+                for path in event.paths {
+                    if root_for_path(state, &path).is_none() {
+                        continue;
+                    }
+                    match fs::symlink_metadata(&path) {
+                        Ok(_) => handle_create_path(state, &path)?,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            handle_remove_path(state, &path)?
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                return Ok(());
+            }
         }
     }
 
@@ -299,14 +387,14 @@ fn retire_internal_storage(
     root: &ResolvedWatchedRoot,
     path: &Path,
 ) -> anyhow::Result<bool> {
-    let root_path = PathBuf::from(&root.root.path);
+    let root_path = root.path.clone();
     let Some(directory) = state
         .database
         .internal_storage_directory(&root_path, path)?
     else {
         return Ok(false);
     };
-    let root_id = root.root.id;
+    let root_id = root.id;
     let token = root.token.clone();
     state.writer.write_blocking(move |database| {
         if let Some(token) = token {
@@ -316,49 +404,25 @@ fn retire_internal_storage(
         } else {
             database.mark_folder_subtree_missing_by_path(root_id, &root_path, &directory)?;
         }
+        database.browse.watch_changed(root_id, Some(&directory));
         Ok(())
     })?;
     Ok(true)
 }
 
 fn handle_create_path(state: &mut WatcherState, path: &Path) -> anyhow::Result<()> {
-    let Some(root) = root_for_path(state, path) else {
-        return Ok(());
-    };
-    let root_path = Path::new(&root.root.path);
-    state.database.invalidate_storage_classification();
-    if retire_internal_storage(state, &root, path)? {
-        return Ok(());
-    }
-    if state.database.is_owned_collection_path(root_path, path)? {
-        return Ok(());
-    }
-    crate::sync::file_policy::require_no_links(root_path, path)?;
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(_) => return Ok(()),
-    };
-
-    if metadata.is_dir() {
-        queue_root_rescan(
-            &state.database,
-            &state.task_queue,
-            root.root.id,
-            root.token.as_ref(),
-        )?;
-        Ok(())
-    } else if metadata.is_file() {
-        upsert_media_file(state, &root, path, &metadata)
-    } else {
-        Ok(())
-    }
+    handle_watched_path(state, path, true)
 }
 
 fn handle_modify_path(state: &mut WatcherState, path: &Path) -> anyhow::Result<()> {
+    handle_watched_path(state, path, false)
+}
+
+fn handle_watched_path(state: &mut WatcherState, path: &Path, created: bool) -> anyhow::Result<()> {
     let Some(root) = root_for_path(state, path) else {
         return Ok(());
     };
-    let root_path = Path::new(&root.root.path);
+    let root_path = &root.path;
     state.database.invalidate_storage_classification();
     if retire_internal_storage(state, &root, path)? {
         return Ok(());
@@ -373,19 +437,29 @@ fn handle_modify_path(state: &mut WatcherState, path: &Path) -> anyhow::Result<(
     };
 
     if metadata.is_dir() {
-        let root_id = root.root.id;
-        let root_path = PathBuf::from(&root.root.path);
+        let root_id = root.id;
+        let root_path = root.path.clone();
         let root_token = root.token;
         let dir_path = path.to_path_buf();
         crate::debug_log!("watcher folder-chain -> writer: {}", dir_path.display());
-        let _ = state
-            .writer
-            .write_blocking(move |db| match root_token.as_ref() {
+        let scan = created && fs::read_dir(path)?.next().transpose()?.is_some();
+        let queued = state.writer.write_blocking(move |db| {
+            let folder_id = match root_token.as_ref() {
                 Some(token) => db.ensure_folder_chain_for_path_for_root_token(
                     token, root_id, &root_path, &dir_path,
-                ),
-                None => db.ensure_folder_chain_for_path(root_id, &root_path, &dir_path),
-            })?;
+                )?,
+                None => db.ensure_folder_chain_for_path(root_id, &root_path, &dir_path)?,
+            };
+            if scan {
+                db.queue_watched_folder_scan(root_id, folder_id, root_token.as_ref())
+            } else {
+                Ok(None)
+            }
+        })?;
+        if let Some(task_id) = queued {
+            notify_scan_worker(&state.task_queue, root_id, task_id);
+        }
+        state.database.browse.watch_changed(root_id, None);
         return Ok(());
     }
 
@@ -399,37 +473,21 @@ fn handle_remove_path(state: &mut WatcherState, path: &Path) -> anyhow::Result<(
     let Some(root) = root_for_path(state, path) else {
         return Ok(());
     };
-    let marked_file = match root.token.as_ref() {
-        Some(token) => state.database.mark_file_missing_by_path_for_root_token(
-            token,
-            root.root.id,
-            Path::new(&root.root.path),
-            path,
-        )?,
-        None => state.database.mark_file_missing_by_path(
-            root.root.id,
-            Path::new(&root.root.path),
-            path,
-        )?,
-    };
-    if marked_file {
-        return Ok(());
-    }
-    let _ = match root.token.as_ref() {
-        Some(token) => state
-            .database
-            .mark_folder_subtree_missing_by_path_for_root_token(
-                token,
-                root.root.id,
-                Path::new(&root.root.path),
-                path,
-            )?,
-        None => state.database.mark_folder_subtree_missing_by_path(
-            root.root.id,
-            Path::new(&root.root.path),
-            path,
-        )?,
-    };
+    let root_id = root.id;
+    let path = path.to_path_buf();
+    state.writer.write_blocking(move |db| {
+        if let Some(token) = &root.token {
+            if !db.mark_file_missing_by_path_for_root_token(token, root_id, &root.path, &path)? {
+                db.mark_folder_subtree_missing_by_path_for_root_token(
+                    token, root_id, &root.path, &path,
+                )?;
+            }
+        } else if !db.mark_file_missing_by_path(root_id, &root.path, &path)? {
+            db.mark_folder_subtree_missing_by_path(root_id, &root.path, &path)?;
+        }
+        db.browse.watch_changed(root_id, Some(&path));
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -443,14 +501,14 @@ fn upsert_media_file(
     // stored `files.ext` are the same string.
     let ext = extension(path);
     let kind = media_kind_for_extension(ext.as_str());
-    if kind.is_none() && !state.database.captures_all_files(root.root.id)? {
+    if kind.is_none() && !state.database.captures_all_files(root.id)? {
         return Ok(());
     }
     let Some(parent) = path.parent() else {
         return Ok(());
     };
-    let root_id = root.root.id;
-    let root_path = PathBuf::from(&root.root.path);
+    let root_id = root.id;
+    let root_path = root.path.clone();
     let root_token = root.token;
     let parent_path = parent.to_path_buf();
     crate::debug_log!("watcher folder-chain -> writer: {}", parent_path.display());
@@ -466,24 +524,24 @@ fn upsert_media_file(
             None => db.ensure_folder_chain_for_path(root_id, &root_path, &parent_path),
         })?;
     crate::debug_log!("watcher upsert -> writer: {}", path.display());
+    let file_key = crate::library_path::local_file_identity(path).ok();
+    let file_identity = file_key.as_deref().unwrap_or_default().as_bytes().to_vec();
     let file_upsert = FileUpsert {
-        root_id: root.root.id,
+        root_id: root.id,
         folder_id,
         name: crate::sync::file_policy::unicode_name(path)?,
         ext,
         size: i64::try_from(metadata.len())?,
         mtime: metadata_time(Some(metadata)),
         ctime: metadata_created_time(Some(metadata)),
-        file_key: crate::library_path::local_file_identity(path).ok(),
+        file_key,
     };
     let kind_owned = kind.map(ToOwned::to_owned);
     let path_owned = path.to_path_buf();
-    let volume_identity = crate::library_path::local_file_identity(Path::new(&root.root.path))
-        .unwrap_or_else(|_| root.root.path.clone())
+    let volume_identity = crate::library_path::local_file_identity(&root.path)
+        .unwrap_or_else(|_| root.path.to_string_lossy().into_owned())
         .into_bytes();
-    let file_identity = crate::library_path::local_file_identity(path)
-        .unwrap_or_default()
-        .into_bytes();
+
     let (fingerprint, source_stamp) = crate::sync::identity::observed_fingerprint(
         &state.database,
         path,
@@ -502,7 +560,7 @@ fn upsert_media_file(
     )?;
     let fingerprint = Some(fingerprint);
     let rename_candidates = state.database.absent_external_identity_candidates(
-        root.root.id,
+        root.id,
         &volume_identity,
         &file_identity,
         fingerprint.as_deref(),
@@ -523,12 +581,14 @@ fn upsert_media_file(
                     volume_identity,
                     file_identity,
                     content_fingerprint: fingerprint,
-                    path: path_owned,
+                    path: path_owned.clone(),
                     rename_candidates,
                     source_stamp: Some(source_stamp),
                 }),
             }],
-        })
+        })?;
+        db.browse.watch_changed(root_id, Some(&path_owned));
+        Ok(())
     })?;
     Ok(())
 }
@@ -623,23 +683,20 @@ mod sync_identity_tests {
 }
 
 fn sync_enabled_roots(state: &mut WatcherState) -> anyhow::Result<()> {
-    let current_roots = state.database.list_roots()?;
-    let current_by_id: HashMap<i64, RootRecord> = current_roots
-        .into_iter()
-        .map(|root| (root.id, root))
-        .collect();
+    let current_by_id: HashMap<_, _> = state.database.enabled_root_paths()?.into_iter().collect();
 
     let previous_ids: Vec<i64> = state.watched_roots.keys().copied().collect();
     for root_id in previous_ids {
         if !current_by_id.contains_key(&root_id) {
             if let Some(registration) = state.watched_roots.remove(&root_id) {
+                state.database.browse.set_watching(root_id, false);
                 let _ = state.watcher.unwatch(&registration.path);
             }
         }
     }
 
-    for (root_id, root) in current_by_id {
-        let path = PathBuf::from(&root.path);
+    for (root_id, root_path) in current_by_id {
+        let path = PathBuf::from(root_path);
         let token = state
             .database
             .sync_root_binding_token_for_root_id(root_id)?;
@@ -650,6 +707,7 @@ fn sync_enabled_roots(state: &mut WatcherState) -> anyhow::Result<()> {
                 .unwrap_or(false)
         }) {
             if let Some(previous) = state.watched_roots.remove(&root_id) {
+                state.database.browse.set_watching(root_id, false);
                 let _ = state.watcher.unwatch(&previous.path);
             }
             continue;
@@ -662,6 +720,7 @@ fn sync_enabled_roots(state: &mut WatcherState) -> anyhow::Result<()> {
             continue;
         }
         if let Some(previous) = state.watched_roots.remove(&root_id) {
+            state.database.browse.set_watching(root_id, false);
             state.watcher.unwatch(&previous.path)?;
             state.pending_events.retain(|event| {
                 event.as_ref().is_ok_and(|event| {
@@ -672,7 +731,11 @@ fn sync_enabled_roots(state: &mut WatcherState) -> anyhow::Result<()> {
                 })
             });
         }
-        state.watcher.watch(&path, RecursiveMode::Recursive)?;
+        if let Err(error) = state.watcher.watch(&path, RecursiveMode::Recursive) {
+            tracing::warn!(%error, root_id, "directory watch unavailable, retrying on refresh");
+            continue;
+        }
+        state.database.browse.set_watching(root_id, true);
         state
             .watched_roots
             .insert(root_id, WatchedRoot { path, token });
@@ -695,22 +758,19 @@ fn root_for_path(state: &WatcherState, path: &Path) -> Option<ResolvedWatchedRoo
         }) {
             continue;
         }
-        let Ok(Some(root)) = state.database.get_root(*root_id) else {
-            continue;
-        };
-        if !root.enabled {
+        if !state.database.root_enabled(*root_id).unwrap_or(false) {
             continue;
         }
         let replace = best
             .as_ref()
             .map(|existing| {
-                let existing_path = PathBuf::from(&existing.root.path);
-                registration.path.components().count() > existing_path.components().count()
+                registration.path.components().count() > existing.path.components().count()
             })
             .unwrap_or(true);
         if replace {
             best = Some(ResolvedWatchedRoot {
-                root,
+                id: *root_id,
+                path: registration.path.clone(),
                 token: registration.token,
             });
         }
@@ -721,13 +781,12 @@ fn root_for_path(state: &WatcherState, path: &Path) -> Option<ResolvedWatchedRoo
 fn queue_all_watched_roots_for_rescan(state: &mut WatcherState) -> anyhow::Result<()> {
     let root_ids: Vec<i64> = state.watched_roots.keys().copied().collect();
     for root_id in root_ids {
-        let root = state.database.get_root(root_id)?;
-        let registration = state.watched_roots.get(&root_id).cloned();
-        if let (Some(root), Some(registration)) = (root, registration) {
+        if let Some(registration) = state.watched_roots.get(&root_id) {
+            state.database.browse.watch_gap(root_id);
             queue_root_rescan(
                 &state.database,
                 &state.task_queue,
-                root.id,
+                root_id,
                 registration.token.as_ref(),
             )?;
         }
@@ -756,18 +815,14 @@ fn queue_root_rescan(
         token,
         NotificationOrigin::Background,
     )?;
-    match task_queue.try_send(task_id) {
-        Ok(()) => {}
-        Err(error) => {
-            tracing::warn!(
-                task_id,
-                root_id,
-                %error,
-                "root scan task persisted but watcher could not notify worker immediately"
-            );
-        }
-    }
+    notify_scan_worker(task_queue, root_id, task_id);
     Ok(true)
+}
+
+fn notify_scan_worker(task_queue: &TaskSender, root_id: i64, task_id: i64) {
+    if let Err(error) = task_queue.try_send(task_id) {
+        tracing::warn!(task_id, root_id, %error, "scan persisted for worker recovery");
+    }
 }
 
 fn metadata_time(metadata: Option<&fs::Metadata>) -> i64 {
@@ -790,6 +845,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::db::RootRecord;
     use crate::db::{MediaPageQuery, NewRoot};
     use crate::scan::scan_root;
     use notify::event::Flag;
@@ -1075,7 +1131,6 @@ mod tests {
         assert_eq!(
             root_for_path(&state, &new_root.join("current.jpg"))
                 .unwrap()
-                .root
                 .id,
             root_id
         );
@@ -1342,6 +1397,144 @@ mod tests {
     }
 
     #[test]
+    fn populated_move_in_only_queues_its_subtree_and_survives_navigation() {
+        let (mut state, reader, temp_root, db_dir, root, _, _) = watcher_state_with_one_file();
+        let incoming = temp_root.join("incoming");
+        let nested = incoming.join("child");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("new.jpg"), b"new").unwrap();
+        handle_create_path(&mut state, &incoming).unwrap();
+        handle_create_path(&mut state, &nested).unwrap();
+        let folder_id = reader
+            .get_folder_id_by_path(root.id, &temp_root, &incoming)
+            .unwrap()
+            .unwrap();
+        let nested_id = reader
+            .get_folder_id_by_path(root.id, &temp_root, &nested)
+            .unwrap()
+            .unwrap();
+        let jobs = reader
+            .list_pending_interactive_folder_scan_task_ids()
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(!reader.has_pending_root_scan_task(root.id).unwrap());
+        assert!(!reader
+            .has_pending_interactive_folder_scan_task(root.id)
+            .unwrap());
+        let navigation = reader
+            .create_interactive_folder_scan_task(nested_id)
+            .unwrap();
+        assert_ne!(navigation, jobs[0]);
+        assert_eq!(
+            reader.get_task(jobs[0]).unwrap().unwrap().folder_id,
+            Some(folder_id)
+        );
+        assert!(reader
+            .has_pending_interactive_folder_scan_task(root.id)
+            .unwrap());
+        drop(state);
+        drop(reader);
+        let _ = fs::remove_dir_all(temp_root);
+        let _ = fs::remove_dir_all(db_dir);
+    }
+
+    #[test]
+    fn watcher_coalesces_repeated_saves_without_losing_delete_and_recreate() {
+        use notify::event::{CreateKind, RemoveKind};
+        let (mut state, reader, temp_root, db_dir, root, path, _) = watcher_state_with_one_file();
+        let revisions =
+            |state: &WatcherState| state.database.browse.status(root.id, None, true).revision;
+        let event = |kind| Ok(Event::new(kind).add_path(path.clone()));
+        state
+            .pending_events
+            .push(event(EventKind::Create(CreateKind::File)));
+        for _ in 0..12 {
+            state
+                .pending_events
+                .push(event(EventKind::Modify(ModifyKind::Any)));
+        }
+        flush_pending_events(&mut state).unwrap();
+        assert_eq!(revisions(&state), 1);
+        assert_eq!(test_root(&reader, root.id).file_count, 1);
+        state
+            .pending_events
+            .push(event(EventKind::Remove(RemoveKind::File)));
+        state
+            .pending_events
+            .push(event(EventKind::Create(CreateKind::File)));
+        flush_pending_events(&mut state).unwrap();
+        assert_eq!(revisions(&state), 3);
+        assert_eq!(test_root(&reader, root.id).file_count, 1);
+        drop(state);
+        drop(reader);
+        let _ = fs::remove_dir_all(temp_root);
+        let _ = fs::remove_dir_all(db_dir);
+    }
+
+    #[test]
+    fn newer_watcher_changes_win_over_a_pending_scan_batch() {
+        let (mut state, reader, temp_root, db_dir, root, path, _) = watcher_state_with_one_file();
+        let second = temp_root.join("second.jpg");
+        fs::write(&second, b"before").unwrap();
+        fs::write(temp_root.join("sibling.jpg"), b"kept").unwrap();
+        let mut scanner = state.database.reopen().unwrap().unwrap();
+        let writer = state.writer.clone();
+        let mut changed = false;
+        let mut progress = |p: crate::db::TaskScanProgress| {
+            if p.files_seen == 3 && !changed {
+                fs::remove_file(&path).unwrap();
+                handle_remove_path(&mut state, &path).unwrap();
+                fs::write(&second, b"replacement").unwrap();
+                handle_modify_path(&mut state, &second).unwrap();
+                changed = true;
+            }
+        };
+        crate::scan::scan_root_with_options(
+            &mut scanner,
+            &root,
+            crate::scan::ScanOptions {
+                writer: Some(writer),
+                progress_callback: Some(&mut progress),
+                ..crate::scan::ScanOptions::background()
+            },
+        )
+        .unwrap();
+        assert!(changed);
+        let result: (i64, i64) = reader
+            .connection_for_fsops()
+            .query_row(
+                "SELECT COUNT(*), SUM(size) FROM files WHERE root_id=?1 AND status='active'",
+                [root.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        drop(scanner);
+        drop(state);
+        drop(reader);
+        let _ = fs::remove_dir_all(temp_root);
+        let _ = fs::remove_dir_all(db_dir);
+        assert_eq!(result, (2, (b"replacement".len() + b"kept".len()) as i64));
+    }
+
+    #[test]
+    fn ambiguous_rename_events_reconcile_each_end_by_current_existence() {
+        let (mut state, reader, temp_root, db_dir, root, path, _) = watcher_state_with_one_file();
+        handle_create_path(&mut state, &path).unwrap();
+        assert_eq!(test_root(&reader, root.id).file_count, 1);
+        let next = path.with_file_name("new-name.jpg");
+        fs::rename(&path, &next).unwrap();
+        let kind = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        handle_event(&mut state, Event::new(kind).add_path(path)).unwrap();
+        assert_eq!(test_root(&reader, root.id).file_count, 0);
+        handle_event(&mut state, Event::new(kind).add_path(next)).unwrap();
+        assert_eq!(test_root(&reader, root.id).file_count, 1);
+        drop(state);
+        drop(reader);
+        let _ = fs::remove_dir_all(temp_root);
+        let _ = fs::remove_dir_all(db_dir);
+    }
+
+    #[test]
     fn watcher_upserts_route_through_writer_and_land() {
         let (mut state, worker_db, temp_root, db_dir, root, path, metadata) =
             watcher_state_with_one_file();
@@ -1349,7 +1542,8 @@ mod tests {
         upsert_media_file(
             &mut state,
             &ResolvedWatchedRoot {
-                root: root.clone(),
+                id: root.id,
+                path: PathBuf::from(&root.path),
                 token: None,
             },
             &path,

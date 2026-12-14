@@ -8,6 +8,7 @@ use crate::db::{
     Database, DbWriter, TaskScanProgress, ThumbBlobRecord, ThumbnailStateUpsert, PURGE_BATCH_SIZE,
     ROOT_SCAN_TASK_PRIORITY, THUMBNAIL_SELECTED_PRIORITY,
 };
+use crate::library_manager::{ReadDatabaseCache, ReadDatabaseLease};
 use crate::scan::{ScanOptions, TaskAttemptGuard};
 use crate::thumbnails::{
     generate_image_thumbnail_bytes_with_checkpoint, generate_video_thumbnail_bytes,
@@ -68,6 +69,27 @@ struct ThumbnailWorkerPermits {
     selected: Arc<Semaphore>,
     foreground: Arc<Semaphore>,
     background: Arc<Semaphore>,
+    connections: Arc<ReadDatabaseCache>,
+}
+
+impl ThumbnailWorkerPermits {
+    fn new() -> Self {
+        Self {
+            selected: Arc::new(Semaphore::new(THUMBNAIL_SELECTED_WORKER_CONCURRENCY)),
+            foreground: Arc::new(Semaphore::new(THUMBNAIL_FOREGROUND_WORKER_CONCURRENCY)),
+            background: Arc::new(Semaphore::new(THUMBNAIL_BACKGROUND_WORKER_CONCURRENCY)),
+            // A separate pool per worker, retired with this Library's dispatch loop.
+            connections: Arc::new(ReadDatabaseCache::default()),
+        }
+    }
+
+    fn checkout(&self, database: &Database) -> anyhow::Result<ReadDatabaseLease> {
+        let mut lease = self.connections.checkout()?;
+        if lease.database.is_none() {
+            lease.database = database.reopen_for_thumbnail_worker()?;
+        }
+        Ok(lease)
+    }
 }
 
 #[derive(Debug)]
@@ -316,11 +338,7 @@ fn start_managed_worker_with_ffmpeg(
     // single writer actor, which checkpoints the WAL between batches.
     let (sender, mut receiver) = mpsc::channel(128);
     let (task_completion_sender, mut task_completion_receiver) = mpsc::unbounded_channel();
-    let thumbnail_permits = ThumbnailWorkerPermits {
-        selected: Arc::new(Semaphore::new(THUMBNAIL_SELECTED_WORKER_CONCURRENCY)),
-        foreground: Arc::new(Semaphore::new(THUMBNAIL_FOREGROUND_WORKER_CONCURRENCY)),
-        background: Arc::new(Semaphore::new(THUMBNAIL_BACKGROUND_WORKER_CONCURRENCY)),
-    };
+    let thumbnail_permits = ThumbnailWorkerPermits::new();
     let non_thumbnail_permit = Arc::new(Semaphore::new(1));
     let cancellation = tokio_util::sync::CancellationToken::new();
     let worker_cancellation = cancellation.clone();
@@ -361,6 +379,10 @@ fn start_managed_worker_with_ffmpeg(
                     if let Some(completed_task_id) = maybe_completed_task_id {
                         in_flight_thumbnail_task_ids.remove(&completed_task_id);
                         in_flight_non_thumbnail_task_ids.remove(&completed_task_id);
+                        while let Ok(id) = task_completion_receiver.try_recv() {
+                            in_flight_thumbnail_task_ids.remove(&id);
+                            in_flight_non_thumbnail_task_ids.remove(&id);
+                        }
                         schedule_pending_worker_tasks_with_concurrency(
                             &mut worker_database,
                             &writer,
@@ -376,17 +398,24 @@ fn start_managed_worker_with_ffmpeg(
                 maybe_task_id = receiver.recv(), if !receiver_closed => {
                     match maybe_task_id {
                         Some(task_id) => {
-                            dispatch_worker_task_with_concurrency(
-                                &mut worker_database,
-                                &writer,
-                                task_id,
-                                ffmpeg_available,
-                                &thumbnail_permits,
-                                &non_thumbnail_permit,
-                                &task_completion_sender,
-                                &mut in_flight_thumbnail_task_ids,
-                                &mut in_flight_non_thumbnail_task_ids,
-                            );
+                            // A viewport change can wake many jobs together. Refill the
+                            // worker slots once per burst instead of once per file.
+                            let burst = std::iter::once(task_id)
+                                .chain(std::iter::from_fn(|| receiver.try_recv().ok()))
+                                .take(64);
+                            for id in burst {
+                                dispatch_worker_task_with_concurrency(
+                                    &mut worker_database,
+                                    &writer,
+                                    id,
+                                    ffmpeg_available,
+                                    &thumbnail_permits,
+                                    &non_thumbnail_permit,
+                                    &task_completion_sender,
+                                    &mut in_flight_thumbnail_task_ids,
+                                    &mut in_flight_non_thumbnail_task_ids,
+                                );
+                            }
                             schedule_pending_worker_tasks_with_concurrency(
                                 &mut worker_database,
                                 &writer,
@@ -439,13 +468,24 @@ fn replay_startup_recovery_task_ids_with_after_each(
     }
 }
 
-fn pending_drain_task_ids(database: &Database) -> anyhow::Result<Vec<i64>> {
+fn pending_drain_task_ids(
+    database: &Database,
+    foreground_limit: usize,
+    non_thumbnail: bool,
+    background_limit: usize,
+) -> anyhow::Result<Vec<i64>> {
     let mut task_ids = Vec::new();
-    task_ids.extend(database.list_pending_foreground_thumbnail_task_ids()?);
-    task_ids.extend(database.list_pending_interactive_folder_scan_task_ids()?);
-    task_ids.extend(database.list_pending_root_scan_task_ids()?);
-    task_ids.extend(database.list_pending_root_purge_task_ids()?);
-    task_ids.extend(database.list_pending_background_thumbnail_task_ids()?);
+    if foreground_limit > 0 {
+        task_ids.extend(database.list_pending_foreground_thumbnail_task_ids(foreground_limit)?);
+    }
+    if non_thumbnail {
+        task_ids.extend(database.list_pending_interactive_folder_scan_task_ids()?);
+        task_ids.extend(database.list_pending_root_scan_task_ids()?);
+        task_ids.extend(database.list_pending_root_purge_task_ids()?);
+    }
+    if background_limit > 0 {
+        task_ids.extend(database.list_pending_background_thumbnail_task_ids(background_limit)?);
+    }
     Ok(task_ids)
 }
 
@@ -455,13 +495,14 @@ fn pending_drain_task_ids(database: &Database) -> anyhow::Result<Vec<i64>> {
 /// (channel full or closed).
 #[cfg(test)]
 fn drain_pending_persisted_tasks(database: &mut Database, ffmpeg_available: bool) {
-    let pending_task_ids = match pending_drain_task_ids(database) {
-        Ok(ids) => ids,
-        Err(error) => {
-            tracing::warn!(%error, "failed to list pending tasks for drain");
-            return;
-        }
-    };
+    let pending_task_ids =
+        match pending_drain_task_ids(database, i64::MAX as usize, true, i64::MAX as usize) {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(%error, "failed to list pending tasks for drain");
+                return;
+            }
+        };
     for task_id in pending_task_ids {
         run_task(database, None, task_id, ffmpeg_available);
     }
@@ -477,10 +518,35 @@ fn schedule_pending_worker_tasks_with_concurrency(
     in_flight_thumbnail_task_ids: &mut HashSet<i64>,
     in_flight_non_thumbnail_task_ids: &mut HashSet<i64>,
 ) {
-    // In-flight IDs track native task ownership, not persisted status. A
-    // queued task is still pending; a finished task can still own its Catalog
-    // pin. Only its post-drop completion notification releases ownership.
-    let pending_task_ids = match pending_drain_task_ids(database) {
+    // Dispatched jobs may still be marked pending until their blocking threads
+    // start. Look past at most those owners to fill the currently free slots.
+    let queue_limit = |slots: usize| {
+        if slots == 0 {
+            0
+        } else {
+            slots + in_flight_thumbnail_task_ids.len()
+        }
+    };
+    let foreground = thumbnail_permits.selected.available_permits()
+        + thumbnail_permits.foreground.available_permits();
+    // A background job that just yielded to the viewport must not be
+    // immediately redispatched on every completion while that backlog remains.
+    let background = thumbnail_permits.background.available_permits();
+    let background_limit = if background > 0
+        && database
+            .has_pending_foreground_thumbnail_task()
+            .unwrap_or(false)
+    {
+        0
+    } else {
+        queue_limit(background)
+    };
+    let pending_task_ids = match pending_drain_task_ids(
+        database,
+        queue_limit(foreground),
+        non_thumbnail_permit.available_permits() > 0,
+        background_limit,
+    ) {
         Ok(ids) => ids,
         Err(error) => {
             tracing::warn!(%error, "failed to list pending tasks for worker drain");
@@ -512,13 +578,14 @@ fn schedule_pending_tasks_with_thumbnail_concurrency(
     thumbnail_completion_sender: &mpsc::UnboundedSender<i64>,
     in_flight_thumbnail_task_ids: &mut HashSet<i64>,
 ) {
-    let pending_task_ids = match pending_drain_task_ids(database) {
-        Ok(ids) => ids,
-        Err(error) => {
-            tracing::warn!(%error, "failed to list pending tasks for concurrent drain");
-            return;
-        }
-    };
+    let pending_task_ids =
+        match pending_drain_task_ids(database, i64::MAX as usize, true, i64::MAX as usize) {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(%error, "failed to list pending tasks for concurrent drain");
+                return;
+            }
+        };
     for task_id in pending_task_ids {
         dispatch_task_with_thumbnail_concurrency(
             database,
@@ -649,33 +716,34 @@ fn try_spawn_thumbnail_task(
     let Ok(thumbnail_permit) = semaphore.try_acquire_owned() else {
         return ThumbnailSpawnResult::Deferred;
     };
-    let Ok(Some(thumbnail_database)) = database.reopen() else {
-        // This IS a genuine pending thumbnail task (kind/status already
-        // confirmed above) — a reopen failure here must not fall through to
-        // an inline run on the shared worker connection (that would bypass
-        // the single writer actor and reintroduce unbounded WAL growth).
-        // Leave it pending; it is retried on the next scheduler tick.
-        crate::debug_log!(
-            "thumbnail dispatch: reopen() failed for task {}, leaving pending for retry",
-            task_id
-        );
+    // Yielded jobs have no claimed fingerprint. Reopening the catalog just
+    // to yield them again can starve the current viewport during a scan.
+    if task.attempt_generation > 0
+        && task.thumbnail_source_fingerprint.is_none()
+        && database
+            .has_pending_thumbnail_task_higher_priority(task.priority)
+            .unwrap_or(false)
+    {
+        return ThumbnailSpawnResult::Deferred;
+    }
+    let Ok(mut lease) = thumbnail_permits.checkout(database) else {
+        return ThumbnailSpawnResult::Deferred;
+    };
+    let Some(thumbnail_database) = lease.database.take() else {
         return ThumbnailSpawnResult::Deferred;
     };
 
     in_flight_thumbnail_task_ids.insert(task_id);
     let thumbnail_completion_sender = thumbnail_completion_sender.clone();
-    // Decode/resize runs on this blocking thread; only the tiny blob publish is
-    // routed onto the single writer actor (which checkpoints the WAL), so the
-    // per-task worker connection never grows an unbounded WAL.
     let writer = writer.clone();
     tokio::task::spawn_blocking(move || {
-        // Declare completion first, then move the native owners into locals:
-        // reverse drop order also closes them before completion on panic.
+        // Release the connection and permit before completion, including on unwind.
         let _completion = TaskCompletion {
             task_id,
             sender: thumbnail_completion_sender,
         };
         let _thumbnail_permit = thumbnail_permit;
+        let mut lease = lease;
         let mut thumbnail_database = thumbnail_database;
         run_task(
             &mut thumbnail_database,
@@ -684,10 +752,7 @@ fn try_spawn_thumbnail_task(
             ffmpeg_available,
         );
         invoke_worker_task_hook("task_completed", task_id, thumbnail_database.path());
-        // Completion is also the runtime's shutdown fence: retire the pinned
-        // Catalog and admission permit before reporting that this task is done.
-        drop(thumbnail_database);
-        drop(_thumbnail_permit);
+        lease.database = Some(thumbnail_database);
     });
     invoke_worker_task_hook("task_dispatched", task_id, database.path());
     ThumbnailSpawnResult::Spawned
@@ -951,19 +1016,23 @@ fn handle_task_error_for_attempt(
 
 fn yield_thumbnail_if_higher_priority_pending(
     database: &Database,
+    writer: Option<&DbWriter>,
     task_id: i64,
     attempt_generation: i64,
 ) -> anyhow::Result<()> {
-    let current_priority = database
-        .get_task(task_id)?
-        .ok_or_else(|| anyhow::anyhow!("task not found: {task_id}"))?
-        .priority;
+    let current_priority = database.running_thumbnail_priority(task_id, attempt_generation)?;
     if database.has_pending_thumbnail_task_higher_priority(current_priority)? {
-        database.yield_running_thumbnail_task_to_pending(
-            task_id,
-            attempt_generation,
-            current_priority,
-        )?;
+        let release = move |db: &Database| {
+            db.yield_running_thumbnail_task_to_pending(
+                task_id,
+                attempt_generation,
+                current_priority,
+            )
+        };
+        match writer {
+            Some(writer) => writer.write_blocking(move |db| release(db))?,
+            None => release(database)?,
+        }
         return Err(CooperativeThumbnailYield { task_id }.into());
     }
     Ok(())
@@ -971,17 +1040,12 @@ fn yield_thumbnail_if_higher_priority_pending(
 
 fn run_thumbnail_processing_checkpoint(
     database: &Database,
+    writer: Option<&DbWriter>,
     task_id: i64,
     attempt_generation: i64,
 ) -> anyhow::Result<()> {
     invoke_thumbnail_processing_checkpoint_hook(task_id, database.path());
-    database.ensure_task_not_cancelled(task_id)?;
-    if !database.task_attempt_is_current(task_id, attempt_generation)? {
-        return Err(anyhow::anyhow!(
-            "task {task_id} attempt superseded during thumbnail processing"
-        ));
-    }
-    yield_thumbnail_if_higher_priority_pending(database, task_id, attempt_generation)
+    yield_thumbnail_if_higher_priority_pending(database, writer, task_id, attempt_generation)
 }
 
 fn run_task_with_database(
@@ -1030,8 +1094,13 @@ fn run_task_with_database(
             };
             let mut last_flushed_items = -TASK_PROGRESS_FLUSH_INTERVAL_ITEMS;
             let mut progress_callback = |progress: TaskScanProgress| {
+                let count_ready =
+                    latest_progress.items_total.is_none() && progress.items_total.is_some();
                 latest_progress = progress;
-                if progress.items_seen - last_flushed_items >= TASK_PROGRESS_FLUSH_INTERVAL_ITEMS {
+                if count_ready
+                    || progress.items_seen - last_flushed_items
+                        >= TASK_PROGRESS_FLUSH_INTERVAL_ITEMS
+                {
                     if let Some(progress_database) = progress_database.borrow_mut().as_mut() {
                         if progress_database
                             .update_task_scan_progress_for_attempt(
@@ -1059,6 +1128,7 @@ fn run_task_with_database(
                         return Ok(());
                     }
                 }
+                let starting = last_cancellation_check.is_none();
                 last_cancellation_check = Some(now);
                 if let Some(progress_database) = progress_database.borrow_mut().as_mut() {
                     progress_database.ensure_task_not_cancelled(task_id)?;
@@ -1072,7 +1142,10 @@ fn run_task_with_database(
                             .yield_running_root_scan_task_to_pending(task_id, attempt_generation)?;
                         return Err(CooperativeRootScanYield { task_id }.into());
                     }
-                    if task.priority <= ROOT_SCAN_TASK_PRIORITY
+                    // Thumbnails have a separate worker. Yielding an in-progress
+                    // scan would discard the inventory and restart from the root.
+                    if starting
+                        && task.priority <= ROOT_SCAN_TASK_PRIORITY
                         && progress_database
                             .has_pending_foreground_thumbnail_task_for_root(root_id)?
                     {
@@ -1109,7 +1182,7 @@ fn run_task_with_database(
             }
             latest_progress = TaskScanProgress {
                 items_seen: latest_progress.items_seen,
-                items_total: None,
+                items_total: Some(latest_progress.items_seen),
                 folders_seen: summary.folders_seen as i64,
                 media_files_seen: summary.media_files_seen as i64,
                 files_seen: summary.files_seen as i64,
@@ -1152,8 +1225,13 @@ fn run_task_with_database(
             };
             let mut last_flushed_items = -TASK_PROGRESS_FLUSH_INTERVAL_ITEMS;
             let mut progress_callback = |progress: TaskScanProgress| {
+                let count_ready =
+                    latest_progress.items_total.is_none() && progress.items_total.is_some();
                 latest_progress = progress;
-                if progress.items_seen - last_flushed_items >= TASK_PROGRESS_FLUSH_INTERVAL_ITEMS {
+                if count_ready
+                    || progress.items_seen - last_flushed_items
+                        >= TASK_PROGRESS_FLUSH_INTERVAL_ITEMS
+                {
                     if let Some(progress_database) = progress_database.borrow_mut().as_mut() {
                         if progress_database
                             .update_task_scan_progress_for_attempt(
@@ -1178,6 +1256,7 @@ fn run_task_with_database(
                         return Ok(());
                     }
                 }
+                let starting = last_cancellation_check.is_none();
                 last_cancellation_check = Some(now);
                 if let Some(progress_database) = progress_database.borrow_mut().as_mut() {
                     progress_database.ensure_task_not_cancelled(task_id)?;
@@ -1186,7 +1265,10 @@ fn run_task_with_database(
                             "task {task_id} attempt superseded while scanning"
                         ));
                     }
-                    if progress_database.has_pending_foreground_thumbnail_task()? {
+                    if starting
+                        && task.priority != crate::db::WATCH_FOLDER_SCAN_TASK_PRIORITY
+                        && progress_database.has_pending_foreground_thumbnail_task()?
+                    {
                         progress_database.yield_running_interactive_folder_scan_task_to_pending(
                             task_id,
                             attempt_generation,
@@ -1221,7 +1303,7 @@ fn run_task_with_database(
             }
             latest_progress = TaskScanProgress {
                 items_seen: latest_progress.items_seen,
-                items_total: None,
+                items_total: Some(latest_progress.items_seen),
                 folders_seen: summary.folders_seen as i64,
                 media_files_seen: summary.media_files_seen as i64,
                 files_seen: summary.files_seen as i64,
@@ -1411,20 +1493,17 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
     let policy = ThumbnailPolicy::grid_320();
     let source_fingerprint = source.source_fingerprint(GRID_320_PROFILE);
     if task.status == "pending" {
-        database.mark_thumbnail_task_running_for_attempt(
-            task_id,
-            attempt_generation,
-            &source_fingerprint,
-        )?;
+        let fingerprint = source_fingerprint.clone();
+        let claim = move |db: &Database| {
+            db.mark_thumbnail_task_running_for_attempt(task_id, attempt_generation, &fingerprint)
+        };
+        match writer {
+            Some(writer) => writer.write_blocking(move |db| claim(db))?,
+            None => claim(database)?,
+        }
     }
     invoke_worker_task_hook("thumbnail", task_id, database.path());
-    database.ensure_task_not_cancelled(task_id)?;
-    if !database.task_attempt_is_current(task_id, attempt_generation)? {
-        return Err(anyhow::anyhow!(
-            "task {task_id} attempt superseded before thumbnail processing"
-        ));
-    }
-    yield_thumbnail_if_higher_priority_pending(database, task_id, attempt_generation)?;
+    yield_thumbnail_if_higher_priority_pending(database, writer, task_id, attempt_generation)?;
     if let Some(token) = root_binding_guard.as_ref() {
         database.require_sync_root_binding_token(token)?;
     }
@@ -1439,12 +1518,7 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
         == ThumbnailDecision::SkippedSmall
     {
         before_publish(database);
-        database.ensure_task_not_cancelled(task_id)?;
-        if !database.task_attempt_is_current(task_id, attempt_generation)? {
-            return Err(anyhow::anyhow!(
-                "task {task_id} attempt superseded before thumbnail publish"
-            ));
-        }
+        database.running_thumbnail_priority(task_id, attempt_generation)?;
         if let Some(token) = root_binding_guard.as_ref() {
             database.require_sync_root_binding_token(token)?;
         }
@@ -1491,7 +1565,7 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
     }
     let generated = match media_kind {
         Some("image") => generate_image_thumbnail_bytes_with_checkpoint(&source_path, || {
-            run_thumbnail_processing_checkpoint(database, task_id, attempt_generation)
+            run_thumbnail_processing_checkpoint(database, writer, task_id, attempt_generation)
         })?,
         Some("video") => {
             if !ffmpeg_available {
@@ -1511,12 +1585,7 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
         }
     };
     before_publish(database);
-    database.ensure_task_not_cancelled(task_id)?;
-    if !database.task_attempt_is_current(task_id, attempt_generation)? {
-        return Err(anyhow::anyhow!(
-            "task {task_id} attempt superseded before thumbnail publish"
-        ));
-    }
+    database.running_thumbnail_priority(task_id, attempt_generation)?;
     if let Some(token) = root_binding_guard.as_ref() {
         database.require_sync_root_binding_token(token)?;
     }
@@ -2226,7 +2295,18 @@ mod tests {
             .expect("create root scan task");
 
         assert_eq!(
-            pending_drain_task_ids(&database).expect("list drain task ids"),
+            pending_drain_task_ids(&database, 1, false, 0).unwrap(),
+            vec![selected_task_id],
+        );
+        assert_eq!(
+            pending_drain_task_ids(&database, 0, false, 1).unwrap(),
+            vec![background_task_id],
+        );
+        assert!(pending_drain_task_ids(&database, 0, false, 0)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            pending_drain_task_ids(&database, 3, true, 1).expect("list drain task ids"),
             vec![
                 selected_task_id,
                 visible_task_id,
@@ -2364,7 +2444,10 @@ mod tests {
             )
             .expect("request thumbnail");
 
+        let mut ready = database.browse.subscribe_thumbnail_ready();
         run_task(&mut database, None, request.task_id.expect("task id"), true);
+        assert_eq!(ready.try_recv().unwrap(), file_id);
+        assert!(ready.try_recv().is_err());
 
         let blob = database
             .get_thumb_blob(file_id, crate::thumbnails::GRID_320_PROFILE)
@@ -4008,7 +4091,7 @@ mod tests {
         assert_eq!(selected_task.status, "pending");
         assert_eq!(
             database
-                .list_pending_foreground_thumbnail_task_ids()
+                .list_pending_foreground_thumbnail_task_ids(2)
                 .expect("list pending foreground thumbnails"),
             vec![selected_task.id]
         );
@@ -4262,11 +4345,7 @@ mod tests {
                 }
             }));
 
-        let thumbnail_permits = ThumbnailWorkerPermits {
-            selected: Arc::new(Semaphore::new(THUMBNAIL_SELECTED_WORKER_CONCURRENCY)),
-            foreground: Arc::new(Semaphore::new(THUMBNAIL_FOREGROUND_WORKER_CONCURRENCY)),
-            background: Arc::new(Semaphore::new(THUMBNAIL_BACKGROUND_WORKER_CONCURRENCY)),
-        };
+        let thumbnail_permits = ThumbnailWorkerPermits::new();
         let (completion_sender, mut completion_receiver) = mpsc::unbounded_channel();
         let mut in_flight_thumbnail_task_ids = HashSet::new();
         let mut database = database;
@@ -4311,8 +4390,29 @@ mod tests {
         .await
         .expect("both thumbnail workers should complete");
 
+        {
+            let first = thumbnail_permits.connections.checkout().unwrap();
+            let second = thumbnail_permits.connections.checkout().unwrap();
+            assert_eq!(
+                first.database.as_ref().unwrap().path(),
+                Some(db_path.as_path())
+            );
+            assert_eq!(
+                second.database.as_ref().unwrap().path(),
+                Some(db_path.as_path())
+            );
+            assert!(thumbnail_permits
+                .connections
+                .checkout()
+                .unwrap()
+                .database
+                .is_none());
+        }
+        drop(thumbnail_permits);
+        writer.shutdown().await.unwrap();
+        drop(database);
         fs::remove_dir_all(&temp_root).expect("cleanup media root");
-        let _ = fs::remove_dir_all(db_dir);
+        fs::remove_dir_all(db_dir).expect("worker connections were retired");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4420,11 +4520,7 @@ mod tests {
                 }
             }));
 
-        let thumbnail_permits = ThumbnailWorkerPermits {
-            selected: Arc::new(Semaphore::new(THUMBNAIL_SELECTED_WORKER_CONCURRENCY)),
-            foreground: Arc::new(Semaphore::new(THUMBNAIL_FOREGROUND_WORKER_CONCURRENCY)),
-            background: Arc::new(Semaphore::new(THUMBNAIL_BACKGROUND_WORKER_CONCURRENCY)),
-        };
+        let thumbnail_permits = ThumbnailWorkerPermits::new();
         let (completion_sender, mut completion_receiver) = mpsc::unbounded_channel();
         let mut in_flight_thumbnail_task_ids = HashSet::new();
         let mut database = database;
@@ -4500,11 +4596,7 @@ mod tests {
             .task_id
             .expect("task id");
 
-        let thumbnail_permits = ThumbnailWorkerPermits {
-            selected: Arc::new(Semaphore::new(THUMBNAIL_SELECTED_WORKER_CONCURRENCY)),
-            foreground: Arc::new(Semaphore::new(THUMBNAIL_FOREGROUND_WORKER_CONCURRENCY)),
-            background: Arc::new(Semaphore::new(THUMBNAIL_BACKGROUND_WORKER_CONCURRENCY)),
-        };
+        let thumbnail_permits = ThumbnailWorkerPermits::new();
         let (completion_sender, mut completion_receiver) = mpsc::unbounded_channel();
         let mut in_flight_thumbnail_task_ids = HashSet::new();
         in_flight_thumbnail_task_ids.insert(task_id);
@@ -4794,11 +4886,7 @@ mod tests {
                 }
             }));
 
-        let thumbnail_permits = ThumbnailWorkerPermits {
-            selected: Arc::new(Semaphore::new(THUMBNAIL_SELECTED_WORKER_CONCURRENCY)),
-            foreground: Arc::new(Semaphore::new(THUMBNAIL_FOREGROUND_WORKER_CONCURRENCY)),
-            background: Arc::new(Semaphore::new(THUMBNAIL_BACKGROUND_WORKER_CONCURRENCY)),
-        };
+        let thumbnail_permits = ThumbnailWorkerPermits::new();
         let (completion_sender, mut completion_receiver) = mpsc::unbounded_channel();
         let mut in_flight_thumbnail_task_ids = HashSet::new();
         let mut database = database;
@@ -4965,115 +5053,103 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn background_thumbnail_wakeup_starts_while_root_scan_is_running() {
-        let temp_root = unique_temp_dir("background_wakeup_during_root_scan_root");
-        fs::create_dir_all(&temp_root).expect("create media root");
+        let temp = tempfile::tempdir().unwrap();
+        let temp_root = temp.path().join("media");
+        fs::create_dir(&temp_root).unwrap();
         write_test_image(&temp_root.join("background.jpg"), 800, 400);
 
-        let db_dir = unique_temp_dir("background_wakeup_during_root_scan_db");
-        fs::create_dir_all(&db_dir).expect("create db dir");
-        let db_path = db_dir.join("background-wakeup-during-root-scan.sqlite");
-        let database = Database::open(&db_path).expect("open database");
-        database.apply_migrations().expect("apply migrations");
+        let db_path = temp.path().join("catalog.sqlite");
+        let database = Database::open(&db_path).unwrap();
+        database.apply_migrations().unwrap();
+        let file_id = seed_media_file(&database, &temp_root, "background.jpg");
         let root_id = database
-            .add_root(NewRoot {
-                path: temp_root.to_string_lossy().to_string(),
-                display_name: "Background Wake During Root Scan".to_string(),
-            })
-            .expect("add root");
-        let folder_id = database
-            .upsert_folder(FolderUpsert {
-                root_id,
-                parent_id: None,
-                name: String::new(),
-                path_hash: "background-wakeup-during-root-scan-folder".to_string(),
-                mtime: Some(1),
-            })
-            .expect("insert root folder");
-        let file_id = insert_pending_thumbnail_file(
-            &database,
-            root_id,
-            folder_id,
-            "background.jpg",
-            "background-wakeup-during-root-scan-file",
-        );
-        let root_scan_task_id = database
-            .create_root_scan_task(root_id)
-            .expect("create root scan task");
-
-        let root_scan_started = Arc::new(AtomicBool::new(false));
-        let thumbnail_started = Arc::new(AtomicBool::new(false));
-        let release_root_scan = Arc::new(AtomicBool::new(false));
-        let root_scan_started_notify = Arc::new(Notify::new());
-        let thumbnail_started_notify = Arc::new(Notify::new());
-        let hook_root_scan_started = Arc::clone(&root_scan_started);
-        let hook_thumbnail_started = Arc::clone(&thumbnail_started);
-        let hook_release_root_scan = Arc::clone(&release_root_scan);
-        let hook_root_scan_started_notify = Arc::clone(&root_scan_started_notify);
-        let hook_thumbnail_started_notify = Arc::clone(&thumbnail_started_notify);
-        let wait_thumbnail_started_notify = Arc::clone(&thumbnail_started_notify);
-        let hook_db_path = db_path.clone();
+            .get_thumbnail_source(file_id)
+            .unwrap()
+            .unwrap()
+            .root_id;
+        let root_scan_task_id = database.create_root_scan_task(root_id).unwrap();
+        let mut published = database.browse.subscribe_thumbnail_ready();
+        let scan_started = Arc::new(Notify::new());
+        let thumbnail_started = Arc::new(Notify::new());
+        let hook_scan_started = scan_started.clone();
+        let hook_thumbnail_started = thumbnail_started.clone();
+        // A single waiter needs a stored permit. Dropping the sender also
+        // releases the blocked worker if an assertion fails.
+        let (release_scan, hold_scan) = std::sync::mpsc::channel::<()>();
+        let hold_scan = std::sync::Mutex::new(hold_scan);
         let _hook_guard =
             set_worker_task_hook_for_test(Arc::new(move |kind, task_id, database_path| {
-                if database_path != Some(hook_db_path.as_path()) {
+                if database_path != Some(db_path.as_path()) {
                     return;
                 }
                 if kind == "root_scan" && task_id == root_scan_task_id {
-                    hook_root_scan_started.store(true, Ordering::SeqCst);
-                    hook_root_scan_started_notify.notify_waiters();
-                    while !hook_release_root_scan.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
+                    hook_scan_started.notify_one();
+                    let _ = hold_scan.lock().unwrap().recv();
                 } else if kind == "thumbnail" {
-                    hook_thumbnail_started.store(true, Ordering::SeqCst);
-                    hook_thumbnail_started_notify.notify_waiters();
+                    hook_thumbnail_started.notify_one();
                 }
             }));
 
-        let writer = crate::db::DbWriter::spawn(database.reopen().unwrap().unwrap());
-        let sender = start_worker_with_ffmpeg(database, writer, true);
-        sender
-            .send(root_scan_task_id)
+        let writer = DbWriter::spawn(database.reopen().unwrap().unwrap());
+        let worker = start_managed_worker_with_ffmpeg(
+            database.reopen().unwrap().unwrap(),
+            writer.clone(),
+            true,
+        );
+        let sender = worker.sender();
+        sender.send(root_scan_task_id).await.unwrap();
+        timeout(Duration::from_secs(5), scan_started.notified())
             .await
-            .expect("send root scan task");
-        timeout(Duration::from_secs(5), async {
-            while !root_scan_started.load(Ordering::SeqCst) {
-                root_scan_started_notify.notified().await;
-            }
-        })
-        .await
-        .expect("root scan should start");
-
-        let request_database = Database::open(&db_path).expect("open request database");
-        request_database
-            .apply_migrations()
-            .expect("apply request database migrations");
-        let thumbnail_task_id = request_database
+            .expect("root scan should start");
+        let thumbnail_task_id = database
             .request_thumbnail_task(
                 file_id,
                 crate::thumbnails::GRID_320_PROFILE,
                 crate::db::ThumbnailTaskPriority::Background,
             )
-            .expect("request background thumbnail")
+            .unwrap()
             .task_id
-            .expect("thumbnail task id");
-        sender
-            .send(thumbnail_task_id)
+            .unwrap();
+        sender.send(thumbnail_task_id).await.unwrap();
+        timeout(Duration::from_secs(1), thumbnail_started.notified())
             .await
-            .expect("send background thumbnail wakeup");
-
-        let thumbnail_started_result = timeout(Duration::from_secs(1), async {
-            while !thumbnail_started.load(Ordering::SeqCst) {
-                wait_thumbnail_started_notify.notified().await;
-            }
-        })
-        .await;
-        release_root_scan.store(true, Ordering::SeqCst);
-        thumbnail_started_result
             .expect("background thumbnail should start while root scan is still running");
-
-        drop(sender);
-        fs::remove_dir_all(&temp_root).expect("cleanup temp root");
-        let _ = fs::remove_dir_all(db_dir);
+        let ready = timeout(Duration::from_secs(5), published.recv())
+            .await
+            .expect("thumbnail should commit before the root scan resumes")
+            .unwrap();
+        assert_eq!(ready, file_id);
+        assert_eq!(
+            database
+                .get_task(root_scan_task_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
+        assert_eq!(
+            database
+                .get_task(thumbnail_task_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "succeeded"
+        );
+        assert!(database
+            .get_thumb_blob(file_id, crate::thumbnails::GRID_320_PROFILE)
+            .unwrap()
+            .is_some());
+        drop(release_scan);
+        worker.shutdown().await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert_eq!(
+            database
+                .get_task(root_scan_task_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "succeeded"
+        );
     }
 
     #[test]
@@ -5560,11 +5636,7 @@ mod tests {
             .expect("apply writer migrations");
         let writer = crate::db::DbWriter::spawn(writer_database);
 
-        let thumbnail_permits = ThumbnailWorkerPermits {
-            selected: Arc::new(Semaphore::new(THUMBNAIL_SELECTED_WORKER_CONCURRENCY)),
-            foreground: Arc::new(Semaphore::new(THUMBNAIL_FOREGROUND_WORKER_CONCURRENCY)),
-            background: Arc::new(Semaphore::new(THUMBNAIL_BACKGROUND_WORKER_CONCURRENCY)),
-        };
+        let thumbnail_permits = ThumbnailWorkerPermits::new();
         let (completion_sender, _completion_receiver) = mpsc::unbounded_channel();
         let mut in_flight_thumbnail_task_ids = HashSet::new();
 

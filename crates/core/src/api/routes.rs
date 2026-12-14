@@ -18,10 +18,11 @@ use crate::db::{
     Database, DirectorySortMutationResult, DirectorySortRule, DirectorySortState, DirectoryTarget,
     FolderChildrenPage, FolderRecord, MarkRootForPurge, MediaPageQuery, MediaRecord, NewRoot,
     NotificationOrigin, PreviewBlobRecord, PreviewFailureRecord, RootRecord, SearchQuery, TagError,
-    TagRecord, TaskRecord, ThumbBlobRecord, ThumbnailCacheClearResult, ThumbnailCacheEnqueueResult,
-    ThumbnailCacheRefreshMode, ThumbnailCacheScope, ThumbnailCacheSnapshot, ThumbnailCacheStats,
-    ThumbnailFailureRecord, ThumbnailRecord, ThumbnailScopeLeaverPolicy, ThumbnailTaskPriority,
-    UserMetadataPatch, UserMetadataRecord, THUMBNAIL_BULK_PRIORITY,
+    TagRecord, TaskRecord, ThumbBlobMetadata, ThumbnailCacheClearResult,
+    ThumbnailCacheEnqueueResult, ThumbnailCacheRefreshMode, ThumbnailCacheScope,
+    ThumbnailCacheSnapshot, ThumbnailCacheStats, ThumbnailFailureRecord, ThumbnailRecord,
+    ThumbnailScopeLeaverPolicy, ThumbnailTaskPriority, UserMetadataPatch, UserMetadataRecord,
+    THUMBNAIL_BULK_PRIORITY,
 };
 use crate::fsops::{
     self, DeleteRequest, FileOperationRecord, FsOpsError, FsOpsErrorCode, MoveRequest,
@@ -167,11 +168,14 @@ pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/folders/{folderId}/appearance",
     "/api/folders/{folderId}/children",
     "/api/folders/{folderId}/ancestors",
+    "/api/browse/status",
     "/api/media",
     "/api/media/{fileId}",
     "/api/media/{fileId}/position",
     "/api/media/{fileId}/thumbnail",
     "/api/media/{fileId}/thumbnail/blob",
+    "/api/thumbnails/blobs",
+    "/api/thumbnails/states",
     "/api/thumbnails/cache/stats",
     "/api/thumbnails/cache/failures",
     "/api/thumbnails/cache/clear",
@@ -419,6 +423,34 @@ struct MediaPositionResponse {
 struct ThumbnailQuery {
     priority: Option<String>,
     target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ThumbnailBlobQuery {
+    target: Option<String>,
+    v: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThumbnailStatesQuery {
+    file_ids: Option<String>,
+    wait_ms: Option<String>,
+    priority: Option<String>,
+    target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThumbnailBlobsQuery {
+    file_ids: Option<String>,
+    versions: Option<String>,
+    target: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ThumbnailStateBatchResponse {
+    items: Vec<ThumbnailResponse>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -989,6 +1021,7 @@ pub fn router(state: AppState) -> Router {
             "/api/folders/:folder_id/ancestors",
             get(list_folder_ancestors),
         )
+        .route("/api/browse/status", get(get_browse_status))
         .route("/api/media", get(list_media))
         .route("/api/media/:file_id", get(get_media))
         .route("/api/media/:file_id/position", get(get_media_position))
@@ -997,6 +1030,8 @@ pub fn router(state: AppState) -> Router {
             "/api/media/:file_id/thumbnail/blob",
             get(get_thumbnail_blob),
         )
+        .route("/api/thumbnails/blobs", get(get_thumbnail_blobs))
+        .route("/api/thumbnails/states", get(get_thumbnail_states))
         .route(
             "/api/thumbnails/cache/stats",
             get(get_thumbnail_cache_stats),
@@ -7064,7 +7099,13 @@ async fn list_roots(State(state): State<AppState>) -> ApiResult<Json<ListRespons
     let reach = state
         .root_reachability()
         .expect("active library reachability");
+    let resources = state.resources()?;
     let mut items = run_read_database(state, |database| Ok(database.list_roots()?)).await?;
+    for item in &mut items {
+        if let Some(count) = resources.browse.status(item.id, None, true).file_count {
+            item.file_count = item.file_count.max(count);
+        }
+    }
     if let Ok(map) = reach.lock() {
         for item in items.iter_mut() {
             item.reachable = *map.get(&item.id).unwrap_or(&true);
@@ -7136,6 +7177,7 @@ async fn add_root(
             Ok((root_id, task_id, attempt_generation))
         })
         .await?;
+    state.resources()?.request_watch_refresh();
     enqueue_task(&state, task_id, attempt_generation).await?;
     Ok((
         StatusCode::ACCEPTED,
@@ -7330,7 +7372,8 @@ async fn list_folder_children(
     let limit = query.limit.unwrap_or(200);
     let cursor = query.cursor;
     let include_descendants = query.include_descendants.unwrap_or(false);
-    let page = run_read_database(state, move |database| {
+    let resources = state.resources()?;
+    let mut page = run_read_database(state, move |database| {
         if !database.folder_exists(folder_id)? {
             return Err(CoreError::not_found(format!(
                 "folder not found: {folder_id}"
@@ -7342,6 +7385,15 @@ async fn list_folder_children(
         Ok(page)
     })
     .await?;
+    for folder in &mut page.items {
+        if let Some(count) = resources
+            .browse
+            .status(folder.root_id, Some(folder.id), true)
+            .file_count
+        {
+            folder.file_count = folder.file_count.max(count);
+        }
+    }
     Ok(Json(page))
 }
 
@@ -7359,6 +7411,26 @@ async fn list_folder_ancestors(
         next_cursor: None,
         total_count: None,
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowseStatusQuery {
+    root_id: i64,
+    folder_id: Option<i64>,
+    #[serde(default)]
+    include_descendants: bool,
+}
+
+async fn get_browse_status(
+    State(state): State<AppState>,
+    Query(query): Query<BrowseStatusQuery>,
+) -> ApiResult<Json<crate::scan::BrowseStatus>> {
+    Ok(Json(state.resources()?.browse.status(
+        query.root_id,
+        query.folder_id,
+        query.include_descendants,
+    )))
 }
 
 async fn list_media(
@@ -7434,180 +7506,315 @@ async fn get_thumbnail(
     Path(file_id): Path<i64>,
     Query(query): Query<ThumbnailQuery>,
 ) -> ApiResult<(StatusCode, Json<ThumbnailResponse>)> {
-    let target = normalize_profile(query.target.as_deref())
-        .ok_or_else(|| CoreError::bad_request("unsupported thumbnail target".to_string()))?;
-    let priority = ThumbnailTaskPriority::from_query_value(query.priority.as_deref())
-        .ok_or_else(|| CoreError::bad_request("unsupported thumbnail priority".to_string()))?;
-    let requested_task_priority = priority.task_priority();
-
-    // Fast path: read the current state on the dedicated read connection. If the
-    // thumbnail is already ready, return it without any write. This keeps the
-    // common (cached) case a pure read that never touches the writer.
-    let read_snapshot = run_read_database(state.clone(), move |database| {
-        let thumbnail = database
-            .get_thumbnail(file_id, target)?
-            .ok_or_else(|| CoreError::not_found(format!("media item not found: {file_id}")))?;
-        let blob = if thumbnail.state.as_str() == "ready" {
-            database.get_thumb_blob(file_id, target)?
-        } else {
-            None
-        };
-        Ok((thumbnail, blob))
-    })
-    .await?;
-    let (thumbnail, blob) = read_snapshot;
-    if !is_pending_status(&thumbnail.state) {
-        return Ok((StatusCode::OK, Json(thumbnail_response(thumbnail, blob))));
-    }
-
-    // Pending: request/promote generation through the SINGLE writer actor. Every
-    // write goes through it, so this never contends for the WAL writer and can
-    // never return "database is locked" — the folder-switch 500 storm is gone by
-    // construction (the old code ran this on a separate connection that fought
-    // ~14 other writers for the lock). The enqueue is idempotent; an
-    // already-pending task is returned so its worker gets a (deduped) wakeup.
-    let resources = state.resources().expect("active library resources");
-    let (thumbnail, queued_task) = resources
-        .writer
-        .write(move |database| {
-            let thumbnail = database
-                .get_thumbnail(file_id, target)?
-                .ok_or_else(|| anyhow::anyhow!("media item not found: {file_id}"))?;
-            if !is_pending_status(&thumbnail.state) {
-                return Ok((thumbnail, None));
-            }
-            let request = database.request_thumbnail_task(file_id, target, priority)?;
-            let wake_task_id = if request.should_enqueue {
-                request.task_id
-            } else {
-                None
-            };
-            let queued_task = wake_task_id
-                .map(|task_id| {
-                    database
-                        .current_task_attempt_generation(task_id)
-                        .map(|attempt| (task_id, attempt, requested_task_priority))
-                })
-                .transpose()?;
-            Ok((request.thumbnail, queued_task))
-        })
-        .await?;
-    if let Some((task_id, attempt_generation, task_priority)) = queued_task {
-        // Always dedupe get_thumbnail-driven wakeups over the short window:
-        // repeated polls of the same pending tile (every re-render / re-scroll)
-        // must not spam the worker queue. The first poll wakes; repeats within
-        // the window are no-ops. Fresh vs. re-wake need no distinction — a
-        // brand-new task's key isn't in the window yet, so it still wakes.
-        enqueue_thumbnail_task_wakeup(&state, task_id, attempt_generation, task_priority, true)
-            .await?;
-    }
+    let thumbnail = get_thumbnail_responses(state, vec![file_id], query.target, query.priority, 0)
+        .await?
+        .pop()
+        .ok_or_else(|| CoreError::not_found(format!("media item not found: {file_id}")))?;
     let status = if is_pending_status(&thumbnail.state) {
         StatusCode::ACCEPTED
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(thumbnail_response(thumbnail, blob))))
+    Ok((status, Json(thumbnail)))
+}
+
+fn thumbnail_file_ids(input: Option<&str>, limit: usize) -> ApiResult<Vec<i64>> {
+    let mut file_ids = Vec::new();
+    for value in input.unwrap_or_default().split(',') {
+        if file_ids.len() >= limit {
+            return Err(CoreError::bad_request(
+                "too many thumbnail file IDs".to_string(),
+            ));
+        }
+        let id = value
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| CoreError::bad_request("invalid thumbnail file IDs".to_string()))?;
+        file_ids.push(id);
+    }
+    Ok(file_ids)
+}
+
+async fn get_thumbnail_states(
+    State(state): State<AppState>,
+    Query(query): Query<ThumbnailStatesQuery>,
+) -> ApiResult<Json<ThumbnailStateBatchResponse>> {
+    let mut file_ids = thumbnail_file_ids(query.file_ids.as_deref(), 64)?;
+    let mut seen = HashSet::new();
+    file_ids.retain(|id| seen.insert(*id));
+    let wait_ms = query
+        .wait_ms
+        .as_deref()
+        .unwrap_or("0")
+        .parse::<u64>()
+        .ok()
+        .filter(|value| *value <= 200)
+        .ok_or_else(|| {
+            CoreError::bad_request("thumbnail waitMs must be between 0 and 200".into())
+        })?;
+    let items =
+        get_thumbnail_responses(state, file_ids, query.target, query.priority, wait_ms).await?;
+    Ok(Json(ThumbnailStateBatchResponse { items }))
+}
+
+async fn get_thumbnail_responses(
+    state: AppState,
+    file_ids: Vec<i64>,
+    target: Option<String>,
+    priority: Option<String>,
+    wait_ms: u64,
+) -> ApiResult<Vec<ThumbnailResponse>> {
+    let target = normalize_profile(target.as_deref())
+        .ok_or_else(|| CoreError::bad_request("unsupported thumbnail target".to_string()))?;
+    let priority = ThumbnailTaskPriority::from_query_value(priority.as_deref())
+        .ok_or_else(|| CoreError::bad_request("unsupported thumbnail priority".to_string()))?;
+    // Subscribe before the read to catch a commit racing the initial snapshot.
+    // The wait below holds neither a database connection nor a writer job.
+    let changes = if wait_ms > 0 && matches!(priority, ThumbnailTaskPriority::Visible) {
+        Some((
+            state.resources()?.browse.subscribe_thumbnail_ready(),
+            tokio::time::Instant::now() + Duration::from_millis(wait_ms),
+        ))
+    } else {
+        None
+    };
+    let snapshots = run_read_database(state.clone(), move |database| {
+        Ok(database.get_thumbnail_snapshots(&file_ids, target)?)
+    })
+    .await?;
+    let missing: Vec<_> = snapshots
+        .iter()
+        .filter(|snapshot| snapshot.needs_request(priority))
+        .map(|snapshot| snapshot.thumbnail.file_id)
+        .collect();
+    let mut updates = HashMap::new();
+    if !missing.is_empty() {
+        let requested = run_shared_database(state.clone(), move |database| {
+            Ok(database.request_thumbnail_batch(&missing, target, priority)?)
+        })
+        .await?;
+        updates.extend(
+            requested
+                .into_iter()
+                .map(|item| (item.thumbnail.file_id, item)),
+        );
+    }
+
+    let mut items = Vec::with_capacity(snapshots.len());
+    for mut snapshot in snapshots {
+        if snapshot.needs_request(priority) {
+            let Some(updated) = updates.remove(&snapshot.thumbnail.file_id) else {
+                continue;
+            };
+            snapshot = updated;
+        }
+        if let Some((id, attempt, task_priority)) = snapshot.pending_wakeup() {
+            enqueue_thumbnail_task_wakeup(&state, id, attempt, task_priority, true).await?;
+        }
+        items.push(thumbnail_response(snapshot.thumbnail, snapshot.blob));
+    }
+    if let Some((receiver, deadline)) = changes {
+        let ids = first_ready_batch(&items, receiver, deadline).await;
+        if !ids.is_empty() {
+            let refreshed = run_read_database(state, move |db| {
+                Ok(db.get_thumbnail_snapshots(&ids, target)?)
+            })
+            .await?;
+            let mut by_file: HashMap<_, _> = refreshed
+                .into_iter()
+                .map(|snapshot| (snapshot.thumbnail.file_id, snapshot))
+                .collect();
+            for item in &mut items {
+                if let Some(snapshot) = by_file.remove(&item.file_id) {
+                    *item = thumbnail_response(snapshot.thumbnail, snapshot.blob);
+                }
+            }
+        }
+    }
+    Ok(items)
+}
+
+async fn first_ready_batch(
+    items: &[ThumbnailResponse],
+    mut changes: tokio::sync::broadcast::Receiver<i64>,
+    mut deadline: tokio::time::Instant,
+) -> Vec<i64> {
+    use tokio::sync::broadcast::error::RecvError;
+    use tokio::time::{timeout_at, Instant};
+
+    if items.iter().any(|item| item.state == "ready") {
+        return Vec::new();
+    }
+    let mut waiting: HashSet<_> = items
+        .iter()
+        .filter(|item| is_pending_status(&item.state))
+        .map(|item| item.file_id)
+        .collect();
+    let mut ready = Vec::new();
+    while !waiting.is_empty() && Instant::now() < deadline {
+        match timeout_at(deadline, changes.recv()).await {
+            Ok(Ok(id)) if waiting.remove(&id) => {
+                // Coalesce completions for one frame without delaying an already warm viewport.
+                if ready.is_empty() {
+                    deadline = deadline.min(Instant::now() + Duration::from_millis(14));
+                }
+                ready.push(id);
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(RecvError::Lagged(_))) => {
+                ready.extend(waiting);
+                break;
+            }
+            _ => break,
+        }
+    }
+    ready
+}
+
+fn is_thumbnail_content_version(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn thumbnail_cache_control(verified: bool) -> &'static str {
+    if verified {
+        "private, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    }
+}
+
+async fn get_thumbnail_blobs(
+    State(state): State<AppState>,
+    Query(query): Query<ThumbnailBlobsQuery>,
+) -> ApiResult<axum::response::Response> {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+    use axum::response::Response;
+
+    let target = normalize_profile(query.target.as_deref())
+        .ok_or_else(|| CoreError::bad_request("unsupported thumbnail target".to_string()))?;
+    let file_ids = thumbnail_file_ids(query.file_ids.as_deref(), 12)?;
+    let count = file_ids.len();
+    let versions = query.versions.unwrap_or_default();
+    if file_ids.iter().collect::<HashSet<_>>().len() != count
+        || versions.split(',').count() != count
+        || versions
+            .split(',')
+            .any(|v| !is_thumbnail_content_version(v))
+    {
+        return Err(CoreError::bad_request(
+            "invalid thumbnail IDs or versions".to_string(),
+        ));
+    }
+
+    let blobs = run_read_database(state, move |database| {
+        let files: Vec<_> = file_ids
+            .into_iter()
+            .zip(versions.split(',').map(Some))
+            .collect();
+        Ok(database.get_thumb_blobs_for_display(&files, target)?)
+    })
+    .await?;
+
+    let boundary = format!("mangoo-{:032x}", rand::random::<u128>());
+    let mut body = Vec::with_capacity(blobs.iter().map(|b| b.data.len() + 160).sum::<usize>() + 64);
+    let mut complete = blobs.len() == count;
+    for blob in blobs {
+        if blob.output_format != crate::thumbnails::GENERATED_FORMAT {
+            complete = false;
+            continue;
+        }
+        let id = blob.file_id;
+        let part = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{id}\"; filename=\"{id}.webp\"\r\nContent-Type: image/webp\r\n\r\n"
+        );
+        body.extend_from_slice(part.as_bytes());
+        body.extend_from_slice(&blob.data);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    // A partial hit must be retried after cache repair, even for the same versions.
+    Response::builder()
+        .header(
+            CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header(CACHE_CONTROL, thumbnail_cache_control(complete))
+        .body(axum::body::Body::from(body))
+        .map_err(|err| CoreError::bad_request(format!("failed to build thumbnail batch: {err}")))
 }
 
 async fn get_thumbnail_blob(
     State(state): State<AppState>,
     Path(file_id): Path<i64>,
-    Query(query): Query<ThumbnailQuery>,
+    Query(query): Query<ThumbnailBlobQuery>,
 ) -> ApiResult<axum::response::Response> {
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
     use axum::response::Response;
     let target = normalize_profile(query.target.as_deref())
         .ok_or_else(|| CoreError::bad_request("unsupported thumbnail target".to_string()))?;
-    // A `thumb_blobs` row exists only when the thumbnail is ready and the file
-    // is active: every state-reset / root-disable / delete path drops the blob
-    // in the same transaction, and the FK cascades on hard delete. So a present
-    // blob is always serveable — fetch it directly and skip the redundant
-    // get_thumbnail readiness probe (which cost two extra joined queries per
-    // tile on the hottest read path).
+    let version = query.v.filter(|v| is_thumbnail_content_version(v));
+    let cache_control = thumbnail_cache_control(version.is_some());
     let blob = run_read_database(state, move |database| {
-        if let Some(source) = database.get_thumbnail_source(file_id)? {
-            if !matches!(source.media_kind.as_deref(), Some("image" | "video"))
-                && !database
-                    .get_thumbnail(file_id, target)?
-                    .is_some_and(|thumbnail| thumbnail.state == "ready")
-            {
-                return Err(CoreError::not_found("thumbnail blob is stale".to_string()));
-            }
-        }
-        let blob = database
-            .get_thumb_blob(file_id, target)?
-            .ok_or_else(|| CoreError::not_found("thumbnail blob missing".to_string()))?;
-        Ok(blob)
+        database
+            .get_thumb_blobs_for_display(&[(file_id, version.as_deref())], target)?
+            .pop()
+            .ok_or_else(|| CoreError::not_found("thumbnail blob missing or stale".to_string()))
     })
     .await?;
     Response::builder()
         .header(CONTENT_TYPE, blob.output_format)
-        .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header(CACHE_CONTROL, cache_control)
         .header("x-mangoo-served-by", "db_blob")
         .body(axum::body::Body::from(blob.data))
         .map_err(|err| CoreError::bad_request(format!("failed to build thumbnail response: {err}")))
 }
 
-#[derive(Default)]
-struct ThumbnailCacheStatsSlot {
-    computed_at: Option<Instant>,
-    value: Option<ThumbnailCacheSnapshotResponse>,
-}
-
-type ThumbnailCacheStatsKey = (Option<i64>, Option<i64>, bool);
-
-// Per-scope single-flight + TTL cache for the cache-stats aggregate. That query
-// scans every file in scope (652k on the test library, ~1.5s cold) and holds a
-// WAL read snapshot the whole time it runs. The UI polls it every ~2.5s while a
-// bulk generation runs, and an aborted HTTP poll does NOT cancel the underlying
-// spawn_blocking query — so slow polls piled up (measured 8 concurrent at ~11s
-// each), each pinning the WAL checkpoint at its start frame. The checkpoint then
-// reclaimed nothing, the WAL grew to gigabytes, and every read/write crawled
-// ("folder switching got slow after idle"). Single-flight serializes same-scope
-// requests so they can never pile up, and the short TTL serves a recent result
-// so the aggregate runs at most once per window, leaving the checkpoint gaps to
-// reclaim the WAL.
-static THUMBNAIL_CACHE_STATS_CACHE: LazyLock<
-    Mutex<HashMap<ThumbnailCacheStatsKey, Arc<tokio::sync::Mutex<ThumbnailCacheStatsSlot>>>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
-const THUMBNAIL_CACHE_STATS_TTL: Duration = Duration::from_millis(15000);
+const THUMBNAIL_CACHE_STATS_LIMIT: usize = 32;
+const THUMBNAIL_CACHE_STATS_TTL: Duration = Duration::from_secs(15);
 
 async fn get_thumbnail_cache_stats(
     State(state): State<AppState>,
     Query(query): Query<ThumbnailCacheScopeQuery>,
 ) -> ApiResult<Json<ThumbnailCacheSnapshotResponse>> {
     let scope = thumbnail_cache_scope(query);
-    let key = (scope.root_id, scope.folder_id, scope.include_descendants);
-    let slot = {
-        let mut cache = THUMBNAIL_CACHE_STATS_CACHE
-            .lock()
-            .expect("thumbnail cache stats cache mutex poisoned");
-        cache
-            .entry(key)
-            .or_insert_with(|| {
-                Arc::new(tokio::sync::Mutex::new(ThumbnailCacheStatsSlot::default()))
-            })
-            .clone()
-    };
-    // Single-flight per scope: concurrent polls block here until the in-flight
-    // computation finishes, then observe the fresh cached value instead of
-    // launching their own (WAL-pinning) query.
-    let mut guard = slot.lock().await;
-    if let (Some(computed_at), Some(value)) = (guard.computed_at, guard.value.as_ref()) {
-        if computed_at.elapsed() < THUMBNAIL_CACHE_STATS_TTL {
-            return Ok(Json(value.clone()));
-        }
+    let runtime = state.resources()?;
+    // Serialize only statistics reads. The blocking query owns the guard so
+    // cancelling a poll cannot start a second long-lived WAL read snapshot.
+    let mut cache = runtime.thumbnail_stats.clone().lock_owned().await;
+    let revision = runtime.browse.stats_revision(scope.root_id);
+    cache.retain(|entry| entry.computed_at.elapsed() < THUMBNAIL_CACHE_STATS_TTL);
+    if let Some(entry) = cache
+        .iter()
+        .find(|entry| entry.scope == scope && (revision.is_none() || entry.revision == revision))
+    {
+        return Ok(Json(thumbnail_cache_snapshot_response(
+            entry.snapshot.clone(),
+        )));
     }
     let snapshot = run_read_database(state, move |database| {
-        database
-            .get_thumbnail_cache_snapshot(scope, crate::thumbnails::GRID_320_PROFILE, 100)
-            .map(thumbnail_cache_snapshot_response)
-            .map_err(CoreError::from)
+        let snapshot = database.get_thumbnail_cache_snapshot(
+            scope,
+            crate::thumbnails::GRID_320_PROFILE,
+            100,
+        )?;
+        cache.retain(|entry| entry.scope != scope);
+        if cache.len() >= THUMBNAIL_CACHE_STATS_LIMIT {
+            cache.pop_front();
+        }
+        cache.push_back(crate::library_manager::ThumbnailStatsEntry {
+            scope,
+            revision,
+            computed_at: Instant::now(),
+            snapshot: snapshot.clone(),
+        });
+        Ok(snapshot)
     })
     .await?;
-    guard.computed_at = Some(Instant::now());
-    guard.value = Some(snapshot.clone());
-    Ok(Json(snapshot))
+    Ok(Json(thumbnail_cache_snapshot_response(snapshot)))
 }
 
 async fn list_thumbnail_cache_failures(
@@ -7740,15 +7947,18 @@ async fn enqueue_thumbnail_cache(
 async fn clear_thumbnail_cache(
     State(state): State<AppState>,
 ) -> ApiResult<Json<ThumbnailCacheClearResponse>> {
-    let response = run_shared_database(state, move |database| {
-        database
-            .clear_thumbnail_cache()
-            .map(thumbnail_cache_clear_response)
-            .map(Json)
-            .map_err(CoreError::from)
+    let mut cache = state
+        .resources()?
+        .thumbnail_stats
+        .clone()
+        .lock_owned()
+        .await;
+    run_shared_database(state, move |database| {
+        let result = database.clear_thumbnail_cache()?;
+        cache.clear();
+        Ok(Json(thumbnail_cache_clear_response(result)))
     })
-    .await?;
-    Ok(response)
+    .await
 }
 
 async fn cancel_bulk_thumbnail_cache(
@@ -7800,9 +8010,9 @@ async fn get_preview(
         return get_thumbnail_blob(
             State(state),
             Path(file_id),
-            Query(ThumbnailQuery {
+            Query(ThumbnailBlobQuery {
                 target: Some(crate::thumbnails::GRID_320_PROFILE.to_string()),
-                priority: None,
+                v: None,
             }),
         )
         .await;
@@ -10280,7 +10490,7 @@ fn accepted() -> AcceptedResponse {
 
 fn thumbnail_response(
     thumbnail: ThumbnailRecord,
-    blob: Option<ThumbBlobRecord>,
+    blob: Option<ThumbBlobMetadata>,
 ) -> ThumbnailResponse {
     let ready_blob = if thumbnail.state.as_str() == "ready" {
         blob.as_ref()
@@ -13226,6 +13436,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn thumbnail_states_batch_preserves_order_and_promotes_without_restarting_polls() {
+        let database = test_database();
+        let (_, ids) = seed_media_files_in_one_root(&database, &["a.jpg", "b.jpg", "c.jpg"]);
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        database.upsert_media_kind(c, "document").expect("generic");
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let state = AppState::new_with_task_queue(database, sender);
+        let app = router(state.clone());
+        let request = |priority: &str| {
+            Request::builder()
+                .uri(format!("/api/thumbnails/states?fileIds={b}%2C99999%2C{a}%2C{b}%2C{c}&priority={priority}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let mut attempts = None;
+        for priority in ["ahead", "visible", "visible"] {
+            let response = app.clone().oneshot(request(priority)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response_json(response).await;
+            let items = body["items"].as_array().unwrap();
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0]["fileId"], b);
+            assert_eq!(items[1]["fileId"], a);
+            assert_eq!(items[2]["fileId"], c);
+            assert_eq!(items[0]["state"], "queued");
+            assert_eq!(items[1]["state"], "queued");
+            assert_eq!(items[2]["state"], "unavailable");
+            let tasks = state
+                .writer()
+                .unwrap()
+                .write(|database| database.list_tasks())
+                .await
+                .unwrap();
+            assert_eq!(tasks.len(), 2);
+            assert!(tasks.iter().all(|task| task.priority
+                == ThumbnailTaskPriority::from_query_value(Some(priority))
+                    .unwrap()
+                    .task_priority()));
+            let mut current = tasks
+                .iter()
+                .map(|task| (task.id, task.attempt_generation))
+                .collect::<Vec<_>>();
+            current.sort_unstable();
+            assert_eq!(attempts.get_or_insert_with(|| current.clone()), &current);
+        }
+        let wakeups = std::iter::from_fn(|| receiver.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(wakeups.len(), 4);
+        assert_eq!(&wakeups[..2], &wakeups[2..]);
+    }
+
+    #[tokio::test]
+    async fn thumbnail_first_ready_batch_filters_and_coalesces_only_wanted_commits() {
+        let db = test_database();
+        let (_, ids) = seed_media_files_in_one_root(&db, &["first.jpg", "second.jpg"]);
+        let (a, b) = (ids[0], ids[1]);
+        let (sender, _queue) = tokio::sync::mpsc::channel(8);
+        let state = AppState::new_with_task_queue(db, sender);
+        let browse = state.resources().unwrap().browse.clone();
+        let mut items = super::get_thumbnail_responses(state, ids, None, Some("visible".into()), 0)
+            .await
+            .map_err(|error| error.message)
+            .unwrap();
+        let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let channel = browse.subscribe_thumbnail_ready();
+        for id in [b + 1, b, b, a] {
+            browse.thumbnail_published(id);
+        }
+        let changed = super::first_ready_batch(&items, channel, deadline()).await;
+        assert_eq!(changed, [b, a]);
+
+        let expired = browse.subscribe_thumbnail_ready();
+        browse.thumbnail_published(a);
+        assert!(
+            super::first_ready_batch(&items, expired, tokio::time::Instant::now())
+                .await
+                .is_empty()
+        );
+
+        items[0].state = "ready".into();
+        let warm = browse.subscribe_thumbnail_ready();
+        browse.thumbnail_published(b);
+        assert!(super::first_ready_batch(&items, warm, deadline())
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn thumbnail_states_batch_rejects_invalid_input_before_enqueue() {
+        let database = test_database();
+        let id = seed_media_file(&database);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let app = router(AppState::new_with_task_queue(database, sender));
+        for query in [
+            String::new(),
+            "fileIds=".to_owned(),
+            format!("fileIds={id},0"),
+            format!("fileIds={id},-1"),
+            format!("fileIds={id},bad"),
+            format!("fileIds={id}&target=x"),
+            format!("fileIds={id}&priority=bad"),
+            format!("fileIds={id}&waitMs=-1"),
+            format!("fileIds={id}&waitMs=201"),
+            format!("fileIds={id}&waitMs=x"),
+            format!("fileIds={}", vec![id.to_string(); 65].join(",")),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/thumbnails/states?{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+            assert!(response_json(response).await["error"].is_string());
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn thumbnail_route_wakes_existing_pending_thumbnail_task() {
         let database = test_database();
         let file_id = seed_media_file(&database);
@@ -13455,6 +13787,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn thumbnail_blobs_batch_serves_only_matching_versions_and_never_caches_a_partial_hit() {
+        let database = test_database();
+        let (root, folder) = seed_thumbnail_cache_scope_fixture(&database, "batch");
+        let seed = |name, with_blob, stale| {
+            let id = seed_thumbnail_cache_candidate(
+                &database, root, folder, name, "ready", with_blob, stale,
+            );
+            let version = database
+                .get_thumbnail_source(id)
+                .unwrap()
+                .unwrap()
+                .source_fingerprint(crate::thumbnails::GRID_320_PROFILE);
+            (id, version)
+        };
+        let (a, va) = seed("a.jpg", true, false);
+        let (b, vb) = seed("b.jpg", true, false);
+        let (c, vc) = seed("c.jpg", false, false);
+        let (d, vd) = seed("d.jpg", true, true);
+        let app = router(AppState::new(database));
+        let get = |ids: String, versions: String| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/thumbnails/blobs?fileIds={ids}&versions={versions}&target=grid_320"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        for (ids, versions, complete) in [
+            (format!("{b},{a}"), format!("{vb},{va}"), true),
+            (
+                format!("{a},{b},{c},{d}"),
+                format!("{va},{va},{vc},{vd}"),
+                false,
+            ),
+        ] {
+            let response = get(ids, versions).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let boundary = response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .strip_prefix("multipart/form-data; boundary=")
+                .unwrap()
+                .to_owned();
+            let caching = &response.headers()[header::CACHE_CONTROL];
+            if complete {
+                assert!(caching.to_str().unwrap().contains("immutable"));
+            } else {
+                assert_eq!(caching, "no-store");
+            }
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            assert!(body.ends_with(&format!("--{boundary}--\r\n")));
+            assert!(body.contains(&format!("name=\"{a}\"; filename=\"{a}.webp\"")));
+            assert_eq!(body.contains(&format!("name=\"{b}\"")), complete);
+            assert_eq!(
+                body.matches("Content-Type: image/webp\r\n\r\nRIFF\x04\0\0\0WEBP\r\n")
+                    .count(),
+                if complete { 2 } else { 1 }
+            );
+        }
+        let too_many = (1..=13)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        for (ids, versions) in [
+            ("0".to_string(), va.clone()),
+            (format!("{a},{b}"), va.clone()),
+            (format!("{a},{a}"), format!("{va},{va}")),
+            (a.to_string(), "x".repeat(64)),
+            (too_many, vec![va; 13].join(",")),
+        ] {
+            assert_eq!(
+                get(ids, versions).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn thumbnail_blob_route_reads_from_thumb_blobs() {
         let database = test_database();
         let file_id = seed_media_file(&database);
@@ -13473,7 +13886,7 @@ mod tests {
                 height: Some(1),
                 byte_size: Some(12),
                 error: None,
-                source_fingerprint: Some(source_fingerprint),
+                source_fingerprint: Some(source_fingerprint.clone()),
             })
             .expect("mark thumbnail ready");
         let blob_bytes = b"RIFF\x04\0\0\0WEBP".to_vec();
@@ -13492,20 +13905,29 @@ mod tests {
             .expect("seed thumb blob");
         let app = router(AppState::new(database));
 
-        let response = app
-            .oneshot(
+        let get = |suffix: &str| {
+            app.clone().oneshot(
                 Request::builder()
-                    .method(Method::GET)
                     .uri(format!(
-                        "/api/media/{file_id}/thumbnail/blob?target=grid_320"
+                        "/api/media/{file_id}/thumbnail/blob?target=grid_320{suffix}"
                     ))
                     .body(Body::empty())
-                    .expect("build request"),
+                    .unwrap(),
             )
-            .await
-            .expect("get thumbnail blob");
-
+        };
+        for suffix in ["", "&v=123"] {
+            let response = get(suffix).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let stale = get(&format!("&v={}", "0".repeat(64))).await.unwrap();
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+        let response = get(&format!("&v={source_fingerprint}")).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, max-age=31536000, immutable"
+        );
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/webp"
@@ -13518,6 +13940,83 @@ mod tests {
             .await
             .expect("read blob body");
         assert_eq!(&bytes[..], blob_bytes.as_slice());
+    }
+
+    #[tokio::test]
+    async fn thumbnail_cache_stats_are_scoped_to_the_runtime_and_invalidate_on_clear_or_watch() {
+        let db = test_database();
+        let (root, folder) = seed_thumbnail_cache_scope_fixture(&db, "first");
+        seed_thumbnail_cache_candidate(&db, root, folder, "first.jpg", "ready", true, false);
+        let state = AppState::new(db);
+        let runtime = state.resources().unwrap();
+        let first = router(state);
+        let other = test_database();
+        assert_eq!(
+            seed_thumbnail_cache_scope_fixture(&other, "second"),
+            (root, folder)
+        );
+        seed_thumbnail_cache_candidate(&other, root, folder, "second.jpg", "failed", false, false);
+        let second = router(AppState::new(other));
+        let stats = |app: Router, id: Option<i64>| async move {
+            let uri = id.map_or_else(
+                || "/api/thumbnails/cache/stats".to_string(),
+                |id| format!("/api/thumbnails/cache/stats?rootId={root}&folderId={id}"),
+            );
+            let response = app
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            response_json(response).await
+        };
+        assert_eq!(stats(first.clone(), None).await["missingCount"], 0);
+        let initial = stats(first.clone(), Some(folder)).await;
+        assert_eq!(initial["cachedCount"], 1);
+        let other_stats = stats(second, Some(folder)).await;
+        assert_eq!(other_stats["cachedCount"], 0);
+        assert_eq!(other_stats["failedCount"], 1);
+        assert!(other_stats["failureDetails"][0]["relativePath"]
+            .as_str()
+            .unwrap()
+            .ends_with("second.jpg"));
+
+        runtime
+            .writer
+            .write(move |database| {
+                seed_thumbnail_cache_candidate(
+                    database, root, folder, "new.jpg", "absent", false, false,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(stats(first.clone(), Some(folder)).await, initial);
+        runtime.browse.watch_changed(root, None);
+        assert_eq!(stats(first.clone(), Some(folder)).await["missingCount"], 1);
+        assert_eq!(stats(first.clone(), None).await["missingCount"], 1);
+        let cleared = first
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/thumbnails/cache/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared.status(), StatusCode::OK);
+        assert!(runtime.thumbnail_stats.lock().await.is_empty());
+        assert_eq!(stats(first.clone(), Some(folder)).await["cachedCount"], 0);
+
+        for n in 1..=super::THUMBNAIL_CACHE_STATS_LIMIT {
+            stats(first.clone(), Some(folder + n as i64)).await;
+        }
+        let cache = runtime.thumbnail_stats.lock().await;
+        assert_eq!(cache.len(), super::THUMBNAIL_CACHE_STATS_LIMIT);
+        assert!(!cache
+            .iter()
+            .any(|entry| entry.scope.folder_id == Some(folder)));
     }
 
     #[tokio::test]
@@ -14582,7 +15081,7 @@ mod tests {
 
         let task = wait_for_task_status(&app, task_id, "succeeded").await;
         assert_eq!(task["itemsSeen"], 4);
-        assert!(task["itemsTotal"].is_null());
+        assert_eq!(task["itemsTotal"], 4);
         assert_eq!(task["foldersSeen"], 2);
         assert_eq!(task["mediaFilesSeen"], 2);
         assert_eq!(task["filesSeen"], 3);

@@ -86,7 +86,16 @@ impl Drop for ReadDatabaseLease {
     }
 }
 
+pub(crate) struct ThumbnailStatsEntry {
+    pub scope: crate::db::ThumbnailCacheScope,
+    pub revision: Option<u64>,
+    pub computed_at: std::time::Instant,
+    pub snapshot: crate::db::ThumbnailCacheSnapshot,
+}
+
 pub struct LibraryRuntimeResources {
+    pub(crate) browse: crate::scan::BrowseActivity,
+    pub(crate) thumbnail_stats: Arc<AsyncMutex<std::collections::VecDeque<ThumbnailStatsEntry>>>,
     #[allow(dead_code)]
     pub library_uuid: Option<String>,
     pub runtime_generation: u64,
@@ -118,6 +127,17 @@ pub struct ActiveSnapshot {
 }
 
 impl LibraryRuntimeResources {
+    pub(crate) fn request_watch_refresh(&self) {
+        if let Some(watcher) = self
+            .watcher
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            watcher.request_refresh();
+        }
+    }
+
     #[cfg(test)]
     pub fn from_database_with_task_queue(database: Database, task_queue: TaskSender) -> Arc<Self> {
         let cancellation = database
@@ -128,6 +148,7 @@ impl LibraryRuntimeResources {
         Arc::new(Self {
             library_uuid: None,
             runtime_generation: 1,
+            browse: database.browse.clone(),
             writer: DbWriter::spawn(database),
             notification_outbox_wake,
             notification_outbox_read_gate: Arc::new(tokio::sync::Semaphore::new(
@@ -140,6 +161,7 @@ impl LibraryRuntimeResources {
             task_queue,
             read_database_path: None,
             read_database_cache: Arc::new(ReadDatabaseCache::default()),
+            thumbnail_stats: Default::default(),
             plugins_dir: None,
             root_reachability: Arc::new(Mutex::new(std::collections::HashMap::new())),
             root_runtime_registry: RootRuntimeRegistry::default(),
@@ -187,6 +209,7 @@ impl LibraryRuntimeResources {
         if let Err(error) = database.flush_dirty_notification_heads() {
             tracing::error!(%error, "startup notification dirty-head flush failed");
         }
+        let browse = database.browse.clone();
         let worker_database = database.reopen()?;
         let watcher_database = database.reopen()?;
         let fsops_database = database.reopen()?.map(|db| Arc::new(Mutex::new(db)));
@@ -206,6 +229,7 @@ impl LibraryRuntimeResources {
         Ok(Arc::new(Self {
             library_uuid,
             runtime_generation,
+            browse,
             writer,
             notification_outbox_wake,
             notification_outbox_read_gate: Arc::new(tokio::sync::Semaphore::new(
@@ -218,6 +242,7 @@ impl LibraryRuntimeResources {
             task_queue,
             read_database_path,
             read_database_cache: Arc::new(ReadDatabaseCache::default()),
+            thumbnail_stats: Default::default(),
             plugins_dir,
             root_reachability: Arc::new(Mutex::new(std::collections::HashMap::new())),
             root_runtime_registry: RootRuntimeRegistry::default(),
@@ -8162,7 +8187,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(migration, 42);
+        assert_eq!(migration, 46);
         let required_tables: i64 = database
             .connection_for_fsops()
             .query_row(
