@@ -77,6 +77,7 @@ const thumbnailClient = createCoreClient();
 const pendingThumbnailPrefetches = new Set<string>();
 const MAX_CACHED_THUMBNAIL_STATES = 8192;
 let thumbnailStateSequence = 0;
+let sessionOnlyThumbnails = false;
 export const thumbnailResourceCache = new Map<number, CachedThumbnailEntry>();
 export const inFlightThumbnailRequests = new Map<string, SharedRequest<ThumbnailResponse>>();
 export const inFlightThumbnailBlobRequests = new Map<string, SharedRequest<Blob>>();
@@ -168,6 +169,15 @@ export function resetMediaCachesForLibrarySwitch(): void {
 const foregroundResourceRequestQueue: QueuedForegroundResourceRequest[] = [];
 let foregroundPumpScheduled = false;
 
+export function configureSessionOnlyThumbnails(enabled: boolean): boolean {
+  if (sessionOnlyThumbnails === enabled) return false;
+  sessionOnlyThumbnails = enabled;
+  abortSharedRequests(inFlightThumbnailRequests);
+  pendingThumbnailBatches.clear();
+  thumbnailResourceCache.clear();
+  return true;
+}
+
 export async function requestThumbnailState(
   mediaRecord: MediaRecord,
   priority: ThumbnailRequestPriority = "background",
@@ -242,26 +252,27 @@ export async function requestThumbnailBlob(
   const resourcePriority = options.resourcePriority ?? "visible";
   const coreRequestPriority =
     options.requestPriority ?? foregroundResourceCoreRequestPriority(resourcePriority);
-  // The blob endpoint is immutable. A replacement must also change its HTTP cache key.
+  // The source version identifies both persistent reads and session-only decodes.
   const versionKey = options.contentVersion ?? updatedAt;
   const epoch = mediaCacheEpoch;
-  const requestKey = [epoch, fileId, GRID_THUMBNAIL_TARGET, versionKey].join(":");
+  const sessionOnly = sessionOnlyThumbnails;
+  const requestKey = [epoch, fileId, GRID_THUMBNAIL_TARGET, versionKey, sessionOnly].join(":");
   const inFlight = inFlightThumbnailBlobRequests.get(requestKey);
   if (inFlight && !inFlight.controller.signal.aborted) {
-    return withSharedAbortSignal(inFlight, options.signal);
+    return withSharedAbortSignal(inFlight, options.signal, sessionOnly ? () => inFlight.controller.abort() : undefined);
   }
 
   const controller = new AbortController();
   const request = scheduleForegroundResourceRequest(
     resourcePriority,
-    (signal) => fetchThumbnailBlob(fileId, versionKey, signal, coreRequestPriority),
+    (signal) => fetchThumbnailBlob(fileId, versionKey, signal, coreRequestPriority, sessionOnly),
     controller
   ).finally(() => {
     if (inFlightThumbnailBlobRequests.get(requestKey)?.request === request) {
       inFlightThumbnailBlobRequests.delete(requestKey);
     }
   }).catch((cause) => {
-    if (epoch === mediaCacheEpoch && !controller.signal.aborted && isThumbnailBlobMissing(cause)) {
+    if (!sessionOnly && epoch === mediaCacheEpoch && !controller.signal.aborted && isThumbnailBlobMissing(cause)) {
       for (const listener of thumbnailMissListeners) listener(fileId, options.contentVersion);
     }
     throw cause;
@@ -273,7 +284,7 @@ export async function requestThumbnailBlob(
     hasUnabortableConsumer: false
   };
   inFlightThumbnailBlobRequests.set(requestKey, entry);
-  return withSharedAbortSignal(entry, options.signal);
+  return withSharedAbortSignal(entry, options.signal, sessionOnly ? () => controller.abort() : undefined);
 }
 
 export function thumbnailObjectUrlCacheKey(
@@ -997,8 +1008,14 @@ async function fetchThumbnailBlob(
   fileId: number,
   versionKey: string | number | null,
   signal: AbortSignal,
-  coreRequestPriority: CoreRequestPriority
+  coreRequestPriority: CoreRequestPriority,
+  sessionOnly: boolean
 ): Promise<Blob> {
+  if (sessionOnly && typeof versionKey === "string" && /^[a-f0-9]{64}$/.test(versionKey)) {
+    return thumbnailClient.getThumbnailBlob(fileId, GRID_THUMBNAIL_TARGET, {
+      requestPriority: coreRequestPriority, signal, version: versionKey, sessionOnly: true
+    });
+  }
   if (coreRequestPriority === "resource" && typeof versionKey === "string" && /^[a-f0-9]{64}$/.test(versionKey)) {
     let batch = pendingThumbnailBlobBatch;
     if (!batch || batch.versions.size >= THUMBNAIL_BLOB_BATCH_LIMIT || batch.versions.has(fileId)) {
@@ -1066,6 +1083,65 @@ async function fetchThumbnailState(
   const epoch = mediaCacheEpoch;
   const id = mediaRecord.id;
   const sequence = ++thumbnailStateSequence;
+  const thumbnail = sessionOnlyThumbnails
+    ? await loadSessionThumbnail(mediaRecord, priority, signal)
+    : await readQueuedThumbnailState(id, priority, signal);
+  if (signal.aborted || epoch !== mediaCacheEpoch) throw createAbortError();
+  if (!thumbnail || !isLiveThumbnailResponseForMediaRecord(mediaRecord, thumbnail)) {
+    throw new Error("Thumbnail state unavailable");
+  }
+  const mediaSignature = mediaContentSignature(mediaRecord);
+  const cachedEntry = thumbnailResourceCache.get(id);
+  if (cachedEntry && cachedEntry.sequence > sequence) throw createAbortError();
+  const preferred = cachedEntry?.mediaSignature === mediaSignature
+    ? pickPreferredThumbnailResponse(cachedEntry.thumbnail, thumbnail)
+    : thumbnail;
+  if (cachedEntry) thumbnailResourceCache.delete(id);
+  thumbnailResourceCache.set(id, { sequence, mediaSignature, thumbnail: preferred });
+  if (thumbnailResourceCache.size > MAX_CACHED_THUMBNAIL_STATES) {
+    const oldest = thumbnailResourceCache.keys().next().value;
+    if (oldest !== undefined) thumbnailResourceCache.delete(oldest);
+  }
+  return preferred;
+}
+
+// A state poll for an uncached file would enqueue a persistent thumbnail task.
+// Publish readiness only once this renderer owns the versioned bytes.
+async function loadSessionThumbnail(
+  media: MediaRecord,
+  priority: ThumbnailRequestPriority,
+  signal: AbortSignal
+): Promise<ThumbnailResponse> {
+  const result: ThumbnailResponse = {
+    fileId: media.id, target: GRID_THUMBNAIL_TARGET, state: "ready", updatedAt: null,
+    shortSidePx: 320, outputFormat: "image/webp", width: null, height: null,
+    byteSize: null, servedBy: null, asset: null, error: null
+  };
+  if (media.thumbnailState === "skipped_small") return { ...result, state: "skipped_small" };
+  const key = thumbnailObjectUrlCacheKey(media.id, mediaFileContentSignature(media), null);
+  if (!readCachedThumbnailObjectUrl(key)) {
+    try {
+      const blob = await requestThumbnailBlob(media.id, null, {
+        contentVersion: media.contentVersion, resourcePriority: priority, signal
+      });
+      if (signal.aborted || !adoptThumbnailObjectUrl(key, URL.createObjectURL(blob), blob.size)) {
+        throw createAbortError();
+      }
+      result.byteSize = blob.size;
+    } catch (cause) {
+      if (!(cause instanceof CoreApiError && cause.status === 400)) throw cause;
+      return { ...result, state: "failed", error: cause.message };
+    }
+  }
+  result.updatedAt = Math.floor(Date.now() / 1000);
+  return result;
+}
+
+async function readQueuedThumbnailState(
+  id: number,
+  priority: ThumbnailRequestPriority,
+  signal: AbortSignal
+): Promise<ThumbnailResponse | undefined> {
   let batch = pendingThumbnailBatches.get(priority);
   if (
     !batch || batch.controller.signal.aborted ||
@@ -1080,25 +1156,7 @@ async function fetchThumbnailState(
   };
   signal.addEventListener("abort", leave, { once: true });
   try {
-    const states = await batch.result;
-    if (signal.aborted || epoch !== mediaCacheEpoch) throw createAbortError();
-    const thumbnail = states.get(id);
-    if (!thumbnail || !isLiveThumbnailResponseForMediaRecord(mediaRecord, thumbnail)) {
-      throw new Error("Thumbnail state unavailable");
-    }
-    const mediaSignature = mediaContentSignature(mediaRecord);
-    const cachedEntry = thumbnailResourceCache.get(id);
-    if (cachedEntry && cachedEntry.sequence > sequence) throw createAbortError();
-    const preferred = cachedEntry?.mediaSignature === mediaSignature
-      ? pickPreferredThumbnailResponse(cachedEntry.thumbnail, thumbnail)
-      : thumbnail;
-    if (cachedEntry) thumbnailResourceCache.delete(id);
-    thumbnailResourceCache.set(id, { sequence, mediaSignature, thumbnail: preferred });
-    if (thumbnailResourceCache.size > MAX_CACHED_THUMBNAIL_STATES) {
-      const oldest = thumbnailResourceCache.keys().next().value;
-      if (oldest !== undefined) thumbnailResourceCache.delete(oldest);
-    }
-    return preferred;
+    return (await batch.result).get(id);
   } finally {
     signal.removeEventListener("abort", leave);
   }
@@ -1155,8 +1213,8 @@ function withAbortSignal<T>(request: Promise<T>, signal?: AbortSignal): Promise<
   });
 }
 
-// Only state checks leave their batch when the last tile departs. Image
-// transfers stay alive for scroll-back and are bounded by the client timeout.
+// Release the transport when no tile needs this state or session decode.
+// Persistent image transfers stay alive for scroll-back.
 function withThumbnailStateConsumer(
   entry: SharedRequest<ThumbnailResponse>,
   signal?: AbortSignal

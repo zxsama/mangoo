@@ -12,6 +12,7 @@ register("./resolve-source-imports.mjs", import.meta.url);
 const {
   adoptThumbnailObjectUrl,
   captureOriginalFallbackObjectUrlToken,
+  configureSessionOnlyThumbnails,
   createOriginalFallbackObjectUrl,
   gridOriginalLoad,
   inFlightOriginalPreviewRequests,
@@ -63,6 +64,45 @@ const thumbnail = (fileId: number, state = "ready") => ({
 });
 
 describe("viewport thumbnail state loading", () => {
+  it("keeps session-only results in the versioned URL cache and restores persistent requests on mode change", async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: URL[] = [];
+    const image = { ...media(42), contentVersion: "a".repeat(64) };
+    globalThis.fetch = (async (input: Request | string | URL) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      calls.push(url);
+      if (url.pathname.endsWith("/thumbnail")) return Response.json(thumbnail(image.id));
+      assert.equal(url.pathname, "/api/media/42/thumbnail/blob");
+      assert.equal(url.searchParams.get("sessionOnly"), "true");
+      return new Response("webp", { headers: { "content-type": "image/webp" } });
+    }) as typeof fetch;
+    try {
+      resetMediaCachesForLibrarySwitch();
+      configureSessionOnlyThumbnails(true);
+      const [visible, ahead] = await Promise.all([
+        requestThumbnailState(image, "visible"), requestThumbnailState(image, "ahead")
+      ]);
+      assert.equal(visible, ahead);
+      assert.equal(visible.state, "ready");
+      const key = thumbnailObjectUrlCacheKey(image.id, mediaFileContentSignature(image), null);
+      assert.ok(readCachedThumbnailObjectUrl(key));
+      assert.equal(await requestThumbnailState(image), visible);
+      assert.equal(calls.length, 1);
+      const replacement = { ...image, contentVersion: "b".repeat(64) };
+      assert.equal(readCachedThumbnailStates([replacement])[image.id], undefined);
+      await requestThumbnailState(replacement, "visible");
+      assert.deepEqual(calls.map((url) => url.searchParams.get("v")), [image.contentVersion, replacement.contentVersion]);
+      configureSessionOnlyThumbnails(false);
+      assert.equal(readCachedThumbnailStates([replacement])[image.id], undefined);
+      assert.equal((await requestThumbnailState(replacement, "visible")).servedBy, "db_blob");
+      assert.equal(calls.at(-1)?.pathname, "/api/media/42/thumbnail");
+    } finally {
+      globalThis.fetch = originalFetch;
+      configureSessionOnlyThumbnails(false);
+      resetMediaCachesForLibrarySwitch();
+    }
+  });
+
   it("avoids a second large read for passive tiles while keeping direct, cached and small previews", () => {
     const large = { ...media(51), size: 1024 * 1024 };
     assert.equal(gridOriginalLoad(large, "resource", false), "none");
@@ -78,6 +118,46 @@ describe("viewport thumbnail state loading", () => {
       assert.equal(gridOriginalLoad({ ...large, mtime: 200 }, "resource", false), "none");
     } finally {
       originalPreviewBlobCache.delete(large.id);
+    }
+  });
+
+  it("abandons a session decode only after the last consumer and never queues a repair for a stale version", async () => {
+    const originalFetch = globalThis.fetch;
+    const started = deferred<AbortSignal>();
+    const record = { ...media(63), contentVersion: "c".repeat(64) };
+    const repairs: number[] = [];
+    const unsubscribe = subscribeThumbnailMisses((id) => repairs.push(id));
+    let calls = 0;
+    globalThis.fetch = (async (_input: Request | string | URL, init?: RequestInit) => {
+      if (++calls > 1) return Response.json({ error: "stale" }, { status: 404 });
+      const signal = init!.signal!;
+      started.resolve(signal);
+      return new Promise<Response>((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    }) as typeof fetch;
+    try {
+      resetMediaCachesForLibrarySwitch();
+      configureSessionOnlyThumbnails(true);
+      const a = new AbortController();
+      const b = new AbortController();
+      const first = assert.rejects(requestThumbnailState(record, "visible", a), { name: "AbortError" });
+      const second = assert.rejects(requestThumbnailState(record, "ahead", b), { name: "AbortError" });
+      const signal = await started.promise;
+      a.abort();
+      await first;
+      assert.equal(signal.aborted, false);
+      b.abort();
+      await second;
+      assert.equal(signal.aborted, true);
+      await assert.rejects(requestThumbnailState(record, "visible"), { status: 404 });
+      assert.deepEqual(repairs, []);
+      assert.equal(readCachedThumbnailStates([record])[63], undefined);
+    } finally {
+      unsubscribe();
+      globalThis.fetch = originalFetch;
+      configureSessionOnlyThumbnails(false);
+      resetMediaCachesForLibrarySwitch();
     }
   });
 

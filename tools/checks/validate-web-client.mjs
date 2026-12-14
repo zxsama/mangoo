@@ -916,11 +916,11 @@ if (/thumbnail\$\{query\(\{\s*profile/.test(coreClient) || /thumbnail\/blob\$\{q
   fail("core-client thumbnail helpers must not serialize the retired profile query");
 }
 if (
-  !/scheduleForegroundResourceRequest\(\s*resourcePriority,\s*\(signal\)\s*=>\s*fetchThumbnailBlob\(fileId,\s*versionKey,\s*signal,\s*coreRequestPriority\),\s*controller\s*\)/.test(
+  !/scheduleForegroundResourceRequest\(\s*resourcePriority,\s*\(signal\)\s*=>\s*fetchThumbnailBlob\(fileId,\s*versionKey,\s*signal,\s*coreRequestPriority,\s*sessionOnly\),\s*controller\s*\)/.test(
     mediaResources
   )
 ) {
-  fail("requestThumbnailBlob must forward shared AbortController and promoted priority to the thumbnail blob fetch");
+  fail("requestThumbnailBlob must forward the shared AbortController, priority and generation policy to the thumbnail blob fetch");
 }
 if (
   !/scheduleForegroundResourceRequest\(\s*resourcePriority,\s*\(signal\)\s*=>\s*fetchOriginalPreviewBlob\(\s*mediaRecord,\s*mediaSignature,\s*requestEpoch,\s*signal,\s*coreRequestPriority\s*\),\s*controller\s*\)/.test(
@@ -2029,10 +2029,11 @@ if (
   /return\s+fetchThumbnailBlob\(fileId,\s*versionKey,\s*options\.signal\)/.test(
     mediaResources
   ) ||
-  !/const\s+request\s*=\s*scheduleForegroundResourceRequest\(\s*resourcePriority,\s*\(signal\)\s*=>\s*fetchThumbnailBlob\(fileId,\s*versionKey,\s*signal,\s*coreRequestPriority\),\s*controller\s*\)\.finally/.test(
+  !/const\s+request\s*=\s*scheduleForegroundResourceRequest\(\s*resourcePriority,\s*\(signal\)\s*=>\s*fetchThumbnailBlob\(fileId,\s*versionKey,\s*signal,\s*coreRequestPriority,\s*sessionOnly\),\s*controller\s*\)\.finally/.test(
     mediaResources
   ) ||
-  !/return\s+withSharedAbortSignal\(entry,\s*options\.signal\);/.test(mediaResources)
+  !/return\s+withSharedAbortSignal\(entry,\s*options\.signal,\s*sessionOnly \? \(\) => controller\.abort\(\) : undefined\);/.test(mediaResources) ||
+  !/return\s+withSharedAbortSignal\(inFlight,\s*options\.signal,\s*sessionOnly \? \(\) => inFlight\.controller\.abort\(\) : undefined\);/.test(mediaResources)
 ) {
   fail("mediaResources thumbnail blob requests must coalesce abortable consumers through shared in-flight fetches");
 }

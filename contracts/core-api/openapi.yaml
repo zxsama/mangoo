@@ -1447,6 +1447,13 @@ paths:
           description: Media contentVersion. A lowercase 64-digit hex fingerprint must match the current file. Unversioned reads and legacy cache hints do not receive immutable caching.
           schema:
             type: string
+        - name: sessionOnly
+          in: query
+          required: false
+          description: Require a matching contentVersion in v. On a miss, generate a no-store thumbnail without queuing a task or writing to the catalog.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Generated thumbnail bytes (WebP).
@@ -1454,7 +1461,7 @@ paths:
             x-mangoo-served-by:
               schema:
                 type: string
-                enum: [db_blob]
+                enum: [db_blob, session]
           content:
             image/webp:
               schema:

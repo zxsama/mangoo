@@ -220,6 +220,7 @@ type QueuedCoreRequest = {
 type QueryParams = Partial<ListMediaParams & ListFolderChildrenParams> & {
   fileIds?: string;
   versions?: string;
+  sessionOnly?: boolean;
   waitMs?: number;
   priority?: ThumbnailPriority;
   target?: "grid_320";
@@ -844,10 +845,10 @@ export function createCoreClient(config: CoreClientConfig) {
     getThumbnailBlob: async (
       fileId: number,
       target: "grid_320" = "grid_320",
-      options: BlobRequestOptions = {}
+      options: BlobRequestOptions & { sessionOnly?: boolean } = {}
     ) => {
       return fetchBlob(
-        `/media/${fileId}/thumbnail/blob${query({ target, v: options.version })}`,
+        `/media/${fileId}/thumbnail/blob${query({ target, v: options.version, sessionOnly: options.sessionOnly })}`,
         {
           ...options,
           requestPriority: options.requestPriority ?? "resource"
@@ -1444,6 +1445,7 @@ function query(params: QueryParams): string {
   if ("v" in params && params.v !== null && params.v !== undefined) {
     search.set("v", String(params.v));
   }
+  if (params.sessionOnly) search.set("sessionOnly", "true");
   // `typeof === "number"` is true for NaN and Infinity, and both stringify into
   // a value the server's typed extractor rejects with a 400 — killing the
   // preview outright. NaN is the ORDINARY failure mode here: the viewport is

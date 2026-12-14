@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from "react";
 import type {
   ActiveLibraryResponse,
   FileOperationRecord,
@@ -33,6 +33,7 @@ import {
   reconcileFolderExpansionForSelection
 } from "./folderTreeState";
 import {
+  configureSessionOnlyThumbnails,
   invalidateFailedThumbnailState,
   isFreshThumbnailForMediaRecord,
   isLiveThumbnailResponseForMediaRecord,
@@ -630,6 +631,23 @@ export function useLibraryData(
     options.thumbnailGenerationMode ?? "renderedOnly"
   );
   generationModeRef.current = options.thumbnailGenerationMode ?? "renderedOnly";
+  const sessionOnlyThumbnails = options.thumbnailGenerationMode === "cacheOnly";
+  useLayoutEffect(() => {
+    if (!configureSessionOnlyThumbnails(sessionOnlyThumbnails)) return;
+    for (const controller of thumbnailStateControllersRef.current.values()) controller.abort();
+    thumbnailStateControllersRef.current.clear();
+    thumbnailStateRequestKeyByPriorityRef.current.clear();
+    thumbnailStateSignaturesByMediaIdRef.current = {};
+    setThumbnailStatesByMediaId({});
+    if (sessionOnlyThumbnails) {
+      seenThumbnailPersistControllerRef.current?.abort();
+      seenThumbnailPersistIdsRef.current.clear();
+      if (seenThumbnailPersistFlushTimerRef.current !== null) {
+        window.clearTimeout(seenThumbnailPersistFlushTimerRef.current);
+        seenThumbnailPersistFlushTimerRef.current = null;
+      }
+    }
+  }, [sessionOnlyThumbnails]);
 
   const currentThumbnailCacheScope = useCallback(
     (includeDescendants = showChildFolderContentsRef.current) => {
@@ -987,7 +1005,7 @@ export function useLibraryData(
 
   const flushSeenThumbnailPersistQueue = useCallback(async () => {
     const reportingAttempt = createReportingAttempt();
-    if (!seenThumbnailPersistActiveRef.current) {
+    if (!seenThumbnailPersistActiveRef.current || generationModeRef.current === "cacheOnly") {
       return;
     }
     if (seenThumbnailPersistFlushInFlightRef.current) {
@@ -1220,6 +1238,7 @@ export function useLibraryData(
         currentThumbnail?.state ?? explicitMediaThumbnailState(mediaRecord.thumbnailState);
       if (
         effectiveState === "failed" &&
+        generationModeRef.current !== "cacheOnly" &&
         priority !== "background" &&
         !failedThumbnailRetrySignaturesRef.current.has(currentMediaSignature)
       ) {
@@ -2969,7 +2988,7 @@ export function useLibraryData(
   ]);
 
   useEffect(() => {
-    if (!options.persistentThumbnailCacheAutoRefresh) {
+    if (sessionOnlyThumbnails || !options.persistentThumbnailCacheAutoRefresh) {
       if (thumbnailCacheAutoRefreshTimerRef.current !== null) {
         window.clearTimeout(thumbnailCacheAutoRefreshTimerRef.current);
         thumbnailCacheAutoRefreshTimerRef.current = null;
@@ -3116,6 +3135,7 @@ export function useLibraryData(
     currentThumbnailCacheScope,
     flushThumbnailPriorityScopeSync,
     options.persistentThumbnailCacheAutoRefresh,
+    sessionOnlyThumbnails,
     reportLibraryFailure,
     refreshThumbnailCacheStats,
     selectedFolderId,

@@ -688,7 +688,7 @@ assertOperationParameters("getThumbnail", ["fileId", "target", "priority"]);
 assertOperationRoute("getThumbnailStates", "get", "/thumbnails/states");
 assertExactOperationParameters("getThumbnailStates", ["fileIds", "target", "priority", "waitMs"]);
 assertIntegerParameterBounds("getThumbnailStates", "waitMs", 0, 200);
-assertExactOperationParameters("getThumbnailBlob", ["fileId", "target", "v"]);
+assertExactOperationParameters("getThumbnailBlob", ["fileId", "target", "v", "sessionOnly"]);
 assertOperationRoute("getThumbnailBlobs", "get", "/thumbnails/blobs");
 assertExactOperationParameters("getThumbnailBlobs", ["fileIds", "versions", "target"]);
 assertOperationParameters("getPreview", ["fileId", "viewportLongPx"]);
@@ -999,7 +999,7 @@ if (
   fail("client.ts getThumbnail must send typed thumbnail priority through the query string and forward abort signals");
 }
 
-if (!/getThumbnailBlob:\s*async\s*\(\s*fileId:\s*number,\s*target:\s*"grid_320"\s*=\s*"grid_320",\s*options:\s*BlobRequestOptions\s*=\s*{}\s*\)\s*=>\s*\{[\s\S]*fetchBlob\(\s*`\/media\/\$\{fileId\}\/thumbnail\/blob\$\{query\(\{\s*target,\s*v:\s*options\.version\s*}\)\}`,\s*\{[\s\S]*?\.\.\.options,[\s\S]*?requestPriority:\s*options\.requestPriority\s*\?\?\s*"resource"[\s\S]*?\}\s*\)/.test(client)) {
+if (!/getThumbnailBlob:\s*async\s*\(\s*fileId:\s*number,\s*target:\s*"grid_320"\s*=\s*"grid_320",\s*options:\s*BlobRequestOptions\s*&\s*{\s*sessionOnly\?:\s*boolean\s*}\s*=\s*{}\s*\)\s*=>\s*\{[\s\S]*fetchBlob\(\s*`\/media\/\$\{fileId\}\/thumbnail\/blob\$\{query\(\{\s*target,\s*v:\s*options\.version,\s*sessionOnly:\s*options\.sessionOnly\s*}\)\}`,\s*\{[\s\S]*?\.\.\.options,[\s\S]*?requestPriority:\s*options\.requestPriority\s*\?\?\s*"resource"[\s\S]*?\}\s*\)/.test(client)) {
   fail("client.ts getThumbnailBlob must request thumbnail blob with default grid_320 target");
 }
 

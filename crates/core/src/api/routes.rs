@@ -428,9 +428,12 @@ struct ThumbnailQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ThumbnailBlobQuery {
     target: Option<String>,
     v: Option<String>,
+    #[serde(default)]
+    session_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -7759,20 +7762,130 @@ async fn get_thumbnail_blob(
     let target = normalize_profile(query.target.as_deref())
         .ok_or_else(|| CoreError::bad_request("unsupported thumbnail target".to_string()))?;
     let version = query.v.filter(|v| is_thumbnail_content_version(v));
-    let cache_control = thumbnail_cache_control(version.is_some());
-    let blob = run_read_database(state, move |database| {
-        database
+    if query.session_only && version.is_none() {
+        return Err(CoreError::bad_request(
+            "sessionOnly requires a content version".into(),
+        ));
+    }
+    let cache_control = thumbnail_cache_control(version.is_some() && !query.session_only);
+    let (blob, version) = run_read_database(state.clone(), move |database| {
+        let blob = database
             .get_thumb_blobs_for_display(&[(file_id, version.as_deref())], target)?
-            .pop()
-            .ok_or_else(|| CoreError::not_found("thumbnail blob missing or stale".to_string()))
+            .pop();
+        Ok((blob, version))
     })
     .await?;
+    let (data, format, served_by) = match (blob, version) {
+        (Some(blob), _) => (blob.data, blob.output_format, "db_blob"),
+        (None, Some(version)) if query.session_only => (
+            render_session_thumbnail(state, file_id, version).await?,
+            crate::thumbnails::GENERATED_FORMAT.to_owned(),
+            "session",
+        ),
+        _ => {
+            return Err(CoreError::not_found(
+                "thumbnail blob missing or stale".into(),
+            ))
+        }
+    };
     Response::builder()
-        .header(CONTENT_TYPE, blob.output_format)
+        .header(CONTENT_TYPE, format)
         .header(CACHE_CONTROL, cache_control)
-        .header("x-mangoo-served-by", "db_blob")
-        .body(axum::body::Body::from(blob.data))
+        .header("x-mangoo-served-by", served_by)
+        .body(axum::body::Body::from(data))
         .map_err(|err| CoreError::bad_request(format!("failed to build thumbnail response: {err}")))
+}
+
+// Session-only misses skip the persistent task queue. Keep admission through the
+// entire blocking decode, even if scrolling cancels the HTTP request.
+async fn render_session_thumbnail(
+    state: AppState,
+    file_id: i64,
+    version: String,
+) -> ApiResult<Vec<u8>> {
+    use crate::thumbnails::{
+        generate_image_thumbnail_bytes_with_checkpoint, generate_video_thumbnail_bytes,
+        GRID_320_PROFILE,
+    };
+    let cancel = state.resources()?.cancellation_token().child_token();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let permit = state
+        .preview_decode_gate()?
+        .acquire_owned()
+        .await
+        .map_err(|_| CoreError::not_found("library stopped".into()))?;
+    let (path, token, kind, decoder, version) = run_read_database(state.clone(), move |db| {
+        let source = db
+            .get_thumbnail_source(file_id)?
+            .filter(|s| s.source_fingerprint(GRID_320_PROFILE) == version)
+            .ok_or_else(|| CoreError::not_found("thumbnail source missing or stale".into()))?;
+        let (path, token) = db
+            .resolve_file_source_path_with_root_token(file_id)?
+            .ok_or_else(|| CoreError::not_found("thumbnail source unavailable".into()))?;
+        Ok((
+            path,
+            token,
+            source.media_kind,
+            db.decoder_context(),
+            version,
+        ))
+    })
+    .await?;
+    if let Some(token) = token.as_ref() {
+        state.require_current_root_token(token)?;
+    }
+    let data = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let _permit = permit;
+        let check = || -> anyhow::Result<()> {
+            anyhow::ensure!(!cancel.is_cancelled(), "thumbnail cancelled");
+            Ok(())
+        };
+        check()?;
+        match kind.as_deref() {
+            Some("image") => Ok(generate_image_thumbnail_bytes_with_checkpoint(&path, check)?.data),
+            Some("video") => Ok(generate_video_thumbnail_bytes(&path)?.data),
+            _ => {
+                use crate::plugins::decoder::{DecoderError, DecoderPurpose};
+                let (manager, _) = decoder.ok_or(DecoderError::Unavailable)?;
+                let extension = crate::decode::formats::lowercase_extension(&path);
+                let (file, _guard) = crate::sync::file_policy::open_source(&path)?;
+                let _pin = file.try_clone()?;
+                let stamp = crate::sync::identity::source_stamp(&path)?;
+                let raster = tokio::runtime::Handle::current()
+                    .block_on(manager.decode_owned(
+                        file,
+                        &extension,
+                        DecoderPurpose::Thumbnail,
+                        1024,
+                        cancel.clone(),
+                    ))
+                    .map_err(|failure| failure.error)?;
+                let generated = raster.into_webp()?;
+                check()?;
+                anyhow::ensure!(
+                    crate::sync::identity::source_stamp(&path)? == stamp,
+                    "thumbnail source changed"
+                );
+                Ok(generated.publication_guard.publish(|| generated.data)?)
+            }
+        }
+    })
+    .await
+    .map_err(|e| CoreError::internal(e.to_string()))?
+    .map_err(|_| CoreError::bad_request("session thumbnail unavailable".into()))?;
+    if let Some(token) = token.as_ref() {
+        state.require_current_root_token(token)?;
+    }
+    run_read_database(state, move |db| {
+        if !db
+            .get_thumbnail_source(file_id)?
+            .is_some_and(|s| s.source_fingerprint(GRID_320_PROFILE) == version)
+        {
+            return Err(CoreError::not_found("thumbnail source changed".into()));
+        }
+        Ok(data)
+    })
+    .await
 }
 
 const THUMBNAIL_CACHE_STATS_LIMIT: usize = 32;
@@ -8015,6 +8128,7 @@ async fn get_preview(
             Query(ThumbnailBlobQuery {
                 target: Some(crate::thumbnails::GRID_320_PROFILE.to_string()),
                 v: None,
+                session_only: false,
             }),
         )
         .await;
@@ -13887,6 +14001,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_thumbnail_requires_current_version_and_never_enqueues_or_persists() {
+        let harness = preview_harness().await;
+        let db = harness.database();
+        let id = harness.file_id;
+        let target = crate::thumbnails::GRID_320_PROFILE;
+        let version = db
+            .get_thumbnail_source(id)
+            .unwrap()
+            .unwrap()
+            .source_fingerprint(target);
+        let url = format!("/api/media/{id}/thumbnail/blob?target={target}");
+        let jobs = db.list_tasks().unwrap().len();
+        let get = |suffix: &str| format!("{url}&sessionOnly=true{suffix}");
+        assert_eq!(
+            harness.get(&get("")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            harness
+                .get(&get(&format!("&v={}", "0".repeat(64))))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let response = harness.get(&get(&format!("&v={version}"))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()["x-mangoo-served-by"], "session");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let image = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(image.width().min(image.height()), 320);
+        assert_eq!(harness.get(&url).await.status(), StatusCode::NOT_FOUND);
+        assert!(db.get_thumb_blob(id, target).unwrap().is_none());
+        assert_eq!(db.list_tasks().unwrap().len(), jobs);
+    }
+
+    #[tokio::test]
     async fn thumbnail_blob_route_reads_from_thumb_blobs() {
         let database = test_database();
         let file_id = seed_media_file(&database);
@@ -13941,6 +14092,12 @@ mod tests {
         }
         let stale = get(&format!("&v={}", "0".repeat(64))).await.unwrap();
         assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+        let hit = get(&format!("&v={source_fingerprint}&sessionOnly=true"))
+            .await
+            .unwrap();
+        assert_eq!(hit.status(), StatusCode::OK);
+        assert_eq!(hit.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(hit.headers()["x-mangoo-served-by"], "db_blob");
         let response = get(&format!("&v={source_fingerprint}")).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(

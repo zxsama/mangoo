@@ -1200,6 +1200,19 @@ describe("createCoreClient", () => {
     assertBoundedFetchSignal(recorded[0].signal, controller.signal);
   });
 
+  test("thumbnail decoding without persistence is opt-in and keeps the requested version", async () => {
+    const version = "a".repeat(64);
+    const requests: string[] = [];
+    globalThis.fetch = (async (input: Request | string | URL) => {
+      requests.push(input instanceof Request ? input.url : String(input));
+      return new Response("webp", { headers: { "content-type": "image/webp" } });
+    }) as typeof fetch;
+    await client().getThumbnailBlob(7, "grid_320", { version });
+    await client().getThumbnailBlob(7, "grid_320", { version, sessionOnly: true });
+    const path = `${BASE_URL}/media/7/thumbnail/blob?target=grid_320&v=${version}`;
+    assert.deepEqual(requests, [path, path + "&sessionOnly=true"]);
+  });
+
   test("getThumbnailBlobs maps versioned WebP parts by file ID, skipping missing and unrelated files", async () => {
     const a = "a".repeat(64);
     const b = "b".repeat(64);
