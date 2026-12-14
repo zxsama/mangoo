@@ -56,4 +56,4 @@ After independent review and the full repository gate, rebuild the packaged prod
 
 - [Microsoft WDK FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information): same-directory simple-name form and target-directory access semantics.
 - [Microsoft CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew): desired access and sharing checks.
-- Task research: `.trellis/tasks/09-07-verify-onedrive-two-folder-sync/research/marker-publish-design.md` and `live-baseline.md`.
+- The research notes `marker-publish-design.md` and `live-baseline.md` are archived locally under `.data/project-history/trellis/tasks/archive/2026-09/09-07-verify-onedrive-two-folder-sync/research/`.

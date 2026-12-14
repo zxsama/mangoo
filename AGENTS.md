@@ -94,36 +94,15 @@ Code and tests move together.
 
 ## Serena MCP / LSP Semantic Navigation
 
-Serena is installed for Codex as the LSP-backed MCP server for this machine.
+Use Serena REPL first for code navigation. Follow the global AGENTS.md rules for session handling, scoped queries, timeouts, and fallback. The Codex server starts with `--context=codex --project-from-cwd`. In this checkout, confirm that the active project is `Mangoo` before querying symbols or writing memories.
 
-- Installed package: `serena-agent==1.5.3`.
-- CLI path: `C:\Users\84460\.local\bin\serena.exe`.
-- Codex MCP registration: `serena start-mcp-server --context=codex --project-from-cwd` in `C:\Users\84460\.codex\config.toml`.
-- Project languages: `typescript` and `rust`.
-- Project-local Serena data lives in `.serena/` and is intentionally ignored because it contains local config, caches, memories, and health-check logs.
+- Call `initial_instructions` for the current session ID. If needed, pass it to `activate_project` with the checkout path. Send the same `session` and Python `code` to `serena_repl`.
+- For a known file, start with `s.lsp.get_symbols_overview(relative_path=...)`. For a name alone, use `s.fs.search_for_pattern` in a specific subdirectory, then call `s.lsp.find_symbol` and `s.lsp.find_referencing_symbols` against the defining file. Pass `reference_file` to `s.lsp.get_diagnostics_for_symbol`. Check signatures with `s.info("lsp")`.
+- Combine related reads and return a small final expression. Use `rg` for literal text, documentation, configuration, or when Serena cannot answer a query.
 
-Use Serena MCP tools first for semantic code understanding when they are available in the Codex tool list:
+The local `.serena/` directory is ignored by Git. Its `project.yml` selects `typescript` for Electron, React and shared packages, plus `rust` for the Cargo workspace. Leave `agent_interface` unset to inherit the global REPL setting. Keep machine-specific overrides in `project.local.yml`.
 
-- `get_symbols_overview`
-- `find_symbol`
-- `find_referencing_symbols`
-- `find_declaration`
-- `find_implementations`
-- `get_diagnostics_for_file`
-- `rename_symbol`
-- `safe_delete_symbol`
-
-Use `rg` for literal text search, docs/config lookup, and cases where LSP returns no useful result. For Rust code, Serena starts `rust-analyzer`; for TypeScript/React, Serena installs and uses `typescript-language-server` through its own language-server cache while still using the workspace TypeScript version.
-
-Useful local Serena commands:
-
-```powershell
-serena project create . --name Mangoo --language typescript --language rust
-serena project health-check .
-serena project index .
-```
-
-After first-time MCP setup, restart Codex or open a new Codex session so the newly registered Serena MCP server is loaded.
+For a **fresh checkout** without `.serena/project.yml`, run `serena project create . --name Mangoo --language typescript --language rust` from the repository root. Existing checkouts reuse their configuration, caches and memories. Use `serena project health-check .` for startup problems, `serena project index .` for optional index warm-up, and `serena memories check .` after editing memory links. Reconnect the MCP server after changing the interface.
 
 ## Commit & Pull Request Guidelines
 

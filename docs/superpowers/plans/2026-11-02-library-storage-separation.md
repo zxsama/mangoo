@@ -1,6 +1,6 @@
 # Library storage separation implementation plan
 
-Status: user approved implementation on 2026-11-02; completed on 2026-11-03. Governing design: `docs/superpowers/specs/2026-11-02-library-storage-separation.md`. Task: `.trellis/tasks/11-02-library-storage-separation`. Results and evidence boundaries: `docs/performance-results/2026-11-02-library-storage-separation.md`.
+The user approved this plan on 2026-11-02, and implementation finished on 2026-11-03. See the [governing design](../specs/2026-11-02-library-storage-separation.md) and [verification results](../../performance-results/2026-11-02-library-storage-separation.md). The task records are archived locally under `.data/project-history/trellis/tasks/11-02-library-storage-separation/`.
 
 ## Scope and baseline
 

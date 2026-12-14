@@ -51,7 +51,7 @@
 
 ## 证据位置与限制
 
-本地脱敏机器证据位于忽略目录 `.tmp/marker-publish-20260908/` 和本轮 `.tmp/onedrive-resume-20260916/`，接续和评审过程保存在对应 Trellis 任务的 `research/`。历史文件包括 `all-uploaded-receipts-20260910.json`、`remote-verified-all-roots-20260910.json`、`remote-idle-before-ownership-20260910.json`、`live-db-all-published-20260910.json`；本轮关键结果为 `final-acceptance.json`、`final-materialization.json`、`final-sources.json`、`converged-snapshot.json`、`idle-after-snapshot.json`、`product-logs-final.json`、`npm-test-final.log`、`product-build-final.log` 和 `package-artifacts.json`。
+本地脱敏机器证据位于忽略目录 `.tmp/marker-publish-20260908/` 和本轮 `.tmp/onedrive-resume-20260916/`。接续和评审记录保存在本地归档 `.data/project-history/trellis/tasks/archive/2026-09/09-07-verify-onedrive-two-folder-sync/research/`。历史文件包括 `all-uploaded-receipts-20260910.json`、`remote-verified-all-roots-20260910.json`、`remote-idle-before-ownership-20260910.json`、`live-db-all-published-20260910.json`；本轮关键结果为 `final-acceptance.json`、`final-materialization.json`、`final-sources.json`、`converged-snapshot.json`、`idle-after-snapshot.json`、`product-logs-final.json`、`npm-test-final.log`、`product-build-final.log` 和 `package-artifacts.json`。
 
 回执来自正常产品在完整性校验后提交的事实；远端描述符和依赖由现有 Provider/Core 验证链确认。静置证据证明没有新持久发布或重试记录，不宣称网络请求数或传输字节为零。没有运行第二设备真实恢复、删除/改名/断网故障矩阵；这些不属于本次范围。产品命令通过 UI 使用的同一 Core 接口执行，未将其称为人工 UI 点击或新的桌面视觉回归。
 
