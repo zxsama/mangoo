@@ -5,13 +5,25 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { assertCoreTrust, assertNoLinks, INVENTORY_FILE, readInventory } from "./plugin-artifacts.mjs";
+import { assertCoreTrust, assertNoLinks, INVENTORY_FILE, readInventory, sha256 } from "./plugin-artifacts.mjs";
+
+import { installWindowsRuntimes, staticWindowsDirectory } from "./windows-release.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const releaseDir = path.resolve(root, process.env.CARGO_TARGET_DIR ?? "target", "release");
+const staticDir = staticWindowsDirectory(path.dirname(releaseDir));
+const explorerDll = path.join(staticDir, "mangoo_explorer_thumbnails.dll");
 const desktopDir = path.join(root, "apps", "desktop");
-const stageDir = path.join(root, ".data", "desktop-package-stage");
-const outputDir = path.join(root, ".data", "desktop-release");
+const isolated = process.argv.includes("--isolated");
+if (process.argv.slice(2).some(arg => arg !== "--isolated")) throw new Error("unsupported packaging option");
+const temporaryRoot = path.join(root, ".tmp");
+if (isolated) {
+  assertNoLinks(temporaryRoot, { allowMissing: true });
+  fs.mkdirSync(temporaryRoot, { recursive: true });
+}
+const packageRoot = isolated ? fs.mkdtempSync(path.join(temporaryRoot, "desktop-package-")) : path.join(root, ".data");
+const stageDir = path.join(packageRoot, "desktop-package-stage");
+const outputDir = path.join(packageRoot, "desktop-release");
 const iconIco = path.join(desktopDir, "build", "icon.ico");
 const iconPng = path.join(desktopDir, "build", "icon.png");
 
@@ -35,9 +47,14 @@ function assertFile(filePath, label) {
 
 assertFile(path.join(root, "apps", "web", "dist", "index.html"), "web build");
 assertFile(path.join(releaseDir, "mangoo-core.exe"), "release Core");
-assertFile(path.join(releaseDir, "mangoo_explorer_thumbnails.dll"), "Explorer thumbnail provider");
+assertFile(explorerDll, "Static Explorer provider (run node tools/build/build-bundled-plugins.mjs --release-profile)");
 const bundledRoot = path.join(releaseDir, "bundled-plugins");
 const inventory = readInventory(bundledRoot);
+for (const plugin of inventory.plugins.filter(p => ["com.mangoo.fake-sync", "com.mangoo.ppm-decoder"].includes(p.id))) {
+  const binary = path.join(staticDir, path.basename(plugin.entry));
+  assertFile(binary, "Static process plugin (run node tools/build/build-bundled-plugins.mjs --release-profile)");
+  if (sha256(fs.readFileSync(binary)) !== plugin.sha256) throw new Error("Rebuild the bundled release plugins and release Core to refresh the Windows static binaries and trust inventory");
+}
 assertCoreTrust(path.join(releaseDir, "mangoo-core.exe"), inventory);
 assertFile(iconIco, "Windows icon");
 assertFile(iconPng, "window icon");
@@ -111,7 +128,7 @@ await buildElectron({
         to: "core/mangoo-core.exe"
       },
       {
-        from: path.join(releaseDir, "mangoo_explorer_thumbnails.dll"),
+        from: explorerDll,
         to: "core/mangoo_explorer_thumbnails.dll"
       },
       {
@@ -148,6 +165,7 @@ for (const [relativePath, label] of [
 ]) {
   assertFile(path.join(outputDir, "win-unpacked", ...relativePath.split("/")), label);
 }
+installWindowsRuntimes(path.join(outputDir, "win-unpacked"));
 const packagedInventory = readInventory(path.join(outputDir, "win-unpacked", "resources", "core", "bundled-plugins"));
 if (JSON.stringify(packagedInventory) !== JSON.stringify(inventory)) throw new Error("packaged plugin inventory differs from release build");
 assertCoreTrust(path.join(outputDir, "win-unpacked", "resources", "core", "mangoo-core.exe"), packagedInventory);

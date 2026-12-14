@@ -6,6 +6,8 @@ import test from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
 import { assertCoreTrust, assertSelectedInventory, currentPlatform, FAKE_PLUGIN_ID, IMAGE_VIEWER_PLUGIN_ID, NOTEBOOK_PLUGIN_ID, PPM_PLUGIN_ID, TODO_NOTES_PLUGIN_ID, INVENTORY_FILE, MAX_UI_DOCUMENT_BYTES, parsePluginArgs, readInventory, renderTrust, sha256, stageArtifacts, validateArtifact, validateSelection } from "./plugin-artifacts.mjs";
 
+import { runtimeReport, verifyWindowsRuntimes } from "./windows-release.mjs";
+
 const platform = currentPlatform();
 const entry = platform === "windowsX64" ? "bin/provider.exe" : "bin/provider";
 
@@ -63,6 +65,27 @@ test("default selection stages all built-in plugins and removes stale generated 
   const backup = fs.readdirSync(path.join(targetRoot, "debug")).find((name) => name.startsWith(".bundled-plugins-backup-"));
   const previous = readInventory(path.join(targetRoot, "debug", backup, "previous"));
   assert.deepEqual(previous.plugins.map((row) => row.id).sort(), [external.row.id, FAKE_PLUGIN_ID, IMAGE_VIEWER_PLUGIN_ID, NOTEBOOK_PLUGIN_ID, PPM_PLUGIN_ID, TODO_NOTES_PLUGIN_ID].sort());
+});
+
+test("Windows release cache rejects missing or changed app-local runtime dependencies", (t) => {
+  const root = fixture(t);
+  const unpacked = path.join(root, "win-unpacked");
+  const directory = path.join(unpacked, "resources", "core");
+  fs.mkdirSync(directory, { recursive: true });
+  const bytes = Buffer.from("signed runtime fixture");
+  const file = { file: "resources/core/vcruntime140.dll", sha256: sha256(bytes), imports: [] };
+  const report = { schemaVersion: 1, binaries: [{ file: "resources/core/mangoo-core.exe", vcImports: ["vcruntime140.dll"] }], files: [] };
+  const writeReport = () => fs.writeFileSync(path.join(root, runtimeReport), JSON.stringify(report));
+  writeReport();
+  assert.throws(() => verifyWindowsRuntimes(unpacked), /unresolved/);
+  report.files.push(file);
+  writeReport();
+  assert.throws(() => verifyWindowsRuntimes(unpacked));
+  const destination = path.join(unpacked, file.file);
+  fs.writeFileSync(destination, bytes);
+  verifyWindowsRuntimes(unpacked);
+  fs.appendFileSync(destination, "changed");
+  assert.throws(() => verifyWindowsRuntimes(unpacked), /changed/);
 });
 
 test("host-engine artifacts are exactly a schema-valid manifest pinned with the no-executable marker", (t) => {

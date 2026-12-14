@@ -5,6 +5,8 @@ import path from "node:path";
 import process from "node:process";
 import { assertNoLinks, currentPlatform, DEFAULT_PLUGIN_IDS, FAKE_PLUGIN_ID, HOST_ENGINE_PLUGIN_IDS, PPM_PLUGIN_ID, parsePluginArgs, sha256, stageArtifacts, validateArtifact, validateSelection } from "./plugin-artifacts.mjs";
 
+import { buildStaticWindowsComponents, staticWindowsDirectory } from "./windows-release.mjs";
+
 const root = process.cwd();
 const options = parsePluginArgs(process.argv.slice(2));
 const profile = options.releaseProfile ? "release" : "debug";
@@ -14,16 +16,22 @@ const dataRelative = path.relative(path.join(root, ".data"), targetRoot);
 if (!dataRelative.startsWith(`..${path.sep}`) && dataRelative !== ".." && !path.isAbsolute(dataRelative)) throw new Error("bundled build output must not use the production data directory");
 const external = validateSelection(options.externalPlugins.map((artifact) => validateArtifact(artifact, platform)));
 if (external.some((artifact) => DEFAULT_PLUGIN_IDS.includes(artifact.row.id))) throw new Error("duplicate built-in plugin id");
-execFileSync("cargo", ["build", ...(options.releaseProfile ? ["--release"] : []), "-p", "mangoo-fake-provider", "-p", "mangoo-ppm-decoder"], {
-  cwd: root, stdio: "inherit", shell: false, windowsHide: true,
-});
+const staticWindowsRelease = platform === "windowsX64" && options.releaseProfile;
+const binariesDir = staticWindowsRelease ? staticWindowsDirectory(targetRoot) : path.join(targetRoot, profile);
+if (staticWindowsRelease) {
+  buildStaticWindowsComponents(root);
+} else {
+  execFileSync("cargo", ["build", ...(options.releaseProfile ? ["--release"] : []), "-p", "mangoo-fake-provider", "-p", "mangoo-ppm-decoder"], {
+    cwd: root, stdio: "inherit", shell: false, windowsHide: true,
+  });
+}
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mangoo-bundle-"));
 let inventory;
 try {
   const defaults = [];
   for (const [id, executable] of [[FAKE_PLUGIN_ID, "mangoo-fake-provider"], [PPM_PLUGIN_ID, "mangoo-ppm-decoder"]]) {
     const binary = platform === "windowsX64" ? `${executable}.exe` : executable;
-    const built = path.join(targetRoot, profile, binary);
+    const built = path.join(binariesDir, binary);
     assertNoLinks(built);
     const bytes = fs.readFileSync(built);
     const manifestTemplate = fs.readFileSync(path.join(root, "bundled-plugins", id, "plugin.template.json"), "utf8");

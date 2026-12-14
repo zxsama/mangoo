@@ -17,6 +17,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { staticWindowsDirectory, verifyWindowsRuntimes } from "../build/windows-release.mjs";
 import { assertCoreTrust, assertSelectedInventory, parsePluginArgs, readInventory, validateArtifact } from "../build/plugin-artifacts.mjs";
 
 const root = path.resolve(import.meta.dirname, "..", "..");
@@ -103,6 +104,8 @@ const HASH_FILES = [
   "package-lock.json",
   "tools/build/build-bundled-plugins.mjs",
   "tools/build/plugin-artifacts.mjs",
+  "tools/build/windows-release.mjs",
+  "tools/build/windows-vc-runtime.ps1",
   "tools/dev/run-prod.mjs",
   "tools/build/package-desktop.mjs",
   "tools/build/generate-desktop-icon.mjs"
@@ -143,7 +146,7 @@ const requiredOutputs = [
   path.join(root, "apps", "web", "dist", "index.html"),
   path.join(root, "apps", "desktop", "dist", "main.js"),
   path.join(releaseDir, "mangoo-core.exe"),
-  path.join(releaseDir, "mangoo_explorer_thumbnails.dll"),
+  path.join(staticWindowsDirectory(path.dirname(releaseDir)), "mangoo_explorer_thumbnails.dll"),
   packagedExecutable,
   path.join(root, ".data", "desktop-release", "win-unpacked", "resources", "app.asar"),
   path.join(root, ".data", "desktop-release", "win-unpacked", "resources", "icon.png"),
@@ -157,6 +160,7 @@ function missingOutputs() {
   try {
     const built = readInventory(path.join(releaseDir, "bundled-plugins"));
     const packagedCore = path.join(root, ".data", "desktop-release", "win-unpacked", "resources", "core");
+    verifyWindowsRuntimes(path.join(packagedCore, "..", ".."));
     const packaged = readInventory(path.join(packagedCore, "bundled-plugins"));
     assertCoreTrust(path.join(releaseDir, "mangoo-core.exe"), built);
     assertCoreTrust(path.join(packagedCore, "mangoo-core.exe"), packaged);
@@ -186,7 +190,7 @@ if (upToDate) {
   // work internally, so a partial change is still fast.
   // The selected artifact hashes also participate in the warm-launch cache key.
   run("node", ["tools/build/build-bundled-plugins.mjs", "--release-profile", ...externalPluginArgs], "build bundled Providers");
-  run(findCargoCommand(), ["build", "--release", "-p", "mangoo-core", "-p", "mangoo-explorer-thumbnails"], "build Core and Explorer thumbnail provider (release)");
+  run(findCargoCommand(), ["build", "--release", "-p", "mangoo-core"], "build Core (release)");
   run("npm", ["--workspace", "@mangoo/web", "run", "build"], "build web");
   run("npm", ["--workspace", "@mangoo/desktop", "run", "build"], "build desktop");
   run("node", ["tools/build/package-desktop.mjs"], "package desktop");

@@ -19,6 +19,19 @@ launch with an independently built plugin, use
 trust record is generated before Core rebuilds. See the
 [extraction and integration note](onedrive-extraction.md).
 
+The Windows x64 release uses the Visual Studio C++ build tools and Windows SDK.
+The Explorer thumbnail provider and both bundled process plugin executables link
+the CRT statically, since Explorer loads the provider into its own process and
+each plugin executable runs from a manifest-verified directory. The packager
+inspects regular and delay-load PE imports, resolves required CRT libraries
+from the installed Visual Studio `VC/Redist/MSVC/<version>/x64/Microsoft.VC*.CRT`
+directory, verifies each Microsoft publisher signature with SDK SignTool, and
+places the DLL next to its consuming executable. The adjacent
+`desktop-release/windows-runtime-report.json` records the imports, source
+versions, signers and packaged hashes. External plugins retain their own
+prerequisites. [Microsoft's VS 2022 redistribution list](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution)
+and [application-local deployment guidance](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files).
+
 ## Windows development launch
 
 Use `start-desktop.cmd` (or `npm run dev`) for the desktop development build,
