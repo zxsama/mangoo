@@ -1,0 +1,737 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { hostname } from "node:os";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createCoreClient } from "@mangoo/core-client/node";
+import type { WorkspaceLease as Lease, WorkspaceLeaseFence, WorkspaceLeaseRelease, WorkspaceWindowOutcome as Outcome } from "@mangoo/core-client/node";
+import type { BrowserWindow, IpcMainInvokeEvent, Rectangle } from "electron";
+import { awaitNativeHello, NativeClient } from "./native-client.js";
+import { PreviewCache } from "./preview-cache.js";
+import { createTargetIcons } from "./target-icons.js";
+import { readLayout, readLocal, saveWorkspaceLayout, writeLocal } from "./storage.js";
+import { enterWorkspaceWindow, setWorkspaceFullscreen, workspaceDisplayRect, workspaceDrag, workspaceDragEnd } from "./workspace-window.js";
+import { canvasScheme, DroppedMedia } from "./dropped-media.js";
+
+const pluginId = "com.mangoo.infinite-desktop";
+const channel = "mangoo:infinite-desktop";
+const eventChannel = "mangoo:infinite-desktop-event";
+type Core = { baseUrl: string; sessionToken: string };
+type Target = { id: string; label: string; kind: string; path: string; fingerprint: string };
+type CanvasItem = { id: string; rect: Rectangle; clip: Rectangle; occlusions?: (Rectangle & { radius?: number })[]; mirror?: boolean;
+  controls?: Rectangle; selectionMark?: boolean; moving?: boolean; oversized?: boolean; radius?: number; minimap?: boolean;
+  contentSize?: Pick<Rectangle, "width" | "height">; maximized?: boolean; zoomPreview?: boolean; caption?: boolean };
+type Session = {
+  lease: Lease; core: Core; win: BrowserWindow; helper: NativeClient; expires: number;
+  objects: Map<string, string>; outcomes: Map<string, Outcome["status"]>; working: string[];
+  previews: PreviewCache;
+  media: DroppedMedia;
+  icons?: ReturnType<typeof createTargetIcons>;
+  liveCapture?: Promise<Record<string, unknown>>;
+  parking?: Promise<void>;
+  releasing?: string;
+  launches?: Set<string>;
+  autoCollect?: boolean;
+  softwareCompositing?: boolean;
+  hostFrame?: Rectangle;
+  restoreWindow?: ReturnType<typeof enterWorkspaceWindow>;
+  closing: boolean; busy: boolean; renewing: boolean; timer?: ReturnType<typeof setInterval>;
+};
+type Options = {
+  binary: string; expectedDigest?: string; packaged: boolean; dataDir: string;
+  getCore: () => Promise<Core>; mainWindow: () => BrowserWindow | null;
+  expectedOrigin: (core: Core) => string;
+};
+type Electron = typeof import("electron");
+
+function helperAvailable(options: Options): boolean {
+  if (process.platform !== "win32" || process.arch !== "x64" || process.env.MANGOO_CORE_EXTERNAL === "1") return false;
+  try {
+    const expected = options.packaged ? options.expectedDigest :
+      readLocal<{ sha256: string; protocolVersion: number } | null>(path.join(path.dirname(options.binary), "inventory.json"), null);
+    const digest = typeof expected === "string" ? expected : expected?.protocolVersion === 1 && expected.sha256;
+    return Boolean(digest && createHash("sha256").update(fs.readFileSync(options.binary)).digest("hex") === digest);
+  } catch { return false; }
+}
+
+function identity(dir: string): string {
+  const hex = createHash("sha256").update(hostname() + "\0" + path.resolve(dir).toLowerCase()).digest("hex");
+  return [hex.slice(0, 8), hex.slice(8, 12), "4" + hex.slice(13, 16), "8" + hex.slice(17, 20), hex.slice(20, 32)].join("-");
+}
+
+async function fingerprint(file: string, kind: string): Promise<string> {
+  const stat = await fs.promises.stat(file, { bigint: true }).catch(() => { throw Error("无法访问启动目标，请重新选择"); });
+  if (kind === "folder") {
+    if (!stat.isDirectory()) throw new Error("目录已变更，请重新选择");
+    return stat.dev + ":" + stat.ino;
+  }
+  if (!stat.isFile()) throw new Error("启动目标已变更，请重新选择");
+  return stat.dev + ":" + stat.ino + ":" + stat.size + ":" + stat.mtimeNs;
+}
+
+export function createInfiniteDesktopHost(electron: Electron, options: Options) {
+  const enabled = helperAvailable(options);
+  const token = randomBytes(32).toString("hex");
+  const store = path.join(options.dataDir, pluginId);
+  const layoutFile = path.join(store, "layout.json");
+  const targetFile = path.join(store, "targets.json");
+  const receiptDir = path.join(store, "receipts");
+  let current: Session | undefined;
+  let keepAcrylicWhenInactive = true;
+  let transition: Promise<unknown> = Promise.resolve();
+  let generation = 0;
+  const enqueue = <T,>(action: () => Promise<T>) => {
+    const result = transition.then(action);
+    transition = result.catch(() => {});
+    return result;
+  };
+  const deadline = () => ({ signal: AbortSignal.timeout(2300) });
+  const fields = (lease: WorkspaceLeaseFence) => ({ sessionId: lease.sessionId, bootId: lease.bootId, lifecycleEpoch: lease.lifecycleEpoch });
+  function emit(session: Session, kind: string, id?: string, choice?: unknown,
+    details?: { ownerId?: string; foreground?: boolean; closed?: boolean; positionUnconfirmed?: boolean }) {
+    if (!session.win.isDestroyed() && !session.win.webContents.isDestroyed()) {
+      session.win.webContents.send(eventChannel, { session: session.lease.sessionId, kind, id, choice, ...details });
+    }
+  }
+  async function replayReceipts(core: Core) {
+    if (!fs.existsSync(receiptDir)) return;
+    for (const name of fs.readdirSync(receiptDir)) {
+      if (!/^[a-f0-9-]{36}\.json$/i.test(name)) continue;
+      const file = path.join(receiptDir, name);
+      const receipt = readLocal<WorkspaceLeaseRelease | null>(file, null);
+      if (!receipt) throw Error("窗口交还记录无法读取");
+      await createCoreClient(core).releaseWorkspaceLease(receipt, token, deadline());
+      fs.rmSync(file, { force: true });
+    }
+  }
+  async function acknowledge(core: Core, lease: WorkspaceLeaseFence, outcomes: Outcome[]) {
+    const body = { ...fields(lease), outcomes };
+    const file = path.join(receiptDir, lease.sessionId + ".json");
+    writeLocal(file, body);
+    await createCoreClient(core).releaseWorkspaceLease(body, token, deadline());
+    fs.rmSync(file, { force: true });
+  }
+  function remember(outcomes: Map<string, Outcome["status"]>, reply: Record<string, unknown>) {
+    const statuses: Record<string, Outcome["status"]> = { restored: "restored", released: "restored",
+      closed: "exited", "left-in-windows": "left-in-windows", unconfirmed: "position-unconfirmed" };
+    for (const item of Array.isArray(reply.results) ? reply.results : []) {
+      if (typeof item?.objectId === "string") outcomes.set(item.objectId, statuses[item.state] ?? "position-unconfirmed");
+    }
+  }
+  function close(expected?: string, minimize = false): Promise<void> {
+    if (expected && current?.lease.sessionId !== expected) return Promise.resolve();
+    ++generation;
+    const session = current;
+    let fallbackBounds: Rectangle | undefined;
+    if (session && !session.closing) {
+      session.closing = true;
+      session.media.close();
+      session.previews.clear();
+      clearInterval(session.timer);
+      emit(session, "revoked");
+      // Native clients must still be released if the shell closes mid-restore.
+      try {
+        const physical = minimize && !session.win.isDestroyed() &&
+          electron.screen.getDisplayMatching(session.win.getBounds()).scaleFactor !== 1;
+        fallbackBounds = session.restoreWindow?.(physical);
+      }
+      catch { /* The host may already be tearing down its native window. */ }
+      session.restoreWindow = undefined;
+    }
+    return enqueue(async () => {
+      if (!session || current !== session) return;
+      try {
+        let graceful = false;
+        try {
+          const result = await session.helper.request("close", { minimize, restoreHost: !!fallbackBounds }, 2200);
+          if (result.hostRestored === true) fallbackBounds = undefined;
+          remember(session.outcomes, result);
+          graceful = true;
+        }
+        catch { /* EOF also asks the helper to return every outstanding window. */ }
+        session.helper.process.stdin.end();
+        if (fallbackBounds && !session.win.isDestroyed()) {
+          try { session.win.setBounds(fallbackBounds); } catch { /* Closing the host. */ }
+        }
+        const kill = setTimeout(() => session.helper.process.kill(), 3500);
+        try { await session.helper.exited; } finally { clearTimeout(kill); }
+        if (!graceful) await recoverWindows(session.outcomes);
+        for (const id of session.objects.keys()) if (!session.outcomes.has(id)) session.outcomes.set(id, "position-unconfirmed");
+        await acknowledge(session.core, session.lease, [...session.outcomes].map(([objectId, status]) => ({ objectId, status })));
+      } finally { if (current === session) current = undefined; }
+    });
+  }
+  function invalidate() { void close().catch(() => {}); }
+  function usable(s: Session) {
+    if (current !== s || s.closing || s.win.isDestroyed() || performance.now() >= s.expires) throw new Error("桌面会话已结束");
+  }
+  // The first native drag target initializes WPF on the same dispatcher.
+  // Observers do not block the renderer or extend the independent lease.
+  async function observe(s: Session, action: "watchZoom" | "watchDrops" | "autoCollect" | "keepAcrylicWhenInactive" | "fullscreen", payload: Record<string, unknown>) {
+    try {
+      await s.helper.request(action, payload, 10000);
+    } catch (cause) {
+      if (!s.closing) throw cause;
+    }
+  }
+  function syncAcrylic(s: Session) {
+    void observe(s, "keepAcrylicWhenInactive", { enabled: keepAcrylicWhenInactive }).catch(error => {
+      console.warn("无法同步无限桌面窗口磨砂设置", error);
+    });
+  }
+  async function renew(s: Session) {
+    if (s.renewing || s.closing) return;
+    s.renewing = true;
+    const sent = performance.now();
+    try {
+      usable(s);
+      const lease = await createCoreClient(s.core).renewWorkspaceLease(fields(s.lease), token, deadline());
+      usable(s);
+      if (lease.sessionId !== s.lease.sessionId || lease.bootId !== s.lease.bootId || lease.lifecycleEpoch !== s.lease.lifecycleEpoch) throw Error("许可已变更");
+      s.expires = sent + Math.min(3000, lease.ttlMs);
+      await s.helper.request("lease", { ttlMs: Math.floor(s.expires - performance.now()) }, 800);
+    } catch { if (current === s && !s.closing) invalidate(); }
+    finally { s.renewing = false; }
+  }
+  async function open(win: BrowserWindow, core: Core, version: number) {
+    if (current || version !== generation) throw new Error("桌面工作区正在切换");
+    if (!helperAvailable(options)) throw new Error("桌面组件不可用");
+    await reconcile(core);
+    const sent = performance.now();
+    const lease = await createCoreClient(core).openWorkspaceLease({ pluginId, requestId: randomUUID() }, token, deadline());
+    let helper: NativeClient | undefined;
+    try {
+      if (win.isDestroyed() || version !== generation) throw Error("页面已离开");
+      const hwnd = win.getNativeWindowHandle().readBigUInt64LE().toString();
+      helper = new NativeClient(options.binary, ["--session", lease.sessionId, "--state", store, "--host-pid", String(process.pid), "--host-window", hwnd], event => {
+        if (current?.lease.sessionId !== lease.sessionId) return;
+        if (event.event === "released") { remember(current.outcomes, event); return; }
+        if (event.event === "zoomWheel" && !current.closing && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+          const scale = win.webContents.getZoomFactor() * electron.screen.getDisplayMatching(win.getContentBounds()).scaleFactor;
+          if (event.pan === "start" || event.pan === "move" || event.pan === "end") {
+            if (typeof event.x === "number" && typeof event.y === "number" && Number.isFinite(event.x) && Number.isFinite(event.y))
+              win.webContents.send(eventChannel, { session: lease.sessionId, kind: "zoomWheel",
+                wheel: { pan: event.pan, x: event.x / scale, y: event.y / scale } });
+            return;
+          }
+          if (event.end === true) {
+            const point = typeof event.x === "number" && typeof event.y === "number" ?
+              { x: event.x / scale, y: event.y / scale } : {};
+            win.webContents.send(eventChannel, { session: lease.sessionId, kind: "zoomWheel", wheel: { end: true, ...point } });
+            return;
+          }
+          if (typeof event.x !== "number" || typeof event.y !== "number" ||
+              typeof event.deltaY !== "number" || !Number.isFinite(event.deltaY)) return;
+          win.webContents.send(eventChannel, { session: lease.sessionId, kind: "zoomWheel",
+            wheel: { x: event.x / scale, y: event.y / scale, deltaY: event.deltaY, held: event.held === true } });
+          return;
+        }
+        if ((event.event === "dropped" || event.event === "collected") && !current.closing) {
+          const active = current;
+          const automatic = event.event === "collected";
+          void registerChoices(active, event).then(async ([choice]) => {
+            if (!choice || active !== current || active.closing || !active.objects.has(choice.id)) return;
+            if (automatic && !active.autoCollect) {
+              remember(active.outcomes, await active.helper.request("release", { objectId: choice.id }));
+              active.objects.delete(choice.id);
+              return;
+            }
+            emit(active, automatic ? "collected" : "dropped", choice.id, choice, automatic ? {
+              ownerId: typeof event.ownerId === "string" ? event.ownerId : undefined, foreground: event.foreground === true
+            } : undefined);
+          }).catch(async () => {
+            // A dialog may already be gone by the time its choice reaches the renderer.
+            if (active !== current || active.closing || !Array.isArray(event.windows)) return;
+            for (const item of event.windows) {
+              if (typeof item?.objectId !== "string" || !active.objects.has(item.objectId)) continue;
+              const result = await active.helper.request("release", { objectId: item.objectId }).catch(() => null);
+              if (result) {
+                remember(active.outcomes, result);
+                active.objects.delete(item.objectId);
+              }
+            }
+          });
+          return;
+        }
+        if (current.closing || typeof event.objectId !== "string") return;
+        if (event.event === "caption" && current.objects.has(event.objectId) &&
+            typeof event.x === "number" && typeof event.y === "number" &&
+            !win.isDestroyed() && !win.webContents.isDestroyed()) {
+          const scale = win.webContents.getZoomFactor() * electron.screen.getDisplayMatching(win.getContentBounds()).scaleFactor;
+          win.webContents.send(eventChannel, { session: lease.sessionId, kind: "caption", caption: {
+            id: event.objectId, phase: event.phase, x: event.x / scale, y: event.y / scale,
+            shift: event.shift === true, ctrl: event.ctrl === true, alt: event.alt === true
+          } });
+          return;
+        }
+        if (typeof event.state === "string" && ["focused", "locate", "minimized", "maximized", "restored"].includes(event.state)) {
+          if (current.objects.has(event.objectId)) {
+            // An explicit taskbar restore should uncover the workspace even
+            // when the user's last foreground app was outside Mangoo.
+            if (event.state === "locate" && !win.isDestroyed()) {
+              if (win.isMinimized()) win.restore();
+              if (!win.isVisible()) win.showInactive();
+            }
+            emit(current, event.state, event.objectId);
+          }
+          return;
+        }
+        if (["closed", "released", "unconfirmed", "left-in-windows"].includes(String(event.state))) {
+          // The requesting renderer removes its card with the receipt. An earlier
+          // disconnect would briefly replace the live window with an empty card.
+          if (event.state === "released" && current.releasing === event.objectId) return;
+          current.objects.delete(event.objectId);
+          current.previews.delete(event.objectId);
+          remember(current.outcomes, { results: [event] });
+          current.working = current.working.filter(id => id !== event.objectId);
+          emit(current, "released", event.objectId, undefined, {
+            closed: event.state === "closed",
+            positionUnconfirmed: event.state === "unconfirmed" || event.state === "left-in-windows"
+          });
+        }
+      });
+      let expires = sent + Math.min(lease.ttlMs, 3000);
+      const hello = await awaitNativeHello(helper.request("hello", {}, 10000), async () => {
+        if (version !== generation || win.isDestroyed()) throw Error("页面已离开");
+        const requested = performance.now();
+        const renewed = await createCoreClient(core).renewWorkspaceLease(fields(lease), token, deadline());
+        if (renewed.sessionId !== lease.sessionId || renewed.bootId !== lease.bootId || renewed.lifecycleEpoch !== lease.lifecycleEpoch) {
+          throw Error("桌面许可已变更");
+        }
+        expires = requested + Math.min(renewed.ttlMs, 3000);
+      });
+      if (hello.protocol !== 1 || version !== generation) throw Error("窗口助手未就绪");
+      if (performance.now() >= expires) throw Error("启动许可已过期");
+      await helper.request("lease", { ttlMs: Math.floor(expires - performance.now()) });
+      if (version !== generation || win.isDestroyed() || performance.now() >= expires) throw Error("启动许可已过期");
+      const s: Session = { core, lease, helper, win, expires, objects: new Map(), outcomes: new Map(), previews: new PreviewCache(),
+        media: new DroppedMedia(path.join(store, "media.json")), working: [], closing: false, renewing: false, busy: false };
+      s.restoreWindow = enterWorkspaceWindow(win);
+      current = s;
+      const captureChanged = 0x0215;
+      const finish = !win.isWindowMessageHooked(captureChanged) ? workspaceDragEnd() : undefined;
+      const canMove = () => current === s && !s.closing && !win.isDestroyed() && !win.isMaximized() &&
+        !win.isFullScreen() && performance.now() < s.expires;
+      const settle = () => {
+        const position = finish?.correction(() => win.getBounds());
+        if (!position || !canMove() || !win.isFocused()) return;
+        // Only the helper knows whether capture ended on a mouse release
+        // or Escape. It also has the unrounded rectangle at fractional DPI.
+        void s.helper.request("finishHostMove", {}, 120).catch(() => {});
+      };
+      const drag = workspaceDrag(async rect => {
+        usable(s);
+        const from = win.getBounds();
+        const moved = finish?.begin(from, electron.screen.getDisplayMatching(from).scaleFactor);
+        const ok = (await s.helper.request("moveHost", { rect }, 120)).moved === true;
+        if (ok && canMove()) moved?.(win.getBounds());
+        return ok;
+      });
+      const willMove = (event: Electron.Event, requested: Rectangle) => {
+        if (!s.hostFrame || !canMove()) return finish?.reset();
+        const client = win.getContentBounds();
+        const display = electron.screen.getDisplayMatching(client);
+        const physical = (bounds: Rectangle) => electron.screen.dipToScreenRect(win, bounds);
+        const displays = electron.screen.getAllDisplays();
+        const screen = { single: displays.length === 1, scale: display.scaleFactor,
+          workAreas: () => displays.filter(d => d.scaleFactor === display.scaleFactor).map(d => physical(d.workArea)) };
+        if (drag(physical(requested), physical(display.workArea), s.hostFrame, physical(client), screen)) event.preventDefault();
+        else finish?.reset();
+      };
+      win.on("will-move", willMove);
+      if (finish) {
+        win.hookWindowMessage(captureChanged, finish.release);
+        win.on("move", settle);
+        win.on("moved", finish.reset);
+      }
+      const graphicsChanged = () => {
+        const mode = electron.app.getGPUFeatureStatus().gpu_compositing;
+        s.softwareCompositing = mode?.endsWith("_software");
+      };
+      graphicsChanged();
+      electron.app.on("gpu-info-update", graphicsChanged);
+      if (!keepAcrylicWhenInactive) syncAcrylic(s);
+      s.timer = setInterval(() => { void renew(s); }, 850);
+      void helper.exited.then(() => {
+        win.removeListener("will-move", willMove);
+        if (finish) {
+          win.removeListener("move", settle);
+          win.removeListener("moved", finish.reset);
+          if (!win.isDestroyed()) win.unhookWindowMessage(captureChanged);
+        }
+        electron.app.off("gpu-info-update", graphicsChanged);
+        if (current === s && !s.closing) invalidate();
+      });
+      return lease.sessionId;
+    } catch (error) {
+      if (helper) { helper.process.stdin.end(); const kill = setTimeout(() => helper?.process.kill(), 1200); await helper.exited; clearTimeout(kill); }
+      await acknowledge(core, lease, []).catch(() => {});
+      throw error;
+    }
+  }
+  function park(s: Session): Promise<void> {
+    if (s.parking) return s.parking;
+    const id = s.working[0];
+    if (!id || s.closing) return Promise.resolve();
+    s.parking = (async () => {
+      let hasPreview = false;
+      for (const member of s.working) {
+        const captured = await captureBeforePark(s, member);
+        if (id === member) hasPreview = captured;
+      }
+      usable(s);
+      if (s.objects.has(id)) await s.helper.request("park", { objectId: id, hasPreview });
+      s.working = [];
+      emit(s, "returned", id);
+    })().finally(() => { s.parking = undefined; });
+    return s.parking;
+  }
+  async function recoverWindows(outcomes: Map<string, Outcome["status"]>) {
+    if (!helperAvailable(options)) throw Error("需要有效的桌面组件来核对交还记录");
+    const { stdout } = await promisify(execFile)(options.binary, ["--recover", "--state", store], { windowsHide: true, timeout: 7000 });
+    const report = JSON.parse(stdout.trim());
+    if (report.event !== "recovered") throw Error("窗口交还尚未完成");
+    remember(outcomes, { results: report.results });
+  }
+  async function reconcile(core: Core) {
+    if (!enabled || current) return;
+    await replayReceipts(core);
+    const pending = await createCoreClient(core).getPendingWorkspaceLeases(token, deadline());
+    if (!pending.sessions.length) return;
+    // Core permits one unfinished session per desktop owner. The recovery-only worker
+    // obtains the same Windows mutex and exits before this receipt is sent.
+    if (pending.sessions.length !== 1) throw Error("桌面会话记录需要核对");
+    const recovered = new Map<string, Outcome["status"]>();
+    await recoverWindows(recovered);
+    await acknowledge(core, pending.sessions[0], [...recovered].map(([objectId, status]) => ({ objectId, status })));
+  }
+  function checkSender(event: IpcMainInvokeEvent, core: Core): BrowserWindow {
+    const win = options.mainWindow();
+    if (!win || win.isDestroyed() || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame ||
+      !event.senderFrame || new URL(event.senderFrame.url).origin !== options.expectedOrigin(core)) throw Error("工作区仅限主窗口");
+    return win;
+  }
+  async function choose(s: Session, op: string, input: unknown) {
+    const options = op === "reconnect" ? { theme:undefined, layoutKeys:input }
+      : op === "pick" && input && typeof input === "object" && ("theme" in input || "layoutKeys" in input)
+      ? input as { theme?:unknown; layoutKeys?:unknown } : { theme:input, layoutKeys:undefined };
+    const layoutKeys = Array.isArray(options.layoutKeys) ? options.layoutKeys.filter((key): key is string =>
+      typeof key === "string" && /^[a-f0-9]{64}$/.test(key)).slice(0,4096) : [];
+    if (op === "reconnect" && !layoutKeys.length) return [];
+    try {
+      const result = await s.helper.request(op, { theme:options.theme, canvas:true, layoutKeys }, null);
+      return await registerChoices(s, result);
+    } catch (cause) {
+      if (s.closing && op === "reconnect") return [];
+      throw cause;
+    }
+  }
+  function windowIcon(png: unknown) {
+    return typeof png === "string" && png.length < 16384 && png.startsWith("iVBORw0KGgo") &&
+      /^[a-zA-Z0-9+/]+=*$/.test(png) ? "data:image/png;base64," + png : undefined;
+  }
+  async function registerChoices(s: Session, result: Record<string, unknown>) {
+    usable(s);
+    const choices = [];
+    for (const item of Array.isArray(result.windows) ? result.windows : []) {
+      if (typeof item?.objectId !== "string") continue;
+      s.objects.set(item.objectId, String(item.app ?? ""));
+      const reopen = item.reopenTarget;
+      const target = reopen && ["application","folder"].includes(reopen.kind) && typeof reopen.path === "string"
+        ? await registerTarget(s,reopen.kind,reopen.path).catch(() => undefined) : undefined;
+      choices.push({ id: item.objectId, title: item.title, app: item.app, instanceKey: item.instanceKey,
+        contentSize: item.contentSize ?? undefined, caption: item.caption ?? undefined, icon: windowIcon(item.iconPng), target });
+    }
+    return choices;
+  }
+  async function pickTarget(s: Session, kind: string, theme: unknown) {
+    if (!["application", "shortcut", "folder"].includes(kind)) throw Error("不支持的目标");
+    const picker = await s.helper.request("target", { kind, theme }, null);
+    usable(s);
+    if (picker.path == null) return null;
+    return registerTarget(s,kind,picker.path);
+  }
+  async function registerTarget(s: Session, kind: string, file: unknown) {
+    if (typeof file !== "string" || !path.isAbsolute(file)) throw Error("启动目标无效");
+    if (kind !== "folder" && path.extname(file).toLowerCase() !== (kind === "shortcut" ? ".lnk" : ".exe")) throw Error("启动目标类型不符");
+    const key = await fingerprint(file, kind);
+    usable(s);
+    const targets = readLocal<Target[]>(targetFile, []);
+    const target = targets.find(t => t.kind === kind && t.path === file && t.fingerprint === key) ??
+      { id: randomUUID(), label: path.basename(file) || path.parse(file).root, kind, path: file, fingerprint: key };
+    if (!targets.includes(target)) writeLocal(targetFile, [...targets, target]);
+    s.icons?.add(target);
+    return { id: target.id, kind, label: target.label, detail: file };
+  }
+  async function captureBeforePark(s: Session, id: string): Promise<boolean> {
+    // Let any existing low-resolution poll finish before the source is hidden.
+    await s.liveCapture?.catch(() => {});
+    usable(s);
+    const started = performance.now();
+    const shot = await s.helper.request("preview", { objectId: id }).catch(() => ({} as Record<string, unknown>));
+    usable(s);
+    if (!s.objects.has(id) || typeof shot.dataUrl !== "string") {
+      s.previews.delete(id);
+      return false;
+    }
+    s.previews.keep(id, shot.dataUrl, started);
+    return true;
+  }
+
+  async function previewWindow(s: Session, id: unknown, size?: Pick<Rectangle, "width" | "height"> & { displayed?: number }) {
+    if (typeof id !== "string" || !s.objects.has(id) || !size ||
+      ![size.width, size.height].every(n => Number.isInteger(n) && n > 0 && n <= 4096)) return null;
+    if (s.liveCapture || s.busy || s.parking) return { retain: true, busy: true };
+    const requested = Date.now();
+    const pending = s.helper.request("preview", { objectId: id, width: size.width, height: size.height });
+    s.liveCapture = pending;
+    let shot: Record<string, unknown>;
+    try { shot = await pending; }
+    finally { if (s.liveCapture === pending) s.liveCapture = undefined; }
+    usable(s);
+    if (!s.objects.has(id)) return null;
+    // The helper rechecks protection, identity and authorization even for parked images.
+    if (shot.parked) return s.previews.read(id, size.displayed);
+    if (shot.busy) return { retain: true, busy: true };
+    s.previews.delete(id);
+    return typeof shot.dataUrl === "string" ? { dataUrl: shot.dataUrl, expiresAt: requested + 5000 } : null;
+  }
+  function position(win: BrowserWindow, rect: Rectangle) {
+    if (!rect || ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite)) throw Error("窗口区域无效");
+    const factor = win.webContents.getZoomFactor();
+    const bounds = win.getContentBounds();
+    const box = { x: Math.round(rect.x * factor), y: Math.round(rect.y * factor), width: Math.round(rect.width * factor), height: Math.round(rect.height * factor) };
+    if (box.x < 0 || box.y < 30 || box.width < 80 || box.height < 60 || box.x + box.width > bounds.width + 1 || box.y + box.height > bounds.height + 1) throw Error("请让窗口完整显示在画布内");
+    box.x += bounds.x; box.y += bounds.y;
+    const work = workspaceDisplayRect(electron.screen.getDisplayMatching(box), win.isFullScreen());
+    if (box.x < work.x || box.y < work.y || box.x + box.width > work.x + work.width || box.y + box.height > work.y + work.height) throw Error("请将工作区移入同一显示器");
+    return electron.screen.dipToScreenRect(win, box);
+  }
+  function canvasItems(s: Session, input: unknown, bounds: Rectangle, factor: number, scale: number) {
+    if (!Array.isArray(input) || input.length > 256) throw Error("窗口布局无效");
+    const convert = (r: Rectangle) => {
+      if (!r || ![r.x,r.y,r.width,r.height].every(n=>Number.isFinite(n) && Math.abs(n) <= 65536) || r.width <= 0 || r.height <= 0)
+        throw Error("窗口区域无效");
+      return { x: Math.round(r.x * scale), y: Math.round(r.y * scale),
+        width: Math.max(1, Math.round((r.x+r.width)*scale) - Math.round(r.x*scale)), height: Math.max(1, Math.round((r.y+r.height)*scale) - Math.round(r.y*scale)) };
+    };
+    const seen = new Set<string>();
+    return (input as CanvasItem[]).filter(item => {
+      if (!item || !s.objects.has(item.id) || seen.has(item.id)) return false;
+      seen.add(item.id); return true;
+    }).map(item => {
+      const {rect, clip} = item;
+      const holes = item.occlusions ?? [];
+      if (!Array.isArray(holes) || holes.length > 256 || clip.x < Math.max(-1,rect.x-1) || clip.y < Math.max(29,rect.y-1) ||
+        clip.x+clip.width > Math.min(bounds.width/factor+1,rect.x+rect.width+1) ||
+        clip.y+clip.height > Math.min(bounds.height/factor+1,rect.y+rect.height+1)) throw Error("画布可见区域无效");
+      const size = item.contentSize;
+      if (size && ![size.width,size.height].every(n => Number.isFinite(n) && n >= 1 && n*scale <= 32767))
+        throw Error("窗口内容尺寸无效");
+      const radius = (r?: number) => r && Number.isFinite(r) ? Math.max(0, Math.min(48, Math.round(r * scale))) : 0;
+      return { objectId:item.id, rect:convert(rect), clip:convert(clip),
+        occlusions:holes.map(hole => ({ ...convert(hole), radius: radius(hole.radius) })),
+        selectionMark: item.selectionMark === true || undefined,
+        radius: radius(item.radius), controls: item.controls && convert(item.controls), moving: item.moving === true,
+        oversized: item.oversized === true && (rect.width > bounds.width / factor - 3 ||
+          rect.height > bounds.height / factor - Math.max(clip.y, 29) - 3),
+        content: size && { width: Math.round(size.width*scale), height: Math.round(size.height*scale) },
+        mirror:item.mirror === true, maximized:item.maximized === true, caption:item.caption === true,
+        minimap:item.minimap === true,
+        zoomPreview:item.mirror === true && item.zoomPreview === true };
+    });
+  }
+  if (enabled) {
+    electron.protocol.registerSchemesAsPrivileged([{ scheme: canvasScheme,
+      privileges: { standard: true, secure: true, stream: true } }]);
+    void electron.app.whenReady().then(() => electron.protocol.handle(canvasScheme, request => {
+      const s = current;
+      if (!s || s.closing || s.win.isDestroyed() || performance.now() >= s.expires) return new Response(null, { status: 404 });
+      return s.media.serve(request);
+    }));
+    electron.ipcMain.handle(channel + "-media-drop", async (event, sessionId, files: unknown) => {
+      const s = current;
+      if (!s || sessionId !== s.lease.sessionId || checkSender(event, s.core) !== s.win) throw Error("桌面会话已变更");
+      usable(s);
+      if (!Array.isArray(files) || files.length > 256 || files.some(file => typeof file !== "string")) throw Error("文件列表无效");
+      return s.media.admit(files);
+    });
+  }
+  if (enabled) electron.ipcMain.handle(channel, async (event, action: string, sessionId?: string, arg?: unknown, rect?: Rectangle) => {
+    const core = current?.core ?? await options.getCore();
+    const win = checkSender(event, core);
+    if (action === "available") return true;
+    if (action === "open") { const version = generation; return enqueue(() => open(win, core, version)); }
+    const s = current;
+    if (!s || s.lease.sessionId !== sessionId || s.win !== win) throw Error("桌面会话已变更");
+    if (action === "close") return close(sessionId, arg === "library");
+    // Restoring the library can trigger a last resize before the renderer unmounts.
+    // Never forward presentation updates to a helper returning its windows.
+    if (s.closing && action === "syncWindows") return { unavailable: [] };
+    if (s.closing && (action === "watchDrops" || action === "watchZoom" || action === "autoCollect")) return;
+    usable(s);
+    if (action === "readLayout") return readLayout(layoutFile);
+    if (action === "saveLayout") return saveWorkspaceLayout(layoutFile, arg, () => usable(s));
+    if (action === "mediaSource" && typeof arg === "string") return s.media.source(arg);
+    if (action === "previewWindow") return previewWindow(s, arg, rect);
+    if (action === "targetIcon") {
+      s.icons ??= createTargetIcons(readLocal<Target[]>(targetFile, []), fingerprint, async target => {
+        usable(s);
+        if (target.kind === "application") {
+          const icon = await electron.app.getFileIcon(target.path, { size: "normal" });
+          return icon.isEmpty() ? null : icon.toDataURL();
+        }
+        // Chromium can return a drive icon for folders and a blank page for .lnk.
+        const reply = await s.helper.request("targetIcon", { path: target.path }, 2200);
+        return typeof reply.png === "string" ? "data:image/png;base64," + reply.png : null;
+      });
+      const icon = await s.icons.get(arg);
+      return current === s && !s.closing && performance.now() < s.expires ? icon : null;
+    }
+    if (action === "syncWindows") {
+      const data = arg as { items?: unknown; thumbnails?: unknown };
+      const thumbnails = Array.isArray(arg) ? [] : data?.thumbnails;
+      if (!Array.isArray(thumbnails) || thumbnails.length > 32) throw Error("小地图窗口数量无效");
+      try {
+        // One scale for every surface in this frame. The helper reads the client
+        // origin at presentation time, including when the host itself is moving.
+        const bounds = s.win.getContentBounds(), factor = s.win.webContents.getZoomFactor();
+        const scale = factor * electron.screen.getDisplayMatching(bounds).scaleFactor;
+        const result = await s.helper.request("syncCanvas", { clientRelative: true,
+          items: canvasItems(s, Array.isArray(arg) ? arg : data.items, bounds, factor, scale),
+          thumbnails: canvasItems(s, thumbnails, bounds, factor, scale) });
+        s.hostFrame = result.hostFrame as Session["hostFrame"];
+        delete result.hostFrame;
+        if (s.softwareCompositing) result.softwareCompositing = true;
+        return result;
+      } catch (cause) {
+        if (s.closing) return { unavailable: [] };
+        throw cause;
+      }
+    }
+    if (action === "watchZoom") {
+      if (arg == null) return observe(s, action, { enabled: false });
+      const { x, y, width, height } = arg as Rectangle;
+      const bounds = win.getContentBounds();
+      const factor = win.webContents.getZoomFactor();
+      if (![x,y,width,height].every(Number.isFinite) || x < -1 || y < 29 || width <= 0 || height <= 0 ||
+          x+width > bounds.width/factor+1 || y+height > bounds.height/factor+1) throw Error("画布可见区域无效");
+      const scale = factor * electron.screen.getDisplayMatching(bounds).scaleFactor;
+      return observe(s, action, { enabled: true, rect: { x:Math.round(x*scale), y:Math.round(y*scale),
+        width:Math.round((x+width)*scale)-Math.round(x*scale), height:Math.round((y+height)*scale)-Math.round(y*scale) } });
+    }
+    if (action === "autoCollect") {
+      if (typeof arg !== "boolean") throw Error("自动收录状态无效");
+      s.autoCollect = arg;
+      await observe(s, action, { enabled: arg });
+      return;
+    }
+    if (action === "watchDrops") {
+      await observe(s, action, { theme: arg, enabled: !!arg && typeof arg === "object" });
+      return;
+    }
+    if (action === "setFullscreen") {
+      if (typeof arg !== "boolean") throw Error("全屏状态无效");
+      return setWorkspaceFullscreen(win, arg, enabled => observe(s, "fullscreen", { enabled }));
+    }
+    if (action === "closeWindow") {
+      if (typeof arg !== "string" || !s.objects.has(arg)) throw Error("请先选取窗口");
+      await s.helper.request("closeWindow", { objectId: arg });
+      return;
+    }
+    if (action === "launchTarget" || action === "duplicateWindow") {
+      if (typeof arg !== "string") throw Error("启动目标无效");
+      if (action === "duplicateWindow" && !s.objects.has(arg)) throw Error("请先选取窗口");
+      s.launches ??= new Set();
+      if (s.launches.has(arg)) throw Error("该应用正在启动");
+      if (s.launches.size >= 8) throw Error("正在启动多个应用，请稍后再试");
+      s.launches.add(arg);
+      try {
+        if (action === "duplicateWindow") {
+          const reply = await s.helper.request("duplicateWindow", { objectId: arg }, 18000);
+          const item = reply.window as { objectId?: string } | null;
+          if (!item?.objectId || s.objects.has(item.objectId)) return null;
+          return (await registerChoices(s, { windows: [item] }))[0] ?? null;
+        }
+        const target = readLocal<Target[]>(targetFile, []).find(t => t.id === arg);
+        if (!target || await fingerprint(target.path, target.kind) !== target.fingerprint) throw Error("启动目标已变更，请重新选择");
+        usable(s);
+        const reply = await s.helper.request("launch", { kind:target.kind, path:target.path }, 18000);
+        usable(s);
+        const item = reply.window as { objectId:string; title:string; app:string; instanceKey?:string; iconPng?:string;
+        contentSize?: { width:number; height:number }; caption?: { inset:number; width:number; height:number; top?:number; right?:number } } | null;
+        if (!item?.objectId) return null;
+        s.objects.set(item.objectId,item.app);
+        return { id:item.objectId, title:item.title, app:item.app, instanceKey:item.instanceKey, contentSize:item.contentSize ?? undefined,
+          caption:item.caption ?? undefined, icon:windowIcon(item.iconPng), target:{ id:target.id, label:target.label, kind:target.kind } };
+      } finally { s.launches.delete(arg); }
+    }
+    if (s.busy) throw Error("请先完成当前窗口操作");
+    s.busy = true;
+    try {
+      if (action === "pickWindows") return await choose(s, "pick", arg);
+      if (action === "reconnectWindows") return await choose(s, "reconnect", arg);
+      if (action === "receiveWindow") return (await choose(s, "drag", arg))[0] ?? null;
+      if (action === "returnToCanvas") return await park(s);
+      if (action === "pickTarget") {
+        const target = arg as { kind?: string; theme?: unknown } | null;
+        return await pickTarget(s, target?.kind ?? "", target?.theme);
+      }
+      if (action === "enterPair") {
+        if (!Array.isArray(arg) || arg.length !== 2 || !arg[0] || !arg[1] || arg[0].id === arg[1].id ||
+          !arg.every(item => /^explorer(?:\.exe)?$/i.test(s.objects.get(item?.id) ?? ""))) {
+          throw Error("请先选取两扇资源管理器窗口");
+        }
+        const items = arg.map(item => ({ objectId: item.id, rect: position(win, item.rect) }));
+        await park(s); usable(s);
+        const result = await s.helper.request("pair", { items });
+        usable(s);
+        s.working = items.map(item => item.objectId);
+        return result.state === "working" ? "已进入并排工作" : "点击并排窗口开始操作";
+      }
+      if (action === "focusWindow" && typeof arg === "string") {
+        if (!s.objects.has(arg)) return "";
+        try {
+          const result = await s.helper.request("focusCanvas", { objectId:arg });
+          return result.focused ? "已进入窗口" : "点击窗口开始操作";
+        } catch (cause) {
+          if (s.closing || !s.objects.has(arg) || (cause instanceof Error && cause.message === "window-disconnected")) return "";
+          throw cause;
+        }
+      }
+      if (typeof arg !== "string" || !s.objects.has(arg)) throw Error("请先选取窗口");
+      if (action === "enterWindow" && rect) {
+        await park(s); usable(s);
+        const result = await s.helper.request("present", { objectId: arg, rect: position(win, rect) });
+        usable(s);
+        s.working = [arg];
+        return result.state === "working" ? "已进入窗口" : "点击对齐的窗口开始操作";
+      }
+      if (action === "releaseWindow") {
+        s.releasing = arg;
+        try { remember(s.outcomes, await s.helper.request("release", { objectId: arg })); }
+        finally { s.releasing = undefined; }
+        s.objects.delete(arg);
+        s.previews.delete(arg);
+        s.working = s.working.filter(id => id !== arg);
+        return;
+      }
+      throw Error("未知的工作区操作");
+    } finally { s.busy = false; }
+  });
+  return {
+    enabled,
+    coreEnvironment: enabled ? { MANGOO_DESKTOP_CONTROL_TOKEN: token, MANGOO_DESKTOP_OWNER_ID: identity(store), MANGOO_DESKTOP_HELPER_READY: "1" } : {},
+    close, invalidate,
+    setKeepAcrylicWhenInactive(value: boolean) {
+      if (value === keepAcrylicWhenInactive) return;
+      keepAcrylicWhenInactive = value;
+      if (current && !current.closing) syncAcrylic(current);
+    },
+    isActive: () => !!current?.restoreWindow,
+    refresh: () => current ? renew(current) : Promise.resolve(),
+    returnToCanvas: () => { const s = current; if (s?.working.length && !s.busy) void park(s).catch(() => { if (!s.closing) invalidate(); }); },
+    reconcileReceipts: (core: Core) => enqueue(() => reconcile(core))
+  };
+}

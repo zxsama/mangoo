@@ -1,0 +1,133 @@
+.infd-toolbar {
+  --infd-tool-gap: 3px;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.infd-titlebar-group, .infd-selection-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--infd-tool-gap);
+  flex: none;
+}
+
+.infd-titlebar-group .titlebar-icon-button {
+  flex: none;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.infd-titlebar-drag {
+  flex: 1 1 24px;
+  min-width: 24px;
+  align-self: stretch;
+  -webkit-app-region: drag;
+}
+.infd-cycle,
+.infd-zoom {
+  display: inline-flex;
+  align-items: center;
+}
+
+.shell-titlebar-center .infd-toolbar .infd-titlebar-label {
+  width: auto;
+  padding-inline: 6px;
+  gap: 5px;
+}
+
+.infd-command-caption {
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.infd-titlebar-scale {
+  width: 42px;
+  text-align: center;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.infd-modified {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.infd-selection-count {
+  margin-inline-start: 4px;
+  color: var(--accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+@container (max-width: 1160px) {
+  .infd-selection-tools { display: none; }
+}
+
+.app-shell:has(.infd-toolbar[data-fullscreen]) {
+  --shell-titlebar-height: 42px;
+  --radius-window: 0px;
+}
+
+/* Use the actual slot between the library and the window controls, including
+   at high DPI. Keep the entire zoom cluster at fixed positions while the
+   current selection, history and zoom percentage change. */
+@container (max-width: 1080px) {
+  .infd-titlebar-group { --infd-tool-gap: 1px; }
+  .infd-command-caption { max-width: 78px; }
+}
+
+@container (max-width: 940px) {
+  .infd-titlebar-group { --infd-tool-gap: 0px; }
+  .infd-pair-caption, .infd-selection-count, .infd-command-caret { display: none; }
+  .infd-command-caption { max-width: 4.5em; }
+}
+
+@container (max-width: 785px) {
+  .infd-command-caption:not(.infd-compact-caption), .infd-modified { display: none; }
+  .shell-titlebar-center .infd-titlebar-group > .infd-titlebar-label {
+    padding-inline: 0;
+    width: var(--titlebar-control-size);
+  }
+  .shell-titlebar-center .infd-zoom .infd-titlebar-label { padding-inline: 1px; }
+}
+
+@container (675px < width <= 785px) {
+  .shell-titlebar-center .infd-titlebar-label:has(.infd-compact-caption) {
+    width: auto;
+    padding-inline: 6px;
+  }
+}
+
+@container (max-width: 675px) {
+  .infd-cycle { display: none; }
+  .infd-compact-caption { display: none; }
+  .infd-titlebar-group .shell-titlebar-utility-separator { display: none; }
+}
+
+@container (max-width: 548px) {
+  .infd-titlebar-group { --titlebar-control-size: 25px; }
+}
+
+@container (max-width: 495px) {
+  .infd-titlebar-group { --titlebar-control-size: 24px; }
+  .infd-toolbar :is([aria-keyshortcuts="2"], [aria-keyshortcuts="Backspace"]) { display: none; }
+}
+
+@container (max-width: 410px) {
+  .infd-zoom button:not([aria-keyshortcuts="0"]) { display: none; }
+}
+
+@container (max-width: 360px) {
+  .infd-zoom { display: none; }
+}

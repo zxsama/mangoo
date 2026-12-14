@@ -1,0 +1,261 @@
+.infd-menu.overlay-surface[data-overlay-layer-kind] {
+  animation: none;
+  transform: none;
+}
+.infd-menu .overlay-menu-list {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.infd-menu .overlay-menu-item-label,
+.infd-menu .overlay-menu-item-secondary {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.infd-menu .overlay-menu-item-secondary,
+.infd-menu .overlay-menu-item-shortcut,
+.infd-menu .overlay-menu-item-submenu {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 400;
+}
+
+.infd-menu .overlay-menu-item-shortcut {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.infd-menu .overlay-menu-item-secondary {
+  margin-block-start: 2px;
+}
+
+.infd-menu .overlay-menu-item-submenu {
+  flex: 0 0 12px;
+  font-size: 15px;
+}
+
+.infd-menu .overlay-menu-item[data-danger="true"] {
+  color: var(--danger);
+}
+
+.infd-menu .infd-search-tools + .overlay-menu-list .overlay-menu-item-icon {
+  flex: 0 0 22px;
+  width: 22px;
+  display: grid;
+  place-items: center;
+}
+
+.infd-snapshots {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: inherit;
+  max-height: min(32vh, 238px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.infd-search-tools {
+  padding: 10px 10px 4px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.infd-search-tools .library-switcher-header {
+  padding: 0;
+  border: 0;
+  min-height: 28px;
+}
+
+.infd-search-tools .settings-control-segmented {
+  flex-wrap: nowrap;
+}
+
+.infd-search-tools .settings-control-segment {
+  flex: 1 1 0;
+  min-width: 0;
+  padding-inline: 2px;
+  white-space: nowrap;
+}
+
+.infd-hit-count {
+  flex: none;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.infd-no-results {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 56px;
+}
+
+.infd-no-results button {
+  flex: none;
+  color: var(--accent);
+}
+
+.infd-search-tools + .overlay-menu-list {
+  overflow-y: auto;
+  max-height: min(48vh, 420px);
+  overscroll-behavior: contain;
+  scroll-padding: 6px;
+}
+
+.infd-search-tools + .overlay-menu-list:empty {
+  padding: 0;
+}
+
+.infd-search-tools + .overlay-menu-list .overlay-menu-item {
+  min-height: 38px;
+  padding-inline: 10px;
+  gap: 10px;
+}
+
+.infd-search-tools + .overlay-menu-list .overlay-menu-item-label {
+  color: var(--text-primary);
+}
+
+.infd-search-tools + .overlay-menu-list .overlay-menu-item[data-selected] .overlay-menu-item-shortcut {
+  color: var(--accent);
+}
+
+.library-operation-dialog.infd-keys {
+  width: min(680px, calc(100vw - 40px));
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+.library-operation-dialog.infd-keys .overlay-dialog-body {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 18px 36px;
+}
+
+.infd-keys h3 {
+  margin: 0 0 6px;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.infd-keys dl, .infd-keys dd {
+  margin: 0;
+}
+
+.infd-keys dl > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 27px;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.infd-keys kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.library-operation-dialog.infd-restore {
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+.library-operation-dialog.infd-restore .overlay-dialog-body {
+  gap: 10px;
+}
+
+.infd-restore-selection {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.infd-restore-selection .quiet-button {
+  color: var(--accent);
+  padding: 4px 8px;
+}
+
+.infd-restore-list {
+  display: grid;
+  grid-auto-rows: max-content;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  max-height: min(48vh, 360px);
+  overflow: auto;
+  margin-inline: -4px;
+}
+
+.infd-restore-list[data-searchable] {
+  height: min(42vh, 320px);
+}
+
+.infd-restore-empty {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  margin-top: 36px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.infd-restore-list > .quiet-button {
+  display: flex;
+  text-align: start;
+  justify-content: flex-start;
+  min-width: 0;
+  gap: 10px;
+  padding: 7px 10px;
+  min-height: 36px;
+  color: var(--text-soft);
+}
+
+.infd-restore-list .quiet-button[aria-checked="true"] > svg {
+  color: var(--accent);
+}
+
+.infd-restore-list .quiet-button[aria-checked="true"] {
+  background: var(--accent-muted);
+}
+
+.infd-restore-list svg, .infd-restore-list img {
+  flex-shrink: 0;
+}
+
+.infd-restore-list .infd-restore-copy {
+  min-width: 0;
+  line-height: 18px;
+  font-size: 13px;
+}
+
+.infd-restore-copy strong, .infd-restore-copy small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.infd-restore-copy small {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.infd-dialog-delete {
+  overflow-wrap: anywhere;
+}

@@ -16,6 +16,7 @@
     "@mangoo/core-client": "*",
     "@mangoo/notification-contract": "*",
     "@mangoo/plugin-image-viewer": "*",
+    "@mangoo/plugin-infinite-desktop": "*",
     "@mangoo/plugin-notebook": "*",
     "@mangoo/plugin-todo-notes": "*",
     "@phosphor-icons/react": "2.1.10",

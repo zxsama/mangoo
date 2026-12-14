@@ -1,0 +1,97 @@
+.infd-media-message .quiet-button {
+  padding: 4px 8px;
+  color: var(--accent);
+}
+
+
+.infd-media-content {
+  position: relative;
+  display: grid;
+  place-items: center;
+  container-type: size;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  cursor: grab;
+}
+
+.infd-media-content > :is(img, video) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.infd-media-message {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  overflow-wrap: anywhere;
+  gap: 6px;
+  padding: 12px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.infd-media-message small {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.infd-media-content .infd-media-play {
+  position: relative;
+  min-width: 0;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+.infd-media-content :is(.infd-media-play, .infd-media-controls).liquid-glass {
+  --glass-fill: var(--glass-dialog-pane-mid);
+  --glass-blur-current: var(--glass-control-blur);
+  background: var(--glass-clear-dim);
+  color: var(--text-primary);
+}
+
+.infd-media-content .infd-media-controls {
+  position: absolute;
+  bottom: 6px;
+  width: min(456px, calc(100% - 12px));
+  cursor: default;
+}
+
+.infd-media-content:not(:hover):not(:focus-within) .infd-media-controls[data-playing="true"] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.infd-media-controls .video-playback-controls {
+  grid-template-columns: auto auto minmax(0, 1fr) auto auto minmax(48px, 86px);
+  padding: 3px 6px;
+}
+
+.infd-media-controls .video-playback-time {
+  font-size: 12px;
+  color: var(--text-soft);
+}
+
+@container (max-width: 390px) {
+  .infd-media-controls .video-volume-range-control,
+  .infd-media-controls .video-playback-time { display: none; }
+  .infd-media-controls .video-playback-controls { grid-template-columns: auto minmax(0, 1fr) auto; }
+}
+
+@container (max-width: 162px) {
+  .infd-media-controls .video-playback-controls {
+    gap: 2px;
+    padding-inline: 2px;
+  }
+  .infd-media-controls .video-playback-button {
+    width: 26px;
+    min-width: 26px;
+    height: 26px;
+  }
+}

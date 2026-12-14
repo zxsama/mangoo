@@ -21,7 +21,7 @@ export {
 } from "../design/liquid-glass";
 export { useSecondaryWindowInterfaceStyle } from "../app-shell/useSecondaryWindowInterfaceStyle";
 export { useOverlayScrollbars } from "../app-shell/useOverlayScrollbars";
-export { SettingRow, SettingsSection, SettingsSegmented, SettingsSwitch, useSettingsNavigation } from "../design/SettingsControls";
+export { QuietButton, SettingRow, SettingsSection, SettingsSegmented, SettingsSwitch, useSettingsNavigation } from "../design/SettingsControls";
 export { DisclosureButton, DisclosureSummary } from "../design/SectionDisclosure";
 export { ParameterSlider } from "../design/ParameterSlider";
 export { ColorPicker } from "../design/ColorPicker";
@@ -42,12 +42,19 @@ export {
   OverlayInlineStatus,
   OverlayMenuItem,
   OverlayMenuList,
+  OverlayMenuSearchField,
   OverlayProvider,
+  useOverlayStack,
   pointOverlayAnchor
 } from "../design/overlays";
 export type { OverlayAnchor } from "../design/overlays";
 export { WindowChrome } from "../features/window-chrome/WindowChrome";
 export { MediaLoadingRing } from "../features/loading/MediaLoadingRing";
+export { MediaDrag } from "../features/media-grid/mediaDrag";
+export { mediaPreviewKind, requestThumbnailBlob, requestThumbnailState } from "../core/mediaResources";
+export { createVideoPlaybackLease } from "../core/videoPlaybackSession";
+export { VideoPlaybackControls } from "../features/preview/VideoPlaybackControls";
+export { EMPTY_VIDEO_PLAYBACK_SNAPSHOT } from "../features/preview/videoPlayback";
 export {
   createDecodeDispatcher,
   decodeBlobOnMainThread,

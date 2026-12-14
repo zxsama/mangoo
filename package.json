@@ -12,7 +12,8 @@
     "packages/plugin-sdk",
     "bundled-plugins/com.mangoo.image-viewer",
     "bundled-plugins/com.mangoo.todo-notes",
-    "bundled-plugins/com.mangoo.notebook"
+    "bundled-plugins/com.mangoo.notebook",
+    "bundled-plugins/com.mangoo.infinite-desktop"
   ],
   "scripts": {
     "dev": "node tools/dev/run-dev.mjs",
@@ -37,6 +38,7 @@
     "check:sync-legacy-absence": "node tools/checks/sync-legacy-absence.mjs",
     "check:desktop-os-backdrop": "node tests/desktop/desktop-os-backdrop.mjs",
     "check:plugin-ui-desktop": "node tests/desktop/plugin-ui-desktop.mjs",
+    "check:plugin-infinite-desktop": "npm --workspace @mangoo/core-client run build && npm --workspace @mangoo/plugin-infinite-desktop run build && npm --workspace @mangoo/plugin-infinite-desktop test",
     "bench:sync-integration": "node tools/bench/sync-integration-bench.mjs",
     "bench:renderer-sync": "node tools/bench/renderer-sync-performance.mjs",
     "check:sync-release": "node tests/sync/sync-release.mjs",

@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "npm --prefix ../.. run dev",
     "test": "node --no-warnings --import ./tests/filter-sqlite-experimental-warning.mjs --import ./tests/register-source-imports.mjs --experimental-strip-types --test tests/*.test.mts",
-    "build:plugins": "npm --workspace @mangoo/core-client run build && npm --workspace @mangoo/plugin-image-viewer --workspace @mangoo/plugin-todo-notes run build:desktop",
+    "build:plugins": "npm --workspace @mangoo/core-client run build && npm --workspace @mangoo/plugin-image-viewer --workspace @mangoo/plugin-todo-notes run build:desktop && npm --workspace @mangoo/plugin-infinite-desktop run build",
     "pretypecheck": "npm run build:plugins",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "prebuild": "npm run build:plugins && node ../../tools/build/generate-desktop-icon.mjs",
@@ -20,7 +20,8 @@
     "@mangoo/notification-contract": "*",
     "electron": "45.7.0",
     "@mangoo/plugin-image-viewer": "*",
-    "@mangoo/plugin-todo-notes": "*"
+    "@mangoo/plugin-todo-notes": "*",
+    "@mangoo/plugin-infinite-desktop": "*"
   },
   "devDependencies": {
     "typescript": "^5.6.0",

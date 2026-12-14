@@ -1,0 +1,972 @@
+.infd-workspace {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: clip;
+  position: relative;
+  background: transparent;
+}
+
+.infd-canvas {
+  position: relative;
+  isolation: isolate;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: clip;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+  background: transparent;
+}
+.infd-canvas:focus-visible .infd-card[data-current="true"] {
+  --glass-border-current: var(--interactive-focus);
+}
+.infd-empty.liquid-glass {
+  display: flex;
+  align-items: center;
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  top: 50%;
+  translate: -50% -50%;
+  padding: 4px;
+}
+.infd-empty button {
+  white-space: nowrap;
+  gap: 8px;
+  padding: 0 14px;
+  height: 38px;
+  color: var(--text-primary);
+  font-size: 14px;
+}
+.infd-empty kbd {
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  margin-left: 8px;
+}
+.infd-world {
+  position: absolute;
+  inset: 0;
+  transform-origin: top left;
+  will-change: transform;
+}
+.infd-fixed {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+.infd-fixed > .infd-card { pointer-events: auto; }
+.infd-dot-grid {
+  position: absolute;
+  inset: 0 -48px -48px 0;
+  pointer-events: none;
+  contain: strict;
+  will-change: transform;
+  background-image: radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--text-primary) 22%, transparent) 0.75px, transparent 1.2px);
+}
+.infd-canvas:focus-visible:not(:has(.infd-card[data-current="true"])) {
+  outline: 1px solid var(--interactive-focus);
+  outline-offset: -1px;
+}
+.infd-card.liquid-glass {
+  position: absolute;
+  overflow: clip;
+  --infd-ui-scale: 1;
+  --glass-fill: var(--glass-center-fill);
+  border-width: calc(1px * var(--infd-ui-scale));
+  border-radius: calc(var(--radius-panel) * var(--infd-ui-scale));
+  transition: none;
+}
+.infd-card[data-kind="window"] {
+  background: var(--glass-center-fill);
+}
+.infd-card:is([data-kind="library"],[data-kind="window"]) > .infd-card-content > header {
+  background: var(--glass-side-fill);
+  backdrop-filter: blur(var(--glass-control-blur)) saturate(var(--glass-center-saturation));
+}
+.infd-card[data-kind="media"] {
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+}
+.infd-card[data-kind="media"] .liquid-glass-edge {
+  display: none;
+}
+.infd-media-body {
+  height: 100%;
+  min-height: 0;
+}
+.infd-canvas[data-roaming] .infd-world,
+.infd-canvas[data-roaming] .infd-card {
+  cursor: grab;
+}
+.infd-canvas[data-roaming][data-dragging="true"] .infd-world,
+.infd-canvas[data-roaming][data-dragging="true"] .infd-card {
+  cursor: grabbing;
+}
+.infd-canvas[data-roaming] .infd-card-content {
+  pointer-events: none;
+}
+.infd-bundle {
+  position: absolute;
+  background: var(--glass-control);
+  border-radius: calc(var(--radius-panel) + 5px);
+  pointer-events: none;
+}
+.infd-bundle[data-active="true"] {
+  background: rgb(var(--accent-rgb) / 0.11);
+}
+.infd-bundle > span {
+  position: absolute;
+  bottom: 100%;
+  left: 6px;
+  max-width: calc(100% - 12px);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 22px;
+  color: var(--text-soft);
+}
+.infd-bundle[data-active="true"] > span {
+  color: var(--accent);
+}
+.infd-card-content {
+  container-type: size;
+  zoom: var(--infd-ui-scale);
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+.infd-card-content > header {
+  display: flex;
+  align-items: center;
+  flex: 0 0 42px;
+  gap: 3px;
+  padding: 4px 6px 0 var(--infd-selection-gap, 12px);
+  cursor: grab;
+  color: var(--text-soft);
+}
+.infd-card-content > header > strong {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--text-primary);
+  line-height: 18px;
+}
+.infd-card-content > header > small {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  margin-right: 4px;
+}
+.infd-card[data-kind="launcher"] header > strong {
+  margin-left: 5px;
+  font-weight: 600;
+}
+.infd-card[data-collapsed] .infd-card-content > header {
+  flex-basis: 100%;
+  padding-block: 0;
+}
+.infd-card-content > .infd-card-tools {
+  flex-basis: var(--infd-tabs-height);
+  padding: 3px 6px 3px var(--infd-selection-gap, 12px);
+}
+.infd-card[data-hosted] {
+  border: 0;
+  border-radius: var(--radius-panel);
+  background: transparent;
+  overflow: visible;
+}
+.infd-card[data-hosted] > .infd-card-content {
+  border-radius: inherit;
+}
+.infd-card[data-hosted] > .liquid-glass-edge {
+  display: none;
+}
+.infd-card[data-hosted] .infd-card-tools {
+  flex-basis: var(--infd-window-title-height);
+  border-radius: var(--radius-control) var(--radius-control) 0 0;
+  padding-block: 1px;
+}
+.infd-library-body {
+  flex: 1;
+  overflow: clip;
+  min-height: 0;
+  position: relative;
+  user-select: auto;
+}
+.infd-dock.liquid-glass,
+.infd-dock-preview.liquid-glass {
+  position: absolute;
+  bottom: 12px;
+  z-index: 6;
+  padding: 6px;
+  border-radius: var(--radius-panel);
+  backdrop-filter: blur(var(--glass-control-blur)) saturate(var(--glass-center-saturation));
+  box-sizing: border-box;
+  transition: none;
+}
+.infd-dock.liquid-glass {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.infd-dock .infd-dock-page,
+.infd-dock .infd-dock-find {
+  flex: 0 0 26px;
+  min-width: 0;
+  height: 36px;
+  padding: 0;
+  color: var(--text-soft);
+  border-radius: var(--radius-control);
+}
+.infd-dock .infd-dock-find {
+  flex-basis: 54px;
+  gap: 4px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.infd-dock-list {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  gap: 4px;
+}
+.infd-dock-list button {
+  position: relative;
+  flex: 0 0 42px;
+  width: 42px;
+  min-width: 0;
+  height: 42px;
+  padding: 0;
+  border-radius: var(--radius-control);
+  color: var(--text-primary);
+}
+.infd-dock-number {
+  position: absolute;
+  bottom: 1px;
+  right: 1px;
+  min-width: 15px;
+  padding: 0 3px;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 15px;
+  text-align: center;
+  background: var(--accent-fill);
+  color: var(--on-accent);
+  pointer-events: none;
+}
+.infd-dock-list img, .infd-dock-image > img { object-fit: contain; }
+.infd-dock-preview.liquid-glass {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  bottom: 76px;
+  z-index: 7;
+  padding: 7px;
+  cursor: pointer;
+}
+.infd-dock-label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-width: 0;
+  gap: 4px;
+  padding: 0 4px;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 26px;
+}
+.infd-dock-label span, .infd-dock-detail {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.infd-dock-label small, .infd-dock-detail {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.infd-dock-detail {
+  max-width: 100%;
+  direction: rtl;
+  text-align: center;
+  line-height: 18px;
+}
+.infd-dock-image {
+  display: grid;
+  place-items: center;
+  overflow: clip;
+  min-width: 0;
+  margin-top: 4px;
+  border-radius: var(--radius-control);
+  background: var(--glass-center-fill);
+}
+.infd-dock-image .infd-library-body {
+  position: absolute;
+  inset: 0 auto auto 0;
+}
+.infd-dock-image:has(.infd-library-body) { position: relative; }
+.infd-workspace:has(.infd-dock) .infd-status { bottom: 78px; }
+.infd-canvas:has(.infd-dock) .infd-bearing[data-side="bottom"] { bottom: 80px; }
+@media (prefers-reduced-motion: no-preference) {
+  .infd-dock-list button > :is(img, svg) { animation: infd-minimize 160ms ease-out; }
+}
+@keyframes infd-minimize {
+  from { opacity: .4; transform: translateY(-7px) scale(1.12); }
+  to { opacity: 1; transform: none; }
+}
+.infd-canvas .infd-bearing {
+  position: absolute;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(200px, 30%);
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--text-primary);
+  background: var(--glass-side-fill);
+  backdrop-filter: blur(var(--glass-control-blur)) saturate(var(--glass-center-saturation));
+}
+.infd-bearing [data-button-content] { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.infd-bearing > svg { flex: none; color: var(--accent); }
+.infd-bearing[data-side="left"] { top: 50%; left: 12px; transform: translateY(-50%); }
+.infd-bearing[data-side="right"] { top: 50%; right: 12px; transform: translateY(-50%); flex-direction: row-reverse; }
+.infd-bearing[data-side="top"] { top: 12px; left: 50%; transform: translateX(-50%); }
+.infd-bearing[data-side="bottom"] { bottom: 12px; left: 50%; transform: translateX(-50%); }
+.infd-bearing[data-side="right"] > svg { rotate: 180deg; }
+.infd-bearing[data-side="top"] > svg { rotate: 90deg; }
+.infd-bearing[data-side="bottom"] > svg { rotate: -90deg; }
+.infd-canvas:focus-visible .infd-card[data-hosted]:not([data-native-caption])[data-current="true"] header {
+  color: var(--accent);
+  background: var(--interactive-active);
+}
+.infd-card[data-selected="true"]:not([data-native-caption]) .infd-card-content > header {
+  background: var(--interactive-active);
+}
+.infd-card[data-selected="true"] .infd-card-content > header strong {
+  color: var(--accent);
+}
+.infd-card-content > header:active,
+.infd-card-body:active {
+  cursor: grabbing;
+}
+.infd-card .infd-button,
+.infd-card .infd-open {
+  flex: none;
+  gap: 5px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 5px;
+  color: var(--text-soft);
+}
+.infd-card .infd-open {
+  color: var(--accent);
+  font-size: 12px;
+  line-height: 18px;
+}
+.infd-card[data-native-caption] .infd-card-content {
+  position: relative;
+}
+.infd-canvas .infd-card[data-native-caption][data-stacked="false"] .infd-card-content > .infd-card-tools {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  padding: 0;
+  gap: 0;
+  background: none;
+  backdrop-filter: none;
+  border-radius: inherit;
+}
+.infd-card[data-native-caption] .infd-window-grip {
+  height: 100%;
+}
+.infd-card [data-caption-controls] {
+  position: absolute;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: stretch;
+  flex: none;
+  max-width: calc(100% - 4px);
+  container-type: size;
+  overflow: clip;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-primary);
+  backdrop-filter: blur(var(--glass-control-blur)) saturate(var(--glass-center-saturation));
+}
+.infd-card[data-stacked="true"] [data-caption-controls] {
+  top: var(--infd-window-title-height);
+}
+/* The native strip travels with the document. Keep its DOM hit targets
+   measurable without painting a second set of glyphs during motion. */
+.infd-canvas[data-navigating] [data-caption-controls="native"],
+.infd-card[data-moving] [data-caption-controls="native"] {
+  opacity: 0;
+}
+.infd-card [data-caption-controls] .infd-button {
+  flex: 1;
+  height: 100%;
+  min-width: 0;
+  padding: 0;
+  color: inherit;
+}
+.infd-card [data-caption-controls] .infd-button svg {
+  width: min(50cqh, 14cqw);
+  height: min(50cqh, 14cqw);
+}
+.infd-window-slot {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.infd-card-body {
+  flex: 1;
+  position: relative;
+  display: grid;
+  min-height: 0;
+  place-items: center;
+  overflow: clip;
+  cursor: grab;
+}
+.infd-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 28px);
+  min-width: 0;
+  padding-bottom: 10px;
+  color: var(--text-muted);
+  text-align: center;
+}
+.infd-placeholder small {
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: var(--text-soft);
+}
+.infd-placeholder .infd-link-window {
+  height: 32px;
+  padding: 0 12px;
+  gap: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+@container (height < 146px) or (width < 180px) {
+  .infd-placeholder .infd-link-window {
+    display: none;
+  }
+}
+.infd-preview {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: var(--glass-center-fill-strong);
+  z-index: 1;
+  pointer-events: none;
+}
+.infd-preview[hidden] {
+  display: none;
+}
+.infd-tiles {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  grid-template-columns: repeat(auto-fill, minmax(min(70px, 100%), 1fr));
+  align-content: start;
+  gap: 4px;
+  padding: 4px 10px 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.infd-tiles > button {
+  flex-direction: column;
+  justify-content: start;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 76px;
+  padding: 7px 4px 4px;
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 14px;
+  text-align: center;
+  border-radius: var(--radius-control);
+}
+.infd-target-icon {
+  display: block;
+  object-fit: contain;
+  flex: none;
+  pointer-events: none;
+}
+.infd-tiles[data-dense] {
+  grid-template-columns: repeat(auto-fill, minmax(min(58px, 100%), 1fr));
+}
+.infd-tiles[data-dense] > button {
+  height: 62px;
+  gap: 3px;
+}
+.infd-tiles[data-tile-drop],
+.infd-tiles > button[data-tile-drop] {
+  background: var(--interactive-active);
+  color: var(--accent);
+}
+.infd-tiles[data-empty="true"] {
+  align-content: stretch;
+  grid-template-columns: 1fr;
+}
+.infd-tiles[data-empty="true"] .infd-add-tile {
+  height: auto;
+  flex-direction: row;
+  justify-content: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--accent);
+}
+.infd-tiles .infd-add-tile:not([data-tile-drop]) {
+  background: var(--glass-control);
+}
+@container (width < 175px) {
+  .infd-tiles:not([data-empty="true"]) {
+    grid-template-columns: repeat(auto-fill, minmax(min(58px, 100%), 1fr));
+    padding-inline: 6px;
+  }
+}
+.infd-tiles span[data-button-content],
+.infd-tabs [data-button-content] {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@container (height >= 120px) {
+  .infd-tiles:not([data-dense]) [data-tile] span[data-button-content] {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+.infd-card[data-stacked="true"] .infd-card-tools {
+  padding-left: 5px;
+}
+.infd-card[data-stacked="true"] .infd-window-grip {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 28px;
+  flex: none;
+  color: var(--text-muted);
+}
+.infd-tabs {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.infd-tabs > button {
+  flex: 0 0 auto;
+  max-width: 80%;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--text-soft);
+}
+.infd-tabs > button[aria-selected="true"] {
+  background: var(--accent-muted);
+  color: var(--text-primary);
+}
+@container (width < 250px) {
+  .infd-open span,
+  .infd-card-content > header > small {
+    display: none;
+  }
+}
+@container (width < 175px) or (height < 110px) {
+  .infd-card-content > header,
+  .infd-card-content > .infd-card-tools {
+    gap: 1px;
+    flex-basis: 32px;
+    padding: 3px 4px 1px 7px;
+  }
+  .infd-card .infd-button,
+  .infd-card .infd-open {
+    min-width: 25px;
+    height: 25px;
+    padding: 0 4px;
+  }
+  .infd-placeholder {
+    padding: 0 0 3px;
+    gap: 3px;
+  }
+  .infd-tiles[data-empty="true"] .infd-add-tile {
+    height: max(28px, calc(100cqh - 44px));
+  }
+}
+@container (height < 120px) {
+  .infd-tiles:not([data-empty="true"]) {
+    padding: 2px 6px 6px;
+    gap: 4px;
+    grid-template-columns: repeat(auto-fill, minmax(min(48px, 100%), 1fr));
+  }
+  .infd-tiles:not([data-empty="true"]) > button {
+    padding: 2px;
+    gap: 2px;
+    height: clamp(32px, calc(100cqh - 42px), 60px);
+    font-size: 11px;
+    justify-content: center;
+  }
+  .infd-tiles > button > :is(img, svg) {
+    max-width: 24px;
+    max-height: 24px;
+  }
+}
+@container (width < 128px) {
+  .infd-card-content > header > svg,
+  .infd-card .infd-card-tools > button:not(:last-child),
+  .infd-tiles[data-empty="true"] span {
+    display: none;
+  }
+}
+@container (height < 90px) {
+  .infd-tiles [data-tile] span[data-button-content] {
+    display: none;
+  }
+}
+@container (height < 82px) {
+  .infd-placeholder > :not(small) {
+    display: none;
+  }
+}
+@container (height < 54px) or (width < 82px) {
+  .infd-card-content > header,
+  .infd-card-content > .infd-card-tools {
+    flex-basis: min(40px, 100cqh);
+    padding: 0 3px 0 6px;
+  }
+  .infd-card-content > header > * {
+    max-height: 100cqh;
+  }
+  .infd-card[data-stacked="true"] .infd-window-grip,
+  .infd-tiles,
+  .infd-placeholder {
+    display: none;
+  }
+}
+@container (width < 100px) {
+  .infd-card-content > header > button:not(:last-child) {
+    display: none;
+  }
+}
+.infd-card[data-compact] .infd-card-content > header {
+  justify-content: center;
+  padding-inline: 0;
+}
+.infd-card[data-compact] header > :not(:last-child) {
+  display: none;
+}
+.infd-edge {
+  position: absolute;
+  z-index: 3;
+}
+.infd-edge-n,
+.infd-edge-s {
+  left: 8px;
+  right: 8px;
+  height: 5px;
+  cursor: ns-resize;
+}
+.infd-edge-e,
+.infd-edge-w {
+  top: 8px;
+  bottom: 8px;
+  width: 5px;
+  cursor: ew-resize;
+}
+.infd-edge-ne,
+.infd-edge-se,
+.infd-edge-nw,
+.infd-edge-sw {
+  width: 11px;
+  height: 11px;
+}
+.infd-card[data-selected="true"]:not([data-hosted]) .infd-edge-se {
+  background: linear-gradient(135deg, transparent 45%, var(--accent) 47% 55%, transparent 57% 65%, var(--accent) 67% 75%, transparent 77%);
+}
+/* Keep the viewing area colour-accurate while selected. */
+.infd-card[data-kind="media"][data-selected="true"] .infd-edge-nw {
+  background: linear-gradient(135deg, var(--accent) 46%, transparent 50%);
+}
+.infd-edge-n,
+.infd-edge-ne,
+.infd-edge-nw {
+  top: 0;
+}
+.infd-edge-e,
+.infd-edge-ne,
+.infd-edge-se {
+  right: 0;
+}
+.infd-edge-s,
+.infd-edge-sw,
+.infd-edge-se {
+  bottom: 0;
+}
+.infd-edge-w,
+.infd-edge-sw,
+.infd-edge-nw {
+  left: 0;
+}
+.infd-edge-se,
+.infd-edge-nw {
+  cursor: nwse-resize;
+}
+.infd-edge-ne,
+.infd-edge-sw {
+  cursor: nesw-resize;
+}
+/* USER32 owns the client at 1:1. Put resize handles on its outside edge
+   so the right-hand scrollbar and the last row stay fully interactive. */
+.infd-card[data-hosted] :is(.infd-edge-w, .infd-edge-nw, .infd-edge-sw) { left: -5px; }
+.infd-card[data-hosted] :is(.infd-edge-e, .infd-edge-ne, .infd-edge-se) { right: -5px; }
+.infd-card[data-hosted] :is(.infd-edge-s, .infd-edge-sw, .infd-edge-se) { bottom: -5px; }
+.infd-card[data-hosted] :is(.infd-edge-n, .infd-edge-nw, .infd-edge-ne) { top: -5px; }
+.infd-minimap {
+  position: absolute;
+  z-index: 5;
+  color: var(--text-primary);
+  touch-action: none;
+}
+.infd-minimap[data-corner^="top"] { top: 12px; }
+.infd-minimap[data-corner^="bottom"] { bottom: 12px; }
+.infd-minimap[data-corner$="left"] { left: 14px; }
+.infd-minimap[data-corner$="right"] { right: 14px; }
+.infd-minimap .infd-map {
+  display: block;
+  position: relative;
+  overflow: clip;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  box-shadow: none;
+  cursor: grab;
+  color: inherit;
+  background: var(--glass-side-fill);
+  backdrop-filter: blur(var(--glass-control-blur)) saturate(var(--glass-center-saturation));
+}
+.infd-minimap .infd-map:active { cursor: grabbing; }
+.infd-minimap .infd-map svg, .infd-map b, .infd-map [data-map-slot], .infd-map [data-map-cover], .infd-map [data-map-icon] {
+  position: absolute;
+  display: block;
+  pointer-events: none;
+}
+.infd-map [data-map-icon] { border-radius: 3px; }
+.infd-minimap .infd-map svg {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.infd-map path {
+  fill: var(--text-primary);
+  stroke: var(--text-primary);
+  stroke-width: 1;
+  fill-opacity: 0.24;
+  stroke-opacity: 0.54;
+}
+.infd-map path[data-map-kind="launcher"] { stroke-opacity: 0.86; }
+.infd-map path[data-map-kind="media"] { fill-opacity: 0.12; }
+.infd-map path:is([data-map-kind="selected"], [data-map-kind="previewSelected"]) {
+  fill: var(--accent);
+  stroke: var(--accent);
+  fill-opacity: 1;
+  stroke-opacity: 1;
+}
+.infd-map path[data-map-kind="previewSelected"] {
+  fill-opacity: 0.36;
+}
+.infd-map .infd-map-label {
+  position: absolute;
+  pointer-events: none;
+  box-sizing: border-box;
+  transform: translateY(-50%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-inline: 3px;
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 550;
+  text-align: center;
+  color: var(--text-primary);
+}
+.infd-map .infd-map-label[data-selected="true"] {
+  color: var(--on-accent);
+}
+.infd-minimap .infd-map:focus-visible {
+  outline: none;
+}
+.infd-minimap .infd-map:focus-visible b {
+  border-color: var(--interactive-focus);
+  background: var(--accent-muted);
+}
+.infd-map b {
+  box-sizing: border-box;
+  border-radius: 2px;
+  border: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--accent-muted) 45%, transparent);
+}
+:is(.infd-toolbar, .infd-workspace, .infd-menu, [id^="infd-"].overlay-surface)
+  :is(button, input, select, textarea):is(:disabled, [aria-disabled="true"]) {
+  cursor: default;
+}
+.infd-workspace [aria-busy="true"] {
+  cursor: progress;
+}
+.infd-status {
+  position: absolute;
+  z-index: 6;
+  inset: auto auto 12px 14px;
+  width: fit-content;
+  max-width: min(65%, 420px);
+}
+.infd-workspace:has(.infd-minimap[data-corner="bottom-left"]) .infd-status {
+  left: auto;
+  right: 14px;
+}
+.infd-status .overlay-inline-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 5px 6px 5px 12px;
+  font-size: 13px;
+  line-height: 19px;
+}
+.infd-status .overlay-inline-status > span {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+}
+.infd-status .quiet-button {
+  flex-shrink: 0;
+  height: 26px;
+  min-width: 26px;
+  padding: 0 5px;
+  color: var(--text-soft);
+}
+.infd-status .quiet-button:not(:last-child) {
+  color: var(--accent);
+}
+.infd-box {
+  position: absolute;
+  border: 1px solid var(--accent-fill);
+  background: var(--accent-muted);
+  pointer-events: none;
+  z-index: 4;
+}
+.infd-selection-mark,
+.infd-selection-total {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  background: var(--accent);
+  color: var(--on-accent);
+  border-radius: 12px;
+  pointer-events: none;
+  z-index: 5;
+}
+.infd-selection-mark {
+  width: 20px;
+  height: 20px;
+  transform-origin: top left;
+}
+.infd-selection-total {
+  top: 12px;
+  left: 50%;
+  translate: -50% 0;
+  padding-inline: 10px;
+  font-size: 12px;
+  line-height: 24px;
+  font-weight: 600;
+}
+.infd-guide {
+  position: absolute;
+  pointer-events: none;
+  color: var(--accent);
+  background: currentColor;
+  z-index: 4;
+}
+.infd-guide::before, .infd-guide::after {
+  content: "";
+  position: absolute;
+  background: currentColor;
+}
+.infd-guide.x {
+  width: 1px;
+}
+.infd-guide.y {
+  height: 1px;
+}
+.infd-guide.x::before, .infd-guide.x::after { left: -2px; width: 5px; height: 1px; }
+.infd-guide.y::before, .infd-guide.y::after { top: -2px; height: 5px; width: 1px; }
+.infd-guide.x::before { top: 0; }
+.infd-guide.x::after { bottom: 0; }
+.infd-guide.y::before { left: 0; }
+.infd-guide.y::after { right: 0; }
+.infd-guide.x[data-center] { background: repeating-linear-gradient(to bottom, currentColor 0 4px, transparent 4px 7px); }
+.infd-guide.y[data-center] { background: repeating-linear-gradient(to right, currentColor 0 4px, transparent 4px 7px); }
+.infd-drop {
+  position: absolute;
+  z-index: 4;
+  pointer-events: none;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--accent-muted);
+}
+.infd-drop > span {
+  padding: 4px 10px;
+  border-radius: var(--radius-control);
+  background: var(--accent-fill);
+  color: var(--on-accent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .infd-card,
+  .infd-card-tools {
+    transition: none;
+  }
+}

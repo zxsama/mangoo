@@ -1,6 +1,7 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { KeyboardEvent, ReactNode } from "react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { MediaDrag } from "./mediaDrag";
 import type { CSSProperties } from "react";
 import type { MediaRecord, ThumbnailResponse } from "@mangoo/core-client";
 import { FileFormatArtwork, FileFormatBadge } from "./FileFormatArtwork";
@@ -1770,6 +1771,8 @@ function MediaTile({
 }) {
   const listMode = layoutMode === "list";
   const thumbnailState = thumbnail?.state ?? normalizeMediaThumbnailState(item.thumbnailState);
+  const mediaDrag = useContext(MediaDrag);
+  const draggable = mediaDrag?.accepts(item);
   const prioritizeSelectedMedia = () => {
     onRequestThumbnailStates([item.id], "selected");
     if (isLikelyImageMedia(item)) {
@@ -1788,6 +1791,11 @@ function MediaTile({
       data-media-index={mediaIndex}
       data-thumb-state={thumbnailState}
       data-interactive-pointer-target-selector=".tile-thumb"
+      draggable={draggable || undefined}
+      onDragStart={draggable && mediaDrag ? event => {
+        stopVideoHover();
+        mediaDrag.start(item, event.dataTransfer);
+      } : undefined}
       role="button"
       tabIndex={0}
       aria-selected={selected}
