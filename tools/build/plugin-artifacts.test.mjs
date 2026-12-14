@@ -4,9 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
-import { assertCoreTrust, assertSelectedInventory, currentPlatform, FAKE_PLUGIN_ID, IMAGE_VIEWER_PLUGIN_ID, NOTEBOOK_PLUGIN_ID, PPM_PLUGIN_ID, TODO_NOTES_PLUGIN_ID, INVENTORY_FILE, MAX_UI_DOCUMENT_BYTES, parsePluginArgs, readInventory, renderTrust, sha256, stageArtifacts, validateArtifact, validateSelection } from "./plugin-artifacts.mjs";
+import { assertCoreTrust, assertSelectedInventory, currentPlatform, DEFAULT_PLUGIN_IDS, HOST_ENGINE_PLUGIN_IDS, INFINITE_DESKTOP_PLUGIN_ID, FAKE_PLUGIN_ID, IMAGE_VIEWER_PLUGIN_ID, PPM_PLUGIN_ID, INVENTORY_FILE, MAX_UI_DOCUMENT_BYTES, parsePluginArgs, readInventory, renderTrust, sha256, stageArtifacts, validateArtifact, validateSelection } from "./plugin-artifacts.mjs";
 
 import { runtimeReport, verifyWindowsRuntimes } from "./windows-release.mjs";
+import { helperDirectory, helperFilename, readDesktopHelper } from "./infinite-desktop-helper.mjs";
 
 const platform = currentPlatform();
 const entry = platform === "windowsX64" ? "bin/provider.exe" : "bin/provider";
@@ -47,24 +48,22 @@ test("default selection stages all built-in plugins and removes stale generated 
   const root = fixture(t);
   const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
   const ppm = validateArtifact(artifact(root, PPM_PLUGIN_ID, decoderFields()));
-  const viewer = validateArtifact(hostArtifact(root));
-  const notebook = validateArtifact(hostArtifact(root, {}, NOTEBOOK_PLUGIN_ID));
-  const todo = validateArtifact(hostArtifact(root, {}, TODO_NOTES_PLUGIN_ID));
+  const builtins = [fake, ppm, ...HOST_ENGINE_PLUGIN_IDS.map((id) => validateArtifact(hostArtifact(root, {}, id)))];
   const external = validateArtifact(artifact(root));
   const targetRoot = path.join(root, "target");
-  stageArtifacts({ targetRoot, profile: "debug", artifacts: [fake, viewer, notebook, ppm, todo, external] });
+  stageArtifacts({ targetRoot, profile: "debug", artifacts: [...builtins, external] });
   const stale = path.join(targetRoot, "debug", "bundled-plugins", external.row.id);
   assert.equal(fs.existsSync(stale), true);
-  stageArtifacts({ targetRoot, profile: "debug", artifacts: [fake, viewer, notebook, ppm, todo] });
+  stageArtifacts({ targetRoot, profile: "debug", artifacts: builtins });
   assert.equal(fs.existsSync(stale), false);
   const inventory = readInventory(path.join(targetRoot, "debug", "bundled-plugins"));
-  assert.deepEqual(inventory.plugins.map((row) => row.id), [FAKE_PLUGIN_ID, IMAGE_VIEWER_PLUGIN_ID, NOTEBOOK_PLUGIN_ID, PPM_PLUGIN_ID, TODO_NOTES_PLUGIN_ID]);
+  assert.deepEqual(inventory.plugins.map((row) => row.id), DEFAULT_PLUGIN_IDS);
   assertSelectedInventory(inventory, []);
   assert.throws(() => assertSelectedInventory(inventory, [external]), /explicitly selected/);
   assert.equal(fs.existsSync(path.join(external.root, entry)), true);
   const backup = fs.readdirSync(path.join(targetRoot, "debug")).find((name) => name.startsWith(".bundled-plugins-backup-"));
   const previous = readInventory(path.join(targetRoot, "debug", backup, "previous"));
-  assert.deepEqual(previous.plugins.map((row) => row.id).sort(), [external.row.id, FAKE_PLUGIN_ID, IMAGE_VIEWER_PLUGIN_ID, NOTEBOOK_PLUGIN_ID, PPM_PLUGIN_ID, TODO_NOTES_PLUGIN_ID].sort());
+  assert.deepEqual(previous.plugins.map((row) => row.id).sort(), [external.row.id, ...DEFAULT_PLUGIN_IDS].sort());
 });
 
 test("Windows release cache rejects missing or changed app-local runtime dependencies", (t) => {
@@ -86,6 +85,42 @@ test("Windows release cache rejects missing or changed app-local runtime depende
   verifyWindowsRuntimes(unpacked);
   fs.appendFileSync(destination, "changed");
   assert.throws(() => verifyWindowsRuntimes(unpacked), /changed/);
+});
+
+test("desktop helper inventory rejects missing, changed and mismatched resources", (t) => {
+  const profile = fixture(t);
+  const directory = path.join(profile, helperDirectory);
+  const file = path.join(directory, helperFilename);
+  const manifestPath = path.join(directory, "inventory.json");
+  const bytes = Buffer.from("desktop helper fixture");
+  const metadata = { protocolVersion: 1, platform: "windowsX64", sha256: sha256(bytes) };
+  assert.throws(() => readDesktopHelper(profile));
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(file, bytes);
+  fs.writeFileSync(manifestPath, JSON.stringify(metadata));
+  assert.deepEqual(readDesktopHelper(profile), metadata);
+  fs.writeFileSync(manifestPath, JSON.stringify({ ...metadata, protocolVersion: 2 }));
+  assert.throws(() => readDesktopHelper(profile), /protocol/);
+  fs.writeFileSync(manifestPath, JSON.stringify(metadata));
+  fs.appendFileSync(file, "changed");
+  assert.throws(() => readDesktopHelper(profile), /digest/);
+});
+
+test("infinite desktop has a manifest-only Windows x64 artifact and selected-object permissions", (t) => {
+  const dir = hostArtifact(fixture(t), {}, INFINITE_DESKTOP_PLUGIN_ID);
+  const item = validateArtifact(dir, "windowsX64");
+  assert.equal(item.row.engine, "host");
+  assert.throws(() => validateArtifact(dir, "linuxX64"), /Windows x64/);
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, "plugin.json"), "utf8"));
+  assert.deepEqual(manifest.requestedPermissions, [
+    { kind: "desktop-windows", scope: "user-selected" }, { kind: "desktop-launch", scope: "user-selected" }
+  ]);
+  const alias = { ...manifest, id: "com.example.workspace" };
+  fs.writeFileSync(path.join(dir, "plugin.json"), JSON.stringify(alias));
+  assert.throws(() => validateArtifact(dir, "windowsX64"), /schema/);
+  manifest.requestedPermissions[0].scope = "all";
+  fs.writeFileSync(path.join(dir, "plugin.json"), JSON.stringify(manifest));
+  assert.throws(() => validateArtifact(dir, "windowsX64"), /schema/);
 });
 
 test("host-engine artifacts are exactly a schema-valid manifest pinned with the no-executable marker", (t) => {
@@ -117,10 +152,8 @@ test("explicit artifact selection preserves exact identity, platform, executable
   const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
   const ppm = validateArtifact(artifact(root, PPM_PLUGIN_ID, decoderFields()));
   const external = validateArtifact(artifact(root));
-  const viewer = validateArtifact(hostArtifact(root));
-  const notebook = validateArtifact(hostArtifact(root, {}, NOTEBOOK_PLUGIN_ID));
-  const todo = validateArtifact(hostArtifact(root, {}, TODO_NOTES_PLUGIN_ID));
-  const inventory = stageArtifacts({ targetRoot: path.join(root, "target"), profile: "release", artifacts: [external, fake, viewer, notebook, ppm, todo] });
+  const host = HOST_ENGINE_PLUGIN_IDS.map((id) => validateArtifact(hostArtifact(root, {}, id)));
+  const inventory = stageArtifacts({ targetRoot: path.join(root, "target"), profile: "release", artifacts: [external, fake, ppm, ...host] });
   const loaded = readInventory(path.join(root, "target", "release", "bundled-plugins"));
   assert.deepEqual(loaded, inventory);
   assertSelectedInventory(loaded, [external]);

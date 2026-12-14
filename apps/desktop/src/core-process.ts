@@ -163,7 +163,8 @@ function completeUtf8PrefixLength(bytes: Buffer, length: number): number {
 
 export function startCoreProcess(
   session: CoreSession,
-  onLog: CoreProcessLogHandler = defaultCoreProcessLogHandler
+  onLog: CoreProcessLogHandler = defaultCoreProcessLogHandler,
+  desktopControlEnvironment: NodeJS.ProcessEnv = {}
 ): CoreProcessHandle {
   if (process.env.MANGOO_CORE_EXTERNAL === "1") {
     const waitForExit = Promise.resolve();
@@ -186,6 +187,7 @@ export function startCoreProcess(
     cwd: process.env.MANGOO_CORE_BINARY ? path.dirname(binaryPath) : repoRoot(),
     env: {
       ...process.env,
+      ...desktopControlEnvironment,
       MANGOO_CORE_ADDR: session.bindAddress,
       ...(session.hostDbPath
         ? {

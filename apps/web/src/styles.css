@@ -682,6 +682,90 @@ select optgroup:disabled {
   min-height: 0;
 }
 
+/* The library in a plugin workspace shares the host's model and overlay stack.
+   It has no OS drag regions or nested shell controls. */
+.host-library-window {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-rows: 44px minmax(0, 1fr);
+  height: 100%;
+  min-width: 0;
+  container: library-window / inline-size;
+  background: var(--glass-center-fill);
+  outline: none;
+}
+.host-library-window .shell-titlebar,
+.host-library-window .shell-titlebar * {
+  -webkit-app-region: no-drag;
+}
+.host-library-toolbar {
+  display: flex;
+  align-items: center;
+  grid-column: 1 / -1;
+  padding-inline: 8px;
+  gap: 6px;
+  min-width: 0;
+  background: var(--glass-control-fill);
+}
+.host-library-toolbar > strong {
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.host-library-toolbar > .shell-titlebar {
+  flex: 1;
+  padding-inline: 2px;
+  overflow: clip;
+  height: 100%;
+}
+.host-library-content,
+.host-library-navigation,
+.host-library-inspector {
+  min-height: 0;
+  min-width: 0;
+  overflow: clip;
+}
+.host-library-content { grid-column: 2; grid-row: 2; }
+.host-library-navigation,
+.host-library-inspector {
+  width: 218px;
+  background: var(--glass-side-fill);
+  grid-row: 2;
+}
+.host-library-navigation { grid-column: 1; }
+.host-library-inspector { grid-column: 3; width: 254px; }
+@container library-window (width < 1170px) {
+  .host-library-inspector { display: none; }
+  .host-library-toolbar > strong { max-width: 105px; }
+}
+@container library-window (width < 940px) {
+  .host-library-toolbar > strong { display: none; }
+  .host-library-navigation { width: 182px; }
+}
+.host-workspace-titlebar {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+}
+
+.host-workspace-titlebar-slot {
+  min-width: 0;
+  height: 100%;
+  -webkit-app-region: drag;
+}
+
+.host-workspace-titlebar > .shell-right-actions {
+  padding-inline: 0;
+  margin-inline: 0;
+}
+
 .notebook-shell-toolbar {
   width: 100%;
   min-width: 0;

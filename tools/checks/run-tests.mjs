@@ -30,10 +30,10 @@ const hostPlugins = ["plugin-image-viewer", "plugin-todo-notes"];
 const local = [
   workspace("artifacts", "check:plugin-artifacts"),
   workspace("sdk", "check:plugin-sdk"),
-  // Desktop pretypecheck builds the client and the Host plugins once.
+  // Desktop pretypecheck builds the client and all three Host plugins once.
   workspace("types", "typecheck", "core-client", "notification-contract", "desktop", "web"),
   workspace("plugin-types", "typecheck:web", ...hostPlugins),
-  workspace("plugins", "test", ...hostPlugins),
+  workspace("plugins", "test", ...hostPlugins, "plugin-infinite-desktop"),
   workspace("desktop", "test", "desktop")
 ];
 const integration = [

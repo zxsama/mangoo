@@ -64,6 +64,8 @@ import {
 import { LibrarySwitcher } from "../features/library/LibrarySwitcher";
 import { usePluginContributionViews, usePluginViewLauncher } from "../features/plugins/PluginContributionsSlot";
 import { useHostCapability } from "../features/plugins/hostPlugins";
+import { HostWorkspaceStage, useHostWorkspaces } from "../features/plugins/hostWorkspaces";
+import { broadcastPluginChange } from "../features/plugins/pluginQuerySync";
 import { openInImageViewer } from "../core/desktop";
 import {
   LibraryCenterPane,
@@ -136,6 +138,18 @@ export function App() {
   // Host-engine image viewer: Library images can open in its standalone window.
   const imageViewerAvailable = useHostCapability("image-viewer.v1");
   const notebookEnabled = useHostCapability("notebook.v1");
+  const workspaces = useHostWorkspaces();
+  const [workspaceId, setWorkspaceId] = useState<string | null>(null);
+  const workspace = workspaces.find(item => item.id === workspaceId);
+  const workspaceActive = Boolean(workspace);
+  const returningToLibrary = useRef(false);
+  const libraryWindow = useRef<HTMLDivElement>(null);
+  const leaveWorkspace = useCallback(() => {
+    returningToLibrary.current = true;
+    setWorkspaceId(null);
+  }, []);
+  const onWorkspaceEnded = useCallback(() => { setWorkspaceId(null); broadcastPluginChange(); }, []);
+  useEffect(() => { if (!workspaceActive) setWorkspaceId(null); }, [workspaceActive]);
   const pluginView = usePluginViewLauncher();
   const overlays = useOverlayStack();
   useEffect(() => {
@@ -164,6 +178,7 @@ export function App() {
   const pendingPreviewSelectionRef = useRef<PendingPreviewSelection | null>(null);
   const [sidebarsHidden, setSidebarsHidden] = useState(false);
   const [notebookTitlebarTarget, setNotebookTitlebarTarget] = useState<HTMLDivElement | null>(null);
+  const [workspaceTitlebarTarget, setWorkspaceTitlebarTarget] = useState<HTMLDivElement | null>(null);
   const [notebookSidebarTarget, setNotebookSidebarTarget] = useState<HTMLDivElement | null>(null);
   const [notebookSidebarOpen, setNotebookSidebarOpen] = useState(true);
   const [notebookLocateRequest, setNotebookLocateRequest] = useState(0);
@@ -186,6 +201,11 @@ export function App() {
   const [libraryPhase, setLibraryPhase] = useState<LibraryLoadPhase>("starting-core");
   const [librarySwitcherAnchor, setLibrarySwitcherAnchor] =
     useState<HTMLButtonElement | null>(null);
+  const hadWorkspace = useRef(false);
+  useEffect(() => {
+    if (hadWorkspace.current && !workspaceActive) librarySwitcherAnchor?.focus({ preventScroll: true });
+    hadWorkspace.current = workspaceActive;
+  }, [workspaceActive, librarySwitcherAnchor]);
   const [librarySwitcherSource, setLibrarySwitcherSource] =
     useState<HTMLButtonElement | null>(null);
   const [librarySwitcherAutoFocus, setLibrarySwitcherAutoFocus] = useState(false);
@@ -347,6 +367,7 @@ export function App() {
   useEffect(() => {
     const bridge = getDesktopBridge();
     return bridge?.onFocusMedia?.((command) => {
+      setWorkspaceId(null);
       if (
         mediaFocusAbortRef.current &&
         mediaFocusAbortRef.current.requestId !== command.requestId
@@ -799,6 +820,7 @@ export function App() {
   const shellSidebarsHidden = notebookActive ? !notebookSidebarOpen : sidebarsHidden;
   useShortcuts({
     enabled: !notebookActive,
+    scope: workspaceActive ? libraryWindow : undefined,
     fileOperationRestoreFocusRef: contextMenuReturnFocusRef,
     fileOps,
     library,
@@ -937,7 +959,7 @@ export function App() {
           mode={previewViewState.mode}
           scale={previewViewState.scale}
           selectedName={formatPreviewTitle(library.selectedMedia.name, previewTitlePosition)}
-          shellActions={sidebarsHidden ? shellRightActions : undefined}
+          shellActions={sidebarsHidden && !workspaceActive ? shellRightActions : undefined}
           sidebarsHidden={sidebarsHidden}
           onBack={handleClosePreview}
           onGoNext={handlePreviewNext}
@@ -995,7 +1017,7 @@ export function App() {
         q={library.searchState.q}
         scanActive={library.scanActive}
         searchActive={library.searchActive}
-        shellActions={sidebarsHidden ? shellRightActions : undefined}
+        shellActions={sidebarsHidden && !workspaceActive ? shellRightActions : undefined}
         sidebarsHidden={sidebarsHidden}
         sort={library.searchState.sort}
         sortOpen={sortMenuOpen}
@@ -1011,7 +1033,8 @@ export function App() {
       <ShellTitlebarPrimaryActions
         activeLibraryColor={activeLibraryColor}
         activeLibraryIcon={activeLibraryIcon}
-        activeLibraryName={activeLibraryName}
+        activeLibraryName={workspace?.name ?? activeLibraryName}
+        showLibraryControls={!workspaceActive}
         librarySwitcherButtonRef={setLibrarySwitcherAnchor}
         librarySwitcherOpen={librarySwitcherOpen}
         onOpenLibrarySwitcher={openLibrarySwitcher}
@@ -1121,6 +1144,11 @@ export function App() {
           onOpenNotificationCenter={handleOpenNotificationCenter}
         />
         <LibrarySwitcher
+          workspaces={workspaces.map(item => ({ id: item.id, name: item.name, selected: workspaceId === item.id, enter: () => {
+            returningToLibrary.current = false;
+            setWorkspaceId(item.id);
+          } }))}
+          onReturnToLibrary={leaveWorkspace}
           notebookEnabled={notebookEnabled}
           anchor={librarySwitcherAnchor}
           autoFocus={librarySwitcherAutoFocus}
@@ -1150,10 +1178,16 @@ export function App() {
     <LiquidGlassLayer>
       <AppShell
         layout="library"
-        sidebarsHidden={shellSidebarsHidden}
-        inspectorHidden={notebookActive}
-        titlebarLeft={shellSidebarsHidden ? null : renderPrimaryTitlebarActions()}
-        titlebarCenter={notebookActive ? (
+        sidebarsHidden={workspaceActive || shellSidebarsHidden}
+        inspectorHidden={workspaceActive || notebookActive}
+        titlebarLeft={workspaceActive || shellSidebarsHidden ? null : renderPrimaryTitlebarActions()}
+        titlebarCenter={workspaceActive ? (
+          <div className="host-workspace-titlebar">
+            {renderPrimaryTitlebarActions()}
+            <div className="host-workspace-titlebar-slot" ref={setWorkspaceTitlebarTarget} />
+            {shellRightActions}
+          </div>
+        ) : notebookActive ? (
           <div className="notebook-shell-toolbar">
             {!notebookSidebarOpen && <ShellSidebarToggle sidebarsHidden label="展开笔记目录"
               onToggleSidebars={() => setNotebookSidebarOpen(true)} />}
@@ -1163,8 +1197,34 @@ export function App() {
           </div>
         ) : renderCenterTitlebar()}
         titlebarRight={notebookActive || sidebarsHidden ? null : shellRightActions}
-        sidebar={notebookActive ? <div className="notebook-sidebar-host" ref={setNotebookSidebarTarget} /> : renderSidebar()}
-        centerPane={
+        sidebar={workspaceActive ? null : notebookActive ? <div className="notebook-sidebar-host" ref={setNotebookSidebarTarget} /> : renderSidebar()}
+        centerPane={workspace ? (
+          <HostWorkspaceStage key={workspace.id} workspace={workspace} titlebarTarget={workspaceTitlebarTarget}
+            mediaLibraryUuid={activeLibraryKind === "media" ? activeLibraryId : null} onExit={onWorkspaceEnded}
+            content={{
+              leavingForLibrary: () => returningToLibrary.current,
+              // Reuse the active library and preview state. Only the outer shell owns
+              // the library switcher, window commands and overlay stack.
+              libraryWindow: <div className="host-library-window" ref={libraryWindow} tabIndex={-1}
+                role="region" aria-label={activeLibraryName || "Mangoo"} data-sidebar={!shellSidebarsHidden}>
+                <div className="host-library-toolbar">
+                  {!shellSidebarsHidden && <ShellSidebarToggle sidebarsHidden={false}
+                    onToggleSidebars={notebookActive ? () => setNotebookSidebarOpen(false) : toggleSidebars} />}
+                  {notebookActive && !notebookSidebarOpen && <ShellSidebarToggle sidebarsHidden
+                    onToggleSidebars={() => setNotebookSidebarOpen(true)} />}
+                  <strong title={activeLibraryName}>{activeLibraryName}</strong>
+                  <div className="shell-titlebar shell-titlebar-center">
+                    {notebookActive ? <div className="notebook-titlebar-tabs" ref={setNotebookTitlebarTarget} /> : renderCenterTitlebar()}
+                  </div>
+                </div>
+                {!shellSidebarsHidden && <div className="host-library-navigation">
+                  {notebookActive ? <div className="notebook-sidebar-host" ref={setNotebookSidebarTarget} /> : renderSidebar()}
+                </div>}
+                <div className="host-library-content">{renderCenterPane()}</div>
+                {!shellSidebarsHidden && !notebookActive && <div className="host-library-inspector">{renderRightPane()}</div>}
+              </div>
+            }} />
+        ) :
           <>
             {renderCenterPane()}
             <LibraryLoadingOverlay
@@ -1174,7 +1234,7 @@ export function App() {
             />
           </>
         }
-        rightPane={notebookActive ? null : renderRightPane()}
+        rightPane={workspaceActive || notebookActive ? null : renderRightPane()}
         overlays={<>{renderOverlays()}{pluginView.view}</>}
       />
     </LiquidGlassLayer>

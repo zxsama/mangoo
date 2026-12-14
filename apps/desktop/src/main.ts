@@ -36,6 +36,7 @@ import { parseFolderPickerRequest, showFolderPicker } from "./folder-picker.js";
 import { createCoreClient } from "@mangoo/core-client/node";
 import * as electronModule from "electron";
 import { createImageViewerHost, type ImageViewerHost } from "@mangoo/plugin-image-viewer/desktop";
+import { createInfiniteDesktopHost } from "@mangoo/plugin-infinite-desktop/desktop";
 import { BACKGROUND_LAUNCH_SWITCH, createTodoNotesHost, type TodoNotesHost } from "@mangoo/plugin-todo-notes/desktop";
 import { notificationPluginEntries, resolveNotificationPluginIntent } from "./plugin-notification-views.js";
 import { openPluginExternalLink, parsePluginExternalLinkInput } from "./plugin-external-link.js";
@@ -701,6 +702,7 @@ ipcMain.handle("mangoo:set-keep-acrylic-when-inactive", (event, enabled: unknown
   requireDesktopIpcAccess(event, "mangoo:set-keep-acrylic-when-inactive");
   if (typeof enabled !== "boolean") throw new TypeError("Expected a boolean window material preference");
   windowMaterial.setKeepAcrylicWhenInactive(enabled);
+  infiniteDesktop?.setKeepAcrylicWhenInactive(enabled);
 });
 
 ipcMain.handle("mangoo:open-settings-window", async (event) => {
@@ -1209,6 +1211,7 @@ async function createWindow(): Promise<void> {
         `--mangoo-core-url=${session.baseUrl}`,
         `--mangoo-session-token=${session.sessionToken}`,
         `--mangoo-window=main`,
+        ...(infiniteDesktop?.enabled ? ["--mangoo-workspace-windows=1"] : []),
         ...(isVisualHarnessEnabled() ? ["--mangoo-visual-harness=1"] : [])
       ]
     }
@@ -1249,6 +1252,7 @@ async function createWindow(): Promise<void> {
     }
   );
   window.webContents.on("render-process-gone", (_event, details) => {
+    infiniteDesktop?.invalidate();
     desktopLogger.error("renderer", "Main renderer process gone", {
       reason: details.reason,
       exitCode: details.exitCode
@@ -1260,6 +1264,7 @@ async function createWindow(): Promise<void> {
     "did-start-navigation",
     (_event, _url, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace) {
+        infiniteDesktop?.invalidate();
         mediaFocusCoordinator.failAll();
       }
     }
@@ -1281,6 +1286,12 @@ async function createWindow(): Promise<void> {
     }
   });
   window.on("close", closeAllSecondaryWindows);
+  window.on("close", () => infiniteDesktop?.invalidate());
+  const endNativePresentation = () => infiniteDesktop?.returnToCanvas();
+  window.on("focus", endNativePresentation);
+  window.on("move", endNativePresentation);
+  window.on("resize", endNativePresentation);
+  window.on("minimize", endNativePresentation);
 
   window.on("closed", () => {
     mediaFocusCoordinator.failAll();
@@ -1739,7 +1750,7 @@ async function startCoreSession(signal: AbortSignal, generation: number): Promis
         if (reusable) return reusable;
         throw new LifecycleCancelledError("Tracked Core changed before startup");
       }
-      pendingProcess = startCoreProcess(session, coreLogHandlerForSession(session));
+      pendingProcess = startCoreProcess(session, coreLogHandlerForSession(session), infiniteDesktop?.coreEnvironment);
       pendingCoreProcess = pendingProcess;
       await waitForCoreHealth(session.baseUrl, session.sessionToken, 12_000, signal);
       assertCurrentCoreGeneration(generation, signal);
@@ -2191,7 +2202,8 @@ function compositionBootstrapPlacement(placement: {
 }
 
 async function persistWindowState(): Promise<void> {
-  if (!mainWindow) return;
+  // Temporary workspace maximization and fullscreen must not replace the library's placement.
+  if (!mainWindow || mainWindow.isFullScreen() || infiniteDesktop?.isActive()) return;
   const maximized = mainWindow.isMaximized();
   const bounds = maximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
   const state: WindowState = {
@@ -2282,6 +2294,17 @@ if (identity.appUserModelId) {
 const hasSingleInstanceLock = !app.isPackaged || app.requestSingleInstanceLock();
 const windowMaterial = createWindowMaterial(userDataDir());
 const { applyWindowMaterial } = windowMaterial;
+declare const __MANGOO_INFINITE_DESKTOP_SHA256__: string;
+const helperProfile = process.env.MANGOO_CORE_PROFILE === "release" ? "release" : "debug";
+const helperRoot = app.isPackaged ? process.resourcesPath :
+  path.join(process.env.CARGO_TARGET_DIR ?? fileURLToPath(new URL("../../../target/", import.meta.url)), helperProfile);
+const infiniteDesktop = hasSingleInstanceLock && process.platform === "win32" ? createInfiniteDesktopHost(electronModule, {
+  binary: path.join(helperRoot, "desktop-helpers", "infinite-desktop", "mangoo-infinite-desktop.exe"),
+  expectedDigest: typeof __MANGOO_INFINITE_DESKTOP_SHA256__ === "string" ? __MANGOO_INFINITE_DESKTOP_SHA256__ : undefined,
+  packaged: app.isPackaged, dataDir: app.getPath("userData"), getCore: () => ensureCoreReady(), mainWindow: () => mainWindow,
+  expectedOrigin: core => new URL(process.env.MANGOO_WEB_URL ?? core.baseUrl).origin
+}) : null;
+infiniteDesktop?.setKeepAcrylicWhenInactive(windowMaterial.keepAcrylicWhenInactive);
 if (!hasSingleInstanceLock) {
   app.quit();
 }
@@ -2380,6 +2403,7 @@ if (app.isPackaged) {
 
 ipcMain.handle("mangoo:plugins-changed", async (event) => {
   requireDesktopIpcAccess(event, "mangoo:plugins-changed");
+  await infiniteDesktop?.refresh();
   // Disabling a plugin that owns the active Library kind can close that Library.
   if (coreSession) {
     await refreshActiveLibraryNotifications(coreSession).catch((error) =>
@@ -2412,6 +2436,10 @@ if (hasSingleInstanceLock) app
     app.on("browser-window-focus", () => { void wakeCoreSync("foreground"); });
     powerMonitor.on("resume", () => { void wakeCoreSync("foreground"); });
     powerMonitor.on("unlock-screen", () => { void wakeCoreSync("foreground"); });
+    powerMonitor.on("lock-screen", () => infiniteDesktop?.invalidate());
+    powerMonitor.on("suspend", () => infiniteDesktop?.invalidate());
+    if (coreSession) void infiniteDesktop?.reconcileReceipts(coreSession).catch(error =>
+      desktopLogger.warn("main", "[mangoo] workspace release pending:", error));
     emitMainStartupReady();
   })
   .catch(handleDesktopStartupFailure);
@@ -2679,6 +2707,7 @@ app.on("before-quit", (event) => {
     }
     void (async () => {
       try {
+        await infiniteDesktop?.close();
         await persistWindowState();
       } catch (error) {
         desktopLogger.warn("main", "[mangoo] window state persistence failed during shutdown:", error);

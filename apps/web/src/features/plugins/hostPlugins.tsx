@@ -18,6 +18,9 @@ interface HostPluginPanelProps {
 }
 
 const HOST_PLUGIN_PANELS: Record<string, ComponentType<HostPluginPanelProps>> = {
+  "com.mangoo.infinite-desktop": lazy(() =>
+    import("@mangoo/plugin-infinite-desktop/panel").then(module => ({ default: module.DesktopPanel }))
+  ),
   "com.mangoo.notebook": lazy(() =>
     import("@mangoo/plugin-notebook/panel").then((module) => ({ default: module.NotebookPanel }))
   ),

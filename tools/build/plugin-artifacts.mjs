@@ -9,10 +9,11 @@ export const PPM_PLUGIN_ID = "com.mangoo.ppm-decoder";
 export const IMAGE_VIEWER_PLUGIN_ID = "com.mangoo.image-viewer";
 export const NOTEBOOK_PLUGIN_ID = "com.mangoo.notebook";
 export const TODO_NOTES_PLUGIN_ID = "com.mangoo.todo-notes";
+export const INFINITE_DESKTOP_PLUGIN_ID = "com.mangoo.infinite-desktop";
 /** Host-engine built-ins: their artifact is only the manifest template. */
-export const HOST_ENGINE_PLUGIN_IDS = [IMAGE_VIEWER_PLUGIN_ID, NOTEBOOK_PLUGIN_ID, TODO_NOTES_PLUGIN_ID];
+export const HOST_ENGINE_PLUGIN_IDS = [IMAGE_VIEWER_PLUGIN_ID, NOTEBOOK_PLUGIN_ID, TODO_NOTES_PLUGIN_ID, ...(process.platform === "win32" && process.arch === "x64" ? [INFINITE_DESKTOP_PLUGIN_ID] : [])];
 /** Built-in defaults staged by build-bundled-plugins.mjs, in id order. */
-export const DEFAULT_PLUGIN_IDS = [FAKE_PLUGIN_ID, IMAGE_VIEWER_PLUGIN_ID, NOTEBOOK_PLUGIN_ID, PPM_PLUGIN_ID, TODO_NOTES_PLUGIN_ID];
+export const DEFAULT_PLUGIN_IDS = [FAKE_PLUGIN_ID, PPM_PLUGIN_ID, ...HOST_ENGINE_PLUGIN_IDS].sort();
 /** Compiled-trust marker for a Host-engine plugin, which has no executable. */
 export const HOST_ENGINE_SHA256 = "0".repeat(64);
 const ID = /^[a-z0-9]+(\.[a-z0-9][a-z0-9-]*)+$/;
@@ -139,6 +140,7 @@ export function validateArtifact(pluginRoot, platform = currentPlatform()) {
   assertNoLinks(manifestPath);
   const manifestBytes = readBounded(manifestPath, 256 * 1024, "plugin manifest");
   const manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes));
+  if (manifest.id === INFINITE_DESKTOP_PLUGIN_ID && platform !== "windowsX64") throw new Error("infinite desktop requires Windows x64");
   if (manifest.manifestVersion === 2 && manifest.engine === "host") return validateHostArtifact(root, manifest, manifestBytes, platform);
   if (manifest.manifestVersion !== 2 || manifest.engine !== "process") throw new Error("plugin artifact must use process manifest v2");
   if (typeof manifest.id !== "string" || manifest.id.length > 255 || !ID.test(manifest.id)) throw new Error("invalid plugin id");

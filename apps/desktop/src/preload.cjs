@@ -282,6 +282,15 @@ const imageViewerWindowBridge = {
 };
 const fullBridge = {
   ...commonWindowBridge,
+  ...(windowRole === "main" && readArg("--mangoo-workspace-windows=") === "1" ? {
+    infiniteDesktop: {
+      open: () => ipcRenderer.invoke("mangoo:infinite-desktop", "open"),
+      admitMedia: (session, files) => ipcRenderer.invoke("mangoo:infinite-desktop-media-drop", session,
+        files.map(file => webUtils.getPathForFile(file))),
+      call: (session, operation, argument, rect) => ipcRenderer.invoke("mangoo:infinite-desktop", operation, session, argument, rect),
+      subscribe: (listener) => subscribe("mangoo:infinite-desktop-event", listener)
+    }
+  } : {}),
   notifyPluginsChanged: () => ipcRenderer.invoke("mangoo:plugins-changed"),
   imageViewerHost: imageViewerHostBridge,
   todoNotesHost: todoNotesHostBridge,

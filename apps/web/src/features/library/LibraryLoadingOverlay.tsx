@@ -11,11 +11,15 @@ const PHASE_TEXT: Record<string, string> = {
 export function LibraryLoadingOverlay({
   phase,
   onRetry,
-  onSwitchLibrary
+  onSwitchLibrary,
+  openingLabel = PHASE_TEXT["opening-library"],
+  switchLabel = "切换其它库"
 }: {
   phase: LibraryLoadPhase;
   onRetry: () => void;
   onSwitchLibrary: (source: HTMLButtonElement, autoFocus: boolean) => void;
+  openingLabel?: string;
+  switchLabel?: string;
 }) {
   if (phase === "ready") return null;
   const error = isErrorPhase(phase);
@@ -46,14 +50,14 @@ export function LibraryLoadingOverlay({
                 type="button"
                 onClick={(event) => onSwitchLibrary(event.currentTarget, event.detail === 0)}
               >
-                切换其它库
+                {switchLabel}
               </LiquidGlassButton>
             </div>
           </>
         ) : (
           <>
             <Loader2 className="library-loading-spinner" aria-hidden="true" size={22} />
-            <div className="library-loading-text">{PHASE_TEXT[phase] ?? "加载中…"}</div>
+            <div className="library-loading-text">{phase === "opening-library" ? openingLabel : PHASE_TEXT[phase] ?? "加载中…"}</div>
           </>
         )}
       </LiquidGlassSurface>

@@ -57,6 +57,8 @@ const LIBRARY_SWITCHER_FALLBACK_ANCHOR = pointOverlayAnchor(
 );
 
 export interface LibrarySwitcherProps {
+  workspaces?: { id: string; name: string; selected: boolean; enter: () => void }[];
+  onReturnToLibrary?: () => void;
   notebookEnabled: boolean;
   anchor: HTMLElement | null;
   autoFocus: boolean;
@@ -79,6 +81,8 @@ function ensureDesktopMutationSucceeded(
 }
 
 export function LibrarySwitcher({
+  workspaces = [],
+  onReturnToLibrary,
   anchor,
   autoFocus,
   notebookEnabled,
@@ -215,10 +219,15 @@ export function LibrarySwitcher({
   const removePending = interaction.remove.kind === "pending";
 
   async function onSwitch(item: LibrarySummary) {
-    if (item.active || item.availability !== "available") return;
+    if (item.availability !== "available") return;
+    if (item.active) {
+      if (workspaces.some(workspace => workspace.selected)) { onClose(); onReturnToLibrary?.(); }
+      return;
+    }
     onClose();
     await runMutation("library-switch", item.libraryUuid, async () => {
       ensureDesktopMutationSucceeded(await switchLibrary(item.libraryUuid), "Library switch failed");
+      onReturnToLibrary?.();
     });
   }
 
@@ -349,12 +358,12 @@ export function LibrarySwitcher({
     return (
       <li
         aria-disabled={forgetPending || undefined}
-        className={`library-switcher-row${item.active ? " active" : ""}`}
+        className={`library-switcher-row${item.active && !workspaces.some(w => w.selected) ? " active" : ""}`}
         data-interactive-pointer-owner="true"
         key={item.libraryUuid}
       >
         <button
-          aria-current={item.active ? "true" : undefined}
+          aria-current={item.active && !workspaces.some(w => w.selected) ? "true" : undefined}
           className="library-switcher-main"
           disabled={loading || item.availability !== "available" || forgetPending}
           onClick={() => void onSwitch(item)}
@@ -366,7 +375,7 @@ export function LibrarySwitcher({
             <span className="library-switcher-name">{item.name}</span>
             <span className="library-switcher-path">{item.kind === "notes" ? "笔记库 · " : ""}{item.databasePath}</span>
           </span>
-          {item.active ? <Check aria-label="当前资源库" className="library-switcher-check" size={16} /> : null}
+          {item.active && !workspaces.some(w => w.selected) ? <Check aria-label="当前资源库" className="library-switcher-check" size={16} /> : null}
         </button>
         <button
           aria-controls={menuId}
@@ -441,6 +450,16 @@ export function LibrarySwitcher({
           {closeButton}
         </div>
         <ul aria-busy={loading} aria-label="资源库列表" className="library-switcher-list">{libraryRows}</ul>
+        {workspaces.filter(w => w.name.includes(query.trim())).map(w => (
+          <div className="library-switcher-footer" key={w.id} role="group" aria-label="插件工作区">
+            <button type="button" className="library-switcher-footer-action" data-interactive-pointer-target="true"
+              aria-current={w.selected || undefined} onClick={() => { onClose(); w.enter(); }}>
+              <Library size={18} aria-hidden="true" /><span data-button-content>{w.name}</span>{w.selected && <Check size={16} />}
+            </button>
+          </div>
+        ))}
+        {!libs.length && workspaces.some(w => w.selected) && <button type="button" className="library-switcher-footer-action"
+          data-interactive-pointer-target="true" onClick={() => { onClose(); onReturnToLibrary?.(); openManagedLibraryWizard("media"); }}>返回选库</button>}
         {loading && libs.length === 0 ? <div className="library-switcher-status" role="status">正在加载资源库…</div> : !loading && filtered.length === 0 ? <div className="library-switcher-status" role="status">{query.trim() ? "未找到匹配的资源库" : "还没有资源库"}</div> : null}
         {error && !menu ? <div className="library-switcher-status" role="alert">{error}<button data-interactive-pointer-target="true" onClick={() => void reload()} type="button"><span data-button-content>重试</span></button></div> : null}
         <footer className="library-switcher-footer">{footerActions}</footer>
@@ -509,6 +528,7 @@ export function LibrarySwitcher({
       </ModalSurface>
       <OpenLibraryDialog onClose={() => { setOpenDialog(false); overlays.closeRoot("managed-library"); }} onFailure={(cause) => void reportFailure("library-open", "managed-root", cause)} onOpened={() => { setFirstRun(false); void reload(); }} open={openDialog} restoreFocusRef={wizardRestoreFocusRef} />
       <ManagedLibraryWizard
+        workspaceActions={workspaces.map(w => ({ name: w.name, enter: () => { closeManagedLibraryWizard(); w.enter(); } }))}
         key={creationKind}
         kind={creationKind}
         onOpenPlugins={getDesktopBridge()?.openPluginsWindow ? () => { void openPluginsWindow(); } : undefined}

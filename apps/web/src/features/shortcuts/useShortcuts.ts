@@ -9,6 +9,7 @@ import {
 
 export interface UseShortcutsOptions {
   enabled?: boolean;
+  scope?: React.RefObject<HTMLElement>;
   library: LibraryState;
   fileOps: FileOpsController;
   previewOpen: boolean;
@@ -54,6 +55,7 @@ export function beginFileOperationOverlay({
  */
 export function useShortcuts({
   enabled = true,
+  scope,
   fileOps,
   library,
   onClosePreview,
@@ -70,6 +72,7 @@ export function useShortcuts({
   useEffect(() => {
     if (!enabled) return;
     function handler(event: KeyboardEvent) {
+      if (scope && (!(event.target instanceof Node) || !scope.current?.contains(event.target))) return;
       // Registered overlay surfaces own their keyboard interaction. In particular,
       // Tab must navigate their controls instead of toggling the Library sidebars.
       if (event.defaultPrevented ||
@@ -215,7 +218,7 @@ export function useShortcuts({
 
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [enabled,
+  }, [enabled, scope,
     bindings,
     fileOperationRestoreFocusRef,
     fileOps,

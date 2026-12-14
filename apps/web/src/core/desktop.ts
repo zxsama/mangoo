@@ -102,6 +102,7 @@ export interface DesktopShellActions {
 }
 
 export interface MangooDesktopBridge {
+  infiniteDesktop?: import("@mangoo/plugin-infinite-desktop/workspace").WorkspaceTransport;
   listNotificationPluginEntries?: () => Promise<NotificationPluginEntry[]>;
   openNotificationPluginView?: (request: NotificationPluginOpenRequest) => Promise<boolean>;
   onPluginViewIntent?: (callback: (intent: PluginViewWindowIntent) => void) => () => void;

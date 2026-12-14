@@ -30,6 +30,7 @@ type FormError = { field: "name" | "root" | "content" | "form"; rootIndex?: numb
 export interface ManagedLibraryWizardProps {
   kind?: "media" | "notes";
   onOpenPlugins?: () => void;
+  workspaceActions?: { name: string; enter: () => void }[];
   onChangeKind?: (kind: "media" | "notes") => void;
   firstRun?: boolean;
   onClose: () => void;
@@ -40,7 +41,7 @@ export interface ManagedLibraryWizardProps {
   restoreFocusRef?: RefObject<HTMLElement | null>;
 }
 
-export function ManagedLibraryWizard({ kind = "media", onOpenPlugins, onChangeKind, firstRun = false, onClose, onCreated, onFailure, onOpenExisting, open, restoreFocusRef }: ManagedLibraryWizardProps) {
+export function ManagedLibraryWizard({ kind = "media", workspaceActions, onOpenPlugins, onChangeKind, firstRun = false, onClose, onCreated, onFailure, onOpenExisting, open, restoreFocusRef }: ManagedLibraryWizardProps) {
   const [name, setName] = useState("");
   const [paths, setPaths] = useState(initialLibraryPathDraft);
   const [resolving, setResolving] = useState(false);
@@ -255,6 +256,7 @@ export function ManagedLibraryWizard({ kind = "media", onOpenPlugins, onChangeKi
     <OverlayDialogActions className="managed-library-wizard-actions">
       <span className="managed-library-submit-status" data-quiet={!status} id="managed-library-submit-status" role="status">{status}</span>
       <div className="managed-library-action-buttons">
+          {firstRun && workspaceActions?.map(w => <LiquidGlassButton key={w.name} disabled={busy} onClick={w.enter} type="button">{w.name}</LiquidGlassButton>)}
       {firstRun && onOpenPlugins && !onChangeKind && <LiquidGlassButton disabled={busy} onClick={onOpenPlugins} type="button">管理插件…</LiquidGlassButton>}
       {firstRun && onOpenExisting ? <LiquidGlassButton disabled={busy} onClick={onOpenExisting} type="button">打开已有资源库…</LiquidGlassButton> : null}
       {!firstRun ? <LiquidGlassButton disabled={busy} onClick={onClose} type="button">取消</LiquidGlassButton> : null}

@@ -4462,6 +4462,88 @@ if (glassPointerActiveBlocks.some((block) => /--glass-border-current/.test(block
   fail("liquid glass pointer hover must not switch the entire surface border to the strong color");
 }
 
+{
+  const workspace = "bundled-plugins/com.mangoo.infinite-desktop/src/web/";
+  const css = ["workspace", "media", "menus", "titlebar"].map(name => read(workspace + name + ".css")).join("\n");
+  for (const selector of [".infd-workspace", ".infd-canvas", '.infd-card[data-kind="media"]']) {
+    const rules = cssBlocksForExactSelector(css, selector).join("\n");
+    if (!/background:\s*transparent\s*;/.test(rules) || /backdrop-filter\s*:/.test(rules)) {
+      fail(selector + " must keep the shell visible and media sharp");
+    }
+    if (selector.includes("media") && !/border:\s*0\s*;/.test(rules)) fail("canvas media must remain borderless");
+  }
+  if (/:hover[^{}]*\{[^{}]*\b(?:background(?:-color)?|border(?:-color)?|box-shadow)\s*:/.test(stripCssComments(css))) {
+    fail("infinite desktop hover must use the shared pointer highlight");
+  }
+  for (const [file, primitive] of [["DesktopMenu", "AnchoredOverlay"], ["WorkspaceDialogs", "ModalSurface"],
+    ["mediaView", "LiquidGlassSurface"], ["WorkspaceTitlebar", "LiquidGlassButton"], ["WindowDock", "LiquidGlassSurface"]]) {
+    if (!read(workspace + file + ".tsx").includes("<" + primitive)) fail(file + " must use the shared " + primitive);
+  }
+  if (/<(?:MediaDialog|MediaPicker)\b|Control\+I/.test(["Canvas", "WorkspaceTitlebar", "InfiniteDesktopWorkspace", "mediaView"]
+    .map(file => read(workspace + file + ".tsx")).join("\n")) ||
+    !read(workspace + "mediaView.tsx").includes("<VideoPlaybackControls") ||
+    !read(workspace + "Canvas.tsx").includes("droppedMedia(e.dataTransfer)")) {
+    fail("canvas media must support direct drops and shared video controls without a second picker");
+  }
+  if (!read("apps/web/src/design/buttonIconArtwork.css").includes('[data-button-icon="HandPalm"]')) {
+    fail("generate button icon artwork for the canvas hand tool");
+  }
+  const spatialCard = cssBlocksForExactSelector(css, ".infd-card.liquid-glass").join("\n");
+  if (!/transition:\s*none\s*;/.test(spatialCard) ||
+      /\.infd-card[^{}]*\{[^{}]*\btransition:\s*[^;]*(?:left|top|width|height|transform|\ball\b)/.test(stripCssComments(css))) {
+    fail("canvas cards, captions and map markers must share geometry without independent CSS motion");
+  }
+  const map = cssBlocksForExactSelector(css, ".infd-minimap .infd-map").join("\n");
+  for (const selector of [".infd-dock.liquid-glass", ".infd-dock-preview.liquid-glass"]) {
+    const surface = cssBlocksForExactSelector(css, selector).join("\n");
+    if (!surface.includes("var(--glass-control-blur)") || !surface.includes("var(--radius-panel)") ||
+        !/transition:\s*none\s*;/.test(surface)) {
+      fail(selector + " must use shared frosted glass with no independent positioning animation");
+    }
+  }
+  if (!/border:\s*0\s*;/.test(map) || !/overflow:\s*clip\s*;/.test(map) || !map.includes("var(--glass-control-blur)")) {
+    fail("the canvas map needs a single clipped glass surface without an outer frame");
+  }
+  const embedded = read("apps/web/src/styles.css");
+  const innerTitle = cssBlocksForExactSelector(embedded, ".host-library-window .shell-titlebar").join("\n");
+  if (!/app-region:\s*no-drag/.test(innerTitle)) {
+    fail("the library window inside the canvas must not drag the OS shell");
+  }
+  if (!cssBlocksForExactSelector(css, ".infd-canvas .infd-bearing").some(rule =>
+    rule.includes("var(--glass-side-fill)") && rule.includes("var(--glass-control-blur)"))) {
+    fail("offscreen window buttons must follow the glass theme");
+  }
+  const native = "bundled-plugins/com.mangoo.infinite-desktop/native/";
+  const picker = read(native + "PickerSurface.cs");
+  if (!desktopMain.includes("infiniteDesktop?.setKeepAcrylicWhenInactive") ||
+      !read(native + "Program.cs").includes("PickerSurface.SetKeepAcrylicWhenInactive") ||
+      !picker.includes("keepAcrylicWhenInactive") || !picker.includes("Activated +=") || !picker.includes("Deactivated +=")) {
+    fail("Native workspace windows must inherit the host preference for inactive acrylic");
+  }
+  if (!picker.includes("DwmSetWindowAttribute(hwnd, 38, ref acrylic") ||
+      !picker.includes("theme.Solid") || !picker.includes("SystemParameters.HighContrast") ||
+      !picker.includes("editMenu.Opened += StylePopup") || !picker.includes("ToolTip.OpenedEvent") ||
+      !picker.includes("Backdrop(source)")) {
+    fail("Windows workspace dialogs, text menus and tooltips need the shared acrylic backdrop and solid fallback");
+  }
+  for (const [file, surface] of [["Picker", "Picker"], ["Picker", "DropStrip"], ["TargetPicker", "TargetPicker"],
+    ["CaptionGlass", "CaptionGlass"]]) {
+    if (!read(native + file + ".cs").includes("class " + surface + " : PickerSurface")) {
+      fail(surface + " must use the shared native picker material");
+    }
+  }
+  const caption = cssBlocksForExactSelector(css, ".infd-card [data-caption-controls]").join("\n");
+  if (!/background:\s*transparent\s*;/.test(caption) || !caption.includes("--glass-control-blur") ||
+      !caption.includes("border-radius: var(") || !picker.includes("if (compact) return Brushes.Transparent") ||
+      !read(native + "CaptionGlass.cs").includes("ClipOverlay(")) {
+    fail("floating caption controls require one rounded glass surface without a separate color plate");
+  }
+  const pickerStyles = read(native + "PickerStyles.xaml");
+  if (/Property="IsMouseOver"/.test(pickerStyles) || !pickerStyles.includes('Background="{DynamicResource PopupFill}"')) {
+    fail("native picker actions must share their pointer highlight and popup material");
+  }
+}
+
 if (!process.exitCode) {
   console.log("PASS: UI liquid glass design boundaries");
 }

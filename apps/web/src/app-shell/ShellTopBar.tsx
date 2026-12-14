@@ -120,6 +120,7 @@ export function ShellSidebarToggle({
 }
 
 export function ShellTitlebarPrimaryActions({
+  showLibraryControls = true,
   locateLabel = "Locate current folder",
   sidebarToggleLabel,
   activeLibraryColor,
@@ -135,6 +136,7 @@ export function ShellTitlebarPrimaryActions({
   onToggleSidebars
 }: {
   locateLabel?: string;
+  showLibraryControls?: boolean;
   sidebarToggleLabel?: string;
   activeLibraryColor?: string;
   activeLibraryIcon?: string;
@@ -198,7 +200,7 @@ export function ShellTitlebarPrimaryActions({
         >
           <Settings {...titlebarIcon.settings} />
         </LiquidGlassButton>
-        <div
+        {showLibraryControls && <><div
           aria-hidden="true"
           className="shell-titlebar-utility-separator"
         />
@@ -218,6 +220,7 @@ export function ShellTitlebarPrimaryActions({
           sidebarsHidden={sidebarsHidden}
           onToggleSidebars={onToggleSidebars}
         />
+        </>}
       </div>
     </div>
   );

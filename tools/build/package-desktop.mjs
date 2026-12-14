@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { assertCoreTrust, assertNoLinks, INVENTORY_FILE, readInventory, sha256 } from "./plugin-artifacts.mjs";
 
 import { installWindowsRuntimes, staticWindowsDirectory } from "./windows-release.mjs";
+import { helperDirectory, helperFilename, readDesktopHelper, verifyDesktopHelper, verifyHelperProtocol } from "./infinite-desktop-helper.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const releaseDir = path.resolve(root, process.env.CARGO_TARGET_DIR ?? "target", "release");
@@ -56,6 +57,8 @@ for (const plugin of inventory.plugins.filter(p => ["com.mangoo.fake-sync", "com
   if (sha256(fs.readFileSync(binary)) !== plugin.sha256) throw new Error("Rebuild the bundled release plugins and release Core to refresh the Windows static binaries and trust inventory");
 }
 assertCoreTrust(path.join(releaseDir, "mangoo-core.exe"), inventory);
+const helper = readDesktopHelper(releaseDir);
+if (!inventory.plugins.some((plugin) => plugin.id === "com.mangoo.infinite-desktop" && plugin.platform === "windowsX64")) throw new Error("infinite desktop manifest missing from Windows release");
 assertFile(iconIco, "Windows icon");
 assertFile(iconPng, "window icon");
 assertFile(path.join(electronDist, "electron.exe"), "local Electron distribution");
@@ -71,6 +74,7 @@ await buildJavaScript({
     path.join(desktopDir, "src", "notification-store-worker.ts")
   ],
   bundle: true,
+  define: { __MANGOO_INFINITE_DESKTOP_SHA256__: JSON.stringify(helper.sha256) },
   platform: "node",
   format: "esm",
   target: "node22",
@@ -119,6 +123,7 @@ await buildElectron({
     files: ["package.json", "dist/**/*"],
     asar: true,
     extraResources: [
+      { from: path.join(releaseDir, helperDirectory, helperFilename), to: helperDirectory + "/" + helperFilename },
       {
         from: path.join(root, "apps", "web", "dist"),
         to: "web"
@@ -166,6 +171,9 @@ for (const [relativePath, label] of [
   assertFile(path.join(outputDir, "win-unpacked", ...relativePath.split("/")), label);
 }
 installWindowsRuntimes(path.join(outputDir, "win-unpacked"));
+const archive = fs.readFileSync(path.join(outputDir, "win-unpacked", "resources", "app.asar"));
+if (!archive.includes(Buffer.from(helper.sha256))) throw new Error("packaged Desktop is missing the pinned helper digest");
+verifyHelperProtocol(verifyDesktopHelper(path.join(outputDir, "win-unpacked", "resources", helperDirectory), helper.sha256));
 const packagedInventory = readInventory(path.join(outputDir, "win-unpacked", "resources", "core", "bundled-plugins"));
 if (JSON.stringify(packagedInventory) !== JSON.stringify(inventory)) throw new Error("packaged plugin inventory differs from release build");
 assertCoreTrust(path.join(outputDir, "win-unpacked", "resources", "core", "mangoo-core.exe"), packagedInventory);

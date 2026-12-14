@@ -6,6 +6,7 @@ import process from "node:process";
 import { assertNoLinks, currentPlatform, DEFAULT_PLUGIN_IDS, FAKE_PLUGIN_ID, HOST_ENGINE_PLUGIN_IDS, PPM_PLUGIN_ID, parsePluginArgs, sha256, stageArtifacts, validateArtifact, validateSelection } from "./plugin-artifacts.mjs";
 
 import { buildStaticWindowsComponents, staticWindowsDirectory } from "./windows-release.mjs";
+import { buildDesktopHelper } from "./infinite-desktop-helper.mjs";
 
 const root = process.cwd();
 const options = parsePluginArgs(process.argv.slice(2));
@@ -25,6 +26,7 @@ if (staticWindowsRelease) {
     cwd: root, stdio: "inherit", shell: false, windowsHide: true,
   });
 }
+if (platform === "windowsX64") buildDesktopHelper(root, path.join(targetRoot, profile), { reuseBuild: profile === "debug" });
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mangoo-bundle-"));
 let inventory;
 try {

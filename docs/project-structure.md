@@ -40,6 +40,7 @@ packages/
 docs/               Product, architecture, decisions, benchmark reports.
 tests/
   desktop/          Desktop capture, plugin UI and live media-grid checks.
+  infinite-desktop/ Windows workspace, helper and lease scenarios.
   media/            File browsing, decoding and video playback.
   notebook/         Editor and reader scenarios, including Office fixtures.
   support/          Desktop launch and evidence helpers shared with benchmarks.
@@ -62,6 +63,7 @@ tools/
 - `crates/core/src/plugins/runtime` owns verified plugin process launch, framed RPC/binary streams, provider adaptation, and supervision. `crates/core/tests` exercises real child-process and process-tree faults rather than replacing those boundaries with mocks.
 - `crates/fake-provider` implements the portable child-process conformance target. `bundled-plugins` supplies its manifest template; `tools/build/build-bundled-plugins.mjs` produces the executable bundle and exact build-time trust hash under Cargo's target directory.
 - `bundled-plugins/com.mangoo.notebook/` includes the notebook Host plugin manifest and editor.
+- `bundled-plugins/com.mangoo.infinite-desktop/` owns the Windows workspace, canvas layout, launcher targets, desktop session bridge and native window helper. Its Windows fixture and isolated Electron acceptance harness exercise real external windows.
 - A notebook Library uses a v3 disk marker, a v2 cloud descriptor, `kind: "notes"`, and an empty content-root list. Media libraries retain the v2 marker and v1 cloud descriptor. Its catalog carries documents and collected attachments through the Library sync protocol. Notebook checkpoints larger than 4 MiB travel as immutable SHA-256-addressed parts and a verified index. When the list of parts fills a page, the checkpoint uses independently fetched index pages. Reassembly validates each part and the complete file on temporary storage. The logical catalog and history still require memory for verification.
 - `tools/build/plugin-artifacts.mjs` validates explicitly selected external artifacts for the current platform. `build-bundled-plugins.mjs --external-plugin <artifact-root>` stages them and updates compiled trust; Core must be rebuilt after this selection. `tools/dev/run-prod.mjs --external-plugin <artifact-root>` carries the selection through the packaged launch in the required build order.
 - Future Rust crates should be split out only after the module boundaries are stable and tests show real separation pressure.
