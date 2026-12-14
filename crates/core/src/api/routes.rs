@@ -200,6 +200,11 @@ pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/file-ops",
     "/api/notifications/outbox",
     "/api/notifications/outbox/ack",
+    "/api/host/workspace-leases/pending",
+    "/api/host/workspace-leases/open",
+    "/api/host/workspace-leases/renew",
+    "/api/host/workspace-leases/release",
+    "/api/host/workspace-leases/{pluginId}",
     "/api/plugins",
     "/api/plugins/discover",
     "/api/plugins/{pluginId}",
@@ -1043,6 +1048,7 @@ pub fn router(state: AppState) -> Router {
             "/api/notifications/outbox/ack",
             post(acknowledge_notification_outbox),
         )
+        .merge(super::workspace_leases::router())
         .route("/api/plugins", get(list_plugins))
         .route("/api/plugins/discover", post(discover_plugins))
         .route(

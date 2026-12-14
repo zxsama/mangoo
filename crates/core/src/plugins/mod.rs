@@ -79,6 +79,7 @@ pub fn reconcile_bundled(
     bundled_root: &Path,
 ) -> (usize, Vec<DiscoveryErrorEntry>) {
     if !runtime::process::is_bundled_root(bundled_root) {
+        let _ = registry.update_workspace_manifest(false);
         return (
             0,
             vec![DiscoveryErrorEntry {
@@ -94,6 +95,7 @@ pub fn reconcile_bundled(
     };
     let (records, mut errors) = discover(bundled_root);
     let mut registered = 0;
+    let mut workspace_verified = false;
     for record in records {
         let plugin_root = record.manifest_path.parent().unwrap_or(bundled_root);
         if record.engine == manifest::Engine::Host {
@@ -103,19 +105,24 @@ pub fn reconcile_bundled(
                 platform,
                 runtime::trust::embedded_trust_registry(),
             ) {
-                Ok(()) => match register_verified(
-                    registry,
-                    &record,
-                    plugin_root,
-                    HOST_ENGINE_ENTRY,
-                    &[0; 32],
-                ) {
-                    Ok(()) => registered += 1,
-                    Err(message) => errors.push(DiscoveryErrorEntry {
-                        manifest_path: record.manifest_path.clone(),
-                        message,
-                    }),
-                },
+                Ok(()) => {
+                    match register_verified(
+                        registry,
+                        &record,
+                        plugin_root,
+                        HOST_ENGINE_ENTRY,
+                        &[0; 32],
+                    ) {
+                        Ok(()) => {
+                            registered += 1;
+                            workspace_verified |= record.id == crate::workspace_leases::PLUGIN_ID;
+                        }
+                        Err(message) => errors.push(DiscoveryErrorEntry {
+                            manifest_path: record.manifest_path.clone(),
+                            message,
+                        }),
+                    }
+                }
                 Err(error) => errors.push(DiscoveryErrorEntry {
                     manifest_path: record.manifest_path.clone(),
                     message: format!("bundled trust verification failed: {error:?}"),
@@ -173,6 +180,12 @@ pub fn reconcile_bundled(
                 message: format!("bundled trust verification failed: {error:?}"),
             }),
         }
+    }
+    if let Err(error) = registry.update_workspace_manifest(workspace_verified) {
+        errors.push(DiscoveryErrorEntry {
+            manifest_path: bundled_root.join(crate::workspace_leases::PLUGIN_ID),
+            message: error.to_string(),
+        });
     }
     (registered, errors)
 }

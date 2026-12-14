@@ -9,6 +9,7 @@ export type {
   PreviewResourceOptions
 } from "./client.ts";
 export type {
+  WorkspaceLease, WorkspaceLeaseFence, WorkspaceLeaseOpen, WorkspaceLeaseRelease, WorkspaceWindowOutcome, WorkspaceReleaseStatus, WorkspaceReleaseReceipt,
   AcceptedRootResponse,
   PlaybackSession,
   ActiveLibraryResponse,

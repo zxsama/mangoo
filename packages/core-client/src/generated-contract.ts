@@ -736,7 +736,35 @@ export interface ListFileOperationsParams {
   cursor?: string;
 }
 
-export type PluginCapability = "sync-provider.v1" | "file-decoder.v1" | "image-viewer.v1" | "todo-notes.v1" | "notebook.v1";
+export type PluginCapability = "sync-provider.v1" | "file-decoder.v1" | "image-viewer.v1" | "todo-notes.v1" | "notebook.v1" | "infinite-desktop.v1";
+export interface WorkspaceLeaseOpen {
+  pluginId: "com.mangoo.infinite-desktop";
+  requestId?: string;
+}
+export interface WorkspaceLeaseFence {
+  sessionId: string;
+  bootId: string;
+  lifecycleEpoch: number;
+}
+export interface WorkspaceLease extends WorkspaceLeaseFence {
+  ttlMs: number;
+}
+export interface WorkspaceWindowOutcome {
+  objectId: string;
+  status: "restored" | "exited" | "left-in-windows" | "position-unconfirmed";
+}
+export interface WorkspaceLeaseRelease extends WorkspaceLeaseFence {
+  outcomes: WorkspaceWindowOutcome[];
+}
+export interface WorkspaceReleaseReceipt {
+  sessionId: string;
+  releasedAt: number;
+  outcomes: WorkspaceWindowOutcome[];
+}
+export interface WorkspaceReleaseStatus {
+  pendingCount: number;
+  lastRelease: WorkspaceReleaseReceipt | null;
+}
 export type PluginRuntimeState =
   | "disabled"
   | "stopping"
@@ -764,6 +792,8 @@ export type PluginPermission =
   | { kind: "file-association"; scope: "current-user" }
   | { kind: "library-data"; access: "plugin-records" }
   | { kind: "system-tray"; scope: "current-session" }
+  | { kind: "desktop-windows"; scope: "user-selected" }
+  | { kind: "desktop-launch"; scope: "user-selected" }
   | { kind: "login-item"; scope: "current-user" };
 
 /** Top-level fields of a plugin record (at most 64; 160 KiB per serialized value). */

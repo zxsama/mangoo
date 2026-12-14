@@ -40,6 +40,7 @@ const HOST_MIGRATION_0021: &str =
     include_str!("../host_migrations/0021_library_registration_visibility.sql");
 const HOST_MIGRATION_0022: &str =
     include_str!("../host_migrations/0022_separated_library_storage.sql");
+const HOST_MIGRATION_0025: &str = include_str!("../host_migrations/0025_workspace_leases.sql");
 const HOST_MIGRATION_0024: &str = include_str!("../host_migrations/0024_notebook_libraries.sql");
 const HOST_MIGRATION_0023: &str = include_str!("../host_migrations/0023_host_plugin_records.sql");
 
@@ -1368,6 +1369,7 @@ pub struct RootComparisonItemRecord {
 
 pub struct HostRegistry {
     pub(crate) connection: Mutex<Connection>,
+    pub(crate) workspace: crate::workspace_leases::WorkspaceControl,
 }
 
 fn permissions_match(
@@ -5548,7 +5550,7 @@ impl HostRegistry {
             )?;
             // Host-engine plugins have no process supervisor to advance them
             // out of starting, so settle them here or they stay unusable.
-            Self::settle_host_engine_runtime(&transaction, &plugin_id)?;
+            self.settle_host_engine_runtime(&transaction, &plugin_id)?;
         }
         transaction.commit()?;
         Ok(changed)
@@ -5801,7 +5803,7 @@ impl HostRegistry {
                     params![now, plugin.plugin_id],
                 )?;
             }
-            Self::settle_host_engine_runtime(&transaction, plugin.plugin_id)?;
+            self.settle_host_engine_runtime(&transaction, plugin.plugin_id)?;
         }
         transaction.commit()?;
         Ok(())
@@ -5869,7 +5871,7 @@ impl HostRegistry {
             params![state, now, plugin_id],
         )?;
         let fences = pause_plugin_bindings_in_transaction(&transaction, plugin_id)?;
-        Self::settle_host_engine_runtime(&transaction, plugin_id)?;
+        self.settle_host_engine_runtime(&transaction, plugin_id)?;
         transaction.commit()?;
         Ok(fences)
     }
@@ -5893,9 +5895,9 @@ impl HostRegistry {
     pub fn list_host_plugins(&self) -> anyhow::Result<Vec<HostPluginProjection>> {
         let connection = self.connection.lock().unwrap_or_else(|p| p.into_inner());
         let mut statement = connection.prepare(
-            "SELECT i.plugin_id,i.selected_version,i.known_good_version,i.enabled_intent,i.requested_permissions_json,i.granted_permissions_json,CASE WHEN r.stop_pending=1 THEN 'stopping' ELSE r.state END,a.auth_state,a.account_uuid,a.display_name,r.backoff_until,r.last_healthy_at,r.last_error_code,r.last_error_detail,r.capabilities_json,a.account_kind,v.manifest_json,i.lifecycle_epoch FROM plugin_installations i JOIN plugin_runtime_state r ON r.plugin_id=i.plugin_id LEFT JOIN plugin_accounts a ON a.plugin_id=i.plugin_id LEFT JOIN plugin_versions v ON v.plugin_id=i.plugin_id AND v.version=i.selected_version ORDER BY i.plugin_id",
+            "SELECT i.plugin_id,i.selected_version,i.known_good_version,i.enabled_intent,i.requested_permissions_json,i.granted_permissions_json,CASE WHEN r.stop_pending=1 OR EXISTS(SELECT 1 FROM workspace_leases w WHERE w.plugin_id=i.plugin_id AND w.released_at IS NULL AND (r.state<>'ready' OR w.lifecycle_epoch<>i.lifecycle_epoch OR w.boot_id<>?1)) THEN 'stopping' ELSE r.state END,a.auth_state,a.account_uuid,a.display_name,r.backoff_until,r.last_healthy_at,r.last_error_code,r.last_error_detail,r.capabilities_json,a.account_kind,v.manifest_json,i.lifecycle_epoch FROM plugin_installations i JOIN plugin_runtime_state r ON r.plugin_id=i.plugin_id LEFT JOIN plugin_accounts a ON a.plugin_id=i.plugin_id LEFT JOIN plugin_versions v ON v.plugin_id=i.plugin_id AND v.version=i.selected_version ORDER BY i.plugin_id",
         )?;
-        let rows = statement.query_map([], |row| {
+        let rows = statement.query_map([self.workspace.boot_id.to_string()], |row| {
             let plugin_id: String = row.get(0)?;
             let requested: String = row.get(4)?;
             let granted: String = row.get(5)?;
@@ -6010,9 +6012,45 @@ impl HostRegistry {
                 params![unix_timestamp_millis(),plugin_id],
             )?;
         }
-        Self::settle_host_engine_runtime(&transaction, plugin_id)?;
+        self.settle_host_engine_runtime(&transaction, plugin_id)?;
         Self::bump_sync_status_revision(&transaction)?;
         transaction.commit()?;
+        Ok(())
+    }
+
+    /// A previously installed workspace cannot rely on a stale manifest row.
+    /// Rediscovery closes its current generation when the built-in disappears.
+    pub fn update_workspace_manifest(&self, verified: bool) -> anyhow::Result<()> {
+        use crate::workspace_leases::PLUGIN_ID;
+        let mut db = self.connection.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = db.transaction()?;
+        let previously_verified = self.workspace.set_verified(verified);
+        if previously_verified && !verified {
+            tx.execute("UPDATE plugin_installations SET lifecycle_epoch=lifecycle_epoch+1 WHERE plugin_id=?1", [PLUGIN_ID])?;
+        }
+        if self.workspace.available() {
+            let recovery = tx.query_row(
+                "SELECT i.enabled_intent,i.requested_permissions_json,i.granted_permissions_json
+                 FROM plugin_installations i JOIN plugin_runtime_state r USING(plugin_id)
+                 WHERE i.plugin_id=?1 AND r.last_error_code='desktop_component_unavailable'",
+                [PLUGIN_ID], |r| Ok((r.get::<_, bool>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?)))
+                .optional()?;
+            if let Some((enabled, requested, granted)) = recovery {
+                let requested = serde_json::from_str::<Vec<_>>(&requested)?;
+                let granted = serde_json::from_str::<Vec<_>>(&granted)?;
+                let state = if !enabled {
+                    "disabled"
+                } else if permissions_match(&requested, &granted) {
+                    "starting"
+                } else {
+                    "permission-required"
+                };
+                tx.execute("UPDATE plugin_runtime_state SET state=?1,last_error_code=NULL,last_error_detail=NULL WHERE plugin_id=?2",
+                    params![state, PLUGIN_ID])?;
+            }
+        }
+        self.settle_host_engine_runtime(&tx, PLUGIN_ID)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -6021,6 +6059,7 @@ impl HostRegistry {
     /// to `ready` immediately with its declared Host capabilities; any other
     /// state publishes no capability and has no pending stop to join.
     fn settle_host_engine_runtime(
+        &self,
         transaction: &rusqlite::Transaction<'_>,
         plugin_id: &str,
     ) -> anyhow::Result<()> {
@@ -6035,6 +6074,14 @@ impl HostRegistry {
         let Some(host_capabilities) = host_capabilities else {
             return Ok(());
         };
+        if plugin_id == crate::workspace_leases::PLUGIN_ID && !self.workspace.available() {
+            transaction.execute(
+                "UPDATE plugin_runtime_state SET state='incompatible', capabilities_json='[]', stop_pending=0,
+                 last_error_code='desktop_component_unavailable', last_error_detail='桌面组件不可用' WHERE plugin_id=?1",
+                [plugin_id],
+            )?;
+            return Ok(());
+        }
         let now = unix_timestamp_millis();
         transaction.execute(
             "UPDATE plugin_runtime_state SET state=CASE WHEN state='starting' THEN 'ready' ELSE state END,capabilities_json=CASE WHEN state IN ('starting','ready') THEN ?1 ELSE '[]' END,stop_pending=0,pid=NULL,session_id=NULL,crash_count=0,backoff_until=NULL,last_healthy_at=CASE WHEN state IN ('starting','ready') THEN ?2 ELSE last_healthy_at END,updated_at=?2 WHERE plugin_id=?3",
@@ -6287,7 +6334,7 @@ impl HostRegistry {
         let mut connection = self.connection.lock().unwrap_or_else(|p| p.into_inner());
         let transaction = connection.transaction()?;
         transaction.execute("UPDATE plugin_runtime_state SET stop_pending=0 WHERE plugin_id=?1 AND EXISTS(SELECT 1 FROM plugin_installations i WHERE i.plugin_id=?1 AND i.enabled_intent=0)", [plugin_id])?;
-        Self::settle_host_engine_runtime(&transaction, plugin_id)?;
+        self.settle_host_engine_runtime(&transaction, plugin_id)?;
         Self::bump_sync_status_revision(&transaction)?;
         transaction.commit()?;
         Ok(())
@@ -6318,7 +6365,7 @@ impl HostRegistry {
             "UPDATE plugin_runtime_state SET stop_pending=0 WHERE plugin_id=?1",
             [plugin_id],
         )?;
-        Self::settle_host_engine_runtime(&transaction, plugin_id)?;
+        self.settle_host_engine_runtime(&transaction, plugin_id)?;
         Self::bump_sync_status_revision(&transaction)?;
         transaction.commit()?;
         Ok(())
@@ -6340,7 +6387,7 @@ impl HostRegistry {
                 "UPDATE plugin_runtime_state SET stop_pending=0 WHERE plugin_id=?1",
                 [plugin_id],
             )?;
-            Self::settle_host_engine_runtime(&transaction, plugin_id)?;
+            self.settle_host_engine_runtime(&transaction, plugin_id)?;
             Self::bump_sync_status_revision(&transaction)?;
         }
         transaction.commit()?;
@@ -6548,7 +6595,7 @@ impl HostRegistry {
             "UPDATE plugin_installations SET lifecycle_epoch=lifecycle_epoch+1 WHERE plugin_id=?1",
             [plugin_id],
         )?;
-        Self::settle_host_engine_runtime(&transaction, plugin_id)?;
+        self.settle_host_engine_runtime(&transaction, plugin_id)?;
         Self::bump_sync_status_revision(&transaction)?;
         transaction.commit()?;
         Ok(())
@@ -6824,7 +6871,7 @@ impl HostRegistry {
 
     pub fn unregister_plugin(&self, plugin_id: &str) -> anyhow::Result<()> {
         let connection = self.connection.lock().unwrap_or_else(|p| p.into_inner());
-        let refs:i64=connection.query_row("SELECT (SELECT COUNT(*) FROM plugin_accounts WHERE plugin_id=?1)+(SELECT COUNT(*) FROM library_sync_bindings WHERE plugin_id=?1)",[plugin_id],|r|r.get(0))?;
+        let refs:i64=connection.query_row("SELECT (SELECT COUNT(*) FROM plugin_accounts WHERE plugin_id=?1)+(SELECT COUNT(*) FROM library_sync_bindings WHERE plugin_id=?1)+(SELECT COUNT(*) FROM workspace_leases WHERE plugin_id=?1 AND released_at IS NULL)",[plugin_id],|r|r.get(0))?;
         if refs > 0 {
             anyhow::bail!("plugin-in-use")
         }
@@ -7561,6 +7608,9 @@ impl HostRegistry {
         if schema_version < 24 {
             connection.execute_batch(HOST_MIGRATION_0024)?;
         }
+        if schema_version < 25 {
+            connection.execute_batch(HOST_MIGRATION_0025)?;
+        }
         // A stopped Host has no surviving child. Complete a crashed stop locally.
         connection.execute(
             "UPDATE plugin_runtime_state SET stop_pending=0 WHERE stop_pending=1",
@@ -7578,6 +7628,7 @@ impl HostRegistry {
         )?;
         Ok(Self {
             connection: Mutex::new(connection),
+            workspace: crate::workspace_leases::WorkspaceControl::from_environment(),
         })
     }
 
@@ -10578,9 +10629,10 @@ mod tests {
                     |row| row.get::<_, i64>(0)
                 )
                 .unwrap(),
-            24
+            25
         );
         for table in [
+            "workspace_leases",
             "provider_remote_descriptor_heads",
             "provider_verified_descriptors",
         ] {

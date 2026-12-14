@@ -170,3 +170,21 @@ with its capabilities published, and Core gates each Host service on
 `HostRegistry::host_capability_enabled` (per-plugin services on `host_plugin_permission_enabled`).
 `fixtures/valid-host-image-viewer-v2.json` and `fixtures/valid-host-todo-notes-v2.json` are the canonical fixtures.
 See [the image viewer design](../../docs/superpowers/specs/2026-11-08-image-viewer-plugin.md).
+
+## Windows workspace leases
+
+The Windows x64 build registers the manifest-only built-in `com.mangoo.infinite-desktop`.
+Its `infinite-desktop.v1` capability needs both `desktop-windows` and `desktop-launch`,
+each scoped to `user-selected`. Desktop verifies its protocol-1 helper before starting Core.
+Development builds store its manifest and executable under the profile's
+`desktop-helpers/infinite-desktop` directory. Release builds embed the executable digest
+in the Electron main bundle and verify the published resource.
+
+The ordinary Core session can read `GET /host/workspace-leases/{pluginId}`. A private
+Desktop control credential bound to one local owner is additionally required to open,
+renew, acknowledge release or list unsettled leases. A lease lasts three seconds and is
+bound to the current Core boot and plugin lifecycle epoch. The Desktop caller measures
+its deadline from the request start using a monotonic clock. Core persists unsettled
+leases and immutable release receipts in the Host registry. A pending release blocks
+subsequent admission until the same owner confirms cleanup, including after restart.
+The ordinary plugin projection reports `stopping` while revoked resources await confirmation.

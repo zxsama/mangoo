@@ -1,0 +1,25 @@
+{
+  "manifestVersion": 2,
+  "id": "com.mangoo.infinite-desktop",
+  "name": "无限桌面",
+  "version": "1.0.0",
+  "engine": "host",
+  "host": {
+    "capabilities": [
+      "infinite-desktop.v1"
+    ]
+  },
+  "activationEvents": [
+    "startup"
+  ],
+  "requestedPermissions": [
+    {
+      "kind": "desktop-windows",
+      "scope": "user-selected"
+    },
+    {
+      "kind": "desktop-launch",
+      "scope": "user-selected"
+    }
+  ]
+}

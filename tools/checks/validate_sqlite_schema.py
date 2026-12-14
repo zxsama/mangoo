@@ -30,6 +30,7 @@ HOST_MIGRATIONS = [
     ROOT / "crates" / "core" / "host_migrations" / "0022_separated_library_storage.sql",
     ROOT / "crates" / "core" / "host_migrations" / "0023_host_plugin_records.sql",
     ROOT / "crates" / "core" / "host_migrations" / "0024_notebook_libraries.sql",
+    ROOT / "crates" / "core" / "host_migrations" / "0025_workspace_leases.sql",
 ]
 MIGRATIONS = [
     ROOT / "crates" / "core" / "migrations" / "0001_initial.sql",
@@ -446,6 +447,29 @@ def expect_integrity_error(conn: sqlite3.Connection, sql: str, params=()) -> Non
     except sqlite3.IntegrityError:
         return
     fail(f"expected integrity error: {sql.strip()}")
+
+
+def verify_workspace_lease_schema(conn: sqlite3.Connection) -> None:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(workspace_leases)")}
+    required = {
+        "session_id", "boot_id", "owner_id", "request_id", "plugin_id",
+        "lifecycle_epoch", "released_at", "outcomes_json",
+    }
+    if required - columns:
+        fail(f"missing workspace lease fields: {sorted(required - columns)}")
+
+    conn.execute("SAVEPOINT workspace_lease_fixture")
+    add = """INSERT INTO workspace_leases(session_id,boot_id,owner_id,request_id,plugin_id,lifecycle_epoch)
+             VALUES (?,'boot',?,?,'schema-test.workspace',1)"""
+    conn.execute(add, ("first", "owner-a", "request-a"))
+    expect_integrity_error(conn, add, ("second", "owner-b", "request-b"))
+    expect_integrity_error(conn, "UPDATE workspace_leases SET released_at=1 WHERE session_id='first'")
+    expect_integrity_error(conn, "UPDATE workspace_leases SET outcomes_json='[]' WHERE session_id='first'")
+    conn.execute("UPDATE workspace_leases SET released_at=1, outcomes_json='[]' WHERE session_id='first'")
+    expect_integrity_error(conn, add, ("replayed", "owner-a", "request-a"))
+    conn.execute(add, ("next", "owner-b", "request-a"))
+    conn.execute("ROLLBACK TO workspace_lease_fixture")
+    conn.execute("RELEASE workspace_lease_fixture")
 
 
 def verify_sync_upgrade_from_populated_v26() -> None:
@@ -1322,7 +1346,7 @@ def verify_host_sync_root_binding_contract() -> None:
         for table in ("host_plugin_records", "host_plugin_record_revisions", "host_plugin_mirror_state"):
             if table not in host_tables:
                 fail(f"host migrations missing {table}")
-        if conn.execute("SELECT schema_version FROM host_meta WHERE singleton=1").fetchone()[0] != 24:
+        if conn.execute("SELECT schema_version FROM host_meta WHERE singleton=1").fetchone()[0] != 25:
             fail("managed-root orchestration migrations did not update schema_version")
         expected_host_tables = {
             "library_list_visibility",
@@ -1750,6 +1774,7 @@ def main() -> None:
             "library_sync_bindings",
             "plugin_installations",
             "plugin_versions",
+            "workspace_leases",
             "plugin_runtime_state",
             "plugin_accounts",
             "provider_account_root_cursors",
@@ -1784,7 +1809,7 @@ def main() -> None:
             kind = columns.get("kind")
             if not kind or not kind[3] or kind[4] != "'media'":
                 fail(f"{table}.kind must keep existing media libraries readable")
-        if meta != (24, None, 0, "stopped"):
+        if meta != (25, None, 0, "stopped"):
             fail(f"unexpected Host Registry metadata seed: {meta}")
         auth_flow_columns = {
             row[1]
@@ -1873,6 +1898,8 @@ def main() -> None:
             "idx_host_sync_field_winner",
             "idx_host_sync_field_history",
             "idx_plugin_versions_state",
+            "idx_workspace_lease_pending",
+            "idx_workspace_release_history",
             "idx_plugin_runtime_schedule",
             "idx_provider_binding_schedule",
             "idx_provider_receipts_state",
@@ -1897,6 +1924,7 @@ def main() -> None:
         missing_host_indexes = required_host_indexes - host_indexes
         if missing_host_indexes:
             fail(f"missing Host sync indexes: {sorted(missing_host_indexes)}")
+        verify_workspace_lease_schema(host_conn)
         expect_integrity_error(
             host_conn,
             "INSERT INTO library_sync_bindings(library_uuid,plugin_id,account_uuid,binding_epoch,actor_epoch,state,created_at,updated_at) VALUES ('missing','onedrive','account',randomblob(16),randomblob(16),'unknown',1,1)",

@@ -28,6 +28,7 @@ mod playback;
 mod plugin_data;
 mod plugin_ui_admission;
 pub mod routes;
+mod workspace_leases;
 
 #[allow(dead_code)]
 pub const API_PREFIX: &str = "/api";
@@ -497,9 +498,18 @@ pub fn router_with_state(state: AppState, config: ApiConfig) -> Router {
     if let Some(web_dir) = config.web_dir.as_ref() {
         let index_path = web_dir.join("index.html");
         let assets_dir = web_dir.join("assets");
-        let content_security_policy = HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'",
-        );
+        let canvas = if cfg!(windows)
+            && config.session_token.is_some()
+            && std::env::var("MANGOO_DESKTOP_HELPER_READY").as_deref() == Ok("1")
+        {
+            " mangoo-canvas:"
+        } else {
+            ""
+        };
+        let content_security_policy = HeaderValue::from_str(&format!(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:{canvas}; media-src 'self' blob:{canvas}; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'"
+        ))
+        .expect("static media policy");
 
         // Long-lived cache for hashed asset filenames under `assets/`.
         let assets_service = ServeDir::new(&assets_dir);
@@ -1428,6 +1438,7 @@ async fn attach_library_context(
     let is_library_control = request.uri().path().starts_with("/api/libraries")
         || request.uri().path().starts_with("/api/sync")
         || request.uri().path().starts_with("/api/plugins")
+        || request.uri().path().starts_with("/api/host/workspace-leases/")
         // The standalone viewer opens OS files outside any Library and is
         // gated by its Host-engine plugin capability instead.
         || request.uri().path().starts_with("/api/image-viewer/")

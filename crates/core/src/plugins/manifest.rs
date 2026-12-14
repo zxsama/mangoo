@@ -82,6 +82,8 @@ pub enum HostCapability {
     TodoNotesV1,
     #[serde(rename = "notebook.v1")]
     NotebookV1,
+    #[serde(rename = "infinite-desktop.v1")]
+    InfiniteDesktopV1,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +181,12 @@ pub enum Permission {
     SystemTray {
         scope: DesktopSessionScope,
     },
+    DesktopWindows {
+        scope: DesktopSelectionScope,
+    },
+    DesktopLaunch {
+        scope: DesktopSelectionScope,
+    },
     /// Host engine: optionally start the application at login (current user).
     LoginItem {
         scope: FileAssociationScope,
@@ -189,6 +197,12 @@ pub enum Permission {
 #[serde(rename_all = "kebab-case")]
 pub enum LibraryDataAccess {
     PluginRecords,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesktopSelectionScope {
+    UserSelected,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -337,6 +351,8 @@ fn is_host_engine_permission(permission: &Permission) -> bool {
             | Permission::FileAssociation { .. }
             | Permission::LibraryData { .. }
             | Permission::SystemTray { .. }
+            | Permission::DesktopWindows { .. }
+            | Permission::DesktopLaunch { .. }
             | Permission::LoginItem { .. }
     )
 }
@@ -359,6 +375,29 @@ fn validate_host_engine(m: &ManifestRecord) -> Result<(), ManifestError> {
             "host engine manifests require host capabilities",
         ));
     };
+    let window_permission = Permission::DesktopWindows {
+        scope: DesktopSelectionScope::UserSelected,
+    };
+    let launch_permission = Permission::DesktopLaunch {
+        scope: DesktopSelectionScope::UserSelected,
+    };
+    let workspace_capability = HostCapability::InfiniteDesktopV1;
+    if m.id == crate::workspace_leases::PLUGIN_ID
+        || host.capabilities.contains(&workspace_capability)
+        || m.requested_permissions.contains(&window_permission)
+        || m.requested_permissions.contains(&launch_permission)
+    {
+        if m.id != crate::workspace_leases::PLUGIN_ID
+            || host.capabilities != [workspace_capability]
+            || m.requested_permissions.len() != 2
+            || !m.requested_permissions.contains(&window_permission)
+            || !m.requested_permissions.contains(&launch_permission)
+        {
+            return Err(ManifestError::Invalid(
+                "invalid built-in desktop workspace declaration",
+            ));
+        }
+    }
     if host.capabilities.is_empty() || !unique(&host.capabilities) {
         return Err(ManifestError::Invalid(
             "host capabilities must be unique and non-empty",
@@ -413,7 +452,8 @@ fn validate(m: &ManifestRecord) -> Result<(), ManifestError> {
     if m.engine == Engine::Host {
         return validate_host_engine(m);
     }
-    if m.host.is_some()
+    if m.id == crate::workspace_leases::PLUGIN_ID
+        || m.host.is_some()
         || m.requested_permissions
             .iter()
             .any(is_host_engine_permission)

@@ -12,6 +12,7 @@ import type {
   EnableLibrarySyncRequest,
   CreateLibraryResponse,
   CreateTagRequest,
+  WorkspaceLeaseOpen, WorkspaceLeaseFence, WorkspaceLease, WorkspaceLeaseRelease, WorkspaceReleaseStatus,
   HostPluginProjection,
   HostPluginViewDocument,
   HostPluginListResponse,
@@ -1053,6 +1054,24 @@ export function createCoreClient(config: CoreClientConfig) {
         signal: options.signal
       });
     },
+    getPendingWorkspaceLeases: (controlToken: string, options: CoreRequestOptions = {}) =>
+      request<{ sessions: WorkspaceLeaseFence[] }>("/host/workspace-leases/pending", {
+        headers: { "x-mangoo-desktop-control": controlToken }, signal: options.signal
+      }),
+    getWorkspaceReleaseStatus: (pluginId: string, options: CoreRequestOptions = {}) =>
+      request<WorkspaceReleaseStatus>(`/host/workspace-leases/${encodeURIComponent(pluginId)}`, { signal: options.signal }),
+    openWorkspaceLease: (body: WorkspaceLeaseOpen, controlToken: string, options: CoreRequestOptions = {}) =>
+      request<WorkspaceLease>("/host/workspace-leases/open", {
+        method: "POST", body: JSON.stringify(body), headers: { "x-mangoo-desktop-control": controlToken }, signal: options.signal
+      }),
+    renewWorkspaceLease: (body: WorkspaceLeaseFence, controlToken: string, options: CoreRequestOptions = {}) =>
+      request<WorkspaceLease>("/host/workspace-leases/renew", {
+        method: "POST", body: JSON.stringify(body), headers: { "x-mangoo-desktop-control": controlToken }, signal: options.signal
+      }),
+    releaseWorkspaceLease: (body: WorkspaceLeaseRelease, controlToken: string, options: CoreRequestOptions = {}) =>
+      request<WorkspaceReleaseStatus>("/host/workspace-leases/release", {
+        method: "POST", body: JSON.stringify(body), headers: { "x-mangoo-desktop-control": controlToken }, signal: options.signal
+      }),
     listPlugins: (options: CoreRequestOptions = {}) => request<HostPluginListResponse>("/plugins", {
       requestPriority: options.requestPriority ?? "metadata",
       signal: options.signal

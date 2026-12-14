@@ -61,6 +61,10 @@ export function useHostCapability(capability: PluginCapability): boolean {
 
 export function permissionLabel(permission: PluginPermission): string {
   switch (permission.kind) {
+    case "desktop-windows":
+      return "收纳、预览及还原所选窗口，支持在无限桌面中自动收录新窗口";
+    case "desktop-launch":
+      return "打开你添加到启动区的应用、快捷方式和文件夹";
     case "local-files":
       return "读取你打开的图片及其所在文件夹";
     case "file-association":

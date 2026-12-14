@@ -19,6 +19,7 @@ interface PluginDetailProps {
 }
 
 const CAPABILITY_LABEL: Record<PluginCapability, string> = {
+  "infinite-desktop.v1": "无限桌面",
   "sync-provider.v1": "Sync provider v1",
   "file-decoder.v1": "文件解析",
   "image-viewer.v1": "看图",

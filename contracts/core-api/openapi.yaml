@@ -2262,6 +2262,57 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /host/workspace-leases/pending:
+    get:
+      operationId: getPendingWorkspaceLeases
+      parameters:
+        - { in: header, name: X-Mangoo-Desktop-Control, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Unsettled leases for this Desktop owner., content: { application/json: { schema: { type: object, required: [sessions], properties: { sessions: { type: array, items: { $ref: "#/components/schemas/WorkspaceLeaseFence" } } } } } } }
+        "403": { description: Desktop control required. }
+  /host/workspace-leases/open:
+    post:
+      operationId: openWorkspaceLease
+      parameters:
+        - { in: header, name: X-Mangoo-Desktop-Control, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/WorkspaceLeaseOpen" } } }
+      responses:
+        "200": { description: Authoritative workspace state., content: { application/json: { schema: { $ref: "#/components/schemas/WorkspaceLease" } } } }
+        "403": { description: Desktop control or current workspace permission missing. }
+        "409": { description: Stale lease or pending release. }
+  /host/workspace-leases/renew:
+    post:
+      operationId: renewWorkspaceLease
+      parameters:
+        - { in: header, name: X-Mangoo-Desktop-Control, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/WorkspaceLeaseFence" } } }
+      responses:
+        "200": { description: Authoritative workspace state., content: { application/json: { schema: { $ref: "#/components/schemas/WorkspaceLease" } } } }
+        "403": { description: Desktop control or current workspace permission missing. }
+        "409": { description: Stale lease or pending release. }
+  /host/workspace-leases/release:
+    post:
+      operationId: releaseWorkspaceLease
+      parameters:
+        - { in: header, name: X-Mangoo-Desktop-Control, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/WorkspaceLeaseRelease" } } }
+      responses:
+        "200": { description: Authoritative workspace state., content: { application/json: { schema: { $ref: "#/components/schemas/WorkspaceReleaseStatus" } } } }
+        "403": { description: Desktop control or current workspace permission missing. }
+        "409": { description: Stale lease or pending release. }
+  /host/workspace-leases/{pluginId}:
+    get:
+      operationId: getWorkspaceReleaseStatus
+      parameters:
+        - $ref: "#/components/parameters/pluginId"
+      responses:
+        "200": { description: Local resource release status, content: { application/json: { schema: { $ref: "#/components/schemas/WorkspaceReleaseStatus" } } } }
   /plugins:
     get:
       operationId: listPlugins
@@ -5611,7 +5662,7 @@ components:
           type: boolean
     PluginCapability:
       type: string
-      enum: [sync-provider.v1, file-decoder.v1, image-viewer.v1, todo-notes.v1, notebook.v1]
+      enum: [sync-provider.v1, file-decoder.v1, image-viewer.v1, todo-notes.v1, notebook.v1, infinite-desktop.v1]
     PluginRuntimeState:
       type: string
       enum: [disabled, stopping, permission-required, starting, ready, degraded, crashed-backoff, incompatible, configuration-required]
@@ -5705,6 +5756,70 @@ components:
           properties:
             kind: { const: login-item }
             scope: { const: current-user }
+        - type: object
+          required: [kind, scope]
+          additionalProperties: false
+          properties:
+            kind: { const: desktop-windows }
+            scope: { const: user-selected }
+        - type: object
+          required: [kind, scope]
+          additionalProperties: false
+          properties:
+            kind: { const: desktop-launch }
+            scope: { const: user-selected }
+    WorkspaceLeaseOpen:
+      type: object
+      additionalProperties: false
+      required: [pluginId]
+      properties:
+        pluginId: { const: com.mangoo.infinite-desktop }
+        requestId: { type: string, format: uuid, description: Optional idempotency key chosen before opening. }
+    WorkspaceLeaseFence:
+      type: object
+      additionalProperties: false
+      required: [sessionId, bootId, lifecycleEpoch]
+      properties:
+        sessionId: { type: string, format: uuid }
+        bootId: { type: string, format: uuid }
+        lifecycleEpoch: { type: integer, minimum: 1 }
+    WorkspaceLease:
+      type: object
+      required: [sessionId, bootId, lifecycleEpoch, ttlMs]
+      properties:
+        sessionId: { type: string, format: uuid }
+        bootId: { type: string, format: uuid }
+        lifecycleEpoch: { type: integer, minimum: 1 }
+        ttlMs: { type: integer }
+    WorkspaceWindowOutcome:
+      type: object
+      additionalProperties: false
+      required: [objectId, status]
+      properties:
+        objectId: { type: string, minLength: 1, maxLength: 128 }
+        status: { type: string, enum: [restored, exited, left-in-windows, position-unconfirmed] }
+    WorkspaceLeaseRelease:
+      type: object
+      additionalProperties: false
+      required: [sessionId, bootId, lifecycleEpoch, outcomes]
+      properties:
+        sessionId: { type: string, format: uuid }
+        bootId: { type: string, format: uuid }
+        lifecycleEpoch: { type: integer, minimum: 1 }
+        outcomes: { type: array, maxItems: 1024, items: { $ref: "#/components/schemas/WorkspaceWindowOutcome" } }
+    WorkspaceReleaseReceipt:
+      type: object
+      required: [sessionId, releasedAt, outcomes]
+      properties:
+        sessionId: { type: string, format: uuid }
+        releasedAt: { type: integer }
+        outcomes: { type: array, items: { $ref: "#/components/schemas/WorkspaceWindowOutcome" } }
+    WorkspaceReleaseStatus:
+      type: object
+      required: [pendingCount, lastRelease]
+      properties:
+        pendingCount: { type: integer, minimum: 0 }
+        lastRelease: { anyOf: [{ $ref: "#/components/schemas/WorkspaceReleaseReceipt" }, { type: "null" }] }
     HostPluginViewDocument:
       type: object
       additionalProperties: false

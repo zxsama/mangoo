@@ -17,6 +17,7 @@ mod sync_folders;
 mod tasks;
 mod thumbnails;
 mod watch;
+mod workspace_leases;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

@@ -18,6 +18,7 @@ function read(relativePath) {
 const openApi = read("contracts/core-api/openapi.yaml");
 const routesRs = read("crates/core/src/api/routes.rs");
 const apiModRs = read("crates/core/src/api/mod.rs");
+const workspaceLeasesRs = read("crates/core/src/api/workspace_leases.rs");
 const playbackRs = read("crates/core/src/api/playback.rs");
 const dbModRs = read("crates/core/src/db/mod.rs");
 const notificationOutboxRs = read("crates/core/src/db/notification_outbox.rs");
@@ -70,10 +71,13 @@ for (const rustPath of rustContractPaths) {
 }
 
 const axumRoutes = new Set(
-  [...`${routesRs}\n${playbackRs}`.matchAll(/\.route\(\s*"([^"]+)"/g)].map((match) => match[1])
+  [...`${routesRs}\n${playbackRs}\n${workspaceLeasesRs}`.matchAll(/\.route\(\s*"([^"]+)"/g)].map((match) => match[1])
 );
 
 const expectedAxumRoutes = [
+  "/api/host/workspace-leases/open", "/api/host/workspace-leases/renew",
+  "/api/host/workspace-leases/release", "/api/host/workspace-leases/pending",
+  "/api/host/workspace-leases/:plugin_id",
   "/api/health",
   "/api/roots",
   "/api/roots/:root_id",

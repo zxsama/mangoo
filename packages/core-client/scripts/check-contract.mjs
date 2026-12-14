@@ -411,6 +411,9 @@ for (const name of [
   schema(name);
 }
 
+for (const workspaceType of ["WorkspaceLeaseOpen", "WorkspaceLeaseFence", "WorkspaceLease", "WorkspaceWindowOutcome", "WorkspaceLeaseRelease", "WorkspaceReleaseReceipt", "WorkspaceReleaseStatus"]) {
+  assertInterfaceMatchesSchema(workspaceType);
+}
 assertInterfaceMatchesSchema("ScanSummary");
 assertInterfaceMatchesSchema("LibrarySummary");
 assertInterfaceMatchesSchema("LibraryListResponse");
