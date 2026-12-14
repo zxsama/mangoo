@@ -401,6 +401,8 @@ struct ListFolderChildrenQuery {
 
 #[derive(Debug, Deserialize)]
 struct ListMediaQuery {
+    #[serde(default, rename = "preferInventory")]
+    prefer_inventory: bool,
     #[serde(rename = "rootId")]
     root_id: Option<i64>,
     #[serde(rename = "folderId")]
@@ -7451,7 +7453,7 @@ async fn list_media(
     };
     let page = run_read_database(state, move |database| {
         database
-            .list_media_page(media_query)
+            .list_media_window(media_query, query.prefer_inventory)
             .map_err(map_cursor_error)
     })
     .await?;
@@ -11160,6 +11162,20 @@ mod tests {
                                 expected_path
                             );
                         }
+                        let runtime = manager.active_snapshot().runtime.unwrap();
+                        runtime.browse.watch_gap(-1);
+                        let lease = runtime.read_database_cache.checkout().unwrap();
+                        assert_eq!(
+                            lease
+                                .database
+                                .as_ref()
+                                .unwrap()
+                                .browse
+                                .status(-1, None, true)
+                                .revision,
+                            runtime.browse.status(-1, None, true).revision,
+                            "file-backed readers must observe this library's scan inventory"
+                        );
                     }
                     manager
                         .active_snapshot()

@@ -1314,6 +1314,12 @@ paths:
       operationId: listMedia
       parameters:
         - $ref: "#/components/parameters/rootIdQuery"
+        - name: preferInventory
+          in: query
+          description: For unfiltered root or folder windows sorted by name or modification time with an offset, allow the completed initial inventory to prioritize this range. The first page reports the inventory count. Pages can be short until their rows commit. Retry on a browse revision change. Other scopes use indexed paging.
+          schema:
+            type: boolean
+            default: false
         - $ref: "#/components/parameters/folderIdQuery"
         - name: includeDescendants
           in: query
@@ -5300,6 +5306,9 @@ components:
         coveredByWatch:
           type: boolean
           description: This scope has completed a scan under the current filesystem watch.
+        orderedInventory:
+          type: boolean
+          description: Unfiltered root or folder windows using preferInventory have stable positions for name and modification-time sorts. While true, only missing positions need to be requested again after a revision change.
     MediaRecord:
       type: object
       required: [id, rootId, folderId, name, ext, size, mtime]

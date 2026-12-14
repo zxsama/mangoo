@@ -1040,6 +1040,11 @@ impl Database {
     ) {
         self.storage_policy.source = source;
     }
+    pub(crate) fn scan_storage_policy(&self) -> crate::sync::file_policy::StoragePathPolicy {
+        let mut policy = crate::sync::file_policy::StoragePathPolicy::default();
+        policy.source = self.storage_policy.source.clone();
+        policy
+    }
     pub fn begin_storage_traversal(&self) {
         self.storage_policy.reset();
     }
@@ -1068,8 +1073,10 @@ impl Database {
             .ancestors()
             .take_while(|path| path.starts_with(root))
             .collect();
+        // Visit from the root so each directory's identity and marker are
+        // checked once, preserving the outermost storage boundary.
         for ancestor in ancestors.into_iter().rev() {
-            if ancestor.is_dir() && self.is_internal_storage_path(root, ancestor)? {
+            if ancestor.is_dir() && self.is_internal_storage_path(ancestor, ancestor)? {
                 return Ok(Some(ancestor.to_path_buf()));
             }
         }
@@ -4412,6 +4419,60 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn list_media_window(
+        &self,
+        query: MediaPageQuery,
+        prefer_inventory: bool,
+    ) -> anyhow::Result<Page<MediaRecord>> {
+        if prefer_inventory
+            && query.cursor.is_none()
+            && query.kind.is_none()
+            && matches!(
+                query.sort.as_str(),
+                "name_asc" | "name_desc" | "mtime_asc" | "mtime_desc"
+            )
+        {
+            if let (Some(root), Some(offset)) = (query.root_id, query.offset) {
+                let start = offset.max(0) as usize;
+                if let Some((total, ids)) = self.browse.inventory_window(
+                    root,
+                    query.folder_id,
+                    query.include_descendants,
+                    start,
+                    query.limit.clamp(1, 500) as usize,
+                    &query.sort,
+                ) {
+                    let mut items = Vec::with_capacity(ids.len());
+                    if !ids.is_empty() {
+                        let sql = format!("SELECT {MEDIA_WINDOW_FIELDS}
+                            FROM json_each(?1) slots CROSS JOIN files ON files.id=slots.value
+                            JOIN roots ON roots.id=files.root_id AND roots.enabled=1
+                            LEFT JOIN media ON media.file_id=files.id
+                            LEFT JOIN thumbs ON thumbs.file_id=files.id AND thumbs.profile='grid_320'
+                            WHERE files.root_id=?2 AND files.status='active' ORDER BY slots.key");
+                        let mut statement = self.connection.prepare_cached(&sql)?;
+                        let rows = statement
+                            .query_map((serde_json::to_string(&ids)?, root), media_from_row)?;
+                        for (id, row) in ids.iter().zip(rows) {
+                            let mut item = row?;
+                            if item.id != *id {
+                                break;
+                            }
+                            self.project_decoder_media(&mut item)?;
+                            items.push(item);
+                        }
+                    }
+                    return Ok(Page {
+                        items,
+                        next_cursor: None,
+                        total_count: (start == 0).then_some(total as i64),
+                    });
+                }
+            }
+        }
+        self.list_media_page(query)
+    }
+
     pub fn list_media_page(&self, query: MediaPageQuery) -> anyhow::Result<Page<MediaRecord>> {
         self.ordered_media_page(query, false)
     }
@@ -6786,15 +6847,16 @@ impl Database {
         volume: &[u8],
         identity: &str,
         stamp: &[u8],
+        path: &Path,
     ) -> anyhow::Result<bool> {
         // Keep prior hashes intact and verify changed files through the normal reader.
         let eligible = self.connection.prepare_cached(
             "SELECT COALESCE((
-                SELECT COALESCE(f.status='active' AND i.volume_identity=?3 AND i.file_identity=?4 AND i.source_stamp=?5, 0)
+                SELECT COALESCE(f.status='active' AND i.volume_identity=?3 AND i.file_identity=?4 AND i.source_stamp=?5 AND i.last_path=?6, 0)
                 FROM files f LEFT JOIN sync_local_file_identities i ON i.asset_uuid=f.asset_uuid
                 WHERE f.folder_id=?1 AND f.name=?2
              ), NOT EXISTS(SELECT 1 FROM sync_local_file_identities WHERE volume_identity=?3 AND file_identity=?4))"
-        )?.query_row(rusqlite::params![folder, name, volume, identity.as_bytes(), stamp], |row| row.get(0))?;
+        )?.query_row(rusqlite::params![folder, name, volume, identity.as_bytes(), stamp, path.to_string_lossy()], |row| row.get(0))?;
         Ok(eligible)
     }
 
@@ -7959,6 +8021,14 @@ impl Database {
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn root_has_files(&self, root_id: i64) -> anyhow::Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE root_id=?1)",
+            [root_id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn root_enabled(&self, root_id: i64) -> anyhow::Result<bool> {

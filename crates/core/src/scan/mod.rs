@@ -7,7 +7,10 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 mod activity;
+mod inventory;
+mod reader;
 pub(crate) use activity::{BrowseActivity, BrowseStatus};
+use inventory::OrderedFiles;
 
 use crate::db::{
     Database, ExternalFileIdentity, FileUpsert, FolderUpsert, RootRecord, ScanFileUpsert,
@@ -465,38 +468,6 @@ fn visit_directory(
 }
 
 const FIRST_PAGE_FILES: usize = 96;
-// Reuse directory entries for typical trees. Larger trees retain only the first screen.
-const MAX_STAGED_FILES: usize = 32_768;
-
-#[derive(Default)]
-struct OrderedFiles {
-    entries: std::collections::BTreeMap<(String, usize), Option<EntryInfo>>,
-    truncated: bool,
-}
-
-impl OrderedFiles {
-    fn stage(&mut self, key: (String, usize), entry: Option<EntryInfo>, cold: bool) {
-        if self.truncated {
-            if self
-                .entries
-                .last_key_value()
-                .is_none_or(|(last, _)| &key >= last)
-            {
-                return;
-            }
-            self.entries.pop_last();
-        }
-        self.entries.insert(key, entry);
-        if self.entries.len() > MAX_STAGED_FILES {
-            self.truncated = true;
-            let keep = if cold { FIRST_PAGE_FILES } else { 0 };
-            self.entries = std::mem::take(&mut self.entries)
-                .into_iter()
-                .take(keep)
-                .collect();
-        }
-    }
-}
 
 fn scan_tree(
     database: &mut Database,
@@ -532,16 +503,20 @@ fn scan_tree(
     let mut queue = VecDeque::from([(scope.to_path_buf(), scope_id, None)]);
     let mut directories = Vec::new();
     let mut total_files = 0;
-    while let Some((dir, folder_id, parent)) = queue.pop_front() {
+    let mut reader = reader::DirectoryReader::new(database, root_path, network)?;
+    while !queue.is_empty() {
         check_scan_cancelled(options)?;
-        crate::sync::file_policy::require_no_links(root_path, &dir)?;
+        reader.prefetch(queue.iter().map(|(dir, _, _)| dir))?;
+        let (dir, folder_id, parent) = queue.pop_front().unwrap();
         let mut children = Vec::new();
         let mut count = 0;
-        visit_directory(&dir, network, |path, kind| {
+        reader.visit(root_path, &dir, |path, kind| {
             check_scan_cancelled(options)?;
             match kind {
                 DirectoryEntry::Folder(mtime) => {
-                    if !database.is_owned_collection_path(root_path, path)? {
+                    if (network || !database.is_internal_storage_path(root_path, path)?)
+                        && !database.is_collection_control(root_path, path)?
+                    {
                         children.push((path.to_path_buf(), mtime));
                     }
                 }
@@ -561,7 +536,7 @@ fn scan_tree(
                             crate::sync::file_policy::unicode_name(path)?,
                             directories.len(),
                         );
-                        ordered.stage(key, entry, root.last_scan_at.is_none());
+                        ordered.stage(key, entry, root.last_scan_at.is_none(), network);
                     }
                 }
                 _ => {
@@ -613,17 +588,28 @@ fn scan_tree(
         }
     }
 
+    drop(reader);
     let total = seen + total_files;
-    activity.finish_count();
+    let prioritize = generation.is_some()
+        && root.last_scan_at.is_none()
+        && ordered.can_prioritize()
+        && !database.root_has_files(root.id)?;
+    activity.finish_count(
+        prioritize.then_some(total_files as usize),
+        !ordered.incomplete_times,
+        directories.iter().map(|(_, id)| *id),
+    );
     emit_progress(options, seen, Some(total), &summary);
     check_scan_cancelled(options)?;
     let mut pending = Vec::new();
+    let mut positions = Vec::new();
     let batch_size = options.write_batch_size.max(1);
     let mut accept = |database: &mut Database,
                       options: &mut ScanOptions<'_>,
                       folder_id: i64,
                       path: &Path,
-                      entry: Option<EntryInfo>|
+                      entry: Option<EntryInfo>,
+                      position: Option<usize>|
      -> anyhow::Result<()> {
         check_scan_cancelled(options)?;
         if database.is_collection_control(root_path, path)? {
@@ -643,6 +629,7 @@ fn scan_tree(
                     &volume,
                     &entry.identity,
                     &entry.stamp,
+                    path,
                 )? =>
             {
                 Some(entry)
@@ -679,13 +666,22 @@ fn scan_tree(
                 )
             }
         };
-        let rename_candidates = database.absent_external_identity_candidates(
-            root.id,
-            &volume,
-            entry.identity.as_bytes(),
-            fingerprint.as_deref(),
-            path,
-        )?;
+        // The deferred observation already proved an unchanged path or an
+        // unseen identity. Only a full observation can have rename candidates.
+        let rename_candidates = if fingerprint.is_none() {
+            Default::default()
+        } else {
+            database.absent_external_identity_candidates(
+                root.id,
+                &volume,
+                entry.identity.as_bytes(),
+                fingerprint.as_deref(),
+                path,
+            )?
+        };
+        if let Some(position) = position {
+            positions.push(position);
+        }
         pending.push(ScanFileUpsert {
             file: FileUpsert {
                 root_id: root.id,
@@ -720,24 +716,50 @@ fn scan_tree(
             1
         } else if batch_size == INTERACTIVE_SCAN_WRITE_BATCH_SIZE {
             32
+        } else if prioritize && batch_size == BACKGROUND_SCAN_WRITE_BATCH_SIZE {
+            // Flush a screen at a time during browsing. Recheck between screens
+            // so an idle eight-screen batch can yield to a new viewport.
+            if pending.len() % FIRST_PAGE_FILES == 0
+                && !activity.window_is_idle(std::time::Instant::now())
+            {
+                FIRST_PAGE_FILES
+            } else {
+                FIRST_PAGE_FILES * 8
+            }
         } else {
             batch_size
         };
         if pending.len() >= limit {
-            flush_scan_files(database, root.id, generation, options, &mut pending)?;
+            flush_scan_files(
+                database,
+                root.id,
+                generation,
+                options,
+                &mut pending,
+                &mut positions,
+            )?;
         }
         Ok(())
     };
-    let mut published = std::collections::HashSet::new();
-    for ((name, index), entry) in ordered.entries {
-        if activity.invalidated() {
-            break;
-        }
-        let (dir, folder_id) = &directories[index];
-        accept(database, options, *folder_id, &dir.join(&name), entry)?;
-        published.insert((name, index));
-    }
-    if total_files > published.len() as i64 {
+    let published = ordered.publish(
+        |lookup| activity.take_requested_window(|| lookup.load_keys()),
+        |position, name, index, entry| {
+            if activity.invalidated() {
+                return Ok(false);
+            }
+            let (dir, folder_id) = &directories[index];
+            accept(
+                database,
+                options,
+                *folder_id,
+                &dir.join(name),
+                entry,
+                prioritize.then_some(position),
+            )?;
+            Ok(true)
+        },
+    )?;
+    if total_files > published {
         for (index, (dir, folder_id)) in directories.into_iter().enumerate() {
             check_scan_cancelled(options)?;
             ensure_root_binding_current(database, options)?;
@@ -747,18 +769,25 @@ fn scan_tree(
             }
             visit_directory(&dir, network, |path, kind| {
                 if let DirectoryEntry::File(entry) = kind {
-                    if published.is_empty()
-                        || !published
-                            .contains(&(crate::sync::file_policy::unicode_name(path)?, index))
+                    if published == 0
+                        || !ordered
+                            .was_published((crate::sync::file_policy::unicode_name(path)?, index))?
                     {
-                        accept(database, options, folder_id, path, entry)?;
+                        accept(database, options, folder_id, path, entry, None)?;
                     }
                 }
                 Ok(())
             })?;
         }
     }
-    flush_scan_files(database, root.id, generation, options, &mut pending)?;
+    flush_scan_files(
+        database,
+        root.id,
+        generation,
+        options,
+        &mut pending,
+        &mut positions,
+    )?;
     check_scan_cancelled(options)?;
     ensure_root_enabled(database, root.id)?;
     ensure_root_binding_current(database, options)?;
@@ -775,6 +804,7 @@ fn flush_scan_files(
     scan_generation: Option<i64>,
     options: &mut ScanOptions<'_>,
     pending_files: &mut Vec<ScanFileUpsert>,
+    positions: &mut Vec<usize>,
 ) -> anyhow::Result<()> {
     if pending_files.is_empty() {
         return Ok(());
@@ -784,7 +814,7 @@ fn flush_scan_files(
     observe_scan_batch(options, 0, pending_files.len());
     check_scan_cancelled(options)?;
     ensure_root_enabled(database, root_id)?;
-    commit_scan_batch_with_optional_task_guard(
+    let result = commit_scan_batch_with_optional_task_guard(
         database,
         ScanWriteBatch {
             folders: Vec::new(),
@@ -793,7 +823,10 @@ fn flush_scan_files(
         },
         options,
     )?;
-    database.browse.batch_published(root_id);
+    database
+        .browse
+        .batch_published(root_id, positions, &result.file_ids);
+    positions.clear();
     Ok(())
 }
 
@@ -1068,8 +1101,8 @@ mod tests {
     #[test]
     fn large_tree_stages_only_the_first_page_even_when_names_arrive_in_reverse() {
         let mut files = OrderedFiles::default();
-        for i in (0..MAX_STAGED_FILES + 100).rev() {
-            files.stage((format!("{i:06}.jpg"), i % 3), None, true);
+        for i in (0..inventory::MAX_STAGED_FILES + 100).rev() {
+            files.stage((format!("{i:06}.jpg"), i % 3), None, true, false);
         }
         assert!(files.truncated);
         assert_eq!(files.entries.len(), FIRST_PAGE_FILES);
@@ -1077,6 +1110,333 @@ mod tests {
             assert_eq!(name, &format!("{i:06}.jpg"));
             assert_eq!(*index, i % 3);
         }
+    }
+
+    #[test]
+    fn network_inventory_replays_sorted_metadata_and_resumes_after_invalidation() {
+        let mut files = OrderedFiles::default();
+        for index in (0..inventory::MAX_STAGED_FILES + 50).rev() {
+            let entry = (index % 3 != 0).then(|| EntryInfo {
+                identity: format!("disk:{index}"),
+                size: index as i64,
+                mtime: 103,
+                ctime: None,
+                stamp: index.to_le_bytes().to_vec(),
+            });
+            files.stage(
+                (format!("{:06}.jpg", index / 2), index % 2),
+                entry,
+                true,
+                true,
+            );
+        }
+        assert!(!files.truncated && files.entries.is_empty());
+        let mut next: usize = 0;
+        let count = files
+            .publish(
+                |_| Ok(Vec::new()),
+                |position, name, directory, entry| {
+                    assert_eq!(next, position);
+                    if next == 257 {
+                        return Ok(false);
+                    }
+                    assert_eq!(name, format!("{:06}.jpg", next / 2));
+                    assert_eq!(directory, next % 2);
+                    if next % 3 == 0 {
+                        assert!(entry.is_none());
+                    } else {
+                        let info = entry.unwrap();
+                        assert_eq!(info.identity, format!("disk:{next}"));
+                        assert_eq!(
+                            (info.size, info.mtime, info.ctime),
+                            (next as i64, 103, None)
+                        );
+                        assert_eq!(info.stamp, next.to_le_bytes());
+                    }
+                    next += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert_eq!(count, 257);
+        assert!(files.was_published(("000128.jpg".into(), 0)).unwrap());
+        assert!(!files.was_published(("000128.jpg".into(), 1)).unwrap());
+        assert!(!files.was_published(("000000.jpg".into(), 3)).unwrap());
+    }
+
+    #[test]
+    fn network_inventory_prioritizes_a_later_window_once_and_keeps_name_ties_stable() {
+        let mut files = OrderedFiles::default();
+        let total = inventory::MAX_STAGED_FILES + 2;
+        for i in (0..total).rev() {
+            files.stage((format!("{:06}", i / 2), i % 2), None, true, true);
+        }
+        let mut requests = [30_001..30_004, 30_003..30_008]
+            .into_iter()
+            .chain((0..44).map(|i| 10_000 + 400 * i..10_400 + 400 * i));
+        let mut order = Vec::new();
+        let count = files
+            .publish(
+                |_| Ok(requests.next().into_iter().collect()),
+                |position, name, directory, _| {
+                    assert_eq!(name, format!("{:06}", position / 2));
+                    assert_eq!(directory, position % 2);
+                    order.push(position);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert_eq!(count as usize, total);
+        assert_eq!(&order[128..133], &[30_000, 30_001, 30_002, 30_003, 128]);
+        assert!(order.iter().position(|&i| i == 27_599).unwrap() < 21_000);
+        order.sort_unstable();
+        assert!(order.into_iter().eq(0..total));
+    }
+
+    #[test]
+    fn time_seek_skips_unrelated_name_ties_and_survives_inventory_invalidation() {
+        let total = inventory::MAX_STAGED_FILES + 1024;
+        let mut files = OrderedFiles::default();
+        let key = |i: usize| (format!("{:06}", i / 1024), i % 1024);
+        for i in 0..total {
+            files.stage(
+                key(i),
+                Some(EntryInfo {
+                    identity: format!("disk:{i}"),
+                    size: 100,
+                    mtime: (total - i) as i64,
+                    ctime: None,
+                    stamp: Vec::new(),
+                }),
+                true,
+                true,
+            );
+        }
+        let browse = BrowseActivity::default();
+        let activity = browse.begin(1, 7, true);
+        activity.finish_count(Some(total), true, [7; 1024]);
+        let window = |offset, sort| {
+            browse
+                .inventory_window(1, Some(7), true, offset, 8, sort)
+                .unwrap()
+                .1
+        };
+        assert!(window(0, "mtime_asc").is_empty());
+        let mut next_id = 0;
+        let count = files
+            .publish(
+                |lookup| activity.take_requested_window(|| lookup.load_keys()),
+                |position, _, _, _| {
+                    if position == 129 {
+                        return Ok(false);
+                    }
+                    next_id += 1;
+                    browse.batch_published(1, &[position], &[next_id]);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert_eq!(count, 137);
+        assert_eq!(
+            window(0, "mtime_asc"),
+            (129..=136).rev().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            window(total - 1024, "name_asc"),
+            (129..=136).collect::<Vec<_>>()
+        );
+        assert!(files.was_published(key(total - 1)).unwrap());
+        assert!(!files.was_published(key(total - 9)).unwrap());
+        assert!(files.was_published(key(128)).unwrap());
+        assert!(!files.was_published(key(129)).unwrap());
+    }
+
+    #[test]
+    fn inventory_batches_stay_interactive_for_pending_and_cached_windows() {
+        let browse = BrowseActivity::default();
+        let activity = browse.begin(1, 7, true);
+        activity.count(7, None, 2);
+        activity.finish_count(Some(2), true, [7]);
+        let later = || std::time::Instant::now() + std::time::Duration::from_secs(4);
+        assert!(activity.window_is_idle(later()));
+        let window = || browse.inventory_window(1, None, true, 1, 1, "name_asc");
+        assert_eq!(window(), Some((2, vec![])));
+        assert!(!activity.window_is_idle(later()));
+        assert_eq!(
+            activity.take_requested_window(|| unreachable!()).unwrap(),
+            [1..2]
+        );
+        browse.batch_published(1, &[1], &[17]);
+        assert!(activity.window_is_idle(later()));
+        assert_eq!(window(), Some((2, vec![17])));
+        assert!(!activity.window_is_idle(std::time::Instant::now()));
+        browse.watch_gap(1);
+        assert!(!activity.window_is_idle(later()));
+    }
+
+    #[test]
+    fn time_inventory_tracks_committed_ids_in_timestamp_ties() {
+        let browse = BrowseActivity::default();
+        let activity = browse.begin(1, 7, true);
+        activity.count(7, None, 1);
+        activity.count(8, Some(7), 3);
+        activity.count(9, Some(8), 2);
+        activity.finish_count(Some(6), true, [7, 8, 9]);
+        assert!(browse.status(1, Some(7), true).ordered_inventory);
+        assert!(browse.status(1, Some(7), false).ordered_inventory);
+        assert!(browse.status(1, Some(8), true).ordered_inventory);
+        assert!(!browse.status(1, Some(10), true).ordered_inventory);
+        browse.batch_published(1, &[3, 0], &[1, 2]);
+        let page = |sort| browse.inventory_window(1, Some(7), true, 0, 6, sort);
+        assert_eq!(page("mtime_asc"), Some((6, Vec::new())));
+        let ranges = activity
+            .take_requested_window(|| {
+                Ok(inventory::InventoryKeys {
+                    times: vec![200, 200, 100, 100, 100, 200],
+                    name_starts: vec![0, 1, 1, 3, 4, 5],
+                    directories: vec![0, 1, 2, 1, 2, 1],
+                })
+            })
+            .unwrap();
+        assert_eq!(ranges, [1..3, 4..6]);
+        assert_eq!(page("mtime_asc"), Some((6, vec![1])));
+        let folder =
+            |id, recursive, sort| browse.inventory_window(1, Some(id), recursive, 0, 6, sort);
+        assert_eq!(folder(9, true, "mtime_asc"), Some((2, Vec::new())));
+        assert_eq!(
+            activity.take_requested_window(|| unreachable!()).unwrap(),
+            [2..3, 4..5]
+        );
+        browse.batch_published(1, &[4, 5, 2, 1], &[3, 4, 5, 6]);
+        assert_eq!(page("mtime_asc"), Some((6, vec![1, 3, 5, 2, 4, 6])));
+        assert_eq!(page("mtime_desc"), Some((6, vec![6, 4, 2, 5, 3, 1])));
+        assert_eq!(page("name_asc"), Some((6, vec![2, 5, 6, 1, 3, 4])));
+        assert_eq!(folder(8, true, "name_asc"), Some((5, vec![5, 6, 1, 3, 4])));
+        assert_eq!(
+            folder(8, true, "mtime_desc"),
+            Some((5, vec![6, 4, 5, 3, 1]))
+        );
+        assert_eq!(folder(8, false, "name_asc"), Some((3, vec![6, 1, 4])));
+        assert_eq!(folder(7, false, "name_asc"), Some((1, vec![2])));
+        assert_eq!(
+            browse.inventory_window(1, Some(8), false, 1, 1, "name_desc"),
+            Some((3, vec![1]))
+        );
+        assert_eq!(folder(10, true, "name_asc"), None);
+        browse.watch_gap(1);
+        assert!(!browse.status(1, Some(7), true).ordered_inventory);
+        assert!(page("mtime_asc").is_none());
+    }
+
+    #[test]
+    fn inventory_pages_are_scoped_and_expose_only_committed_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::write(dir.join("a.jpg"), b"1").unwrap();
+        fs::write(dir.join("b.jpg"), b"2").unwrap();
+        let mut db = Database::open_in_memory().unwrap();
+        db.apply_migrations().unwrap();
+        let root_id = add_test_root(&db, dir, "ordered");
+        let root = test_root(&db, root_id);
+        scan_root(&mut db, &root).unwrap();
+        let scope = test_root(&db, root_id).root_folder_id.unwrap();
+        let query = |offset, sort: &str| MediaPageQuery {
+            root_id: Some(root_id),
+            folder_id: Some(scope),
+            include_descendants: true,
+            offset: Some(offset),
+            limit: 2,
+            sort: sort.to_owned(),
+            kind: None,
+            cursor: None,
+        };
+        let normal = db.list_media_page(query(0, "name_asc")).unwrap();
+        let activity = db.browse.begin(root_id, scope, true);
+        activity.finish_count(Some(900_000), false, []);
+        let page = db.list_media_window(query(0, "name_asc"), true).unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.total_count, Some(900_000));
+        assert_eq!(
+            db.list_media_window(query(0, "name_asc"), false)
+                .unwrap()
+                .total_count,
+            Some(2)
+        );
+        assert_eq!(
+            db.list_media_window(query(0, "mtime_asc"), true)
+                .unwrap()
+                .total_count,
+            Some(2)
+        );
+        assert!(db
+            .browse
+            .inventory_window(root_id, Some(scope + 1), true, 0, 2, "name_asc")
+            .is_none());
+        assert!(db
+            .list_media_window(query(500_000, "name_asc"), true)
+            .unwrap()
+            .items
+            .is_empty());
+        assert_eq!(
+            activity.take_requested_window(|| unreachable!()).unwrap(),
+            [500_000..500_002]
+        );
+        let ids = [normal.items[0].id, normal.items[1].id];
+        db.browse
+            .batch_published(root_id, &[500_000, 500_001], &ids);
+        let page = db
+            .list_media_window(query(500_000, "name_asc"), true)
+            .unwrap();
+        assert_eq!(page.items.iter().map(|i| i.id).collect::<Vec<_>>(), ids);
+        assert_eq!(page.total_count, None);
+        assert!(page.next_cursor.is_none());
+        let descending = db
+            .list_media_window(query(399_998, "name_desc"), true)
+            .unwrap();
+        assert_eq!(
+            descending.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+            [ids[1], ids[0]]
+        );
+        db.browse.watch_gap(root_id);
+        assert_eq!(
+            db.list_media_window(query(0, "name_asc"), true)
+                .unwrap()
+                .total_count,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn network_reader_preserves_breadth_first_order_and_drops_queued_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut db = Database::open_in_memory().unwrap();
+        let mut dirs = VecDeque::new();
+        for i in 0..18 {
+            let dir = root.join(i.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("one.jpg"), b"1").unwrap();
+            dirs.push_back(dir);
+        }
+        let source = crate::sync::file_policy::StorageSnapshotSource::default();
+        db.attach_storage_snapshot(source.clone());
+        let mut reader = reader::DirectoryReader::new(&db, root, true).unwrap();
+        let private = dirs[0].join("store");
+        fs::create_dir(&private).unwrap();
+        source.publish(vec![private]);
+        while dirs.len() > 3 {
+            reader.prefetch(dirs.iter()).unwrap();
+            let dir = dirs.pop_front().unwrap();
+            let mut seen = Vec::new();
+            reader
+                .visit(root, &dir, |path, _| {
+                    seen.push(path.to_owned());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, vec![dir.join("one.jpg")]);
+        }
+        drop(reader);
     }
 
     #[test]
@@ -2336,6 +2696,42 @@ mod tests {
             .into_iter()
             .find(|r| r.path == path.to_string_lossy())
             .unwrap()
+    }
+
+    #[test]
+    fn rename_preserves_identity_when_length_and_path_suffix_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let suffix = "shared-suffix-longer-than-thirty-two-bytes.bin";
+        let before = temp.path().join(format!("a-{suffix}"));
+        let after = temp.path().join(format!("b-{suffix}"));
+        fs::write(&before, b"unchanged").unwrap();
+        let mut database = Database::open_in_memory().unwrap();
+        database.apply_migrations().unwrap();
+        let root = enroll_all_file_root(&database, temp.path());
+        scan_root(&mut database, &root).unwrap();
+        let identity = |database: &Database| {
+            database
+                .connection_for_fsops()
+                .query_row(
+                    "SELECT asset_uuid FROM files WHERE status='active'",
+                    [],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .unwrap()
+        };
+        let id = identity(&database);
+        fs::rename(&before, &after).unwrap();
+        scan_root(&mut database, &root).unwrap();
+        assert_eq!(identity(&database), id);
+        let stored: String = database
+            .connection_for_fsops()
+            .query_row(
+                "SELECT last_path FROM sync_local_file_identities WHERE asset_uuid=?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(Path::new(&stored), after);
     }
 
     #[test]

@@ -646,6 +646,7 @@ for (const line of ["items: T[];", "nextCursor: string | null;", "totalCount?: n
 
 const listMediaBody = interfaceBody("ListMediaParams");
 for (const [name, line] of [
+  ["preferInventory", "preferInventory?: boolean;"],
   ["rootId", "rootId?: number;"],
   ["folderId", "folderId?: number;"],
   ["limit", "limit?: number;"],
@@ -672,7 +673,7 @@ for (const [name, line] of [
 assertOperationParameters("listFolderChildren", ["folderId", "limit", "cursor", "includeDescendants"]);
 assertOperationParameters("listFolderAncestors", ["folderId"]);
 assertOperationParameters("getBrowseStatus", ["rootId", "folderId", "includeDescendants"]);
-assertOperationParameters("listMedia", ["rootId", "folderId", "limit", "offset", "cursor", "sort", "kind"]);
+assertOperationParameters("listMedia", ["rootId", "preferInventory", "folderId", "limit", "offset", "cursor", "sort", "kind"]);
 assertOperationParameters("getMedia", ["fileId"]);
 assertOperationParameters("getMediaPosition", ["fileId", "rootId", "folderId", "includeDescendants", "sort"]);
 assertOperationRoute("getMediaPosition", "get", "/media/{fileId}/position");

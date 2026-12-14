@@ -570,7 +570,7 @@ describe("createCoreClient", () => {
   });
 
   test("getBrowseStatus scopes live counts to the requested folder and recursion mode", async () => {
-    const status = { revision: 3, counting: true, fileCount: 2400, coveredByWatch: false };
+    const status = { revision: 3, counting: true, fileCount: 2400, coveredByWatch: false, orderedInventory: false };
     mockFetch(status);
     const result = await client().getBrowseStatus({ rootId: 7, folderId: 23, includeDescendants: false });
     const url = new URL(recorded[0].url);
@@ -597,6 +597,14 @@ describe("createCoreClient", () => {
     assert.equal(url.searchParams.get("limit"), "50");
     assert.equal(url.searchParams.get("offset"), "100");
     assert.equal(page.totalCount, 1234);
+  });
+
+  test("listMedia opts into inventory windows only when requested", async () => {
+    mockFetch({ items: [], nextCursor: null, totalCount: null });
+    await client().listMedia({ rootId: 7, sort: "name_asc", offset: 560000, preferInventory: true });
+    await client().listMedia({ rootId: 7, sort: "name_asc", offset: 560000 });
+    assert.equal(new URL(recorded[0].url).searchParams.get("preferInventory"), "true");
+    assert.equal(new URL(recorded[1].url).searchParams.has("preferInventory"), false);
   });
 
   test("listMedia wraps the caller signal with the bounded network lifetime", async () => {

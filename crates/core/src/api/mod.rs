@@ -378,6 +378,7 @@ impl AppState {
             return Ok(None);
         };
         let mut database = Database::open(path)?;
+        database.browse = resources.browse.clone();
         if let Some(manager) = &self.library_manager {
             database
                 .attach_decoder_context(manager.decoder_manager(), resources.cancellation_token());

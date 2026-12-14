@@ -1423,6 +1423,7 @@ function resolveUrl(baseUrl: string, path: string): string {
 function query(params: QueryParams): string {
   const search = new URLSearchParams();
   if (params.fileIds !== undefined) search.set("fileIds", params.fileIds);
+  if (params.preferInventory !== undefined) search.set("preferInventory", String(params.preferInventory));
   if (params.versions !== undefined) search.set("versions", params.versions);
   if ("rootId" in params && params.rootId) search.set("rootId", String(params.rootId));
   if ("folderId" in params && params.folderId) search.set("folderId", String(params.folderId));

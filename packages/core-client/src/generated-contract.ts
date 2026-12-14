@@ -556,6 +556,7 @@ export interface BrowseStatus {
   counting: boolean;
   fileCount: number | null;
   coveredByWatch: boolean;
+  orderedInventory?: boolean;
 }
 
 export interface MediaRecord {
@@ -667,6 +668,7 @@ export interface ListFolderChildrenParams {
 
 export interface ListMediaParams {
   rootId?: number;
+  preferInventory?: boolean;
   folderId?: number;
   includeDescendants?: boolean;
   limit?: number;
