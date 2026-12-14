@@ -87,3 +87,11 @@ pub const THUMBNAIL_WORKER_QUEUES_MIGRATION: &str =
     include_str!("../../migrations/0045_thumbnail_worker_queues.sql");
 pub const THUMBNAIL_METADATA_MIGRATION: &str =
     include_str!("../../migrations/0046_thumbnail_metadata.sql");
+pub const FILE_INDEX_CONSOLIDATION_MIGRATION: &str =
+    include_str!("../../migrations/0047_file_index_consolidation.sql");
+pub const FILE_KIND_BROWSING_MIGRATION: &str =
+    include_str!("../../migrations/0048_file_kind_browsing.sql");
+pub const FOLDER_KIND_COUNTS_MIGRATION: &str =
+    include_str!("../../migrations/0049_folder_kind_counts.sql");
+pub const SMALL_IMAGE_INDEX_MIGRATION: &str =
+    include_str!("../../migrations/0050_small_image_index.sql");

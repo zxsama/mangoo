@@ -78,6 +78,10 @@ MIGRATIONS = [
     ROOT / "crates" / "core" / "migrations" / "0044_folder_file_counts.sql",
     ROOT / "crates" / "core" / "migrations" / "0045_thumbnail_worker_queues.sql",
     ROOT / "crates" / "core" / "migrations" / "0046_thumbnail_metadata.sql",
+    ROOT / "crates" / "core" / "migrations" / "0047_file_index_consolidation.sql",
+    ROOT / "crates" / "core" / "migrations" / "0048_file_kind_browsing.sql",
+    ROOT / "crates" / "core" / "migrations" / "0049_folder_kind_counts.sql",
+    ROOT / "crates" / "core" / "migrations" / "0050_small_image_index.sql",
 ]
 
 TASK_PROGRESS_COLUMNS = {
@@ -183,7 +187,7 @@ REQUIRED_INDEXES = {
     "idx_plugin_records_uncaptured",
     "idx_sync_file_os_identity",
     "idx_sync_file_fingerprint",
-    "idx_sync_file_last_path",
+    "idx_sync_file_path_candidates",
     "idx_files_browse_root_name",
     "idx_files_browse_root_mtime",
     "idx_files_browse_folder_name",
@@ -191,28 +195,14 @@ REQUIRED_INDEXES = {
     "idx_files_browse_name",
     "idx_files_browse_mtime",
     "idx_folders_root_parent_name",
-    "idx_files_folder_name",
-    "idx_files_folder_mtime_id",
-    "idx_files_folder_name_id_desc",
-    "idx_files_folder_mtime_id_asc",
     "idx_files_folder_status_name_id",
-    "idx_files_folder_status_name_id_desc",
     "idx_files_folder_status_mtime_id",
-    "idx_files_folder_status_mtime_id_asc",
     "idx_folders_parent_status_id",
     "idx_folders_parent_status_name_id",
-    "idx_files_root_mtime_id",
-    "idx_files_root_name_id",
-    "idx_files_root_name_id_desc",
-    "idx_files_root_mtime_id_asc",
     "idx_files_root_status_name_id",
-    "idx_files_root_status_name_id_desc",
     "idx_files_root_status_mtime_id",
-    "idx_files_root_status_mtime_id_asc",
     "idx_files_global_mtime_id",
-    "idx_files_global_mtime_id_asc",
     "idx_files_global_name_id",
-    "idx_files_global_name_id_desc",
     "idx_files_ext",
     "idx_media_kind_file",
     "idx_user_metadata_rating",
@@ -228,6 +218,7 @@ REQUIRED_INDEXES = {
     "idx_file_operations_status_created",
     "idx_thumb_blobs_profile_updated_at",
     "idx_thumb_blobs_metadata",
+    "idx_media_grid_small",
     "idx_preview_blobs_updated_at",
     "idx_roots_pending_delete",
     "idx_notification_heads_status_updated",
@@ -1532,6 +1523,72 @@ def assert_query_plan_uses(conn: sqlite3.Connection, sql: str, params, expected:
         fail(f"query plan did not use {expected}: {detail}")
 
 
+def verify_file_sort_indexes(conn: sqlite3.Connection, indexes: set[str]) -> None:
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=47").fetchone():
+        fail("file index consolidation migration was not recorded")
+    redundant = {
+        "idx_sync_file_last_path",
+        "idx_files_folder_mtime_id",
+        "idx_files_root_mtime_id",
+        "idx_files_root_name_id",
+        "idx_files_folder_name",
+        "idx_files_folder_name_id_desc",
+        "idx_files_folder_mtime_id_asc",
+        "idx_files_root_name_id_desc",
+        "idx_files_root_mtime_id_asc",
+        "idx_files_global_name_id_desc",
+        "idx_files_global_mtime_id_asc",
+        "idx_files_root_status_name_id_desc",
+        "idx_files_root_status_mtime_id_asc",
+        "idx_files_folder_status_name_id_desc",
+        "idx_files_folder_status_mtime_id_asc",
+    }
+    if indexes & redundant:
+        fail(f"redundant file indexes: {sorted(indexes & redundant)}")
+    path_plan = " | ".join(row[3] for row in conn.execute("""
+        EXPLAIN QUERY PLAN SELECT 1 FROM sync_local_file_identities i
+        CROSS JOIN files f ON f.asset_uuid=i.asset_uuid
+        WHERE length(CAST(i.last_path AS BLOB)) = length(CAST(?2 AS BLOB))
+          AND substr(CAST(i.last_path AS BLOB), -32) = substr(CAST(?2 AS BLOB), -32)
+          AND i.last_path=?2 AND f.root_id=?1
+    """, (1, "folder/file.png")))
+    if ("idx_sync_file_path_candidates" not in path_plan or "ux_files_asset_uuid" not in path_plan
+            or "SCAN " in path_plan):
+        fail(f"path identity lookup lost indexed candidate access: {path_plan}")
+    folder_names = next((row[1] for row in conn.execute("PRAGMA index_list(files)")
+                         if row[2] and index_key_columns(conn, row[1]) == [("folder_id", False), ("name", False)]), None)
+    if not folder_names:
+        fail("missing unique folder/name lookup")
+    orders = [(folder_names, "WHERE folder_id=1", "name")]
+    for key in ("name", "mtime"):
+        orders.append((f"idx_files_global_{key}_id", "", key))
+        for scope in ("folder", "root"):
+            for status in ("active", "missing"):
+                where = f"WHERE {scope}_id=1 AND status='{status}'"
+                orders.append((f"idx_files_{scope}_status_{key}_id", where, key))
+    for index, where, key in orders:
+        for direction in ("ASC", "DESC"):
+            sql = (f"SELECT id FROM files INDEXED BY {index} {where} "
+                   f"ORDER BY {key} {direction}, id {direction} LIMIT 96")
+            plan = " | ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
+            if f"COVERING INDEX {index}" not in plan or "TEMP B-TREE" in plan:
+                fail(f"file browsing lost ordered {direction} index access: {plan}")
+
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=48").fetchone():
+        fail("file kind browsing migration was not recorded")
+    for scope in ("root", "folder", ""):
+        prefix = f"{scope}_" if scope else ""
+        where = f"{scope}_id = 1 AND " if scope else ""
+        for key in ("name", "mtime"):
+            index = f"idx_files_browse_{prefix}{key}"
+            for direction in ("ASC", "DESC"):
+                sql = (f"SELECT id FROM files INDEXED BY {index} WHERE {where}status='active' AND browse_kind=? "
+                       f"ORDER BY {key} {direction}, id {direction} LIMIT 96")
+                plan = " | ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, (2,)))
+                if f"COVERING INDEX {index}" not in plan or "browse_kind=?" not in plan or "TEMP B-TREE" in plan:
+                    fail(f"file kind page lost ordered index lookup: {plan}")
+
+
 def verify_thumbnail_worker_queues(conn: sqlite3.Connection) -> None:
     if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=45").fetchone():
         fail("thumbnail worker queue migration was not recorded")
@@ -1546,6 +1603,11 @@ def verify_thumbnail_worker_queues(conn: sqlite3.Connection) -> None:
 
 
 def verify_thumbnail_metadata_index(conn: sqlite3.Connection) -> None:
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=50").fetchone():
+        fail("small original image index migration was not recorded")
+    small = ("SELECT file_id FROM media INDEXED BY idx_media_grid_small "
+             "WHERE metadata_status='ready' AND kind='image' AND width<320 AND height<320 ORDER BY file_id")
+    assert_query_plan_uses(conn, small, (), "idx_media_grid_small")
     if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=46").fetchone():
         fail("thumbnail metadata migration was not recorded")
     source = (ROOT / "crates" / "core" / "src" / "db" / "mod.rs").read_text(encoding="utf-8")
@@ -1691,6 +1753,59 @@ def verify_folder_file_counts() -> None:
         check_counts()
         if conn.execute("PRAGMA foreign_key_check").fetchall():
             fail("folder counts contain broken references")
+
+        for step in MIGRATIONS[MIGRATIONS.index(migration) + 1:]:
+            if step.name == "0048_file_kind_browsing.sql":
+                conn.execute("INSERT INTO files(root_id,folder_id,name,ext,size,mtime) VALUES (1,1,'clip.mp4','mp4',8,9)")
+                conn.execute("INSERT INTO media(file_id,kind) VALUES(2,'video'),(4,'video')")
+                conn.executemany("""INSERT INTO thumbs(file_id,profile,state,error,updated_at)
+                    VALUES(?,'grid_320','failed',?,1)""", [
+                    (1, 'thumbnail decode failed: image_crate dimensions: invalid signature'),
+                    (2, 'thumbnail decode failed: ffmpeg exit -12 stderr: WebPAnimEncoderAssemble() failed'),
+                    (4, 'thumbnail decode failed: ffmpeg exit -5 stderr: Could not open file : mangoo-video-thumbnail-test/aa/bb/temp.webp'),
+                    (3, 'thumbnail decode failed: invalid pixels'),
+                ])
+                conn.commit()
+            apply_migration(conn, step)
+            if step.name == "0048_file_kind_browsing.sql":
+                if conn.execute("SELECT file_id,profile FROM thumbs").fetchall() != [(3, "grid_320")]:
+                    fail("unexpected thumbnails selected for decoder retry")
+                conn.execute("DELETE FROM media WHERE file_id=2")
+                conn.execute("DELETE FROM files WHERE id=4")
+                conn.commit()
+            if step.name == "0049_folder_kind_counts.sql":
+                break
+
+        def check_kinds() -> None:
+            counts = conn.execute("""SELECT root_id,folder_id,image_count,video_count FROM folder_file_counts
+                WHERE file_count>0 ORDER BY root_id,folder_id""").fetchall()
+            reference = conn.execute("""SELECT root_id,folder_id,SUM(browse_kind=1),SUM(browse_kind=2)
+                FROM files WHERE status='active' GROUP BY root_id,folder_id ORDER BY root_id,folder_id""").fetchall()
+            if counts != reference:
+                fail(f"folder image/video totals diverged: {counts} vs {reference}")
+            bad = conn.execute("""SELECT files.id FROM files LEFT JOIN media ON files.id=media.file_id
+                WHERE files.browse_visible <> (media.file_id IS NOT NULL) OR
+                    files.browse_kind <> CASE media.kind WHEN 'image' THEN 1 WHEN 'video' THEN 2 ELSE 0 END
+                LIMIT 1""").fetchone()
+            if bad:
+                fail(f"browse kind or visibility for file {bad} diverged from media")
+            check_counts()
+
+        check_kinds()
+        for sql in [
+            "UPDATE files SET folder_id=2 WHERE id=1",
+            "UPDATE media SET kind='video' WHERE file_id=1",
+            "UPDATE media SET file_id=2 WHERE file_id=1",
+            "INSERT INTO media(file_id,kind) VALUES(1,'audio')",
+            "INSERT INTO media(file_id,kind) VALUES(1,'image') ON CONFLICT(file_id) DO UPDATE SET kind=excluded.kind",
+            "DELETE FROM media WHERE file_id=2",
+            "UPDATE files SET status='active' WHERE id=3",
+            "DELETE FROM files WHERE id=1",
+        ]:
+            conn.execute(sql)
+            check_kinds()
+        conn.rollback()
+        check_kinds()
     finally:
         conn.close()
 
@@ -2055,6 +2170,7 @@ def main() -> None:
                 fail(f"missing indexes: {sorted(missing_indexes)}")
             verify_thumbnail_worker_queues(conn)
             verify_thumbnail_metadata_index(conn)
+            verify_file_sort_indexes(conn, indexes)
             verify_sync_query_plans(conn)
 
             version = conn.execute(

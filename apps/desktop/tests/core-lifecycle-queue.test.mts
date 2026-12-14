@@ -298,6 +298,21 @@ test("failed shutdown can retry without reopening library work", async () => {
   await assert.rejects(queue.enqueue(async () => "unreachable"), LifecycleClosedError);
 });
 
+test("health polling extends only the current startup for a catalog upgrade and stays bounded", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"] });
+  const startup = { process: null, catalogUpgrade: false };
+  let attempts = 0;
+  context.mock.method(globalThis, "fetch", async () => {
+    startup.catalogUpgrade = true;
+    context.mock.timers.tick(attempts >= 3 ? 180_001 : 12_001);
+    return new Response(null, { status: ++attempts === 2 ? 200 : 503 });
+  });
+  await waitForCoreHealth("http://localhost", "test", 12_000, undefined, startup);
+  assert.equal(attempts, 2);
+  await assert.rejects(waitForCoreHealth("http://localhost", "test"), /within 12000ms/);
+  await assert.rejects(waitForCoreHealth("http://localhost", "test", 12_000, undefined, startup), /within 180000ms/);
+});
+
 test("health timeout aborts a connected request that never returns headers", async (context) => {
   const accepted = deferred();
   const sockets: Array<{ destroyed: boolean }> = [];

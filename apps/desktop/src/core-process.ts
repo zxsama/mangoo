@@ -9,6 +9,7 @@ import { LifecycleCancelledError, throwIfLifecycleAborted } from "./core-lifecyc
 
 export interface CoreProcessHandle {
   process: ChildProcess | null;
+  readonly catalogUpgrade?: boolean;
   waitForExit: Promise<void>;
   stop: () => Promise<void>;
 }
@@ -188,6 +189,7 @@ export function startCoreProcess(
     env: {
       ...process.env,
       ...desktopControlEnvironment,
+      RUST_LOG: `${process.env.RUST_LOG?.trim() || "info"},mangoo_core::catalog_upgrade=info`,
       MANGOO_CORE_ADDR: session.bindAddress,
       ...(session.hostDbPath
         ? {
@@ -203,10 +205,17 @@ export function startCoreProcess(
     windowsHide: true
   });
 
-  const lifecycle = attachCoreProcessLifecycle(child, onLog);
+  let catalogUpgrade = false;
+  const lifecycle = attachCoreProcessLifecycle(child, (source, level, message, metadata) => {
+    if (metadata?.target === "mangoo_core::catalog_upgrade" && metadata.eventKind === "catalog_upgrade") {
+      catalogUpgrade = true;
+    }
+    onLog(source, level, message, metadata);
+  });
 
   return {
     process: child,
+    get catalogUpgrade() { return catalogUpgrade; },
     waitForExit: lifecycle.waitForExit,
     stop: lifecycle.stop
   };
@@ -426,13 +435,21 @@ export async function waitForCoreHealth(
   baseUrl: string,
   sessionToken: string,
   timeoutMs = 12_000,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  startup?: Pick<CoreProcessHandle, "process" | "catalogUpgrade">
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+  const started = Date.now();
+  // The catalog is upgraded before the HTTP listener binds. Keep a fixed
+  // upper bound even if several migrations report progress.
+  const budget = () => startup?.catalogUpgrade ? Math.max(timeoutMs, 180_000) : timeoutMs;
   let lastError: unknown;
 
-  while (Date.now() < deadline) {
+  while (true) {
     if (signal) throwIfLifecycleAborted(signal);
+    if (startup?.process?.exitCode != null || startup?.process?.signalCode != null) {
+      throw new Error("Core exited before becoming healthy");
+    }
+    const deadline = started + budget();
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) break;
     const requestAbort = createHealthRequestAbort(remainingMs, signal);
@@ -449,8 +466,8 @@ export async function waitForCoreHealth(
       lastError = new Error(`health returned ${response.status}`);
     } catch (error) {
       if (signal?.aborted) throw new LifecycleCancelledError();
-      if (requestAbort.timedOut()) {
-        throw coreHealthTimeoutError(timeoutMs, error);
+      if (requestAbort.timedOut() && started + budget() <= deadline) {
+        throw coreHealthTimeoutError(budget(), error);
       }
       lastError = error;
     } finally {
@@ -460,7 +477,7 @@ export async function waitForCoreHealth(
     if (delayMs > 0) await delay(delayMs, signal);
   }
 
-  throw coreHealthTimeoutError(timeoutMs, lastError);
+  throw coreHealthTimeoutError(budget(), lastError);
 }
 
 interface HealthRequestAbort {

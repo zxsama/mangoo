@@ -1752,7 +1752,7 @@ async function startCoreSession(signal: AbortSignal, generation: number): Promis
       }
       pendingProcess = startCoreProcess(session, coreLogHandlerForSession(session), infiniteDesktop?.coreEnvironment);
       pendingCoreProcess = pendingProcess;
-      await waitForCoreHealth(session.baseUrl, session.sessionToken, 12_000, signal);
+      await waitForCoreHealth(session.baseUrl, session.sessionToken, 12_000, signal, pendingProcess);
       assertCurrentCoreGeneration(generation, signal);
       if (coreProcess && coreProcess !== pendingProcess) {
         throw new LifecycleCancelledError("A newer Core process was committed before startup completed");

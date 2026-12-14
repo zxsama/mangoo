@@ -417,9 +417,32 @@ fn materialize_tag_projection(transaction: &Transaction<'_>, entity: &[u8]) -> a
 // Both immutable revisions remain; independent canonical heads never collapse.
 const REDUNDANT_BOOTSTRAP_LOCATION: &str = "r.event_uuid IS NULL AND r.origin='bootstrap' AND EXISTS(SELECT 1 FROM sync_location_revisions canonical WHERE canonical.entity_uuid=r.entity_uuid AND canonical.event_uuid IS NOT NULL AND canonical.parent_uuid IS r.parent_uuid AND canonical.name=r.name)";
 
-pub(crate) fn seed_bootstrap_location_heads(transaction: &Transaction<'_>) -> anyhow::Result<()> {
+pub(crate) fn seed_bootstrap_location_heads(
+    transaction: &Transaction<'_>,
+    initial_locations: bool,
+) -> anyhow::Result<()> {
+    // A fresh location table contains only the bootstrap rows just inserted.
+    if initial_locations {
+        transaction.execute(
+            "INSERT OR IGNORE INTO sync_location_heads(entity_uuid,revision_uuid,is_display_winner)
+             SELECT entity_uuid,revision_uuid,1 FROM sync_location_revisions ORDER BY rowid",
+            [],
+        )?;
+        return Ok(());
+    }
+    // A display winner makes INSERT OR IGNORE a no-op. Merge the two ordered
+    // indexes first, then inspect canonical events only for uncovered entities.
     transaction.execute(
-        &format!("INSERT OR IGNORE INTO sync_location_heads(entity_uuid,revision_uuid,is_display_winner) SELECT r.entity_uuid,r.revision_uuid,1 FROM sync_location_revisions r WHERE r.origin='bootstrap' AND NOT ({REDUNDANT_BOOTSTRAP_LOCATION})"),
+        &format!(
+            "INSERT OR IGNORE INTO sync_location_heads(entity_uuid,revision_uuid,is_display_winner)
+             SELECT r.entity_uuid,r.revision_uuid,1 FROM sync_location_revisions r
+             WHERE r.entity_uuid IN (
+                 SELECT entity_uuid FROM sync_location_revisions
+                 EXCEPT SELECT entity_uuid FROM sync_location_heads WHERE is_display_winner=1
+                 ORDER BY 1
+             ) AND r.origin='bootstrap' AND NOT ({REDUNDANT_BOOTSTRAP_LOCATION})
+             ORDER BY r.rowid"
+        ),
         [],
     )?;
     Ok(())
