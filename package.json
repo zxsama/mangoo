@@ -39,6 +39,7 @@
     "check:desktop-os-backdrop": "node tests/desktop/desktop-os-backdrop.mjs",
     "check:plugin-ui-desktop": "node tests/desktop/plugin-ui-desktop.mjs",
     "check:plugin-infinite-desktop": "npm --workspace @mangoo/core-client run build && npm --workspace @mangoo/plugin-infinite-desktop run build && npm --workspace @mangoo/plugin-infinite-desktop test",
+    "check:infinite-desktop-e2e": "node tests/infinite-desktop/infinite-desktop-e2e.mjs",
     "bench:sync-integration": "node tools/bench/sync-integration-bench.mjs",
     "bench:renderer-sync": "node tools/bench/renderer-sync-performance.mjs",
     "check:sync-release": "node tests/sync/sync-release.mjs",
