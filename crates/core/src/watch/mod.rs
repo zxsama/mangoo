@@ -256,6 +256,7 @@ fn run_watcher(
 }
 
 fn flush_pending_events(state: &mut WatcherState) -> anyhow::Result<()> {
+    let _batch = (state.pending_events.len() > 1).then(|| state.writer.group_checkpoints());
     let mut observed = HashSet::new();
     for result in std::mem::take(&mut state.pending_events) {
         match result {
@@ -274,7 +275,14 @@ fn flush_pending_events(state: &mut WatcherState) -> anyhow::Result<()> {
                         }
                     }
                     EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) => {
-                        observed.clear()
+                        // Windows repeats a parent modification for each child.
+                        // Keep only the common parent across ordering boundaries.
+                        observed.retain(|seen| {
+                            event
+                                .paths
+                                .iter()
+                                .all(|path| path.parent() == Some(seen.as_path()))
+                        });
                     }
                     EventKind::Modify(_) => {
                         event.paths.retain(|path| observed.insert(path.clone()));
@@ -1464,6 +1472,18 @@ mod tests {
             .push(event(EventKind::Create(CreateKind::File)));
         flush_pending_events(&mut state).unwrap();
         assert_eq!(revisions(&state), 3);
+        assert_eq!(test_root(&reader, root.id).file_count, 1);
+        let modify = EventKind::Modify(ModifyKind::Any);
+        let parent = || Ok(Event::new(modify).add_path(temp_root.clone()));
+        state.pending_events.extend([
+            parent(),
+            event(modify),
+            event(EventKind::Remove(RemoveKind::File)),
+            parent(),
+            event(modify),
+        ]);
+        flush_pending_events(&mut state).unwrap();
+        assert_eq!(revisions(&state), 7);
         assert_eq!(test_root(&reader, root.id).file_count, 1);
         drop(state);
         drop(reader);

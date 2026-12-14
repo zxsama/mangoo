@@ -1084,37 +1084,13 @@ fn run_task_with_database(
                 return Err(anyhow::anyhow!("root is disabled: {root_id}"));
             }
             let progress_database = std::cell::RefCell::new(database.reopen()?);
-            let mut latest_progress = TaskScanProgress {
-                items_seen: 0,
-                items_total: None,
-                folders_seen: 0,
-                media_files_seen: 0,
-                files_seen: 0,
-                skipped_files: 0,
+            let guard = TaskAttemptGuard {
+                task_id,
+                attempt_generation,
             };
-            let mut last_flushed_items = -TASK_PROGRESS_FLUSH_INTERVAL_ITEMS;
-            let mut progress_callback = |progress: TaskScanProgress| {
-                let count_ready =
-                    latest_progress.items_total.is_none() && progress.items_total.is_some();
-                latest_progress = progress;
-                if count_ready
-                    || progress.items_seen - last_flushed_items
-                        >= TASK_PROGRESS_FLUSH_INTERVAL_ITEMS
-                {
-                    if let Some(progress_database) = progress_database.borrow_mut().as_mut() {
-                        if progress_database
-                            .update_task_scan_progress_for_attempt(
-                                task_id,
-                                attempt_generation,
-                                progress,
-                            )
-                            .is_ok()
-                        {
-                            last_flushed_items = progress.items_seen;
-                        }
-                    }
-                }
-            };
+            let mut latest_progress = TaskScanProgress::default();
+            let mut progress_callback =
+                scan_progress_reporter(writer, &progress_database, guard, &mut latest_progress);
             let mut last_cancellation_check: Option<std::time::Instant> = None;
             let mut cancellation_callback = || {
                 // Time-throttle the real (multi-query) check: do it at most once
@@ -1165,10 +1141,7 @@ fn run_task_with_database(
                 root_scan_options(
                     &mut progress_callback,
                     &mut cancellation_callback,
-                    TaskAttemptGuard {
-                        task_id,
-                        attempt_generation,
-                    },
+                    guard,
                     root_binding_guard,
                     writer,
                 ),
@@ -1215,37 +1188,13 @@ fn run_task_with_database(
                 .resolve_folder_source_path(folder_id)?
                 .ok_or_else(|| anyhow::anyhow!("folder not found: {folder_id}"))?;
             let progress_database = std::cell::RefCell::new(database.reopen()?);
-            let mut latest_progress = TaskScanProgress {
-                items_seen: 0,
-                items_total: None,
-                folders_seen: 0,
-                media_files_seen: 0,
-                files_seen: 0,
-                skipped_files: 0,
+            let guard = TaskAttemptGuard {
+                task_id,
+                attempt_generation,
             };
-            let mut last_flushed_items = -TASK_PROGRESS_FLUSH_INTERVAL_ITEMS;
-            let mut progress_callback = |progress: TaskScanProgress| {
-                let count_ready =
-                    latest_progress.items_total.is_none() && progress.items_total.is_some();
-                latest_progress = progress;
-                if count_ready
-                    || progress.items_seen - last_flushed_items
-                        >= TASK_PROGRESS_FLUSH_INTERVAL_ITEMS
-                {
-                    if let Some(progress_database) = progress_database.borrow_mut().as_mut() {
-                        if progress_database
-                            .update_task_scan_progress_for_attempt(
-                                task_id,
-                                attempt_generation,
-                                progress,
-                            )
-                            .is_ok()
-                        {
-                            last_flushed_items = progress.items_seen;
-                        }
-                    }
-                }
-            };
+            let mut latest_progress = TaskScanProgress::default();
+            let mut progress_callback =
+                scan_progress_reporter(writer, &progress_database, guard, &mut latest_progress);
             let mut last_cancellation_check: Option<std::time::Instant> = None;
             let mut cancellation_callback = || {
                 // Same per-file cancellation-check throttle as the root scan
@@ -1286,10 +1235,7 @@ fn run_task_with_database(
                 interactive_scan_options(
                     &mut progress_callback,
                     &mut cancellation_callback,
-                    TaskAttemptGuard {
-                        task_id,
-                        attempt_generation,
-                    },
+                    guard,
                     root_binding_guard,
                     writer,
                 ),
@@ -1363,6 +1309,43 @@ fn run_task_with_database(
             Ok(())
         }
         other => Err(anyhow::anyhow!("unsupported task kind: {other}")),
+    }
+}
+
+fn scan_progress_reporter<'a>(
+    writer: Option<&'a DbWriter>,
+    fallback: &'a std::cell::RefCell<Option<Database>>,
+    guard: TaskAttemptGuard,
+    latest: &'a mut TaskScanProgress,
+) -> impl FnMut(TaskScanProgress) + 'a {
+    let mut flushed_items = -TASK_PROGRESS_FLUSH_INTERVAL_ITEMS;
+    let mut flushed_at: Option<std::time::Instant> = None;
+    move |progress: TaskScanProgress| {
+        let count_ready = latest.items_total.is_none() && progress.items_total.is_some();
+        *latest = progress;
+        if !count_ready
+            && (progress.items_seen - flushed_items < TASK_PROGRESS_FLUSH_INTERVAL_ITEMS
+                || flushed_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(150)))
+        {
+            return;
+        }
+
+        // A second connection writing progress can keep extending the WAL
+        // while the scan writer checkpoints it. Serialize both through the actor.
+        let update = move |db: &Database| {
+            db.update_task_scan_progress_for_attempt(
+                guard.task_id,
+                guard.attempt_generation,
+                progress,
+            )
+        };
+        if let Some(writer) = writer {
+            let _ = writer.write_blocking(move |db| update(db));
+        } else if let Some(database) = fallback.borrow().as_ref() {
+            let _ = update(database);
+        }
+        flushed_items = progress.items_seen;
+        flushed_at = Some(std::time::Instant::now());
     }
 }
 
@@ -2164,6 +2147,52 @@ mod tests {
         manager.stop_plugin(&manifest.id, 4).await.unwrap();
     }
     use tokio::time::timeout;
+
+    #[test]
+    fn writer_progress_publishes_count_before_next_interval_and_retains_latest_sample() {
+        let db = Database::open_in_memory().unwrap();
+        db.apply_migrations().unwrap();
+        let root = db
+            .add_root(NewRoot {
+                path: "D:/progress-fixture".into(),
+                display_name: "Progress".into(),
+            })
+            .unwrap();
+        let task_id = db.create_root_scan_task(root).unwrap();
+        let attempt_generation = db.get_task(task_id).unwrap().unwrap().attempt_generation;
+        db.mark_task_running_for_attempt(task_id, attempt_generation)
+            .unwrap();
+        let writer = DbWriter::spawn(db);
+        let mut latest = TaskScanProgress::default();
+        let fallback = std::cell::RefCell::new(None);
+        let guard = TaskAttemptGuard {
+            task_id,
+            attempt_generation,
+        };
+        let mut report = scan_progress_reporter(Some(&writer), &fallback, guard, &mut latest);
+        report(TaskScanProgress::default());
+        let counted = TaskScanProgress {
+            items_seen: 3,
+            items_total: Some(1003),
+            folders_seen: 3,
+            ..Default::default()
+        };
+        report(counted);
+        let next = TaskScanProgress {
+            items_seen: 5,
+            files_seen: 2,
+            ..counted
+        };
+        report(next);
+        drop(report);
+        let persisted = writer
+            .write_blocking(move |db| db.get_task(task_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.items_total, counted.items_total);
+        assert_eq!(persisted.items_seen, counted.items_seen);
+        assert_eq!(latest, next);
+    }
 
     #[test]
     fn root_scan_options_reuses_background_profile_and_overrides_worker_hooks() {

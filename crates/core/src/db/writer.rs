@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::db::Database;
+use crate::db::{Database, TaskRecord};
 
 /// A boxed write job: run against the single write connection, reply with the
 /// boxed result over the oneshot. The closure returns `Box<dyn Any + Send>` so
@@ -32,7 +32,17 @@ struct QueuedJob {
 
 enum WriterMessage {
     Job(QueuedJob),
+    BeginCheckpointBatch,
+    EndCheckpointBatch,
     Shutdown(oneshot::Sender<()>),
+}
+
+pub(crate) struct CheckpointBatch(mpsc::UnboundedSender<WriterMessage>);
+
+impl Drop for CheckpointBatch {
+    fn drop(&mut self) {
+        let _ = self.0.send(WriterMessage::EndCheckpointBatch);
+    }
 }
 
 /// Handle to the single-writer actor. Cheap to clone; all clones feed the same
@@ -66,6 +76,18 @@ impl Drop for DbWriterInner {
 pub(super) struct NotificationFlushSignal {
     generation: Mutex<u64>,
     changed: Condvar,
+    task_reads: Mutex<TaskReads>,
+}
+
+#[derive(Default)]
+struct TaskReads {
+    last_poll: Option<std::time::Instant>,
+    checkpoint: Weak<CheckpointTasks>,
+}
+
+pub(super) struct CheckpointTasks {
+    generation: u64,
+    items: Vec<TaskRecord>,
 }
 
 impl NotificationFlushSignal {
@@ -73,7 +95,44 @@ impl NotificationFlushSignal {
         Self {
             generation: Mutex::new(0),
             changed: Condvar::new(),
+            task_reads: Mutex::default(),
         }
+    }
+
+    // New read transactions can stall behind a large Windows file flush. The
+    // writer holds the only long-lived reference, scoped to that checkpoint.
+    pub(super) fn share_tasks_for_checkpoint(
+        &self,
+        database: &Database,
+    ) -> Option<Arc<CheckpointTasks>> {
+        // Several checkpoint passes can occur between two one-second UI polls.
+        let last_poll = self
+            .task_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_poll?;
+        if last_poll.elapsed() >= Duration::from_secs(3) {
+            return None;
+        }
+        let snapshot = Arc::new(CheckpointTasks {
+            generation: self.generation(),
+            items: database.list_tasks().ok()?,
+        });
+        self.task_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checkpoint = Arc::downgrade(&snapshot);
+        Some(snapshot)
+    }
+
+    fn tasks_during_checkpoint(&self) -> Option<Vec<TaskRecord>> {
+        let snapshot = {
+            let mut reads = self.task_reads.lock().unwrap_or_else(|e| e.into_inner());
+            reads.last_poll = Some(std::time::Instant::now());
+            reads.checkpoint.upgrade()?
+        };
+        // Reopened task connections share this post-commit signal.
+        (snapshot.generation == self.generation()).then(|| snapshot.items.clone())
     }
 
     pub(super) fn notify(&self) {
@@ -120,6 +179,12 @@ impl NotificationFlushSignal {
 }
 
 impl DbWriter {
+    pub(crate) fn tasks_during_checkpoint(&self) -> Option<Vec<TaskRecord>> {
+        self.inner
+            .notification_flush_signal
+            .tasks_during_checkpoint()
+    }
+
     /// Start the actor thread over the given write connection and return a handle.
     pub fn spawn(database: Database) -> DbWriter {
         Self::spawn_with_authoritative_commit_hook(database, None)
@@ -325,6 +390,13 @@ impl DbWriter {
         downcast(boxed)
     }
 
+    // Consecutive blocking requests leave the queue empty between events. Group
+    // their checkpoints without merging transactions or changing durability.
+    pub(crate) fn group_checkpoints(&self) -> CheckpointBatch {
+        let _ = self.inner.sender.send(WriterMessage::BeginCheckpointBatch);
+        CheckpointBatch(self.inner.sender.clone())
+    }
+
     fn enqueue<T, F>(
         &self,
         op: F,
@@ -372,23 +444,10 @@ fn run_writer_actor(
 ) {
     crate::debug_log!("writer actor started");
     let mut current_durability = WriteDurability::Derived;
-    while let Some(message) = receiver.blocking_recv() {
-        let first = match message {
-            WriterMessage::Job(job) => job,
-            WriterMessage::Shutdown(reply) => {
-                let _ = reply.send(());
-                break;
-            }
-        };
-        crate::debug_log!("writer running a job");
-        run_one(
-            &mut database,
-            first,
-            &mut current_durability,
-            authoritative_commit_hook.as_ref(),
-        );
+    let mut checkpoint_batches = 0usize;
+    while let Some(first) = receiver.blocking_recv() {
         let mut shutdown_reply = None;
-        while let Ok(next) = receiver.try_recv() {
+        for next in std::iter::once(first).chain(std::iter::from_fn(|| receiver.try_recv().ok())) {
             match next {
                 WriterMessage::Job(job) => run_one(
                     &mut database,
@@ -396,6 +455,8 @@ fn run_writer_actor(
                     &mut current_durability,
                     authoritative_commit_hook.as_ref(),
                 ),
+                WriterMessage::BeginCheckpointBatch => checkpoint_batches += 1,
+                WriterMessage::EndCheckpointBatch => checkpoint_batches -= 1,
                 WriterMessage::Shutdown(reply) => {
                     shutdown_reply = Some(reply);
                     break;
@@ -403,7 +464,8 @@ fn run_writer_actor(
             }
         }
         let checkpoint_start = std::time::Instant::now();
-        if let Err(error) = database.run_wal_checkpoint_pass() {
+        let defer = checkpoint_batches > 0 && shutdown_reply.is_none();
+        if let Err(error) = database.run_wal_checkpoint_pass(defer) {
             tracing::warn!(%error, "writer actor checkpoint pass failed");
         }
         let elapsed = checkpoint_start.elapsed();
@@ -497,6 +559,7 @@ fn run_one(
     current_durability: &mut WriteDurability,
     authoritative_commit_hook: Option<&AuthoritativeCommitHook>,
 ) {
+    crate::debug_log!("writer running a job");
     let started = std::time::Instant::now();
     let result = if *current_durability == queued.durability {
         (queued.job)(database)
@@ -531,6 +594,84 @@ mod tests {
     use crate::db::notification_outbox::{NotificationOperation, PublishMode};
     use crate::db::Database;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn checkpoint_tasks_expire_on_release_or_a_commit_from_a_reopened_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("tasks.sqlite")).unwrap();
+        db.apply_migrations().unwrap();
+        let root = db
+            .add_root(crate::db::NewRoot {
+                path: dir.path().to_string_lossy().into_owned(),
+                display_name: "Task snapshot".into(),
+            })
+            .unwrap();
+        let id = db.create_root_scan_task(root).unwrap();
+        let worker = db.reopen().unwrap().unwrap();
+        let signal = db.notification_flush_signal();
+        assert!(signal.share_tasks_for_checkpoint(&db).is_none());
+        assert!(signal.tasks_during_checkpoint().is_none());
+        drop(signal.share_tasks_for_checkpoint(&db).unwrap());
+        let first = signal.share_tasks_for_checkpoint(&db).unwrap();
+        assert_eq!(
+            signal.tasks_during_checkpoint().unwrap()[0].status,
+            "pending"
+        );
+        drop(first);
+        assert!(signal.tasks_during_checkpoint().is_none());
+        let _second = signal.share_tasks_for_checkpoint(&db).unwrap();
+        worker
+            .mark_task_running_current_attempt_for_test(id)
+            .unwrap();
+        assert!(signal.tasks_during_checkpoint().is_none());
+        assert_eq!(db.list_tasks().unwrap()[0].status, "running");
+        signal.task_reads.lock().unwrap().last_poll =
+            Some(std::time::Instant::now() - Duration::from_secs(4));
+        assert!(signal.share_tasks_for_checkpoint(&db).is_none());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_groups_reuse_wal_pages_after_the_outer_batch_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("events.sqlite")).unwrap();
+        db.apply_migrations().unwrap();
+        db.connection_for_fsops()
+            .execute_batch(
+                "CREATE TABLE probe(n INTEGER);
+             INSERT INTO probe VALUES (0);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA journal_size_limit=0;",
+            )
+            .unwrap();
+        let writer = DbWriter::spawn(db);
+        let update = |db: &mut Database| {
+            db.connection_for_fsops()
+                .execute("UPDATE probe SET n=n+1", [])?;
+            Ok((db.wal_size_bytes(), db.write_durability_for_test()?))
+        };
+        let outer = writer.group_checkpoints();
+        let inner = writer.group_checkpoints();
+        let (first, mode) = writer.write_authoritative(update).await.unwrap();
+        assert_eq!(mode, 2);
+        drop(inner);
+        let (second, mode) = writer.write(update).await.unwrap();
+        assert_eq!(mode, 1);
+        assert!(second > first);
+        drop(outer);
+        writer.write(|_| Ok(())).await.unwrap();
+        let (after, _) = writer.write(update).await.unwrap();
+        assert!(after < second);
+        let count: i64 = writer
+            .write(|db| {
+                Ok(db
+                    .connection_for_fsops()
+                    .query_row("SELECT n FROM probe", [], |row| row.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(count, 3);
+        writer.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn authoritative_turn_runs_full_and_restores_normal() {

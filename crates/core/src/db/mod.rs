@@ -35,12 +35,10 @@ use crate::thumbnails::{
 
 #[allow(dead_code)]
 pub const WAL_MODE: &str = "WAL";
-// 0 disables SQLite's inline auto-checkpoint; a dedicated thread checkpoints
-// off the hot path (see `run_periodic_wal_checkpoint`). Keeping some inline
-// checkpointing as a safety net would reintroduce the mid-write freeze this
-// avoids, so it is fully off and the thread is responsible for bounding the WAL.
+// The writer actor checkpoints between jobs instead of stalling a commit.
 const WAL_AUTOCHECKPOINT_PAGES: i64 = 0;
 const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+const BULK_CHECKPOINT_BYTES: u64 = WAL_JOURNAL_SIZE_LIMIT_BYTES as u64 + 32 * 1024 * 1024;
 pub(crate) const WAL_TRUNCATE_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
 /// `synchronous=NORMAL` (1) is the recommended setting under WAL: it never
 /// corrupts the database and only risks losing the last few *committed*
@@ -719,7 +717,7 @@ fn task_notification_descriptor(kind: &str) -> anyhow::Result<Option<TaskNotific
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TaskScanProgress {
     pub items_seen: i64,
     pub items_total: Option<i64>,
@@ -2090,15 +2088,23 @@ impl Database {
         Ok(busy == 0)
     }
 
-    /// Run one WAL checkpoint pass. Called by the writer actor between job
-    /// batches — the actor owns the ONLY write connection, so a TRUNCATE here
-    /// always gets its exclusive window (no other writer contends) and reliably
-    /// resets the WAL. Escalate to TRUNCATE when the WAL has grown past the
-    /// threshold (reclaims the file), otherwise run a cheap PASSIVE pass.
-    pub(crate) fn run_wal_checkpoint_pass(&self) -> anyhow::Result<()> {
+    /// Run between writer batches. Prefer PASSIVE while readers are active.
+    pub(crate) fn run_wal_checkpoint_pass(&self, grouped: bool) -> anyhow::Result<()> {
         if self.path.is_none() {
             return Ok(());
         }
+        // Adjacent scans and watch events dirty many of the same index pages. Checkpoint
+        // them together, leaving transaction durability and the hard limit intact.
+        let bulk = self.browse.writing_large_inventory();
+        if (grouped || bulk) && self.wal_size_bytes() < BULK_CHECKPOINT_BYTES {
+            return Ok(());
+        }
+        let _tasks = if bulk {
+            self.notification_flush_signal
+                .share_tasks_for_checkpoint(self)
+        } else {
+            None
+        };
         if self.checkpoint_wal_if_larger_than(WAL_TRUNCATE_THRESHOLD_BYTES)? {
             return Ok(());
         }
@@ -3554,34 +3560,28 @@ impl Database {
              skipped_files, thumbnail_source_fingerprint, attempt_generation, \
              root_uuid, local_binding_uuid, binding_generation, error, files_seen";
 
-        let mut seen: HashSet<i64> = HashSet::new();
-        let mut tasks: Vec<TaskRecord> = Vec::new();
-
-        // Most recent tasks by id (primary-key ordered, fast even at millions).
-        let mut recent = self.connection.prepare(&format!(
+        let mut recent = self.connection.prepare_cached(&format!(
             "SELECT {TASK_COLUMNS} FROM tasks ORDER BY id DESC LIMIT ?1"
         ))?;
-        for row in recent.query_map([RECENT_TASK_LIMIT], task_from_row)? {
-            let task = row?;
-            if seen.insert(task.id) {
-                tasks.push(task);
-            }
-        }
+        let mut tasks = recent
+            .query_map([RECENT_TASK_LIMIT], task_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(recent);
-
-        // Always include scan tasks regardless of age (few; indexed by kind).
-        let mut scans = self.connection.prepare(&format!(
-            "SELECT {TASK_COLUMNS} FROM tasks WHERE kind IN ('root_scan', 'interactive_folder_scan')"
-        ))?;
-        for row in scans.query_map([], task_from_row)? {
-            let task = row?;
-            if seen.insert(task.id) {
-                tasks.push(task);
+        // A short page already contains every scan. Otherwise the disjoint
+        // ranges only require sorting the older scan rows.
+        if tasks.len() == RECENT_TASK_LIMIT as usize {
+            let cutoff = tasks[tasks.len() - 1].id;
+            let mut scans = self.connection.prepare_cached(&format!(
+                "SELECT {TASK_COLUMNS} FROM tasks
+                 WHERE kind IN ('root_scan', 'interactive_folder_scan') AND id < ?1"
+            ))?;
+            for row in scans.query_map([cutoff], task_from_row)? {
+                tasks.push(row?);
             }
+            tasks[RECENT_TASK_LIMIT as usize..]
+                .sort_unstable_by_key(|task| std::cmp::Reverse(task.id));
         }
-        drop(scans);
-
-        tasks.sort_by_key(|task| task.id);
+        tasks.reverse();
         Ok(tasks)
     }
 
@@ -12036,12 +12036,7 @@ fn configure_file_database_wal(connection: &Connection) -> anyhow::Result<()> {
     connection.pragma_update(None, "journal_mode", WAL_MODE)?;
     // Must follow journal_mode=WAL: NORMAL is only safe under WAL.
     connection.pragma_update(None, "synchronous", SQLITE_SYNCHRONOUS_NORMAL)?;
-    // Disable inline auto-checkpoint: SQLite's auto-checkpoint runs on the
-    // committing writer's own thread, so a checkpoint of a large WAL freezes
-    // whichever interactive scroll write or blob commit happened to trip the
-    // page threshold (measured ~1.8s stalls on a 650k-file library). A
-    // dedicated background thread (see `run_periodic_wal_checkpoint` +
-    // `start_wal_checkpoint_thread`) checkpoints off the hot path instead.
+    // The actor owns checkpoint timing, including bulk scan and watcher batches.
     connection.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)?;
     connection.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT_BYTES)?;
     connection.pragma_update(None, "cache_size", SQLITE_CACHE_SIZE_KIB)?;
@@ -18967,6 +18962,25 @@ mod tests {
             .expect("folders");
         assert_eq!(folders_n, 0);
         let _ = ids;
+    }
+
+    #[test]
+    fn task_list_includes_older_scans_and_the_latest_window_once_in_id_order() {
+        let database = migrated_database();
+        database
+            .execute_batch_for_test(
+                "WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<2004)
+             INSERT INTO tasks(id,kind,priority,status,created_at,updated_at)
+             SELECT i, CASE i WHEN 1 THEN 'root_scan' WHEN 3 THEN 'interactive_folder_scan'
+                 WHEN 5 THEN 'root_scan' ELSE 'thumbnail' END, 0, 'succeeded', i, i FROM rows;",
+            )
+            .unwrap();
+        let tasks = database.list_tasks().unwrap();
+        assert_eq!(tasks.len(), 2002);
+        assert!(tasks
+            .iter()
+            .map(|row| row.id)
+            .eq([1, 3].into_iter().chain(5..=2004)));
     }
 
     #[test]

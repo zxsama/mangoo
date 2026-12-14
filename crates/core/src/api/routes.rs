@@ -8531,7 +8531,10 @@ async fn serve_cached_preview_webp(
 }
 
 async fn list_tasks(State(state): State<AppState>) -> ApiResult<Json<ListResponse<TaskRecord>>> {
-    let items = run_read_database(state, |database| Ok(database.list_tasks()?)).await?;
+    let items = match state.resources()?.writer.tasks_during_checkpoint() {
+        Some(items) => items,
+        None => run_read_database(state, |database| Ok(database.list_tasks()?)).await?,
+    };
     Ok(Json(ListResponse {
         items,
         next_cursor: None,
