@@ -1,5 +1,5 @@
 import { useEffect, useReducer, useRef, useState } from "react";
-import { Check, FolderMinus, FolderOpen, FolderPlus, Library, Minus, MoreHorizontal, Notepad, Palette, Search, X } from "../../design/icons";
+import { Check, FolderMinus, FolderOpen, FolderPlus, Library, Minus, MoreHorizontal, Notepad, Palette, X } from "../../design/icons";
 import { createCoreClient } from "../../core/client";
 import {
   listLibraries,
@@ -31,6 +31,7 @@ import {
   OverlayInlineStatus,
   OverlayMenuItem,
   OverlayMenuList,
+  OverlayMenuSearchField,
   OVERLAY_VIEWPORT_GUTTER_PX,
   pointOverlayAnchor,
   useOverlayStack,
@@ -316,16 +317,13 @@ export function LibrarySwitcher({
   }
 
   const searchField = (
-    <div className="library-switcher-search">
-      <Search size={14} aria-hidden="true" />
-      <input
-        aria-label="搜索资源库"
-        onChange={(event) => { setQuery(event.target.value); setMenu(null); dispatch({ type: "close-root" }); }}
-        placeholder="搜索资源库"
-        ref={searchRef}
-        value={query}
-      />
-    </div>
+    <OverlayMenuSearchField
+      aria-label="搜索资源库"
+      onChange={(event) => { setQuery(event.target.value); setMenu(null); dispatch({ type: "close-root" }); }}
+      placeholder="搜索资源库"
+      inputRef={searchRef}
+      value={query}
+    />
   );
 
   const closeButton = (

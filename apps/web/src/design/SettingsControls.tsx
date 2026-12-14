@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { resolveOverlayScrollbarOwner } from "./overlays/overlayScrollbarOwner";
 import "./settingsControls.css";
 
@@ -62,6 +62,12 @@ export function SettingsSwitch({ checked, label, onChange, disabled = false, id 
   );
 }
 
+/** A choice or command on an existing surface, with the same fill and focus as Settings. */
+export function QuietButton({ active, className = "", type = "button", ...props }:
+  ButtonHTMLAttributes<HTMLButtonElement> & { active?: boolean }) {
+  return <button {...props} type={type} data-selected={active} className={`quiet-button ${className}`.trimEnd()} />;
+}
+
 export function SettingsSegmented<T extends string | number>({ value, options, label, onChange, disabled = false }: {
   value: T;
   options: ReadonlyArray<{ value: T; label: ReactNode; title?: string }>;
@@ -72,10 +78,10 @@ export function SettingsSegmented<T extends string | number>({ value, options, l
   return (
     <div aria-label={label} className="settings-control-segmented iv-segmented" role="radiogroup">
       {options.map((option, index) => (
-        <button
+        <QuietButton
           aria-checked={option.value === value}
           className="settings-control-segment iv-segment"
-          data-selected={option.value === value}
+          active={option.value === value}
           disabled={disabled}
           key={option.value}
           onClick={() => onChange(option.value)}
@@ -93,7 +99,7 @@ export function SettingsSegmented<T extends string | number>({ value, options, l
           type="button"
         >
           <span data-button-content>{option.label}</span>
-        </button>
+        </QuietButton>
       ))}
     </div>
   );

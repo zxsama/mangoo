@@ -191,13 +191,10 @@
   background: rgba(0, 0, 0, 0.18);
 }
 
-.settings-control-segment {
+.quiet-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 52px;
-  height: 26px;
-  padding: 0 10px;
   color: var(--text-muted);
   font: inherit;
   font-size: 12.5px;
@@ -209,12 +206,18 @@
   transition: color 120ms ease, background-color 120ms ease;
 }
 
-.settings-control-segment[data-selected="true"] {
+.settings-control-segment {
+  min-width: 52px;
+  height: 26px;
+  padding: 0 10px;
+}
+
+.quiet-button[data-selected="true"] {
   color: var(--text-primary);
   background: rgb(var(--accent-rgb) / 0.2);
 }
 
-.settings-control-segment:focus-visible {
+.quiet-button:focus-visible {
   outline: 1px solid var(--interactive-focus);
   outline-offset: -1px;
 }

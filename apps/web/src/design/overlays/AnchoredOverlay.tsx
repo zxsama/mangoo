@@ -7,7 +7,7 @@ import {
   type ReactPortal,
   type RefObject
 } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { useOverlayStack } from "./OverlayProvider";
 import { OverlaySurface } from "./OverlaySurface";
 import { measureOverlayIntrinsicWidth } from "./overlayMeasurement";
@@ -257,8 +257,13 @@ export function AnchoredOverlay({
       setLayout((current) => layoutUnchanged(current, next) ? current : next);
     };
     const scheduleMeasure = () => {
+      if (!frame) frame = requestAnimationFrame(measure);
+    };
+    const resizeViewport = () => {
       if (frame) cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(measure);
+      // A window resize can expose the prior anchor position on the next
+      // paint, before an observer's deferred update has committed.
+      flushSync(measure);
     };
     const handleScroll = (event: Event) => {
       if (event.target instanceof Node && surface.contains(event.target)) return;
@@ -274,14 +279,14 @@ export function AnchoredOverlay({
     if (typeof HTMLElement !== "undefined" && anchor instanceof HTMLElement) {
       resizeObserver.observe(anchor);
     }
-    window.addEventListener("resize", scheduleMeasure);
+    window.addEventListener("resize", resizeViewport);
     window.addEventListener("scroll", handleScroll, true);
     scheduleMeasure();
 
     return () => {
       if (frame) cancelAnimationFrame(frame);
       resizeObserver.disconnect();
-      window.removeEventListener("resize", scheduleMeasure);
+      window.removeEventListener("resize", resizeViewport);
       window.removeEventListener("scroll", handleScroll, true);
     };
   }, [anchor, fitToViewport, integratedAnchor, kind, minWidth, open, placement, preferredWidth, presence.present]);

@@ -5,10 +5,12 @@ import {
   type ButtonHTMLAttributes,
   type FocusEvent,
   type HTMLAttributes,
+  type InputHTMLAttributes,
   type KeyboardEvent,
-  type ReactNode
+  type ReactNode,
+  type Ref
 } from "react";
-import { ChevronRight } from "../icons";
+import { ChevronRight, Search } from "../icons";
 import { useOverlayFamilyFocus, useOverlayStack } from "./OverlayProvider";
 import {
   findOverlayMenuTypeaheadMatch,
@@ -76,6 +78,19 @@ export interface OverlayMenuListProps extends HTMLAttributes<HTMLDivElement> {
   ariaLabel: string;
   autoFocus?: boolean;
   role?: "menu" | "listbox";
+}
+
+/** The same compact searchable header used by the Library switcher. */
+export function OverlayMenuSearchField({
+  inputRef,
+  ...props
+}: InputHTMLAttributes<HTMLInputElement> & { inputRef?: Ref<HTMLInputElement> }) {
+  return (
+    <div className="library-switcher-search">
+      <Search size={14} aria-hidden="true" />
+      <input {...props} ref={inputRef} />
+    </div>
+  );
 }
 
 export interface OverlayMenuItemProps extends ButtonHTMLAttributes<HTMLButtonElement> {
