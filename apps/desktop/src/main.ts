@@ -90,6 +90,7 @@ import {
   type SecondaryWindowRevealState
 } from "./secondary-window-reveal.js";
 import { SecondaryWindowOpeningCoordinator } from "./secondary-window-opening.js";
+import { createWindowMaterial } from "./window-material.js";
 import {
   configurePackagedRuntime,
   mainWindowSkipsTaskbarDuringBootstrap,
@@ -689,6 +690,17 @@ ipcMain.handle("mangoo:shell-ready", async (event) => {
       shellReadyRevealPromise = null;
     }
   }
+});
+
+ipcMain.handle("mangoo:get-keep-acrylic-when-inactive", (event) => {
+  requireDesktopIpcAccess(event, "mangoo:get-keep-acrylic-when-inactive");
+  return windowMaterial.keepAcrylicWhenInactive;
+});
+
+ipcMain.handle("mangoo:set-keep-acrylic-when-inactive", (event, enabled: unknown) => {
+  requireDesktopIpcAccess(event, "mangoo:set-keep-acrylic-when-inactive");
+  if (typeof enabled !== "boolean") throw new TypeError("Expected a boolean window material preference");
+  windowMaterial.setKeepAcrylicWhenInactive(enabled);
 });
 
 ipcMain.handle("mangoo:open-settings-window", async (event) => {
@@ -2075,14 +2087,6 @@ function schedulePersistWindowState(): void {
   }, PERSIST_DEBOUNCE_MS);
 }
 
-function applyWindowMaterial(window: BrowserWindow): void {
-  if (window.isDestroyed()) {
-    return;
-  }
-  window.setBackgroundColor("#00000000");
-  window.setBackgroundMaterial("acrylic");
-}
-
 async function prepareWindowCompositionForReveal(window: BrowserWindow): Promise<void> {
   if (window.isDestroyed()) {
     return;
@@ -2276,6 +2280,8 @@ if (identity.appUserModelId) {
 }
 
 const hasSingleInstanceLock = !app.isPackaged || app.requestSingleInstanceLock();
+const windowMaterial = createWindowMaterial(userDataDir());
+const { applyWindowMaterial } = windowMaterial;
 if (!hasSingleInstanceLock) {
   app.quit();
 }

@@ -14,6 +14,7 @@ import {
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   deleteLibraryFile,
+  getDesktopBridge,
   listLibraries,
   openNotificationsWindow,
   renameLibraryEntry,
@@ -27,7 +28,7 @@ import { DEFAULT_INTERFACE_STYLE, LiquidGlassButton, type InterfaceStyleControll
 import { ColorPicker } from "../../design/ColorPicker";
 import { ParameterSlider } from "../../design/ParameterSlider";
 import { DisclosureSummary } from "../../design/SectionDisclosure";
-import { SettingRow, SettingsSegmented, useSettingsNavigation } from "../../design/SettingsControls";
+import { SettingRow, SettingsSegmented, SettingsSwitch, useSettingsNavigation } from "../../design/SettingsControls";
 import { useOverlayStack } from "../../design/overlays";
 import { INTERFACE_COLOR_ROLES } from "./interfaceStyle";
 import { thumbnailFailureLogIntentForLibrary } from "../notifications/notificationModel";
@@ -204,7 +205,56 @@ function SettingsGroup({ title, children, className = "", collapsible = false, g
   );
 }
 
-// ---- General tab: common tasks and memory buffers -------------------------
+function WindowPerformanceSettings() {
+  const desktop = getDesktopBridge();
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!desktop?.getKeepAcrylicWhenInactive) return;
+    let cancelled = false;
+    void desktop.getKeepAcrylicWhenInactive().then(
+      value => { if (!cancelled) setEnabled(value); },
+      () => { if (!cancelled) setError("无法读取背景磨砂设置，请重新打开设置。"); }
+    );
+    return () => { cancelled = true; };
+  }, [desktop]);
+
+  if (!desktop?.getKeepAcrylicWhenInactive || !desktop.setKeepAcrylicWhenInactive) return null;
+  const save = desktop.setKeepAcrylicWhenInactive;
+  async function change(next: boolean) {
+    setSaving(true);
+    setError("");
+    try {
+      await save(next);
+      setEnabled(next);
+    } catch {
+      setError("无法保存背景磨砂设置，请重试。");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const label = "失焦时保留背景磨砂";
+  return (
+    <SettingsGroup title="性能">
+      <SettingRow
+        title={label}
+        htmlFor="keep-acrylic-when-inactive"
+        description={error ? <span role="alert">{error}</span> : "关闭后，主窗口和插件窗口失焦时改用纯色背景，重新聚焦时恢复磨砂。"}
+      >
+        <SettingsSwitch
+          id="keep-acrylic-when-inactive"
+          label={label}
+          checked={enabled ?? true}
+          disabled={enabled === null || saving}
+          onChange={change}
+        />
+      </SettingRow>
+    </SettingsGroup>
+  );
+}
 
 function GeneralTab({
   onNavigate,
@@ -243,6 +293,7 @@ function GeneralTab({
           value={previewPreferences.thumbnailCacheLimitMb}
         />
       </SettingsGroup>
+      <WindowPerformanceSettings />
       <div className="host-settings-jumps" role="group" aria-label="常用操作">
         <span>快速前往</span>
         <div className="settings-action-row">

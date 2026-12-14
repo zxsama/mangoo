@@ -292,6 +292,10 @@ const fullBridge = {
   diagnostics: () => ipcRenderer.invoke("mangoo:diagnostics"),
   openSettingsWindow: () => ipcRenderer.invoke("mangoo:open-settings-window"),
   closeSettingsWindow: () => ipcRenderer.invoke("mangoo:close-settings-window"),
+  ...(windowRole === "settings" && process.platform === "win32" ? {
+    getKeepAcrylicWhenInactive: () => ipcRenderer.invoke("mangoo:get-keep-acrylic-when-inactive"),
+    setKeepAcrylicWhenInactive: (enabled) => ipcRenderer.invoke("mangoo:set-keep-acrylic-when-inactive", enabled)
+  } : {}),
   openPluginsWindow: () => ipcRenderer.invoke("mangoo:open-plugins-window"),
   ...(windowRole === "plugins" ? { onPluginViewIntent: subscribePluginViewIntent } : {}),
   closePluginsWindow: () => ipcRenderer.invoke("mangoo:close-plugins-window"),

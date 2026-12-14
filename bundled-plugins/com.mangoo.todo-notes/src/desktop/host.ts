@@ -120,20 +120,6 @@ interface StickyEntry {
   ready: boolean;
 }
 
-/**
- * Windows drops a window's acrylic to a flat fill when it loses focus. Notes
- * are glanced at while you work in another app, so every plugin window keeps
- * its frosted backdrop by re-applying the material synchronously inside
- * `blur`, before the inactive transition starts. Measured on Win11: deferring
- * it (or resetting to "none" first) lets the fade run for ~80 ms and snap
- * back, which reads as a flicker; the synchronous call shows no change.
- */
-function keepMaterialWhenInactive(window: BrowserWindow, apply: (window: BrowserWindow) => void): void {
-  window.on("blur", () => {
-    if (!window.isDestroyed()) apply(window);
-  });
-}
-
 function sameRect(a: Rect | null, b: Rect): boolean {
   return Boolean(a && Math.abs(a.x - b.x) <= 1 && Math.abs(a.y - b.y) <= 1 && Math.abs(a.width - b.width) <= 1 && Math.abs(a.height - b.height) <= 1);
 }
@@ -271,7 +257,6 @@ export function createTodoNotesHost(electron: ElectronModule, options: TodoNotes
     options.applyWindowMaterial(window);
     const fallback = setTimeout(() => revealTodo(window), READY_FALLBACK_MS);
     window.once("ready-to-show", () => options.applyWindowMaterial(window));
-    keepMaterialWhenInactive(window, options.applyWindowMaterial);
     for (const event of ["move", "resize", "maximize", "unmaximize"] as const) window.on(event as "move", schedulePersist);
     window.on("close", (event) => {
       persistTodoWindow();
@@ -382,7 +367,6 @@ export function createTodoNotesHost(electron: ElectronModule, options: TodoNotes
       options.applyWindowMaterial(window);
       window.show();
     });
-    keepMaterialWhenInactive(window, options.applyWindowMaterial);
     window.on("closed", () => {
       if (settingsWindow === window) settingsWindow = null;
     });
@@ -497,7 +481,6 @@ export function createTodoNotesHost(electron: ElectronModule, options: TodoNotes
       if (!window.isDestroyed() && !window.isVisible()) window.showInactive();
     }, READY_FALLBACK_MS);
     window.once("ready-to-show", () => options.applyWindowMaterial(window));
-    keepMaterialWhenInactive(window, options.applyWindowMaterial);
     window.on("move", () => onStickyMoved(entry));
     window.on("resize", () => onStickyMoved(entry));
     window.on("closed", () => {

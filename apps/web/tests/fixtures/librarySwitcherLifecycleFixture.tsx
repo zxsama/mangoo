@@ -1991,16 +1991,22 @@ async function runSettingsRegistryScenario(): Promise<string[]> {
   let hold = false;
   let calls = 0;
   const pending: Deferred<LibrarySummary[]>[] = [];
-  installBridge({ coreRequest: (url) => url.pathname === "/api/plugins" ? jsonResponse({ items: [{
-    pluginId: "com.mangoo.notebook", enabledIntent: notebookEnabled, runtimeState: notebookEnabled ? "ready" : "disabled",
-    capabilities: ["notebook.v1"],
-  }] }) : null, listLibraries: () => {
-    calls += 1;
-    if (!hold) return libraries;
-    const request = deferred<LibrarySummary[]>();
-    pending.push(request);
-    return request.promise;
-  } });
+  let keepAcrylic = true;
+  installBridge({
+    getKeepAcrylicWhenInactive: async () => keepAcrylic,
+    setKeepAcrylicWhenInactive: async enabled => { keepAcrylic = enabled; },
+    coreRequest: (url) => url.pathname === "/api/plugins" ? jsonResponse({ items: [{
+      pluginId: "com.mangoo.notebook", enabledIntent: notebookEnabled, runtimeState: notebookEnabled ? "ready" : "disabled",
+      capabilities: ["notebook.v1"],
+    }] }) : null,
+    listLibraries: () => {
+      calls += 1;
+      if (!hold) return libraries;
+      const request = deferred<LibrarySummary[]>();
+      pending.push(request);
+      return request.promise;
+    }
+  });
   const phases: LibraryLoadPhase[] = [];
   const unsubscribe = subscribeLibraryPhase((phase) => phases.push(phase));
   const publisher = new BroadcastChannel(`mangoo-library-context:${fixtureCoreUrl}`);
@@ -2024,6 +2030,11 @@ async function runSettingsRegistryScenario(): Promise<string[]> {
     const atAnchor = (section: HTMLElement) => Math.abs(section.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12) < 2;
     check(currentCategory() === "常用" && navTargets.length === 6 && sections.map(section => section.id).join() === navTargets.join() && thumbnailStatsReads === 0,
       "Opening Settings mounts all available categories in navigation order without querying thumbnail statistics");
+    const acrylic = await findElement('input[role="switch"][aria-label="失焦时保留背景磨砂"]', general) as HTMLInputElement;
+    check(acrylic.checked && !acrylic.disabled, "Settings shows the enabled host acrylic preference");
+    await requestNativeClick(await findElement('label[for="keep-acrylic-when-inactive"]', general));
+    await waitFor(() => !acrylic.checked && !acrylic.disabled, "turning off inactive acrylic");
+    check(!keepAcrylic, "Turning off the switch tells the host to disable inactive acrylic");
     await requestNativeClick(await findButton("查看生成状况", general));
     const thumbnails = await findElement("#settings-thumbnails", scroller);
     await waitFor(() => currentCategory() === "缩略图" && atAnchor(thumbnails) && thumbnailStatsReads > 0, "opening thumbnail statistics");

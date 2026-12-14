@@ -32,9 +32,11 @@ if (exactTree && !process.env.MANGOO_EVIDENCE_COMMIT) {
 const runDirectory = await createRunDirectory("os-backdrop", options.output);
 const runId = path.basename(runDirectory);
 const mainSource = await readFile(path.join(exactTreeRoot, "apps", "desktop", "src", "main.ts"), "utf8");
+const materialSource = await readFile(path.join(exactTreeRoot, "apps", "desktop", "src", "window-material.ts"), "utf8");
 const staticContract = {
   constructorAcrylic: /backgroundMaterial:\s*["']acrylic["']/.test(mainSource),
-  nativeRefresh: /setBackgroundMaterial\(["']acrylic["']\)/.test(mainSource),
+  nativeRefresh: mainSource.includes("createWindowMaterial(userDataDir())") && mainSource.includes("applyWindowMaterial(window)") &&
+    /setBackgroundMaterial\(["']acrylic["']\)/.test(materialSource),
   transparentBacking: /backgroundColor:\s*["']#00000000["']/.test(mainSource),
 };
 let desktop;

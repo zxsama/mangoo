@@ -18,11 +18,8 @@ import {
 } from "../preview/previewPreferences";
 import { SettingsPanels } from "./settingsPanels";
 
-// The renderer entry for the SEPARATE settings OS window (a second frameless
-// BrowserWindow at #/settings). It owns its own preference state (loaded from
-// localStorage), applies changes locally, persists them, AND broadcasts them so
-// the main window updates live — the two windows share this app's origin, so a
-// BroadcastChannel reaches across them without any per-setting IPC.
+// Renderer preferences use localStorage and BroadcastChannel. The desktop host
+// owns native window material so it can apply it before any renderer loads.
 export function SettingsWindow() {
   const interfaceStyle = useSecondaryWindowInterfaceStyle({ broadcastChanges: true });
   useOverlayScrollbars(".host-settings");

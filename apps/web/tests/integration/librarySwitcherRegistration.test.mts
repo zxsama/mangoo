@@ -93,6 +93,8 @@ it("mounted Library switcher preserves safe registration and searchable appearan
       "Selected white swatch has a visible dark check instead of color-only selection",
       "Selected swatch check is centered and visibly sized",
       "Opening Settings mounts all available categories in navigation order without querying thumbnail statistics",
+      "Settings shows the enabled host acrylic preference",
+      "Turning off the switch tells the host to disable inactive acrylic",
       "The thumbnail shortcut opens the generation modes and grouped statistics with one query",
       "Manual scrolling updates the active category and cancels offscreen shortcut capture without unmounting controls",
       "Visible generation statistics refresh while the preceding Library category remains active",

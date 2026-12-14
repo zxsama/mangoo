@@ -235,7 +235,7 @@ function evaluatePreload(role: "main" | "settings" | "plugins" | "notifications"
   const source = `${readFileSync(fileURLToPath(channelsUrl), "utf8")}\n${readFileSync(fileURLToPath(preloadUrl), "utf8")}`;
   vm.runInNewContext(source, {
     module: { exports: {} },
-    process: { argv: [`--mangoo-window=${role}`] },
+    process: { platform: "win32", argv: [`--mangoo-window=${role}`] },
     require(id: string) {
       if (id !== "electron") throw new Error(`unexpected preload require: ${id}`);
       return {
@@ -251,6 +251,25 @@ function evaluatePreload(role: "main" | "settings" | "plugins" | "notifications"
   assert.ok(exposed);
   return { bridge: exposed, invokes, listeners, sent, calls };
 }
+
+test("only Settings can read or change inactive window acrylic", async () => {
+  const get = "mangoo:get-keep-acrylic-when-inactive";
+  const set = "mangoo:set-keep-acrylic-when-inactive";
+  const settings = evaluatePreload("settings");
+  await settings.bridge.getKeepAcrylicWhenInactive();
+  await settings.bridge.setKeepAcrylicWhenInactive(false);
+  assert.deepEqual(settings.calls, [[get], [set, false]]);
+  for (const role of ["settings", "main", "plugins", "notifications", "image-viewer", "todo-notes", null]) {
+    for (const channel of [get, set]) {
+      assert.equal(permissionsModule.canAccessDesktopIpc(role, channel), role === "settings");
+    }
+  }
+  for (const role of ["main", "plugins", "notifications", "unknown"] as const) {
+    const { bridge } = evaluatePreload(role);
+    assert.equal(bridge.getKeepAcrylicWhenInactive, undefined);
+    assert.equal(bridge.setKeepAcrylicWhenInactive, undefined);
+  }
+});
 
 test("only Library management windows can signal a context change and supply no identity", async () => {
   const channel = "mangoo:library-context-settled";

@@ -118,6 +118,8 @@ export interface MangooDesktopBridge {
   diagnostics?: () => Promise<DesktopDiagnostics>;
   openSettingsWindow?: () => Promise<boolean>;
   closeSettingsWindow?: () => Promise<boolean>;
+  getKeepAcrylicWhenInactive?: () => Promise<boolean>;
+  setKeepAcrylicWhenInactive?: (enabled: boolean) => Promise<void>;
   openPluginsWindow?: () => Promise<boolean>;
   closePluginsWindow?: () => Promise<boolean>;
   openNotificationsWindow?: (intent?: NotificationWindowIntent) => Promise<boolean>;

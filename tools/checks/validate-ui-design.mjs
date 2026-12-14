@@ -238,6 +238,13 @@ if (nativeMaterial.disablesNativeMaterial) {
   fail('desktop window must not set backgroundMaterial: "none"; Windows blur requires native acrylic');
 }
 
+const windowMaterial = read("apps/desktop/src/window-material.ts");
+if (!desktopMain.includes("createWindowMaterial(userDataDir())") ||
+    !windowMaterial.includes('window.on("blur"') || !windowMaterial.includes('window.on("focus"') ||
+    !windowMaterial.includes('setBackgroundMaterial("acrylic")') || !windowMaterial.includes('setBackgroundMaterial("none")')) {
+  fail("Window focus changes must use the shared native acrylic preference");
+}
+
 if (/\.setOpacity\s*\(/.test(desktopMain)) {
   fail("secondary opacity reveal must stay centralized in the cancellable native-window reveal primitive");
 }
