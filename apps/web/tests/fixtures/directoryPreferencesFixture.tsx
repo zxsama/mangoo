@@ -26,6 +26,8 @@ document.addEventListener('focusin', (event) => focusEvents.push(`focus:${(event
 window.addEventListener('blur', () => focusEvents.push('window-blur'));
 let failSort = false, holdSort = false, holdPage = false, holdRoots = false, holdAppearance = false;
 let staleCursorOnce = false, failChildId: number | null = null;
+let inventory: number | null = null, removedFolder: number | null = null, browseRevision = 0;
+let firstStatusGate: Promise<void> | null = null;
 let releaseSort: (() => void) | null = null, releasePage: (() => void) | null = null, releaseRoots: (() => void) | null = null, releaseAppearance: (() => void) | null = null;
 function sortState(kind: string, id: number): DirectorySortState {
   const root = kind === "root" || id === 1;
@@ -48,6 +50,10 @@ globalThis.fetch = async (input, init) => {
   requests.push({ path, method, body });
   if (path === "/api/libraries/active") return json({ library: { libraryUuid: libraryId, name: libraryId }, contextRevision: revision, runtimeGeneration: revision });
   if (path === "/api/libraries") return json({ items: [{ libraryUuid: libraryId, name: libraryId, active: true }] });
+  if (path === "/api/browse/status") {
+    if (firstStatusGate) await firstStatusGate;
+    return json({ revision: browseRevision, counting: inventory !== null, fileCount: inventory, coveredByWatch: true });
+  }
   if (path === "/api/roots") {
     const response = json({ items: [{ ...rootRecord }], nextCursor: null });
     if (holdRoots) await new Promise<void>((resolve) => { releaseRoots = resolve; });
@@ -76,9 +82,10 @@ globalThis.fetch = async (input, init) => {
   const children = path.match(/\/folders\/(\d+)\/children$/);
   if (children) {
     const id = Number(children[1]), state = sortState('folder', id);
+    if (id === removedFolder) return json({ code: 'not_found', error: 'Folder missing' }, 404);
     if (id === failChildId) return json({ error: 'Child page failed' }, 500);
     if (staleCursorOnce && url.searchParams.has('cursor')) { staleCursorOnce = false; return json({ code: 'stale_folder_cursor', error: 'Cursor expired' }, 400); }
-    const ordered = rows.filter((row) => row.parentId === id).sort((a, b) => compareFolderRecords(a, b, state.effectiveOrder));
+    const ordered = rows.filter((row) => row.parentId === id && row.id !== removedFolder).sort((a, b) => compareFolderRecords(a, b, state.effectiveOrder));
     const offset = Number(url.searchParams.get('cursor') ?? 0), limit = Number(url.searchParams.get('limit') ?? 500);
     const response = json({ items: ordered.slice(offset, offset + limit), nextCursor: offset + limit < ordered.length ? String(offset + limit) : null, sortState: state });
     if (holdPage && id === 3) await new Promise<void>((resolve) => { releasePage = resolve; });
@@ -180,6 +187,34 @@ async function run() {
     try { await oldSort({ kind: 'root', id: 1 }, null); } catch { rejected++; }
     check(rejected === 2 && requests.length === count, 'old callbacks reject before any new Library write');
     scenarios.push('root-read-and-library-fences');
+
+    await library.requestFolderChildren(2);
+    inventory = 1200;
+    const start = requests.length;
+    let releaseFirstStatus!: () => void;
+    firstStatusGate = new Promise<void>((resolve) => { releaseFirstStatus = resolve; });
+    const mediaReads = () => requests.slice(start).filter(({ path }) => path === '/api/media').length;
+    library.setSelectedFolder(rows[3]);
+    await waitFor(() => library.selectedFolderId === 4 && !library.loading && mediaReads() > 0,
+      'initial list precedes the first browse status');
+    const initialReads = mediaReads();
+    browseRevision++;
+    firstStatusGate = null;
+    releaseFirstStatus();
+    await waitFor(() => library.countingFiles === true && library.inventoryCount === 1200,
+      'inventory appears before indexed media');
+    await waitFor(() => mediaReads() > initialReads, 'a change before the first status reply refreshes the earlier list');
+    check(library.mediaTotalCount === 0 && library.mediaSlots.size === 0, 'placeholders do not create selectable files');
+    const beforeScroll = mediaReads();
+    library.requestMediaWindow(900, 980);
+    await delay();
+    check(mediaReads() === beforeScroll, 'scrolling past the index does not request nonexistent rows');
+    inventory = null; removedFolder = 4; browseRevision++;
+    await waitFor(() => library.selectedFolderId === 2 && !library.loading
+      && library.folderChildrenByParent[2]?.length === 0 && !library.countingFiles, 'removed scope returns to its parent');
+    check(!requests.slice(start).some(({ path }) => path.endsWith('/interactive-folder-scan')), 'covered folders reuse their watch');
+    scenarios.push('inventory-window-and-removed-selection');
+    removedFolder = null;
 
     mounted.unmount(); await delay();
     rootRecord = { ...rootRecord, rootFolderId: null, icon: null, color: null };

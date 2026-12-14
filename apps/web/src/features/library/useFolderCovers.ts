@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { subscribePluginChanges } from "../plugins/pluginQuerySync";
 import type { FolderRecord, MediaRecord } from "@mangoo/core-client";
 import { createCoreClient } from "../../core/client";
+import { registerMediaCacheResetListener } from "../../core/mediaResources";
 
 const FOLDER_COVER_FETCH_LIMIT = 96;
 const FOLDER_COVER_CONCURRENT_FETCH_LIMIT = 8;
@@ -10,22 +11,30 @@ const FOLDER_COVER_EMPTY_RETRY_MS = 3000;
 
 export function useFolderCovers(
   folders: FolderRecord[],
-  options: { disabled?: boolean; activeScan?: boolean } = {}
+  options: { disabled?: boolean; activeScan?: boolean; revision?: number } = {}
 ): Map<number, MediaRecord[]> {
   const client = useMemo(() => createCoreClient(), []);
   const disabled = options.disabled ?? false;
   const activeScan = options.activeScan ?? false;
+  const revision = options.revision;
+  const coverRevisions = useRef(new Map<number, number | undefined>());
   const [coversByFolderId, setCoversByFolderId] = useState<Map<number, MediaRecord[]>>(() => new Map());
   const inFlightFolderIds = useRef<Set<number>>(new Set());
   const inFlightControllersByFolderId = useRef<Map<number, AbortController>>(new Map());
   const mountedRef = useRef(true);
   const [requestVersion, setRequestVersion] = useState(0);
 
-  useEffect(() => subscribePluginChanges(() => {
-    abortAllControllers(inFlightControllersByFolderId.current);
-    inFlightFolderIds.current.clear();
-    setCoversByFolderId(new Map());
-  }), []);
+  useEffect(() => {
+    const reset = () => {
+      abortAllControllers(inFlightControllersByFolderId.current);
+      inFlightFolderIds.current.clear();
+      coverRevisions.current.clear();
+      setCoversByFolderId(new Map());
+    };
+    const unsubscribePlugins = subscribePluginChanges(reset);
+    const unsubscribeLibrary = registerMediaCacheResetListener(reset);
+    return () => { unsubscribePlugins(); unsubscribeLibrary(); };
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -62,7 +71,9 @@ export function useFolderCovers(
     }
 
     const missingFolders = targetFolders
-      .filter((folder) => !coversByFolderId.has(folder.id) && !inFlightFolderIds.current.has(folder.id))
+      .filter(({ id }) => !inFlightFolderIds.current.has(id) && (
+        !coversByFolderId.has(id) || (revision !== undefined && coverRevisions.current.get(id) !== revision)
+      ))
       .slice(0, availableSlots);
     if (missingFolders.length === 0) {
       return;
@@ -100,10 +111,8 @@ export function useFolderCovers(
           ) {
             return;
           }
+          coverRevisions.current.set(folder.id, revision);
           setCoversByFolderId((current) => {
-            if (current.has(folder.id)) {
-              return current;
-            }
             const next = new Map(current);
             next.set(folder.id, media);
             return next;
@@ -117,7 +126,7 @@ export function useFolderCovers(
           }
         });
     }
-  }, [client, coversByFolderId, disabled, folders, requestVersion]);
+  }, [client, coversByFolderId, disabled, folders, requestVersion, revision]);
 
   // A folder's cover is fetched once and cached — including an EMPTY result. But
   // with the structure-first scan the folder tree is committed before its media

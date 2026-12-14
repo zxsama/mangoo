@@ -14,10 +14,18 @@ const {
   captureOriginalFallbackObjectUrlToken,
   createOriginalFallbackObjectUrl,
   inFlightOriginalPreviewRequests,
+  invalidateFailedThumbnailState,
   originalPreviewBlobCache,
+  mediaContentSignature,
+  mediaFileContentSignature,
+  mediaPreviewContentSignature,
+  requestThumbnailBlob,
+  requestThumbnailState,
+  readCachedThumbnailStates,
   readCachedOriginalFallbackObjectUrl,
   readCachedThumbnailObjectUrl,
   registerMediaCacheResetListener,
+  subscribeThumbnailMisses,
   rememberThumbnailObjectUrl,
   requestOriginalPreviewBlob,
   resetMediaCachesForLibrarySwitch,
@@ -47,7 +55,292 @@ function media(id: number): MediaRecord {
   };
 }
 
+const thumbnail = (fileId: number, state = "ready") => ({
+  fileId, target: "grid_320", state, updatedAt: 11, shortSidePx: 320,
+  outputFormat: "image/webp", width: 320, height: 400, byteSize: 100, servedBy: "db_blob",
+  asset: { width: 320, height: 400, byteSize: 100 }, error: null
+});
+
+describe("viewport thumbnail state loading", () => {
+  it("groups by priority and content, bounds batches and isolates missing rows", async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: Array<[string | null, number[]]> = [];
+    globalThis.fetch = (async (input: Request | string | URL) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const list = url.searchParams.get("fileIds");
+      const ids = list ? list.split(",").map(Number) : [Number(url.pathname.split("/").at(-2))];
+      const priority = url.searchParams.get("priority");
+      assert.equal(url.searchParams.get("waitMs"), priority === "visible" && list ? "200" : null);
+      calls.push([priority, ids]);
+      const items = ids.filter((id) => id !== 3).map((id) => thumbnail(id)).reverse();
+      return Response.json(list ? { items } : items[0]);
+    }) as typeof fetch;
+    try {
+      resetMediaCachesForLibrarySwitch();
+      const visible = Array.from({ length: 66 }, (_, i) => requestThumbnailState(media(i + 1), "visible"));
+      const same = requestThumbnailState(media(1), "ahead");
+      const ahead = [67, 68].map((id) => requestThumbnailState(media(id), "ahead"));
+      const selected = requestThumbnailState(media(69), "selected");
+      const results = await Promise.allSettled(visible);
+      assert.equal(results[2].status, "rejected");
+      assert.equal(results.filter((r) => r.status === "fulfilled").length, 65);
+      assert.equal((await same).fileId, 1);
+      assert.deepEqual((await Promise.all(ahead)).map((r) => r.fileId), [67, 68]);
+      assert.equal((await selected).fileId, 69);
+      assert.deepEqual(calls.map(([priority, ids]) => [priority, ids.length]), [
+        ["selected", 1], ["visible", 64], ["visible", 2], ["ahead", 2]
+      ]);
+      assert.equal(readCachedThumbnailStates([media(3)])[3], undefined);
+      assert.equal((await requestThumbnailState(media(12), "visible")).fileId, 12);
+      assert.equal(calls.length, 4);
+    } finally {
+      resetMediaCachesForLibrarySwitch();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps the replacement state when an older file request finishes last", async () => {
+    const originalFetch = globalThis.fetch;
+    const first = deferred<Response>();
+    let calls = 0;
+    globalThis.fetch = (async () => ++calls === 1
+      ? first.promise
+      : Response.json(thumbnail(7, "queued"))) as typeof fetch;
+    try {
+      resetMediaCachesForLibrarySwitch();
+      const oldFile = { ...media(7), contentVersion: "old" };
+      const newFile = { ...oldFile, contentVersion: "new" };
+      const old = requestThumbnailState(oldFile, "visible");
+      const next = await requestThumbnailState(newFile, "visible");
+      first.resolve(Response.json(thumbnail(7)));
+      await assert.rejects(old, { name: "AbortError" });
+      assert.equal(readCachedThumbnailStates([oldFile])[7], undefined);
+      assert.equal(readCachedThumbnailStates([newFile])[7], next);
+    } finally {
+      resetMediaCachesForLibrarySwitch();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("rechecks a failed file after retry without invalidating another version", async () => {
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => Response.json(thumbnail(7, ++calls === 1 ? "failed" : "queued"))) as typeof fetch;
+    try {
+      resetMediaCachesForLibrarySwitch();
+      const record = { ...media(7), contentVersion: "current" };
+      const failed = await requestThumbnailState(record, "visible");
+      assert.equal(failed.state, "failed");
+      invalidateFailedThumbnailState({ ...record, contentVersion: "previous" });
+      assert.equal(await requestThumbnailState(record, "visible"), failed);
+      invalidateFailedThumbnailState(record);
+      const retried = await requestThumbnailState(record, "visible");
+      assert.equal(retried.state, "queued");
+      invalidateFailedThumbnailState(record);
+      assert.equal(readCachedThumbnailStates([record])[7], retried);
+      assert.equal(calls, 2);
+    } finally {
+      resetMediaCachesForLibrarySwitch();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("drops departing files before dispatch and keeps a shared tile alive", async () => {
+    const originalFetch = globalThis.fetch;
+    const requests: string[] = [];
+    globalThis.fetch = (async (input: Request | string | URL) => {
+      requests.push(new URL(input instanceof Request ? input.url : input).pathname);
+      return Response.json(thumbnail(2));
+    }) as typeof fetch;
+    try {
+      resetMediaCachesForLibrarySwitch();
+      const left = new AbortController();
+      const first = requestThumbnailState(media(1), "visible", { signal: left.signal });
+      const second = requestThumbnailState(media(2), "visible", { signal: left.signal });
+      const shared = requestThumbnailState(media(2), "selected");
+      const abandoned = requestThumbnailState(media(3), "ahead", { signal: left.signal });
+      left.abort();
+      await Promise.all([first, second, abandoned].map((p) => assert.rejects(p, { name: "AbortError" })));
+      assert.equal((await shared).fileId, 2);
+      assert.deepEqual(requests, ["/api/media/2/thumbnail"]);
+    } finally {
+      resetMediaCachesForLibrarySwitch();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps a partial batch alive and discards late results after a library switch", async () => {
+    const originalFetch = globalThis.fetch;
+    const first = deferred<Response>();
+    const signals: AbortSignal[] = [];
+    globalThis.fetch = (async (_input: Request | string | URL, init?: RequestInit) => {
+      assert.ok(init?.signal);
+      signals.push(init.signal);
+      return signals.length === 1 ? first.promise : Response.json(thumbnail(1, "queued"));
+    }) as typeof fetch;
+    try {
+      resetMediaCachesForLibrarySwitch();
+      const one = new AbortController();
+      const a = requestThumbnailState(media(1), "visible", { signal: one.signal });
+      const b = requestThumbnailState(media(2), "visible");
+      const result = Promise.allSettled([a, b]);
+      await new Promise((resolve) => setImmediate(resolve));
+      one.abort();
+      assert.equal(signals[0].aborted, false);
+      resetMediaCachesForLibrarySwitch();
+      assert.equal(signals[0].aborted, true);
+      await requestThumbnailState(media(1), "visible");
+      first.resolve(Response.json({ items: [thumbnail(1), thumbnail(2)] }));
+      assert.deepEqual((await result).map((r) => r.status === "rejected" && r.reason.name), ["AbortError", "AbortError"]);
+      const cached = readCachedThumbnailStates([media(1), media(2)]);
+      assert.equal(cached[1].state, "queued");
+      assert.equal(cached[2], undefined);
+    } finally {
+      resetMediaCachesForLibrarySwitch();
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
 describe("media resource library isolation", () => {
+  it("isolates same-size replacements across thumbnail, preview and immutable HTTP caches", async () => {
+    const before = { ...media(7), contentVersion: "a" };
+    const after = { ...before, contentVersion: "b" };
+    assert.notEqual(mediaContentSignature(before), mediaContentSignature(after));
+    assert.notEqual(mediaFileContentSignature(before), mediaFileContentSignature(after));
+    assert.notEqual(mediaPreviewContentSignature(before), mediaPreviewContentSignature(after));
+    assert.notEqual(captureOriginalFallbackObjectUrlToken(before).cacheKey, captureOriginalFallbackObjectUrlToken(after).cacheKey);
+    const originalFetch = globalThis.fetch;
+    const versions: (string | null)[] = [];
+    globalThis.fetch = (async (input: Request | string | URL) => {
+      const version = new URL(input instanceof Request ? input.url : input).searchParams.get("v");
+      versions.push(version);
+      return new Response(version, { status: 200, headers: { "content-type": "image/webp" } });
+    }) as typeof fetch;
+    try {
+      resetMediaCachesForLibrarySwitch();
+      const results = await Promise.all([
+        requestThumbnailBlob(7, 100, { contentVersion: before.contentVersion }),
+        requestThumbnailBlob(7, null, { contentVersion: before.contentVersion, resourcePriority: "ahead" }),
+        requestThumbnailBlob(7, 100, { contentVersion: after.contentVersion })
+      ]);
+      assert.deepEqual(await Promise.all(results.map((blob) => blob.text())), ["a", "a", "b"]);
+      assert.deepEqual(versions.sort(), ["a", "b"]);
+      const legacy = await Promise.all([
+        requestThumbnailBlob(7, 101),
+        requestThumbnailBlob(7, 102)
+      ]);
+      assert.deepEqual(await Promise.all(legacy.map((blob) => blob.text())), ["101", "102"]);
+    } finally {
+      resetMediaCachesForLibrarySwitch();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("reads versioned blobs in visible-first groups and reports only missing file IDs", async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: number[][] = [];
+    const misses: number[] = [];
+    const remove = subscribeThumbnailMisses((id) => misses.push(id));
+    const contentVersion = "a".repeat(64);
+    globalThis.fetch = (async (input: Request | string | URL) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const ids = url.searchParams.get("fileIds")!.split(",").map(Number);
+      calls.push(ids);
+      assert.deepEqual(url.searchParams.get("versions")!.split(","), ids.map(() => contentVersion));
+      const parts = new FormData();
+      for (const id of ids) {
+        if (id !== 9) parts.append(String(id), new Blob([String(id)], { type: "image/webp" }), "tile.webp");
+      }
+      return new Response(parts);
+    }) as typeof fetch;
+    try {
+      resetMediaCachesForLibrarySwitch();
+      const ahead = [13, 14].map((id) => requestThumbnailBlob(id, null, { resourcePriority: "ahead", contentVersion }));
+      const visible = Array.from({ length: 12 }, (_, index) => requestThumbnailBlob(index + 1, null, { contentVersion }));
+      const same = requestThumbnailBlob(1, null, { contentVersion });
+      const result = await Promise.allSettled(visible);
+      assert.equal(await (await same).text(), "1");
+      assert.deepEqual(await Promise.all((await Promise.all(ahead)).map((item) => item.text())), ["13", "14"]);
+      assert.equal(result[8].status, "rejected");
+      assert.equal(result.filter((v) => v.status === "fulfilled").length, 11);
+      assert.deepEqual(misses, [9]);
+      assert.deepEqual(calls, [Array.from({ length: 12 }, (_, i) => i + 1), [13, 14]]);
+    } finally {
+      remove();
+      resetMediaCachesForLibrarySwitch();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("leaves grouped bytes available to another consumer and aborts the group across libraries", async () => {
+    const originalFetch = globalThis.fetch;
+    const requested = deferred<AbortSignal>();
+    const contentVersion = "b".repeat(64);
+    globalThis.fetch = (async (_input: Request | string | URL, init?: RequestInit) => {
+      const transport = init!.signal!;
+      requested.resolve(transport);
+      return new Promise<Response>((_, reject) => {
+        transport.addEventListener("abort", () => reject(transport.reason), { once: true });
+      });
+    }) as typeof fetch;
+    try {
+      resetMediaCachesForLibrarySwitch();
+      const controller = new AbortController();
+      const leaving = assert.rejects(
+        requestThumbnailBlob(101, null, { contentVersion, signal: controller.signal }), { name: "AbortError" }
+      );
+      const remaining = [101, 102].map((id) =>
+        assert.rejects(requestThumbnailBlob(id, null, { contentVersion }), { name: "AbortError" })
+      );
+      const signal = await requested.promise;
+      controller.abort();
+      await leaving;
+      assert.equal(signal.aborted, false);
+      resetMediaCachesForLibrarySwitch();
+      await Promise.all(remaining);
+      assert.equal(signal.aborted, true);
+    } finally {
+      resetMediaCachesForLibrarySwitch();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("signals a shared missing blob once and ignores other errors and retired libraries", async () => {
+    const originalFetch = globalThis.fetch;
+    const pending = deferred<Response>();
+    let calls = 0;
+    const misses: Array<[number, string | undefined]> = [];
+    const remove = subscribeThumbnailMisses((id, version) => misses.push([id, version]));
+    globalThis.fetch = (async () => {
+      calls += 1;
+      if (calls === 3) return pending.promise;
+      return Response.json({ error: "failure" }, { status: calls === 2 ? 503 : 404 });
+    }) as typeof fetch;
+    try {
+      resetMediaCachesForLibrarySwitch();
+      await Promise.all([1, 2].map(() => assert.rejects(
+        requestThumbnailBlob(7, null, { contentVersion: "a" }),
+        { status: 404 }
+      )));
+      await assert.rejects(requestThumbnailBlob(8), { status: 503 });
+      const stale = requestThumbnailBlob(9, null, { contentVersion: "b" });
+      const result = assert.rejects(stale);
+      await new Promise((resolve) => setImmediate(resolve));
+      resetMediaCachesForLibrarySwitch();
+      pending.resolve(Response.json({}, { status: 404 }));
+      await result;
+      remove();
+      await assert.rejects(requestThumbnailBlob(10), { status: 404 });
+      assert.equal(calls, 4);
+      assert.deepEqual(misses, [[7, "a"]]);
+    } finally {
+      remove();
+      resetMediaCachesForLibrarySwitch();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("consumes a late stale thumbnail URL exactly once without publishing it", () => {
     const originalRevokeObjectUrl = URL.revokeObjectURL;
     const revoked: string[] = [];

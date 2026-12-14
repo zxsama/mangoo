@@ -1,4 +1,5 @@
 import type { CoreRequestPriority, MediaRecord, ThumbnailResponse } from "@mangoo/core-client";
+import { CoreApiError } from "@mangoo/core-client";
 import { createCoreClient } from "./client";
 import {
   mediaContentSignature as createMediaContentSignature,
@@ -34,6 +35,7 @@ export function isThumbnailUnavailable(media: MediaRecord): boolean {
 }
 export type ThumbnailRequestPriority = "background" | "ahead" | "visible" | "selected";
 type CachedThumbnailEntry = {
+  sequence: number;
   mediaSignature: string;
   thumbnail: ThumbnailResponse;
 };
@@ -63,6 +65,7 @@ type ThumbnailStateRequestOptions = {
 };
 
 type ThumbnailBlobRequestOptions = {
+  contentVersion?: string;
   requestPriority?: CoreRequestPriority;
   resourcePriority?: ForegroundResourcePriority;
   signal?: AbortSignal;
@@ -71,6 +74,9 @@ type ThumbnailBlobRequestOptions = {
 export const GRID_THUMBNAIL_TARGET = "grid_320";
 
 const thumbnailClient = createCoreClient();
+const pendingThumbnailPrefetches = new Set<string>();
+const MAX_CACHED_THUMBNAIL_STATES = 8192;
+let thumbnailStateSequence = 0;
 export const thumbnailResourceCache = new Map<number, CachedThumbnailEntry>();
 export const inFlightThumbnailRequests = new Map<string, SharedRequest<ThumbnailResponse>>();
 export const inFlightThumbnailBlobRequests = new Map<string, SharedRequest<Blob>>();
@@ -139,6 +145,9 @@ export function registerMediaCacheResetListener(listener: () => void): () => voi
 export function resetMediaCachesForLibrarySwitch(): void {
   mediaCacheEpoch += 1;
   abortSharedRequests(inFlightThumbnailRequests);
+  pendingThumbnailBatches.clear();
+  pendingThumbnailBlobBatch = undefined;
+  pendingThumbnailPrefetches.clear();
   abortSharedRequests(inFlightThumbnailBlobRequests);
   abortSharedRequests(inFlightOriginalPreviewRequests);
   thumbnailResourceCache.clear();
@@ -157,6 +166,7 @@ export function resetMediaCachesForLibrarySwitch(): void {
   }
 }
 const foregroundResourceRequestQueue: QueuedForegroundResourceRequest[] = [];
+let foregroundPumpScheduled = false;
 
 export async function requestThumbnailState(
   mediaRecord: MediaRecord,
@@ -166,14 +176,13 @@ export async function requestThumbnailState(
   const mediaId = mediaRecord.id;
   const requestKey = thumbnailRequestKey(mediaRecord);
   const cached = thumbnailResourceCache.get(mediaId);
-  if (cached) {
-    if (isFreshCachedThumbnailForMediaRecord(mediaRecord, cached)) {
-      if (cached.thumbnail.state !== "pending" && cached.thumbnail.state !== "queued") {
-        return cached.thumbnail;
-      }
-    } else {
-      thumbnailResourceCache.delete(mediaId);
-    }
+  if (
+    cached &&
+    isFreshCachedThumbnailForMediaRecord(mediaRecord, cached) &&
+    cached.thumbnail.state !== "pending" &&
+    cached.thumbnail.state !== "queued"
+  ) {
+    return cached.thumbnail;
   }
 
   if (isThumbnailUnavailable(mediaRecord) && mediaRecord.thumbnailState !== "ready") {
@@ -186,7 +195,7 @@ export async function requestThumbnailState(
 
   const inFlight = inFlightThumbnailRequests.get(requestKey);
   if (inFlight && !inFlight.controller.signal.aborted) {
-    return withSharedAbortSignal(inFlight, options.signal);
+    return withThumbnailStateConsumer(inFlight, options.signal);
   }
 
   if (options.signal?.aborted) {
@@ -194,12 +203,7 @@ export async function requestThumbnailState(
   }
 
   const controller = new AbortController();
-  const schedulerPriority = thumbnailStateSchedulerPriority(priority);
-  const request = scheduleForegroundResourceRequest(
-    schedulerPriority,
-    (signal) => fetchThumbnailState(mediaRecord, priority, signal),
-    controller
-  ).finally(() => {
+  const request = fetchThumbnailState(mediaRecord, priority, controller.signal).finally(() => {
     if (inFlightThumbnailRequests.get(requestKey)?.request === request) {
       inFlightThumbnailRequests.delete(requestKey);
     }
@@ -211,12 +215,24 @@ export async function requestThumbnailState(
     hasUnabortableConsumer: false
   };
   inFlightThumbnailRequests.set(requestKey, entry);
-  return withSharedAbortSignal(entry, options.signal);
+  return withThumbnailStateConsumer(entry, options.signal);
+}
+
+type ThumbnailMissListener = (fileId: number, contentVersion?: string) => void;
+const thumbnailMissListeners = new Set<ThumbnailMissListener>();
+
+export function subscribeThumbnailMisses(listener: ThumbnailMissListener): () => void {
+  thumbnailMissListeners.add(listener);
+  return () => { thumbnailMissListeners.delete(listener); };
+}
+
+export function isThumbnailBlobMissing(cause: unknown): boolean {
+  return cause instanceof CoreApiError && cause.status === 404;
 }
 
 export async function requestThumbnailBlob(
   fileId: number,
-  versionKey: number | null = null,
+  updatedAt: number | null = null,
   options: ThumbnailBlobRequestOptions = {}
 ): Promise<Blob> {
   if (options.signal?.aborted) {
@@ -226,15 +242,10 @@ export async function requestThumbnailBlob(
   const resourcePriority = options.resourcePriority ?? "visible";
   const coreRequestPriority =
     options.requestPriority ?? foregroundResourceCoreRequestPriority(resourcePriority);
-  // Dedup by FILE + target only — NOT priority and NOT versionKey. The same
-  // tile is requested at different priorities (visible/ahead) as it scrolls, and
-  // at different versionKeys as its thumbnail-state poll resolves
-  // (thumbnailUpdatedAt null -> timestamp). All of these fetch the SAME current
-  // thumbnail bytes for the file, so keying priority or version into the dedup
-  // key fetched the same blob 2-3x under scroll churn (the residual "reload"
-  // flashes). Coalescing on file+target means the first in-flight request is
-  // reused; the version stays in the actual URL only as an HTTP cache-buster.
-  const requestKey = [mediaCacheEpoch, fileId, GRID_THUMBNAIL_TARGET].join(":");
+  // The blob endpoint is immutable. A replacement must also change its HTTP cache key.
+  const versionKey = options.contentVersion ?? updatedAt;
+  const epoch = mediaCacheEpoch;
+  const requestKey = [epoch, fileId, GRID_THUMBNAIL_TARGET, versionKey].join(":");
   const inFlight = inFlightThumbnailBlobRequests.get(requestKey);
   if (inFlight && !inFlight.controller.signal.aborted) {
     return withSharedAbortSignal(inFlight, options.signal);
@@ -249,6 +260,11 @@ export async function requestThumbnailBlob(
     if (inFlightThumbnailBlobRequests.get(requestKey)?.request === request) {
       inFlightThumbnailBlobRequests.delete(requestKey);
     }
+  }).catch((cause) => {
+    if (epoch === mediaCacheEpoch && !controller.signal.aborted && isThumbnailBlobMissing(cause)) {
+      for (const listener of thumbnailMissListeners) listener(fileId, options.contentVersion);
+    }
+    throw cause;
   });
   const entry: SharedRequest<Blob> = {
     request,
@@ -265,7 +281,7 @@ export function thumbnailObjectUrlCacheKey(
   mediaSignature: string,
   versionKey: number | null
 ): string {
-  return `${mediaCacheEpoch}:${fileId}:${GRID_THUMBNAIL_TARGET}:${versionKey ?? mediaSignature}`;
+  return `${mediaCacheEpoch}:${fileId}:${GRID_THUMBNAIL_TARGET}:${mediaSignature}:${versionKey ?? ""}`;
 }
 
 export function readCachedThumbnailObjectUrl(cacheKey: string): string | null {
@@ -402,11 +418,13 @@ export function prefetchThumbnailBlob(
   }
   const contentSignature = mediaFileContentSignature(mediaRecord);
   const cacheKey = thumbnailObjectUrlCacheKey(mediaRecord.id, contentSignature, null);
-  if (readCachedThumbnailObjectUrl(cacheKey)) {
+  if (pendingThumbnailPrefetches.has(cacheKey) || readCachedThumbnailObjectUrl(cacheKey)) {
     return;
   }
+  pendingThumbnailPrefetches.add(cacheKey);
   const resourcePriority = options.resourcePriority ?? "ahead";
   void requestThumbnailBlob(mediaRecord.id, null, {
+    contentVersion: mediaRecord.contentVersion,
     requestPriority: "resource",
     resourcePriority,
     signal: options.signal
@@ -421,7 +439,7 @@ export function prefetchThumbnailBlob(
       const objectUrl = URL.createObjectURL(blob);
       // Decode before publishing so the tile's <img> paints synchronously on
       // mount instead of decoding on the main thread mid-scroll.
-      void preloadImageObjectUrl(objectUrl)
+      return preloadImageObjectUrl(objectUrl)
         .then(() => {
           if (!rememberThumbnailObjectUrl(cacheKey, objectUrl, blob.size)) {
             URL.revokeObjectURL(objectUrl);
@@ -434,7 +452,8 @@ export function prefetchThumbnailBlob(
     .catch(() => {
       // Best-effort prefetch: swallow aborts and fetch failures. The tile's own
       // on-mount fetch will retry if it actually scrolls into view.
-    });
+    })
+    .finally(() => pendingThumbnailPrefetches.delete(cacheKey));
 }
 
 export function preloadImageObjectUrl(
@@ -558,11 +577,16 @@ export function readCachedThumbnailStates(mediaRecords: MediaRecord[]): Thumbnai
     }
     if (isFreshCachedThumbnailForMediaRecord(mediaRecord, entry)) {
       states[mediaRecord.id] = entry.thumbnail;
-    } else {
-      thumbnailResourceCache.delete(mediaRecord.id);
     }
   }
   return states;
+}
+
+export function invalidateFailedThumbnailState(mediaRecord: MediaRecord): void {
+  const cached = thumbnailResourceCache.get(mediaRecord.id);
+  if (cached?.thumbnail.state === "failed" && isFreshCachedThumbnailForMediaRecord(mediaRecord, cached)) {
+    thumbnailResourceCache.delete(mediaRecord.id);
+  }
 }
 
 export function shouldRequestThumbnailState(mediaRecord: MediaRecord): boolean {
@@ -614,6 +638,14 @@ export function pickPreferredThumbnailResponse(
     return current;
   }
 
+  if (
+    (next.state === "pending" || next.state === "queued") &&
+    next.state === current.state &&
+    next.updatedAt === current.updatedAt &&
+    next.error === current.error
+  ) {
+    return current;
+  }
   if (next.state === "ready" && current.state === "ready") {
     const currentUpdatedAt = current.updatedAt ?? -1;
     const nextUpdatedAt = next.updatedAt ?? -1;
@@ -676,10 +708,6 @@ function explicitMediaThumbnailState(
     return value;
   }
   return null;
-}
-
-function isTerminalThumbnailState(value: ThumbnailResponse["state"]): boolean {
-  return value === "ready" || value === "failed" || value === "skipped_small" || value === "unavailable";
 }
 
 export function previewPlaceholderDataUrl(mediaRecord: MediaRecord): string | null {
@@ -778,7 +806,19 @@ function scheduleForegroundResourceRequest<T>(
 
     signal.addEventListener("abort", entry.abort, { once: true });
     foregroundResourceRequestQueue.push(entry);
-    pumpForegroundResourceRequests();
+    if (isInteractiveForegroundResourceRequest(priority)) {
+      pumpForegroundResourceRequests();
+      return;
+    }
+    // A render may mount the rows above the viewport first. Rank the whole
+    // group together so those neighbors cannot occupy the visible slots.
+    if (!foregroundPumpScheduled) {
+      foregroundPumpScheduled = true;
+      queueMicrotask(() => {
+        foregroundPumpScheduled = false;
+        pumpForegroundResourceRequests();
+      });
+    }
   });
 }
 
@@ -907,12 +947,55 @@ function thumbnailRequestPriorityRank(priority: ForegroundResourcePriority): num
   }
 }
 
-function fetchThumbnailBlob(
+const THUMBNAIL_BLOB_BATCH_LIMIT = 12;
+type ThumbnailBlobBatch = {
+  versions: Map<number, string>;
+  signals: AbortSignal[];
+  result: Promise<Map<number, Blob>>;
+};
+let pendingThumbnailBlobBatch: ThumbnailBlobBatch | undefined;
+
+function createThumbnailBlobBatch(): ThumbnailBlobBatch {
+  const versions = new Map<number, string>();
+  const signals: AbortSignal[] = [];
+  const result = Promise.resolve().then(async () => {
+    if (pendingThumbnailBlobBatch?.versions === versions) pendingThumbnailBlobBatch = undefined;
+    // These are the shared transport signals. A departing tile only releases
+    // its own consumer. A library switch cancels the entire transport.
+    const signal = AbortSignal.any(signals);
+    if (versions.size === 1) {
+      const [id, version] = [...versions][0];
+      const blob = await thumbnailClient.getThumbnailBlob(id, GRID_THUMBNAIL_TARGET, {
+        signal, version, requestPriority: "resource"
+      });
+      return new Map([[id, blob]]);
+    }
+    return thumbnailClient.getThumbnailBlobs(versions, GRID_THUMBNAIL_TARGET, {
+      signal, requestPriority: "resource"
+    });
+  });
+  return { versions, signals, result };
+}
+
+async function fetchThumbnailBlob(
   fileId: number,
-  versionKey: number | null,
-  signal: AbortSignal | undefined,
+  versionKey: string | number | null,
+  signal: AbortSignal,
   coreRequestPriority: CoreRequestPriority
 ): Promise<Blob> {
+  if (coreRequestPriority === "resource" && typeof versionKey === "string" && /^[a-f0-9]{64}$/.test(versionKey)) {
+    let batch = pendingThumbnailBlobBatch;
+    if (!batch || batch.versions.size >= THUMBNAIL_BLOB_BATCH_LIMIT || batch.versions.has(fileId)) {
+      pendingThumbnailBlobBatch = batch = createThumbnailBlobBatch();
+    }
+    batch.versions.set(fileId, versionKey);
+    batch.signals.push(signal);
+    const blobs = await batch.result;
+    if (signal.aborted) throw createAbortError();
+    const blob = blobs.get(fileId);
+    if (!blob) throw new CoreApiError(404, { message: "Thumbnail missing or stale" });
+    return blob;
+  }
   return thumbnailClient.getThumbnailBlob(fileId, GRID_THUMBNAIL_TARGET, {
     requestPriority: coreRequestPriority,
     signal,
@@ -920,29 +1003,89 @@ function fetchThumbnailBlob(
   });
 }
 
-function fetchThumbnailState(
+const THUMBNAIL_STATE_BATCH_LIMIT = 64;
+type ThumbnailStateBatch = {
+  ids: Set<number>;
+  controller: AbortController;
+  result: Promise<Map<number, ThumbnailResponse>>;
+};
+const pendingThumbnailBatches = new Map<ThumbnailRequestPriority, ThumbnailStateBatch>();
+
+function createThumbnailBatch(priority: ThumbnailRequestPriority): ThumbnailStateBatch {
+  const ids = new Set<number>();
+  const controller = new AbortController();
+  // One viewport reports its files synchronously. Schedule the entire group as
+  // one resource so queued state checks leave slots free for visible blobs.
+  const result = Promise.resolve().then(async () => {
+    if (pendingThumbnailBatches.get(priority)?.controller === controller) {
+      pendingThumbnailBatches.delete(priority);
+    }
+    const items = await scheduleForegroundResourceRequest(
+      thumbnailStateSchedulerPriority(priority),
+      async (signal) => {
+        const fileIds = [...ids];
+        if (fileIds.length === 1) {
+          return [await thumbnailClient.getThumbnail(fileIds[0], GRID_THUMBNAIL_TARGET, priority, { signal })];
+        }
+        const batch = await thumbnailClient.getThumbnailStates(fileIds, GRID_THUMBNAIL_TARGET, priority, {
+          signal,
+          waitMs: priority === "visible" ? 200 : undefined
+        });
+        return batch.items;
+      },
+      controller
+    );
+    return new Map(items.map((item) => [item.fileId, item]));
+  });
+  const batch = { ids, controller, result };
+  pendingThumbnailBatches.set(priority, batch);
+  return batch;
+}
+
+async function fetchThumbnailState(
   mediaRecord: MediaRecord,
   priority: ThumbnailRequestPriority,
-  signal?: AbortSignal
+  signal: AbortSignal
 ): Promise<ThumbnailResponse> {
-  return thumbnailClient
-    .getThumbnail(mediaRecord.id, GRID_THUMBNAIL_TARGET, priority, { signal })
-    .then((thumbnail) => {
-      if (isLiveThumbnailResponseForMediaRecord(mediaRecord, thumbnail)) {
-        const mediaSignature = mediaContentSignature(mediaRecord);
-        const cachedEntry = thumbnailResourceCache.get(mediaRecord.id);
-        thumbnailResourceCache.set(mediaRecord.id, {
-          mediaSignature,
-          thumbnail:
-            cachedEntry?.mediaSignature === mediaSignature
-              ? pickPreferredThumbnailResponse(cachedEntry.thumbnail, thumbnail)
-              : thumbnail
-        });
-      } else {
-        thumbnailResourceCache.delete(mediaRecord.id);
-      }
-      return thumbnail;
-    });
+  const epoch = mediaCacheEpoch;
+  const id = mediaRecord.id;
+  const sequence = ++thumbnailStateSequence;
+  let batch = pendingThumbnailBatches.get(priority);
+  if (
+    !batch || batch.controller.signal.aborted ||
+    batch.ids.size >= THUMBNAIL_STATE_BATCH_LIMIT || batch.ids.has(id)
+  ) {
+    batch = createThumbnailBatch(priority);
+  }
+  batch.ids.add(id);
+  const leave = () => {
+    batch.ids.delete(id);
+    if (!batch.ids.size) batch.controller.abort();
+  };
+  signal.addEventListener("abort", leave, { once: true });
+  try {
+    const states = await batch.result;
+    if (signal.aborted || epoch !== mediaCacheEpoch) throw createAbortError();
+    const thumbnail = states.get(id);
+    if (!thumbnail || !isLiveThumbnailResponseForMediaRecord(mediaRecord, thumbnail)) {
+      throw new Error("Thumbnail state unavailable");
+    }
+    const mediaSignature = mediaContentSignature(mediaRecord);
+    const cachedEntry = thumbnailResourceCache.get(id);
+    if (cachedEntry && cachedEntry.sequence > sequence) throw createAbortError();
+    const preferred = cachedEntry?.mediaSignature === mediaSignature
+      ? pickPreferredThumbnailResponse(cachedEntry.thumbnail, thumbnail)
+      : thumbnail;
+    if (cachedEntry) thumbnailResourceCache.delete(id);
+    thumbnailResourceCache.set(id, { sequence, mediaSignature, thumbnail: preferred });
+    if (thumbnailResourceCache.size > MAX_CACHED_THUMBNAIL_STATES) {
+      const oldest = thumbnailResourceCache.keys().next().value;
+      if (oldest !== undefined) thumbnailResourceCache.delete(oldest);
+    }
+    return preferred;
+  } finally {
+    signal.removeEventListener("abort", leave);
+  }
 }
 
 function fetchOriginalPreviewBlob(
@@ -996,14 +1139,19 @@ function withAbortSignal<T>(request: Promise<T>, signal?: AbortSignal): Promise<
   });
 }
 
-function withSharedAbortSignal<T>(
-  entry: {
-    request: Promise<T>;
-    controller: AbortController;
-    activeConsumers: number;
-    hasUnabortableConsumer: boolean;
-  },
+// Only state checks leave their batch when the last tile departs. Image
+// transfers stay alive for scroll-back and are bounded by the client timeout.
+function withThumbnailStateConsumer(
+  entry: SharedRequest<ThumbnailResponse>,
   signal?: AbortSignal
+): Promise<ThumbnailResponse> {
+  return withSharedAbortSignal(entry, signal, () => entry.controller.abort());
+}
+
+function withSharedAbortSignal<T>(
+  entry: SharedRequest<T>,
+  signal?: AbortSignal,
+  onUnused?: () => void
 ): Promise<T> {
   if (!signal) {
     entry.hasUnabortableConsumer = true;
@@ -1020,12 +1168,10 @@ function withSharedAbortSignal<T>(
       released = true;
       signal.removeEventListener("abort", abort);
       entry.activeConsumers = Math.max(0, entry.activeConsumers - 1);
-      // A departed view rejects immediately, but the shared request keeps
-      // running so its bounded result can populate the cache for the next
-      // consumer. Only a library-epoch reset aborts the underlying request.
     };
     const abort = () => {
       release();
+      if (!entry.hasUnabortableConsumer && entry.activeConsumers === 0) onUnused?.();
       reject(createAbortError());
     };
 
@@ -1058,7 +1204,8 @@ export function mediaContentSignature(mediaRecord: MediaRecord): string {
 }
 
 export function mediaFileContentSignature(mediaRecord: MediaRecord): string {
-  return [mediaRecord.id, mediaRecord.mtime, mediaRecord.size].join(":");
+  const signature = [mediaRecord.id, mediaRecord.mtime, mediaRecord.size].join(":");
+  return mediaRecord.contentVersion ? `${signature}:${mediaRecord.contentVersion}` : signature;
 }
 
 export function mediaPreviewContentSignature(mediaRecord: MediaRecord): string {

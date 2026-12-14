@@ -23,6 +23,7 @@ import type {
 import type { MediaFocusRequest } from "@mangoo/notification-contract";
 import { CoreApiError } from "@mangoo/core-client";
 import { createCoreClient } from "./client";
+import { useBrowseStatus } from "./useBrowseStatus";
 import { reconcileFolderAppearanceRead, replaceFolderAppearance, replaceFolderAppearanceInMap } from "./folderAppearanceState";
 import { readDesktopDiagnostics, subscribeLibraryPhase, type DesktopDiagnostics } from "./desktop";
 import {
@@ -32,6 +33,7 @@ import {
   reconcileFolderExpansionForSelection
 } from "./folderTreeState";
 import {
+  invalidateFailedThumbnailState,
   isFreshThumbnailForMediaRecord,
   isLiveThumbnailResponseForMediaRecord,
   mediaContentSignature,
@@ -39,11 +41,13 @@ import {
   readCachedThumbnailStates,
   requestThumbnailState,
   resetMediaCachesForLibrarySwitch,
+  subscribeThumbnailMisses,
   type ThumbnailRequestPriority,
   shouldRequestThumbnailState
 } from "./mediaResources";
 import { runThumbnailCacheEnqueueBatches } from "./thumbnailCacheEnqueue";
 import { runCancellableMediaFocusLocate } from "./mediaFocusLocateWorkflow";
+import { mergeLoadedMediaRanges, missingMediaWindow } from "./mediaWindow";
 import { decideRootScanRefresh } from "./scanRefresh";
 import { decideRemoveRootRedirect, prepareRootRemoval } from "./removeRootRedirect";
 import {
@@ -134,6 +138,9 @@ export interface LibraryState {
   mediaSlots: Map<number, MediaRecord>;
   mediaGeneration: number;
   mediaTotalCount: number;
+  inventoryCount?: number;
+  countingFiles?: boolean;
+  folderCoverRevision?: number;
   loadedMediaRanges: Array<{ start: number; end: number }>;
   showChildFolderContents: boolean;
   canNavigateFolderBack: boolean;
@@ -308,7 +315,8 @@ export function useLibraryData(
   const thumbnailStateControllersRef = useRef<Map<ThumbnailRequestPriority, AbortController>>(
     new Map()
   );
-  const seenThumbnailPersistIdsRef = useRef<Set<number>>(new Set());
+  const seenThumbnailPersistIdsRef = useRef<Map<number, string>>(new Map());
+  const persistedThumbnailSignaturesRef = useRef(new Set<string>());
   const seenThumbnailPersistFlushTimerRef = useRef<number | null>(null);
   const seenThumbnailPersistFlushInFlightRef = useRef(false);
   const seenThumbnailPersistControllerRef = useRef<AbortController | null>(null);
@@ -412,6 +420,7 @@ export function useLibraryData(
   const [loadedMediaRanges, setLoadedMediaRanges] = useState<Array<{ start: number; end: number }>>(
     []
   );
+  const requestedMediaWindowRef = useRef({ start: 0, end: INITIAL_MEDIA_WINDOW_LIMIT });
   const mediaTotalCountRef = useRef(mediaTotalCount);
   mediaTotalCountRef.current = mediaTotalCount;
   const loadedMediaRangesRef = useRef(loadedMediaRanges);
@@ -997,7 +1006,7 @@ export function useLibraryData(
     try {
       await client.enqueueThumbnailCache(
         {
-          fileIds: batch,
+          fileIds: batch.map(([id]) => id),
           refreshMode: "staleOrMissing",
           limit: batch.length
         },
@@ -1006,8 +1015,16 @@ export function useLibraryData(
           signal: controller.signal
         }
       );
-      for (const fileId of batch) {
-        seenThumbnailPersistIdsRef.current.delete(fileId);
+      if (controller.signal.aborted) return;
+      const persisted = persistedThumbnailSignaturesRef.current;
+      for (const [fileId, signature] of batch) {
+        if (seenThumbnailPersistIdsRef.current.get(fileId) === signature) {
+          seenThumbnailPersistIdsRef.current.delete(fileId);
+        }
+        persisted.add(signature);
+      }
+      while (persisted.size > SEEN_THUMBNAIL_PERSIST_BATCH_SIZE * 4) {
+        persisted.delete(persisted.values().next().value!);
       }
     } catch (cause) {
       if (!isAbortError(cause)) {
@@ -1054,11 +1071,14 @@ export function useLibraryData(
         return;
       }
       for (const mediaId of mediaIds) {
-        if (mediaId > 0) {
-          seenThumbnailPersistIdsRef.current.add(mediaId);
+        const record = mediaByIdRef.current.get(mediaId);
+        if (!record) continue;
+        const signature = mediaContentSignature(record);
+        if (!persistedThumbnailSignaturesRef.current.has(signature)) {
+          seenThumbnailPersistIdsRef.current.set(mediaId, signature);
         }
       }
-      if (seenThumbnailPersistFlushTimerRef.current !== null) {
+      if (!seenThumbnailPersistIdsRef.current.size || seenThumbnailPersistFlushTimerRef.current !== null) {
         return;
       }
       seenThumbnailPersistFlushTimerRef.current = window.setTimeout(() => {
@@ -1086,6 +1106,12 @@ export function useLibraryData(
     []
   );
 
+  useEffect(() => subscribeThumbnailMisses((fileId, version) => {
+    const record = mediaByIdRef.current.get(fileId);
+    if (!record || record.contentVersion !== version) return;
+    scheduleSeenThumbnailPersist([fileId]);
+  }), [scheduleSeenThumbnailPersist]);
+
   const requestThumbnailStates = useCallback((
     mediaIds: number[],
     priority: ThumbnailRequestPriority
@@ -1100,28 +1126,17 @@ export function useLibraryData(
       .map((mediaId) => mediaByIdRef.current.get(mediaId))
       .filter((mediaRecord): mediaRecord is MediaRecord => Boolean(mediaRecord));
     if (mediaRecords.length === 0) {
+      abortThumbnailStateControllersForPriority(priority);
       return;
     }
     if (priority !== "background") {
-      // Issue #3: persist only thumbnails that have ALREADY been generated
-      // (state "ready"), not every tile that merely entered visible/ahead
-      // scope. Freshly generated thumbnails get persisted when their state
-      // resolves to "ready" in the response handler below. This stops the app
-      // from generating+persisting for tiles that are scrolled past before they
-      // ever render. "cacheOnly" is filtered inside scheduleSeenThumbnailPersist.
-      const readyMediaIds = normalizedMediaIds.filter((mediaId) => {
-        const mediaRecord = mediaByIdRef.current.get(mediaId);
-        if (!mediaRecord) {
-          return false;
-        }
-        const state =
-          freshThumbnailStatesByMediaIdRef.current[mediaId]?.state ??
-          explicitMediaThumbnailState(mediaRecord.thumbnailState);
-        return state === "ready";
-      });
-      if (readyMediaIds.length > 0) {
-        scheduleSeenThumbnailPersist(readyMediaIds);
-      }
+      const readyMediaIds = mediaRecords.filter((record) => {
+        const live = freshThumbnailStatesByMediaIdRef.current[record.id];
+        // Versioned rows read the blob directly. A miss schedules repair above.
+        if (!live && record.contentVersion) return false;
+        return (live?.state ?? record.thumbnailState) === "ready" && live?.servedBy !== "db_blob";
+      }).map((record) => record.id);
+      if (readyMediaIds.length) scheduleSeenThumbnailPersist(readyMediaIds);
     }
     const requestKey = [
       priority,
@@ -1141,20 +1156,61 @@ export function useLibraryData(
     thumbnailStateControllersRef.current.set(priority, controller);
     thumbnailStateRequestKeyByPriorityRef.current.set(priority, requestKey);
 
-    const cachedStates = readCachedThumbnailStates(mediaRecords);
-    if (Object.keys(cachedStates).length > 0) {
-      recordThumbnailStateSignatures(
-        cachedStates,
-        mediaByIdRef.current,
-        thumbnailStateSignaturesByMediaIdRef.current
-      );
-      setThumbnailStatesByMediaId((current) => mergeThumbnailStates(current, cachedStates));
-    }
-
     const pendingRequests: Promise<unknown>[] = [];
+    const cachedStates = readCachedThumbnailStates(mediaRecords);
+    const staged = new Map<number, { requestedMediaSignature: string; thumbnail: ThumbnailResponse }>();
+    const flush = () => {
+      if (controller.signal.aborted) return;
+      const batch = [...staged];
+      staged.clear();
+      const persist: number[] = [];
+      const updates: Record<number, ThumbnailResponse> = {};
+      for (const [mediaId, { requestedMediaSignature, thumbnail }] of batch) {
+        const currentMediaRecord = mediaByIdRef.current.get(mediaId);
+        const currentMediaSignature = currentMediaRecord && mediaContentSignature(currentMediaRecord);
+        if (
+          !currentMediaRecord ||
+          currentMediaSignature !== requestedMediaSignature ||
+          !isLiveThumbnailResponseForMediaRecord(currentMediaRecord, thumbnail)
+        ) {
+          continue;
+        }
+        updates[mediaId] = thumbnail;
+        if (priority !== "background" && thumbnail.state === "ready" && thumbnail.servedBy !== "db_blob") {
+          persist.push(mediaId);
+        }
+      }
+      if (persist.length > 0) scheduleSeenThumbnailPersist(persist);
+      if (!Object.keys(updates).length) return;
+      setThumbnailStatesByMediaId((current) => {
+        if (controller.signal.aborted) return current;
+        const signatures = thumbnailStateSignaturesByMediaIdRef.current;
+        const fresh = filterFreshThumbnailStates(current, mediaByIdRef.current, signatures);
+        const valid: Record<number, ThumbnailResponse> = {};
+        for (const [mediaId, { requestedMediaSignature }] of batch) {
+          const row = mediaByIdRef.current.get(mediaId);
+          if (updates[mediaId] && row && mediaContentSignature(row) === requestedMediaSignature) {
+            signatures[mediaId] = requestedMediaSignature;
+            valid[mediaId] = updates[mediaId];
+          }
+        }
+        return mergeThumbnailStates(fresh, valid);
+      });
+    };
+    const stage = (requestedMediaSignature: string, thumbnail: ThumbnailResponse) => {
+      if (
+        controller.signal.aborted ||
+        freshThumbnailStatesByMediaIdRef.current[thumbnail.fileId] === thumbnail
+      ) return;
+      if (staged.size === 0) queueMicrotask(flush);
+      staged.set(thumbnail.fileId, { requestedMediaSignature, thumbnail });
+    };
+
     for (const mediaRecord of mediaRecords) {
-      const currentThumbnail = freshThumbnailStatesByMediaIdRef.current[mediaRecord.id];
       const currentMediaSignature = mediaContentSignature(mediaRecord);
+      const live = freshThumbnailStatesByMediaIdRef.current[mediaRecord.id];
+      const cached = cachedStates[mediaRecord.id];
+      const currentThumbnail = cached ?? live;
       const effectiveState =
         currentThumbnail?.state ?? explicitMediaThumbnailState(mediaRecord.thumbnailState);
       if (
@@ -1165,6 +1221,7 @@ export function useLibraryData(
         const failedTask = latestFailedThumbnailTaskForFile(tasksRef.current, mediaRecord.id);
         if (failedTask) {
           failedThumbnailRetrySignaturesRef.current.add(currentMediaSignature);
+          invalidateFailedThumbnailState(mediaRecord);
           thumbnailStateSignaturesByMediaIdRef.current[mediaRecord.id] = currentMediaSignature;
           setThumbnailStatesByMediaId((current) => ({
             ...current,
@@ -1181,16 +1238,7 @@ export function useLibraryData(
             .then(() =>
               requestThumbnailState(mediaRecord, priority, { signal: controller.signal })
             )
-            .then((thumbnail) => {
-              if (controller.signal.aborted) return;
-              setThumbnailStatesByMediaId((current) => ({
-                ...current,
-                [mediaRecord.id]: pickPreferredThumbnailResponse(
-                  current[mediaRecord.id],
-                  thumbnail
-                )
-              }));
-            })
+            .then((thumbnail) => stage(currentMediaSignature, thumbnail))
             .catch((cause) => {
               if (cause instanceof Error && cause.name === "AbortError") {
                 return;
@@ -1201,73 +1249,21 @@ export function useLibraryData(
           continue;
         }
       }
-      const shouldFetchThumbnail =
-        !currentThumbnail ||
-        currentThumbnail?.state === "pending" ||
-        currentThumbnail?.state === "queued";
-      if (!shouldFetchThumbnail) {
+      if (cached && cached !== live) stage(currentMediaSignature, cached);
+      if (currentThumbnail && currentThumbnail.state !== "pending" && currentThumbnail.state !== "queued") {
         continue;
       }
-
-      const requestedMediaSignature = currentMediaSignature;
+      if (
+        priority !== "selected" &&
+        mediaRecord.contentVersion &&
+        mediaRecord.thumbnailState === "ready"
+      ) {
+        continue;
+      }
       const thumbnailRequest = requestThumbnailState(mediaRecord, priority, { signal: controller.signal })
-        .then((thumbnail) => {
-          if (controller.signal.aborted) {
-            return;
-          }
-          setThumbnailStatesByMediaId((current) => {
-            const currentMediaRecord = mediaByIdRef.current.get(mediaRecord.id);
-            const currentMediaSignature = currentMediaRecord
-              ? mediaContentSignature(currentMediaRecord)
-              : null;
-            if (
-              !currentMediaRecord ||
-              currentMediaSignature !== requestedMediaSignature ||
-              !isLiveThumbnailResponseForMediaRecord(currentMediaRecord, thumbnail)
-            ) {
-              delete thumbnailStateSignaturesByMediaIdRef.current[mediaRecord.id];
-              return removeThumbnailState(current, mediaRecord.id);
-            }
-
-            thumbnailStateSignaturesByMediaIdRef.current[mediaRecord.id] =
-              currentMediaSignature;
-            const mergedThumbnail = pickPreferredThumbnailResponse(
-              current[mediaRecord.id],
-              thumbnail
-            );
-            // Issue #3: a thumbnail that just resolved to "ready" for a
-            // non-background tile has genuinely been generated and shown — this
-            // is the moment to persist it (scheduleSeenThumbnailPersist filters
-            // cacheOnly). Persisting here, not at request time, ensures we only
-            // write thumbnails that actually rendered.
-            if (priority !== "background" && mergedThumbnail.state === "ready") {
-              scheduleSeenThumbnailPersist([mediaRecord.id]);
-            }
-            if (current[mediaRecord.id] === mergedThumbnail) {
-              return current;
-            }
-            return {
-              ...current,
-              [mediaRecord.id]: mergedThumbnail
-            };
-          });
-        })
-        .catch((cause) => {
-          if (cause instanceof Error && cause.name === "AbortError") {
-            return;
-          }
-          setThumbnailStatesByMediaId((current) => {
-            const currentMediaRecord = mediaByIdRef.current.get(mediaRecord.id);
-            const currentMediaSignature = currentMediaRecord
-              ? mediaContentSignature(currentMediaRecord)
-              : null;
-            if (!currentMediaRecord || currentMediaSignature !== requestedMediaSignature) {
-              delete thumbnailStateSignaturesByMediaIdRef.current[mediaRecord.id];
-              return removeThumbnailState(current, mediaRecord.id);
-            }
-            delete thumbnailStateSignaturesByMediaIdRef.current[mediaRecord.id];
-            return removeThumbnailState(current, mediaRecord.id);
-          });
+        .then((thumbnail) => stage(currentMediaSignature, thumbnail))
+        .catch(() => {
+          // The visible/ahead poll will retry a transient miss without clearing other tiles.
         });
       pendingRequests.push(thumbnailRequest);
     }
@@ -1277,7 +1273,7 @@ export function useLibraryData(
       return;
     }
     void Promise.allSettled(pendingRequests).finally(() => {
-      if (thumbnailStateRequestKeyByPriorityRef.current.get(priority) !== requestKey) {
+      if (thumbnailStateControllersRef.current.get(priority) !== controller) {
         return;
       }
       thumbnailStateControllersRef.current.delete(priority);
@@ -1443,6 +1439,8 @@ export function useLibraryData(
           if (isAbortError(cause)) {
             return [];
           }
+          // A watched folder may disappear while open. The refresh owner resolves its parent.
+          if (force && cause instanceof CoreApiError && cause.status === 404) throw cause;
           if (libraryAdmissionRef.current === context && sortGeneration === (folderSortGenerationRef.current.get(folderId) ?? 0)) {
             setFailedFolderIds((current) => new Set(current).add(folderId));
           }
@@ -1481,12 +1479,12 @@ export function useLibraryData(
   const revealFolderPath = useCallback(
     async (
       folderId: number,
-      options: { force?: boolean; signal?: AbortSignal } = {}
+      options: { force?: boolean; signal?: AbortSignal; refreshCounts?: boolean } = {}
     ): Promise<FolderRecord[]> => {
       const reportingAttempt = createReportingAttempt();
       if (options.signal?.aborted) return [];
       const cachedPath = folderAncestorPathCacheRef.current.get(folderId);
-      if (cachedPath) {
+      if (cachedPath && !options.refreshCounts) {
         const mergedChildren = mergeFolderAncestorPath(
           folderChildrenByParentRef.current,
           cachedPath
@@ -1531,7 +1529,7 @@ export function useLibraryData(
         );
         folderChildrenByParentRef.current = mergedChildren;
         setFolderChildrenByParent(mergedChildren);
-        setExpandedFolderIds((current) => expandFolderPath(current, path));
+        if (!options.refreshCounts) setExpandedFolderIds((current) => expandFolderPath(current, path));
         return path;
       })();
       let request: Promise<FolderRecord[]>;
@@ -1540,6 +1538,7 @@ export function useLibraryData(
           if (isAbortError(cause)) {
             return [];
           }
+          if (options.refreshCounts && cause instanceof CoreApiError && cause.status === 404) throw cause;
           return reportLibraryErrorAndRethrow(
             reportingAttempt,
             {
@@ -1867,7 +1866,7 @@ export function useLibraryData(
     const nextRoot = response.items.find((root) => root.id === nextRootId) ?? response.items[0];
     const nextFolderId =
       scope && "folderId" in scope
-        ? scope.folderId ?? null
+        ? scope.folderId ?? nextRoot?.rootFolderId ?? null
         : selectedFolderIdRef.current ?? nextRoot?.rootFolderId ?? null;
     selectedRootIdRef.current = nextRootId;
     selectedFolderIdRef.current = nextFolderId;
@@ -1894,7 +1893,7 @@ export function useLibraryData(
     // finished. Reconcile its sidebar count once instead of leaving the old
     // root projection until another scan or a manual navigation refresh.
     const root = rootsRef.current.find((item) => item.id === selectedRootId);
-    if (!root || loading || searchActive || !showChildFolderContents
+    if (!root || loading || scanActiveRootTask || searchActive || !showChildFolderContents
       || (selectedFolderId !== null && selectedFolderId !== root.rootFolderId)
       || (root.fileCount ?? root.mediaCount) === mediaTotalCount) return;
     let cancelled = false;
@@ -1906,7 +1905,7 @@ export function useLibraryData(
     });
     return () => { cancelled = true; };
   }, [readRootsSnapshot, createReportingAttempt, loading, mediaTotalCount, replaceRoots,
-    reportLibraryFailure, searchActive, selectedFolderId, selectedRootId, showChildFolderContents]);
+    reportLibraryFailure, scanActiveRootTask, searchActive, selectedFolderId, selectedRootId, showChildFolderContents]);
 
   const loadTasks = useCallback(async () => {
     if (!libraryAdmissionRef.current?.library) return [];
@@ -2135,6 +2134,7 @@ export function useLibraryData(
       const totalCount = mediaTotalCountRef.current;
       const clampedStart = Math.max(0, Math.floor(startIndex));
       const clampedEnd = Math.max(clampedStart, Math.ceil(endIndex));
+      requestedMediaWindowRef.current = { start: clampedStart, end: clampedEnd };
       if (totalCount <= 0 || clampedStart >= totalCount) {
         return;
       }
@@ -2143,10 +2143,12 @@ export function useLibraryData(
         totalCount,
         pageOffset + Math.min(MEDIA_WINDOW_MAX_LIMIT, Math.max(1, clampedEnd - pageOffset))
       );
-      const missingRange = firstMissingMediaRange(
+      const missingRange = missingMediaWindow(
         loadedMediaRangesRef.current,
         pageOffset,
-        pageEnd
+        pageEnd,
+        totalCount,
+        INITIAL_MEDIA_WINDOW_LIMIT / 2
       );
       if (!missingRange) {
         return;
@@ -2220,55 +2222,71 @@ export function useLibraryData(
       includeDescendants?: boolean;
       scanRefreshSelectionToken?: ScanRefreshSelectionToken;
       setLoadingState?: boolean;
-      // Background refresh (scan progress / task-status change): update the
-      // media total so the scrollable area grows to include newly-scanned
-      // files, but do NOT tear down loaded slots, abort in-flight windows, bump
-      // the page generation, or reset scroll. A full teardown here (the old
-      // behavior) blanked the grid and snapped scroll to top every 800ms during
-      // a scan, and dropped a user's just-issued folder load by invalidating its
-      // generation. The windowed pagination + thumbnail-state polling already
-      // fill in new/changed tiles in place as the user scrolls.
       incremental?: boolean;
     }) => {
-      const incremental = scope?.incremental ?? false;
-      if (incremental) {
-        const rootId = scope?.rootId ?? selectedRootIdRef.current;
-        if (rootId === null || rootId === undefined) {
+      if (scope?.incremental) {
+        const rootId = scope.rootId ?? selectedRootIdRef.current;
+        const folderId = "folderId" in scope ? scope.folderId : selectedFolderIdRef.current;
+        const scanRefreshSelectionToken = scope.scanRefreshSelectionToken;
+        if (rootId === null || (scanRefreshSelectionToken && !isCurrentScanRefreshSelection(scanRefreshSelectionToken))) {
           return;
         }
-        const scanRefreshSelectionToken = scope?.scanRefreshSelectionToken;
-        if (
-          scanRefreshSelectionToken &&
-          !isCurrentScanRefreshSelection(scanRefreshSelectionToken)
-        ) {
-          return;
+        const generation = mediaPageGeneration.current;
+        const isCurrent = () => generation === mediaPageGeneration.current &&
+          rootId === selectedRootIdRef.current &&
+          (!scanRefreshSelectionToken || isCurrentScanRefreshSelection(scanRefreshSelectionToken));
+        const params = {
+          rootId, folderId: folderId ?? undefined,
+          includeDescendants: scope.includeDescendants ?? showChildFolderContentsRef.current
+        };
+        // A change can insert, remove or reorder rows anywhere in the sort.
+        // Replace the first and visible windows together, keeping scroll and selection.
+        const first = await loadMediaPage({ ...params, offset: 0, limit: INITIAL_MEDIA_WINDOW_LIMIT });
+        if (!isCurrent()) return;
+        const total = first.totalCount ?? first.items.length;
+        const viewport = requestedMediaWindowRef.current;
+        const start = Math.max(first.items.length, Math.min(viewport.start, Math.max(0, total - INITIAL_MEDIA_WINDOW_LIMIT)));
+        const end = Math.min(total, Math.max(viewport.end, start + INITIAL_MEDIA_WINDOW_LIMIT));
+        const visible = viewport.end > first.items.length && viewport.start < total && start < total
+          ? await loadMediaPage({ ...params, offset: start, limit: Math.min(MEDIA_WINDOW_MAX_LIMIT, end - start) })
+          : undefined;
+        if (!isCurrent()) return;
+        const slots = new Map(first.items.map((item, index) => [index, item]));
+        visible?.items.forEach((item, index) => slots.set(start + index, item));
+        const items = [...slots.values()];
+        const selectedId = selectedMediaIdRef.current;
+        let missing = false;
+        if (selectedId !== null && !items.some((item) => item.id === selectedId)) {
+          try {
+            const selected = await client.getMedia(selectedId);
+            if (!isCurrent()) return;
+            if (selected.rootId !== rootId || (!params.includeDescendants && folderId != null && selected.folderId !== folderId)) {
+              missing = true;
+            } else if (selectedMediaIdRef.current === selectedId) {
+              selectedMediaSnapshotRef.current = selected;
+            }
+          } catch (cause) {
+            if (cause instanceof CoreApiError && cause.status === 404) missing = true;
+            else throw cause;
+          }
         }
-        const folderId = scope && "folderId" in scope ? scope.folderId : selectedFolderIdRef.current;
-        const includeDescendants =
-          scope?.includeDescendants ?? showChildFolderContentsRef.current;
-        const folderFilter = folderId !== null && folderId !== undefined ? folderId : undefined;
-        // A limit=1 offset=0 read is the cheap first page: Core computes the
-        // fresh COUNT there, so we learn the new total without disturbing any
-        // loaded window. We never write its single item into slots (slot 0 is
-        // already loaded); we only lift the total upward so newly-scanned files
-        // become reachable by scrolling.
-        const page = await loadMediaPage({
-          folderId: folderFilter,
-          includeDescendants,
-          limit: 1,
-          offset: 0,
-          rootId,
-          signal: undefined
-        });
-        if (
-          scanRefreshSelectionToken &&
-          !isCurrentScanRefreshSelection(scanRefreshSelectionToken)
-        ) {
-          return;
+        if (!isCurrent()) return;
+        retireStaleMediaPageRequests();
+        loadedMediaPageKeys.current.clear();
+        mediaCursorByStartIndexRef.current.clear();
+        let ranges = mergeLoadedMediaRanges([], 0, first.items.length);
+        if (visible) ranges = mergeLoadedMediaRanges(ranges, start, start + visible.items.length);
+        if (!searchActiveRef.current) {
+          if (first.nextCursor) mediaCursorByStartIndexRef.current.set(first.items.length, first.nextCursor);
+          if (visible?.nextCursor) mediaCursorByStartIndexRef.current.set(start + visible.items.length, visible.nextCursor);
         }
-        if (typeof page.totalCount === "number") {
-          setMediaTotalCount((current) => Math.max(current, page.totalCount ?? current));
-        }
+        setMediaNextCursor(visible ? visible.nextCursor : first.nextCursor);
+        setMediaTotalCount(total);
+        setMediaSlots(slots);
+        setMedia(items);
+        setLoadedMediaRanges(ranges);
+        if (missing) selectMedia((current) => current === selectedId ? null : current);
+        setPresentationRevision((value) => value + 1);
         return;
       }
 
@@ -2344,6 +2362,7 @@ export function useLibraryData(
       }
     },
     [
+      client,
       isCurrentScanRefreshSelection,
       loadMediaPage,
       loadMediaWindow,
@@ -2353,6 +2372,42 @@ export function useLibraryData(
       selectedRootId
     ]
   );
+
+  const recoverRemovedFolder = useCallback(async (
+    token: ScanRefreshSelectionToken, removedId: number, rootFolderId: number
+  ) => {
+    const missing = new Set<number>();
+    let folderId = removedId;
+    while (isCurrentScanRefreshSelection(token)) {
+      missing.add(folderId);
+      const parent = Object.entries(folderChildrenByParentRef.current)
+        .find(([, items]) => items.some((item) => item.id === folderId));
+      folderId = parent && !missing.has(Number(parent[0])) ? Number(parent[0]) : rootFolderId;
+      folderAncestorPathCacheRef.current.clear();
+      try {
+        await loadFolderChildren(folderId, { force: true, retainCount: folderChildrenByParentRef.current[folderId]?.length });
+        if (folderId !== rootFolderId && isCurrentScanRefreshSelection(token)) {
+          await revealFolderPath(folderId, { refreshCounts: true });
+        }
+        break;
+      } catch (cause) {
+        if (folderId === rootFolderId || !(cause instanceof CoreApiError && cause.status === 404)) throw cause;
+      }
+    }
+    if (!isCurrentScanRefreshSelection(token)) return;
+    prepareNavigationMediaReloadRef.current?.();
+    selectedFolderIdRef.current = folderId;
+    selectFolder(folderId);
+    setExpandedFolderIds((current) => new Set([...current].filter((id) => !missing.has(id))));
+    updateFolderNavigationHistory((current) => {
+      const entries = current.entries.slice(0, current.index + 1)
+        .filter((entry) => entry.folderId === null || !missing.has(entry.folderId));
+      const target = { rootId: token.rootId, folderId };
+      if (!sameFolderNavigationEntry(entries.at(-1), target)) entries.push(target);
+      return { entries, index: entries.length - 1 };
+    });
+    await reloadCurrentMedia({ rootId: token.rootId, folderId, setLoadingState: true });
+  }, [isCurrentScanRefreshSelection, loadFolderChildren, reloadCurrentMedia, revealFolderPath, updateFolderNavigationHistory]);
 
   const refreshCurrentScanView = useCallback(async () => {
     const reportingAttempt = createReportingAttempt();
@@ -2373,24 +2428,35 @@ export function useLibraryData(
       }
       const root = refreshedRoots.find((item) => item.id === selectionToken.rootId) ?? null;
       const resolvedFolderId = selectionToken.folderId ?? root?.rootFolderId ?? null;
+      // A filesystem change can start a subtree task while the task poller is idle.
+      if (!tasksRef.current.some(isTaskActive)) {
+        void loadTasksSafely("task-sync", "library", "scan-task-load-failed");
+      }
       if (selectionToken.folderId !== null || resolvedFolderId !== null) {
         const folderId = selectionToken.folderId ?? resolvedFolderId;
         if (folderId === null) {
           return;
         }
         failureTarget = `folder:${folderId}`;
-        // Refresh the folder tree FIRST, before tasks and media. The tree does not
-        // depend on tasks; refreshing tasks first can delay visible tree updates.
-        await loadFolderChildren(folderId, { force: true });
+        try {
+          await loadFolderChildren(folderId, { force: true, retainCount: folderChildrenByParentRef.current[folderId]?.length });
+          if (isCurrentScanRefreshSelection(selectionToken) && root?.rootFolderId && folderId !== root.rootFolderId
+            && !tasksRef.current.some((task) => task.rootId === root.id && isTaskActive(task) && task.kind === "root_scan")
+            && !folderChildrenByParentRef.current[root.rootFolderId]?.some((item) => item.id === folderId)) {
+            await revealFolderPath(folderId, { refreshCounts: true });
+          }
+        } catch (cause) {
+          if (!root?.rootFolderId || folderId === root.rootFolderId
+            || !(cause instanceof CoreApiError && cause.status === 404)) throw cause;
+          await recoverRemovedFolder(selectionToken, folderId, root.rootFolderId);
+          return;
+        }
         if (!isCurrentScanRefreshSelection(selectionToken)) {
           return;
         }
         if (root?.rootFolderId && root.rootFolderId !== folderId) {
-          await loadFolderChildren(root.rootFolderId, { force: true });
+          await loadFolderChildren(root.rootFolderId, { force: true, retainCount: folderChildrenByParentRef.current[root.rootFolderId]?.length });
         }
-        // Tasks/scan progress are not needed for the tree; refresh them after the
-        // structure is on screen without creating an unhandled rejection.
-        void loadTasksSafely("task-sync", "library", "scan-task-load-failed");
         await reloadCurrentMedia({
           rootId: selectionToken.rootId,
           folderId: selectionToken.folderId ?? resolvedFolderId,
@@ -2400,7 +2466,6 @@ export function useLibraryData(
         return;
       }
 
-      void loadTasksSafely("task-sync", "library", "scan-task-load-failed");
       await reloadCurrentMedia({
         rootId: selectionToken.rootId,
         folderId: null,
@@ -2425,7 +2490,9 @@ export function useLibraryData(
     isCurrentScanRefreshSelection,
     loadFolderChildren,
     loadTasksSafely,
+    recoverRemovedFolder,
     refreshRootsList,
+    revealFolderPath,
     reloadCurrentMedia
   ]);
 
@@ -2447,10 +2514,7 @@ export function useLibraryData(
       if (scope?.signal?.aborted) return;
       const root =
         result.roots.find((item) => item.id === selectedRootIdRef.current) ?? result.selectedRoot;
-      const folderId =
-        scope && "folderId" in scope
-          ? scope.folderId ?? null
-          : result.selectedFolderId ?? root?.rootFolderId ?? null;
+      const folderId = result.selectedFolderId ?? root?.rootFolderId ?? null;
       const includeDescendants = showChildFolderContentsRef.current;
 
       // Load the folder tree structure BEFORE tasks so the sidebar appears
@@ -2660,6 +2724,13 @@ export function useLibraryData(
         libraryRequestGenerationRef.current += 1;
         setSwitching(true);
         resetMediaCachesForLibrarySwitch();
+        seenThumbnailPersistControllerRef.current?.abort();
+        seenThumbnailPersistIdsRef.current.clear();
+        persistedThumbnailSignaturesRef.current.clear();
+        failedThumbnailRetrySignaturesRef.current.clear();
+        thumbnailScopeRecencyRef.current.clear();
+        thumbnailStateSignaturesByMediaIdRef.current = {};
+        setThumbnailStatesByMediaId({});
         abortAllMediaPageRequests();
         prepareNavigationMediaReloadRef.current?.();
         // A forgotten active Library can settle with no replacement. No media
@@ -3031,6 +3102,38 @@ export function useLibraryData(
     showChildFolderContents
   ]);
 
+  const browseStatus = useBrowseStatus(client, {
+    context: libraryAdmission?.contextRevision,
+    rootId: selectedRootId,
+    folderId: selectedFolderId ?? selectedRoot?.rootFolderId ?? null,
+    recursive: showChildFolderContents,
+    scanning: scanActiveRootTask || addingRoot
+  }, async (status) => {
+    if (loading || scanRefreshInFlightRef.current) return false;
+    // Once the first page is visible, the scan timer refreshes it at a bounded rate.
+    if (scanActiveRootTask && status.fileCount != null && mediaTotalCountRef.current > 0) return true;
+    scanRefreshInFlightRef.current = true;
+    try {
+      await refreshCurrentScanView();
+      return true;
+    } catch (cause) {
+      void retryLibraryErrorReport(cause);
+      throw cause;
+    } finally {
+      scanRefreshInFlightRef.current = false;
+    }
+  });
+
+  const watchCoversSelection = browseStatus?.coveredByWatch === true;
+
+  useEffect(() => {
+    const folderId = selectedRoot?.rootFolderId;
+    if (loading || folderId == null || selectedFolderId !== null || selectedFolderIdRef.current !== null) return;
+    selectedFolderIdRef.current = folderId;
+    selectFolder(folderId);
+    setExpandedFolderIds((current) => new Set(current).add(folderId));
+  }, [loading, selectedRoot?.rootFolderId, selectedFolderId]);
+
   useEffect(() => {
     interactiveFolderScanControllerRef.current?.abort();
     interactiveFolderScanControllerRef.current = null;
@@ -3042,7 +3145,7 @@ export function useLibraryData(
     // Never recursively "interactive-scan" the root folder itself for very
     // large libraries. On million-file roots this duplicates the background
     // root scan and blocks folder browsing without adding useful disclosure.
-    if (selectedRoot?.rootFolderId === selectedFolderId) {
+    if (selectedRoot?.rootFolderId === selectedFolderId || watchCoversSelection) {
       pendingInteractiveScanRequestRef.current = null;
       return;
     }
@@ -3082,6 +3185,9 @@ export function useLibraryData(
       }
       void client
         .enqueueInteractiveFolderScan(selectedFolderId, { signal: controller.signal })
+        .then(() => {
+          if (!cancelled) void loadTasksSafely("task-sync", "library", "scan-task-load-failed");
+        })
         .catch((cause) => {
           if (!cancelled && !isAbortError(cause)) {
             pendingInteractiveScanRequestRef.current = null;
@@ -3106,8 +3212,10 @@ export function useLibraryData(
   }, [
     client,
     createReportingAttempt,
+    loadTasksSafely,
     reportLibraryFailure,
     selectedFolderId,
+    watchCoversSelection,
     selectedRoot?.rootFolderId
   ]);
 
@@ -3147,7 +3255,7 @@ export function useLibraryData(
     }
     previousTaskStatusRef.current = new Map(tasks.map((task) => [task.id, task.status]));
     if (shouldReloadLibrary) {
-      void loadLibrary();
+      void refreshCurrentScanView().catch(retryLibraryErrorReport);
       return;
     }
     if (shouldRefreshRootsList) {
@@ -3180,7 +3288,7 @@ export function useLibraryData(
     }
   }, [
     createReportingAttempt,
-    loadLibrary,
+    refreshCurrentScanView,
     reloadCurrentMedia,
     reportLibraryFailure,
     refreshRootsList,
@@ -3246,6 +3354,7 @@ export function useLibraryData(
 
   const prepareNavigationMediaReload = useCallback(() => {
     mediaPageGeneration.current += 1;
+    requestedMediaWindowRef.current = { start: 0, end: INITIAL_MEDIA_WINDOW_LIMIT };
     scanRefreshSelectionVersionRef.current += 1;
     retireStaleMediaPageRequests();
     abortStaleFolderRequests();
@@ -4072,6 +4181,7 @@ export function useLibraryData(
     try {
       setThumbnailCacheActionBusy(true);
       await client.clearThumbnailCache({ requestPriority: "interactive" });
+      persistedThumbnailSignaturesRef.current.clear();
       await refreshThumbnailCacheStats();
     } catch (cause) {
       if (!isAbortError(cause)) {
@@ -4093,6 +4203,11 @@ export function useLibraryData(
     reportLibraryFailure
   ]);
 
+  const knownCount = showChildFolderContents && loading
+    ? selectedFolderId == null || selectedFolderId === selectedRoot?.rootFolderId
+      ? selectedRoot?.fileCount
+      : folders.find((folder) => folder.id === selectedFolderId)?.fileCount
+    : undefined;
   return {
     roots,
     folders,
@@ -4100,6 +4215,11 @@ export function useLibraryData(
     mediaSlots,
     mediaGeneration: mediaPageGeneration.current,
     mediaTotalCount,
+    inventoryCount: searchActive ? undefined : browseStatus?.fileCount ?? knownCount,
+    countingFiles: !searchActive && browseStatus?.counting,
+    folderCoverRevision: browseStatus?.fileCount == null && !browseStatus?.counting
+      ? browseStatus?.revision
+      : undefined,
     loadedMediaRanges,
     showChildFolderContents,
     canNavigateFolderBack: folderNavigationHistory.index > 0,
@@ -4268,48 +4388,6 @@ function sameFolderNavigationEntry(
   return Boolean(left && left.rootId === right.rootId && left.folderId === right.folderId);
 }
 
-function mergeLoadedMediaRanges(
-  current: Array<{ start: number; end: number }>,
-  start: number,
-  end: number
-): Array<{ start: number; end: number }> {
-  if (end <= start) return current;
-  const ranges = [...current, { start, end }].sort((a, b) => a.start - b.start);
-  const merged: Array<{ start: number; end: number }> = [];
-  for (const range of ranges) {
-    const previous = merged.at(-1);
-    if (!previous || range.start > previous.end) {
-      merged.push({ ...range });
-    } else {
-      previous.end = Math.max(previous.end, range.end);
-    }
-  }
-  return merged;
-}
-
-function firstMissingMediaRange(
-  ranges: Array<{ start: number; end: number }>,
-  start: number,
-  end: number
-): { start: number; end: number } | null {
-  if (end <= start) return null;
-  const sortedRanges = [...ranges].sort((left, right) => left.start - right.start);
-  let cursor = start;
-  for (const range of sortedRanges) {
-    if (range.end <= cursor) {
-      continue;
-    }
-    if (range.start > cursor) {
-      break;
-    }
-    cursor = Math.max(cursor, range.end);
-    if (cursor >= end) {
-      return null;
-    }
-  }
-  return { start: cursor, end };
-}
-
 function applyMediaWindowToSlots(
   current: Map<number, MediaRecord>,
   totalCount: number,
@@ -4453,30 +4531,16 @@ function mergeThumbnailStates(
   current: Record<number, ThumbnailResponse>,
   nextStates: Record<number, ThumbnailResponse>
 ): Record<number, ThumbnailResponse> {
-  let changed = false;
-  const next = { ...current };
+  let next = current;
   for (const [mediaId, thumbnail] of Object.entries(nextStates)) {
     const key = Number(mediaId);
     const mergedThumbnail = pickPreferredThumbnailResponse(current[key], thumbnail);
     if (current[key] !== mergedThumbnail) {
+      if (next === current) next = { ...current };
       next[key] = mergedThumbnail;
-      changed = true;
     }
   }
-  return changed ? next : current;
-}
-
-function recordThumbnailStateSignatures(
-  states: Record<number, ThumbnailResponse>,
-  mediaById: Map<number, MediaRecord>,
-  signaturesByMediaId: Record<number, string>
-): void {
-  for (const mediaId of Object.keys(states)) {
-    const mediaRecord = mediaById.get(Number(mediaId));
-    if (mediaRecord) {
-      signaturesByMediaId[Number(mediaId)] = mediaContentSignature(mediaRecord);
-    }
-  }
+  return next;
 }
 
 function filterFreshThumbnailStates(
@@ -4501,18 +4565,6 @@ function filterFreshThumbnailStates(
     }
   }
   return changed ? next : current;
-}
-
-function removeThumbnailState(
-  current: Record<number, ThumbnailResponse>,
-  mediaId: number
-): Record<number, ThumbnailResponse> {
-  if (!current[mediaId]) {
-    return current;
-  }
-  const next = { ...current };
-  delete next[mediaId];
-  return next;
 }
 
 function renameFolderInMap(

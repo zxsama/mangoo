@@ -21,6 +21,7 @@ export function mediaContentSignature(mediaRecord: MediaRecord): string {
     mediaRecord.id,
     mediaRecord.mtime,
     mediaRecord.size,
+    ...(mediaRecord.contentVersion ? [mediaRecord.contentVersion] : []),
     normalizeMediaThumbnailState(mediaRecord.thumbnailState),
     mediaRecord.presentation?.generation ?? "legacy"
   ].join(":");

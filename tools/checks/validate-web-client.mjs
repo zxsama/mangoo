@@ -183,7 +183,7 @@ const refreshCurrentScanViewBlock = sourceMatch(
 );
 const reloadCurrentMediaBlock = sourceMatch(
   useLibraryData,
-  /const\s+reloadCurrentMedia\s*=\s*useCallback\([\s\S]*?\n\s*\]\s*\);\n\n\s*const\s+refreshCurrentScanView/
+  /const\s+reloadCurrentMedia\s*=\s*useCallback\([\s\S]*?\n\s*\]\s*\);\n\n\s*const\s+recoverRemovedFolder/
 );
 const loadLibraryBlock = sourceMatch(
   useLibraryData,
@@ -930,11 +930,20 @@ if (
   fail("requestOriginalPreviewBlob must forward shared AbortController and promoted priority to the preview blob fetch");
 }
 if (
-  !/scheduleForegroundResourceRequest\(\s*schedulerPriority,\s*\(signal\)\s*=>\s*fetchThumbnailState\(mediaRecord,\s*priority,\s*signal\),\s*controller\s*\)/.test(
-    mediaResources
-  )
+  !/scheduleForegroundResourceRequest\(\s*thumbnailStateSchedulerPriority\(priority\),\s*async \(signal\) => \{[\s\S]*?thumbnailClient\.getThumbnail\(fileIds\[0\], GRID_THUMBNAIL_TARGET, priority, \{ signal \}\)[\s\S]*?thumbnailClient\.getThumbnailStates\(fileIds, GRID_THUMBNAIL_TARGET, priority, \{\s*signal,\s*waitMs: priority === "visible" \? 200 : undefined\s*\}\)[\s\S]*?\},\s*controller\s*\)/.test(mediaResources) ||
+  !/THUMBNAIL_STATE_BATCH_LIMIT\s*=\s*64/.test(mediaResources) ||
+  !/if \(!batch\.ids\.size\) batch\.controller\.abort\(\)/.test(mediaResources) ||
+  !/signal\.aborted \|\| epoch !== mediaCacheEpoch/.test(mediaResources)
 ) {
-  fail("requestThumbnailState must forward shared AbortController to the thumbnail state fetch");
+  fail("Thumbnail state batches must share a priority, use the foreground scheduler and cancel on abandonment or a library switch");
+}
+if (
+  !/THUMBNAIL_BLOB_BATCH_LIMIT\s*=\s*12/.test(mediaResources) ||
+  !/AbortSignal\.any\(signals\)/.test(mediaResources) ||
+  !/thumbnailClient\.getThumbnailBlobs\(versions, GRID_THUMBNAIL_TARGET, \{[\s\S]*?signal, requestPriority: "resource"/.test(mediaResources) ||
+  !/getThumbnailBlobs:[\s\S]*?\/thumbnails\/blobs\$\{query\(\{ fileIds, versions, target \}\)\}/.test(coreClient)
+) {
+  fail("Thumbnail blob batches must request versioned file IDs within the scheduler limit and cancel across libraries");
 }
 if (
   !/MAX_FOREGROUND_RESOURCE_REQUESTS/.test(mediaResources) ||
@@ -1247,17 +1256,17 @@ if (
   fail("Folder cover probes must be bounded and abortable so they cannot starve visible media windows");
 }
 if (
-  !/export function useFolderCovers\(\s*folders:\s*FolderRecord\[\],\s*options:\s*\{\s*disabled\?:\s*boolean;\s*activeScan\?:\s*boolean\s*\}\s*=\s*\{\}\s*\)/.test(
+  !/export function useFolderCovers\(\s*folders:\s*FolderRecord\[\],\s*options:\s*\{\s*disabled\?:\s*boolean;\s*activeScan\?:\s*boolean;\s*revision\?:\s*number\s*\}\s*=\s*\{\}\s*\)/.test(
     read("apps/web/src/features/library/useFolderCovers.ts")
   ) ||
   !/if\s*\(\s*disabled\s*\)\s*\{[\s\S]*?abortAllControllers\(inFlightControllersByFolderId\.current\)/.test(
     read("apps/web/src/features/library/useFolderCovers.ts")
   ) ||
-  !/useFolderCovers\(folderCoverPriorityFolders,\s*\{\s*disabled:\s*library\.loading,\s*activeScan:\s*library\.scanActive\s*\}\)/.test(
+  !/useFolderCovers\(folderCoverPriorityFolders,\s*\{\s*disabled:\s*library\.loading\s*\|\|\s*library\.countingFiles,\s*activeScan:\s*library\.scanActive,\s*revision:\s*library\.folderCoverRevision\s*\}\)/.test(
     libraryView
   )
 ) {
-  fail("Folder cover loading must pause only during full-folder loading; load-more must not starve visible folder covers");
+  fail("Folder covers must wait for inventory and refresh on completed changes without pausing for pagination");
 }
 if (/disabled:\s*library\.loading\s*\|\|\s*library\.loadingMoreMedia/.test(libraryView)) {
   fail("Folder cover loading must continue while media load-more is running");
@@ -1492,8 +1501,10 @@ if (!/setSelectedFolder\(folder\)/.test(librarySidebar)) {
   fail("LibrarySidebar must pass the full FolderRecord when selecting folders");
 }
 if (
-  !/\(root\.fileCount \?\? root\.mediaCount\)\.toLocaleString\(\)/.test(librarySidebar) ||
-  !/\(folder\.fileCount \?\? folder\.mediaCount\)\.toLocaleString\(\)/.test(librarySidebar) ||
+  !/<TreeFileCount library=\{library\} selected=\{selected\} stored=\{root\.fileCount \?\? root\.mediaCount\}/.test(librarySidebar) ||
+  !/<TreeFileCount library=\{library\} selected=\{selected\} stored=\{folder\.fileCount \?\? folder\.mediaCount\}/.test(librarySidebar) ||
+  !/selected && library\.showChildFolderContents && library\.inventoryCount != null\s*\? Math\.max\(stored, library\.inventoryCount\)\s*: stored/.test(librarySidebar) ||
+  !/count\.toLocaleString\(\)/.test(librarySidebar) ||
   !/className="tree-media-count"/.test(librarySidebar)
 ) {
   fail("LibrarySidebar must render Core-provided recursive file counts with legacy fallback for root and folder rows");
@@ -1636,11 +1647,11 @@ if (
   fail("useLibraryData must reload current folder media while scanning");
 }
 if (
-  !/refreshCurrentScanView\s*=\s*useCallback[\s\S]*?loadFolderChildren\((?:selectedFolderId|selectionToken\.folderId|selectionToken\.folderId\s*\?\?\s*resolvedFolderId|folderId),\s*\{\s*force:\s*true\s*\}\)[\s\S]*?reloadCurrentMedia\(\{[\s\S]*?folderId:\s*(?:selectedFolderId|selectionToken\.folderId|selectionToken\.folderId\s*\?\?\s*resolvedFolderId|folderId)[\s\S]*?incremental:\s*true/.test(
+  !/refreshCurrentScanView\s*=\s*useCallback[\s\S]*?loadFolderChildren\((?:selectedFolderId|selectionToken\.folderId|selectionToken\.folderId\s*\?\?\s*resolvedFolderId|folderId),\s*\{\s*force:\s*true,\s*retainCount:\s*folderChildrenByParentRef\.current\[folderId\]\?\.length\s*\}\)[\s\S]*?reloadCurrentMedia\(\{[\s\S]*?folderId:\s*(?:selectedFolderId|selectionToken\.folderId|selectionToken\.folderId\s*\?\?\s*resolvedFolderId|folderId)[\s\S]*?incremental:\s*true/.test(
     useLibraryData
   )
 ) {
-  fail("useLibraryData must incrementally refresh current folder media and force-refresh children during scan");
+  fail("useLibraryData must incrementally refresh current folder media and retain loaded child pages when refreshing during scan");
 }
 if (!refreshCurrentScanViewBlock) {
   fail("useLibraryData must keep refreshCurrentScanView as an inspectable useCallback");
@@ -1672,6 +1683,12 @@ if (
 }
 if (/expandedFolderIds/.test(refreshCurrentScanViewBlock)) {
   fail("useLibraryData scan refresh must not fan out across expanded folders");
+}
+if (
+  !/const\s+recoverRemovedFolder\s*=\s*useCallback[\s\S]*?if\s*\(!isCurrentScanRefreshSelection\(token\)\)\s*return;[\s\S]*?selectFolder\(folderId\)/.test(useLibraryData) ||
+  !/cause\.status\s*===\s*404[\s\S]*?recoverRemovedFolder\(selectionToken, folderId, root\.rootFolderId\)/.test(refreshCurrentScanViewBlock)
+) {
+  fail("Selected folder removal must recover on a confirmed 404 and respect intervening navigation");
 }
 if (!reloadCurrentMediaBlock) {
   fail("useLibraryData must keep reloadCurrentMedia as an inspectable useCallback");
@@ -1947,6 +1964,12 @@ if (
 ) {
   fail("MediaGrid must load current grid_320 blobs from media-row ready state while using live updatedAt when available");
 }
+if (
+  !/if \(fastScrolling\) return "deferred"/.test(mediaGrid) ||
+  !/thumbnailLoadPriority !== "deferred" \|\| hasCachedThumbnailBlob/.test(mediaGrid)
+) {
+  fail("MediaGrid must reuse decoded thumbnails during fast scrolling and defer new blob reads");
+}
 if (!/hasLiveThumbnailMetadata/.test(mediaGrid) || !/rowState\s*===\s*"ready"/.test(mediaGrid)) {
   fail("MediaGrid must keep requesting state for pending, queued, or ready rows without live thumbnail metadata");
 }
@@ -2009,9 +2032,13 @@ if (
   /return\s+fetchThumbnailState\(mediaRecord,\s*priority,\s*options\.signal\)/.test(
     mediaResources
   ) ||
-  !/const\s+schedulerPriority\s*=\s*thumbnailStateSchedulerPriority\(priority\);[\s\S]*?const\s+request\s*=\s*scheduleForegroundResourceRequest\(\s*schedulerPriority,\s*\(signal\)\s*=>\s*fetchThumbnailState\(mediaRecord,\s*priority,\s*signal\),\s*controller\s*\)\.finally/.test(
+  !/const\s+request\s*=\s*fetchThumbnailState\(mediaRecord,\s*priority,\s*controller\.signal\)\.finally/.test(
     mediaResources
   ) ||
+  !/const entry: SharedRequest<ThumbnailResponse> = \{[\s\S]*?inFlightThumbnailRequests\.set\(requestKey, entry\);\s*return withThumbnailStateConsumer\(entry, options\.signal\);/.test(mediaResources) ||
+  !/withThumbnailStateConsumer\(inFlight, options\.signal\);/.test(mediaResources) ||
+  !/function withThumbnailStateConsumer\(\s*entry: SharedRequest<ThumbnailResponse>[\s\S]*?withSharedAbortSignal\(entry, signal, \(\) => entry\.controller\.abort\(\)\)/.test(mediaResources) ||
+  !/if \(!entry\.hasUnabortableConsumer && entry\.activeConsumers === 0\) onUnused\?\.\(\)/.test(mediaResources) ||
   !/return\s+withSharedAbortSignal\(entry,\s*options\.signal\);/.test(
     mediaResources
   )

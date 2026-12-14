@@ -998,7 +998,7 @@ export function App() {
         kind={library.searchState.kind}
         layoutMode={layoutMode}
         layoutOpen={layoutMenuOpen}
-        mediaCount={Math.max(library.mediaTotalCount, library.media.length)}
+        mediaCount={Math.max(library.mediaTotalCount, library.media.length, library.inventoryCount ?? 0)}
         minRating={library.searchState.minRating}
         onClearFilters={library.clearFilters}
         onFilterOpenChange={setFilterOpen}

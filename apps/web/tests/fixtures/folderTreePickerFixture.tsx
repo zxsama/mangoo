@@ -48,6 +48,10 @@ globalThis.fetch = async (input, init) => {
     return json({ items: rows.filter((row) => row.parentId === id), nextCursor: cursor, sortState: { rootId: 1, folderId: id, explicitRule: null, effectiveOrder: "name_asc", source: null, revision: "0" } });
   }
   if (path.endsWith("/ancestors")) return json({ items: [], nextCursor: null });
+  if (path === "/api/browse/status") return json({
+    revision: 0, counting: false, coveredByWatch: false,
+    fileCount: url.searchParams.get("folderId") === "3" ? 152 : 1200
+  });
   if (path === "/api/media") mediaRequests.push(path);
   if (path.endsWith("/cache/stats")) return json({ total: 0, ready: 0, pending: 0, failed: 0 });
   return json({ items: [], nextCursor: null, totalCount: 0 });
@@ -168,6 +172,8 @@ async function run() {
     const rootLabelBounds = rootLabel.getBoundingClientRect(), rootToggleBounds = rootToggle.getBoundingClientRect();
     check(rootToggleBounds.right <= rootLabelBounds.left, "toggle and content hit regions do not overlap");
     check(rootLabel.contains(row(1).querySelector('.tree-media-count')), "count belongs to selectable content");
+    check(row(1).querySelector('[aria-label="1200 files"]'), "selected root uses recursive inventory while the tree snapshot catches up");
+    check(row(3).querySelector('[aria-label="10 files"]'), "unselected rows keep their own count");
     check(getComputedStyle(row(1)).backgroundColor === "rgba(0, 0, 0, 0)" && (getComputedStyle(rootLabel).backgroundImage !== "none" || getComputedStyle(rootLabel).backgroundColor !== "rgba(0, 0, 0, 0)"), "selection fills content only");
     rootToggle.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); check(contexts === 0, "caret does not open folder context");
     rootLabel.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); check(Number(contexts) === 1, "content preserves context menu");
@@ -177,6 +183,8 @@ async function run() {
     await native({ type: "mouse-move", x: Math.round(rootLabelBounds.left + 8), y: Math.round(rootLabelBounds.top + 16) }); await delay(100);
     check(rootLabel.dataset.interactivePointerTarget === "true" && !row(1).hasAttribute("data-interactive-pointer-target") && !rootToggle.hasAttribute("data-interactive-pointer-target"), "shared pointer driver targets content only");
     row(3).querySelector<HTMLButtonElement>('.tree-label')!.click(); await waitFor(() => library.selectedFolderId === 3, "content selects folder");
+    await waitFor(() => !!row(3).querySelector('[aria-label="152 files"]'), "selected child uses its own live inventory");
+    check(row(1).querySelector('[aria-label="12 files"]'), "inventory is scoped to the active branch");
     scenarios.push("toggle-content-focus-pointer-context");
 
     check(getComputedStyle(toggle(2)!).color === "rgb(221, 136, 68)", "caret uses own folder color");

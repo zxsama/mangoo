@@ -258,13 +258,15 @@ function FolderCoverPreview({
       .then((thumbnail) => {
         if (thumbnail.state === "ready" && thumbnail.updatedAt !== null) {
           return requestThumbnailBlob(coverMediaItem.id, thumbnail.updatedAt, {
+            contentVersion: coverMediaItem.contentVersion,
             requestPriority: "resource",
             resourcePriority: "visible",
             signal: controller.signal
           });
         }
         if (thumbnail.state === "pending" || thumbnail.state === "queued") {
-          retryTimer = window.setTimeout(() => { if (!revoked) setRetryTick((value) => value + 1); }, 1000);
+          retryTimer = window.setTimeout(() => { if (!revoked) setRetryTick((value) => value + 1); }, 450);
+          return null;
         }
         if (mediaPreviewKind(coverMediaItem) !== "original-image") return null;
         return requestOriginalPreviewBlob(coverMediaItem, {

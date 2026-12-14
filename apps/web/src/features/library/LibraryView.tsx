@@ -204,11 +204,12 @@ export function LibraryCenterPane({
     return folders;
   }, [folderCoverPriorityIndexes, visibleSubfolderEntries]);
   const coverMediaByFolderId = useFolderCovers(folderCoverPriorityFolders, {
-    disabled: library.loading,
-    activeScan: library.scanActive
+    disabled: library.loading || library.countingFiles,
+    activeScan: library.scanActive,
+    revision: library.folderCoverRevision
   });
-  const contentCount = Math.max(library.mediaTotalCount, library.media.length);
-  const contentCountLabel = `${contentCount}`;
+  const contentCount = Math.max(library.mediaTotalCount, library.media.length, library.inventoryCount ?? 0);
+  const contentCountLabel = library.countingFiles ? `统计中 · ${contentCount}` : `${contentCount}`;
   const folderSection =
     showSubfolderStrip
       ? {
@@ -448,7 +449,7 @@ export function LibraryCenterPane({
               hoverPlaybackEnabled={!previewOpen}
               aheadRowCount={AHEAD_THUMBNAIL_ROW_COUNT}
               contentHeader={contentHeader}
-              emptyContent={undefined}
+              emptyContent={library.countingFiles ? <span role="status">正在统计文件…</span> : undefined}
               folderSection={folderSection}
               gridPreferences={gridPreferences}
               items={library.media}
@@ -468,7 +469,7 @@ export function LibraryCenterPane({
               selectedMediaId={library.selectedMediaId}
               sidebarLayoutTransitionKey={sidebarLayoutTransitionKey}
               thumbnailStatesByMediaId={library.thumbnailStatesByMediaId}
-              totalCount={library.mediaTotalCount}
+              totalCount={contentCount}
             />
           </div>
         </div>
@@ -509,7 +510,7 @@ export function LibraryInspectorPane({
   const selectedFolder = library.selectedFolderInfo;
   const selectedFolderCoverMediaByFolderId = useFolderCovers(
     selectedFolder ? [selectedFolder] : [],
-    { disabled: selectedFolder === null, activeScan: library.scanActive }
+    { disabled: selectedFolder === null || library.countingFiles, activeScan: library.scanActive, revision: library.folderCoverRevision }
   );
   const selectedFolderCoverMedia = selectedFolder
     ? selectedFolderCoverMediaByFolderId.get(selectedFolder.id) ?? []

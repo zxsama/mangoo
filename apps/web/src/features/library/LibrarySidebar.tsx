@@ -227,6 +227,26 @@ function folderIsKnownChildless(library: LibraryState, folderId: number, hasChil
   });
 }
 
+function TreeFileCount({ library, selected, stored }: {
+  library: LibraryState;
+  selected: boolean;
+  stored: number;
+}) {
+  const count = selected && library.showChildFolderContents && library.inventoryCount != null
+    ? Math.max(stored, library.inventoryCount)
+    : stored;
+  const label = count.toLocaleString();
+  return (
+    <span data-button-content
+      aria-label={`${count} files`}
+      className="tree-media-count"
+      title={`${label} files including subfolders`}
+    >
+      {label}
+    </span>
+  );
+}
+
 function RootNode({
   library,
   root,
@@ -287,13 +307,7 @@ function RootNode({
           <FolderGlyph icon={root.icon} color={root.color} open={folderShowsOpenIcon({ expanded, knownChildless, selected })} />
           <span data-button-content className="tree-name">{root.displayName}</span>
           {root.reachable === false ? <FolderX size={14} className="tree-root-offline" aria-label="资源库离线" /> : null}
-          <span data-button-content
-            aria-label={`${root.fileCount ?? root.mediaCount} files`}
-            className="tree-media-count"
-            title={`${(root.fileCount ?? root.mediaCount).toLocaleString()} files including subfolders`}
-          >
-            {(root.fileCount ?? root.mediaCount).toLocaleString()}
-          </span>
+          <TreeFileCount library={library} selected={selected} stored={root.fileCount ?? root.mediaCount} />
         </button>
       </div>
       {expanded ? (
@@ -379,13 +393,7 @@ function FolderNode({
         >
           <FolderGlyph icon={folder.icon} color={folder.color} open={showsOpenIcon} size={16} />
           <span data-button-content className="tree-name">{folder.name}</span>
-          <span data-button-content
-            aria-label={`${folder.fileCount ?? folder.mediaCount} files`}
-            className="tree-media-count"
-            title={`${(folder.fileCount ?? folder.mediaCount).toLocaleString()} files including subfolders`}
-          >
-            {(folder.fileCount ?? folder.mediaCount).toLocaleString()}
-          </span>
+          <TreeFileCount library={library} selected={selected} stored={folder.fileCount ?? folder.mediaCount} />
         </button>
       </div>
       {expanded ? (

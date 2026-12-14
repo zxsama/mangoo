@@ -17,6 +17,7 @@ import {
   mediaContentSignature,
   mediaPreviewKind,
   isThumbnailUnavailable,
+  isThumbnailBlobMissing,
   mediaFileContentSignature,
   preloadImageObjectUrl,
   previewPlaceholderDataUrl,
@@ -59,14 +60,12 @@ import {
 const AHEAD_THUMBNAIL_ROW_COUNT = 4;
 const VISIBLE_THUMBNAIL_REPOLL_MS = 150;
 const AHEAD_THUMBNAIL_REPOLL_MS = 1000;
-// Cap on ahead/behind tiles state-requested per sync. Sized to cover the full
-// symmetric retention band (aheadRows above + below the viewport). The actual
-// concurrent blob fetches are separately bounded by the foreground-resource
-// scheduler (ahead=6), so a larger list here just means more tiles get their
-// state tracked, not a request storm.
-const AHEAD_PRIORITY_ITEM_LIMIT = 48;
-const RECENT_VISIBLE_THUMBNAIL_STICKY_ITEM_LIMIT = 1024;
-const RECENT_VISIBLE_THUMBNAIL_STICKY_MS = 10 * 60_000;
+const VISIBLE_ORIGINAL_FALLBACK_DELAY_MS = 3 * VISIBLE_THUMBNAIL_REPOLL_MS;
+// Share a bounded prefetch budget between the nearest rows above and below.
+const AHEAD_PRIORITY_ITEM_LIMIT = 20;
+const FAST_SCROLL_SETTLE_MS = 100;
+const FAST_SCROLL_WINDOW_INTERVAL_MS = 200;
+type TileThumbnailPriority = "selected" | "visible" | "ahead" | "deferred";
 const SECTION_HEADER_HEIGHT = 32;
 const CONTENT_HEADER_TOP_GAP = 24;
 const CONTENT_SECTION_HEADER_HEIGHT = SECTION_HEADER_HEIGHT + CONTENT_HEADER_TOP_GAP;
@@ -224,7 +223,10 @@ export function MediaGrid({
   thumbnailStatesByMediaId,
   onContextMenu
 }: MediaGridProps) {
-  const savedScrollTop = scrollPositionKey ? (scrollPositionByKey.get(scrollPositionKey) ?? 0) : 0;
+  const savedScrollTop = useMemo(
+    () => scrollPositionKey ? (scrollPositionByKey.get(scrollPositionKey) ?? 0) : 0,
+    [scrollPositionKey]
+  );
   const parentRef = useRef<HTMLDivElement | null>(null);
   const previousMediaOffsetRef = useRef(0);
   const scrollPersistenceUnlockedRef = useRef(false);
@@ -234,6 +236,7 @@ export function MediaGrid({
   const lastSettledLocateRequestRef = useRef<string | null>(null);
   const [viewportSize, setViewportSize] = useState({ height: 0, width: 0 });
   const [scrollTop, setScrollTop] = useState(savedScrollTop);
+  const [fastScrolling, setFastScrolling] = useState(false);
 
   useEffect(() => {
     const element = parentRef.current;
@@ -249,8 +252,26 @@ export function MediaGrid({
     const unlockScrollPersistence = () => {
       scrollPersistenceUnlockedRef.current = true;
     };
+    let previousTop = element.scrollTop;
+    let previousTime = -Infinity;
+    let settleTimer: number | undefined;
+    setFastScrolling(false);
     const updateScrollTop = () => {
       const nextScrollTop = element.scrollTop;
+      const now = performance.now();
+      const elapsed = now - previousTime;
+      const distance = Math.abs(nextScrollTop - previousTop);
+      previousTime = now;
+      previousTop = nextScrollTop;
+      if (
+        !restoringScrollRef.current &&
+        elapsed < FAST_SCROLL_SETTLE_MS &&
+        distance > Math.max(16, element.clientHeight * elapsed / 400)
+      ) {
+        setFastScrolling(true);
+        window.clearTimeout(settleTimer);
+        settleTimer = window.setTimeout(() => setFastScrolling(false), FAST_SCROLL_SETTLE_MS);
+      }
       setScrollTop(nextScrollTop);
       if (!restoringScrollRef.current) {
         scrollPersistenceUnlockedRef.current = true;
@@ -271,6 +292,7 @@ export function MediaGrid({
     }
 
     return () => {
+      window.clearTimeout(settleTimer);
       element.removeEventListener("scroll", updateScrollTop);
       element.removeEventListener("wheel", unlockScrollPersistence);
       element.removeEventListener("pointerdown", unlockScrollPersistence);
@@ -873,16 +895,7 @@ export function MediaGrid({
   const aheadMediaWindow = useMemo(() => {
     if (!windowedMedia || !visibleMediaWindow) return null;
     const retentionSize = Math.max(1, aheadRowCount) * mediaWindow.estimatedSegmentSize;
-    // Symmetric retention band: `aheadRows` both BELOW and ABOVE the viewport.
-    // Without the "behind" band, tiles just scrolled past (above the viewport)
-    // left the visible/ahead scope, so their prioritized tasks were demoted and
-    // their thumbnails re-fetched on scroll-back ("already-loaded images
-    // reload"). Symmetric coverage means scrolling either way finds tiles warm.
-    // Safe to be full-symmetric now: the concurrent fetch set is bounded by the
-    // foreground-resource scheduler (MAX_FOREGROUND_RESOURCE_REQUESTS=12,
-    // ahead=6) and the client request scheduler has a hard timeout + no slot
-    // leak, so this no longer risks the 6-connection-pool deadlock that forced
-    // the earlier one-directional prefetch (memory UPDATE 10/11, since fixed).
+    // Request neighboring rows on both sides so reversing direction stays responsive.
     const indexes = mediaWindow.itemIndexesInRange(
       Math.max(0, mediaScrollTop - retentionSize),
       visibleRangeEnd + retentionSize
@@ -951,33 +964,45 @@ export function MediaGrid({
         signatureKey: signatures.join("|")
       };
     }
-    const aheadStart = visibleRangeEnd;
-    const aheadEnd = aheadStart + aheadRowCount * activeMediaEstimatedSegmentSize;
-    return collectScopedMediaInViewport(layout, aheadStart, aheadEnd, {
-      excludeMediaId: selectedMediaId
-    });
+    const span = aheadRowCount * activeMediaEstimatedSegmentSize;
+    return collectScopedMediaInViewport(
+      layout,
+      Math.max(0, mediaScrollTop - span),
+      visibleRangeEnd + span,
+      { excludeMediaId: selectedMediaId }
+    );
   }, [
     activeMediaEstimatedSegmentSize,
     aheadMediaWindow,
     aheadRowCount,
     layout,
+    mediaScrollTop,
     mediaSlots,
     selectedMediaId,
     visibleRangeEnd,
     windowedMedia
   ]);
 
+  const lastWindowRequestAt = useRef(-Infinity);
+  const requestViewportWindow = useCallback((start: number, end: number) => {
+    const now = performance.now();
+    if (fastScrolling && now - lastWindowRequestAt.current < FAST_SCROLL_WINDOW_INTERVAL_MS) return;
+    lastWindowRequestAt.current = now;
+    onRequestMediaWindow?.(start, end);
+  }, [fastScrolling, onRequestMediaWindow]);
+
   useEffect(() => {
-    if (!windowedMedia || !onRequestMediaWindow || !visibleMediaIndexRange) {
+    if (!windowedMedia || !visibleMediaIndexRange) {
       return;
     }
-    onRequestMediaWindow(
-      visibleMediaIndexRange.start,
+    requestViewportWindow(
+      aheadMediaIndexRange?.start ?? visibleMediaIndexRange.start,
       aheadMediaIndexRange?.end ?? visibleMediaIndexRange.end
     );
   }, [
+    aheadMediaIndexRange?.start,
     aheadMediaIndexRange?.end,
-    onRequestMediaWindow,
+    requestViewportWindow,
     visibleMediaIndexRange?.end,
     visibleMediaIndexRange?.start,
     windowedMedia
@@ -1006,50 +1031,31 @@ export function MediaGrid({
   const aheadMediaSignatureKey = aheadMedia.signatureKey;
   const visiblePriorityMediaIds = visibleMediaIds;
   const visiblePriorityMediaKey = visiblePriorityMediaIds.join(":");
-  const recentVisibleThumbnailIdsRef = useRef<Map<number, number>>(new Map());
   const visiblePriorityMediaIdSet = useMemo(
     () => new Set(visiblePriorityMediaIds),
     [visiblePriorityMediaIds]
   );
-  useEffect(() => {
-    const now = Date.now();
-    const recent = recentVisibleThumbnailIdsRef.current;
-    for (const mediaId of visiblePriorityMediaIds) {
-      recent.set(mediaId, now);
-    }
-    for (const [mediaId, seenAt] of recent) {
-      if (now - seenAt > RECENT_VISIBLE_THUMBNAIL_STICKY_MS) {
-        recent.delete(mediaId);
-      }
-    }
-    while (recent.size > RECENT_VISIBLE_THUMBNAIL_STICKY_ITEM_LIMIT * 4) {
-      const oldestKey = recent.keys().next().value;
-      if (oldestKey === undefined) {
-        break;
-      }
-      recent.delete(oldestKey);
-    }
-  }, [visiblePriorityMediaKey]);
-  const aheadPriorityMediaIds = useMemo(
-    () => {
-      const aheadIds = aheadMediaIds
-        .filter((mediaId) => !visiblePriorityMediaIdSet.has(mediaId))
-        .slice(0, AHEAD_PRIORITY_ITEM_LIMIT);
-      const stickyPendingIds = Array.from(recentVisibleThumbnailIdsRef.current.entries())
-        .sort((left, right) => right[1] - left[1])
-        .map(([mediaId]) => mediaId)
-        .filter((mediaId) => !visiblePriorityMediaIdSet.has(mediaId))
-        .filter((mediaId) => !aheadIds.includes(mediaId))
-        .filter((mediaId) => {
-          const item = loadedMediaById.get(mediaId);
-          return item ? shouldRefreshThumbnailState(item, thumbnailStatesByMediaId[mediaId]) : false;
-        })
-        .slice(0, RECENT_VISIBLE_THUMBNAIL_STICKY_ITEM_LIMIT);
-      return [...aheadIds, ...stickyPendingIds];
-    },
-    [aheadMediaIds, loadedMediaById, thumbnailStatesByMediaId, visiblePriorityMediaIdSet]
-  );
+  // The priority scope retains recent leavers as background work. Only the
+  // current neighboring rows need foreground polling and blob prefetch.
+  const aheadPriorityMediaIds = useMemo(() => {
+    const neighbors = aheadMediaIds.filter((id) => !visiblePriorityMediaIdSet.has(id));
+    if (neighbors.length <= AHEAD_PRIORITY_ITEM_LIMIT) return neighbors;
+    const firstVisible = aheadMediaIds.findIndex((id) => visiblePriorityMediaIdSet.has(id));
+    const start = Math.max(0, Math.min(
+      neighbors.length - AHEAD_PRIORITY_ITEM_LIMIT,
+      firstVisible - AHEAD_PRIORITY_ITEM_LIMIT / 2
+    ));
+    return neighbors.slice(start, start + AHEAD_PRIORITY_ITEM_LIMIT);
+  }, [aheadMediaIds, visiblePriorityMediaIdSet]);
   const aheadPriorityMediaKey = aheadPriorityMediaIds.join(":");
+  const aheadPriorityMediaIdSet = useMemo(() => new Set(aheadPriorityMediaIds), [aheadPriorityMediaIds]);
+  function tileThumbnailPriority(id: number, selected: boolean): TileThumbnailPriority {
+    if (selected) return "selected";
+    if (fastScrolling) return "deferred";
+    if (visiblePriorityMediaIdSet.has(id)) return "visible";
+    return aheadPriorityMediaIdSet.has(id) ? "ahead" : "deferred";
+  }
+
   const hasVisiblePending = useMemo(
     () =>
       visiblePriorityMediaIds.some((mediaId) => {
@@ -1066,11 +1072,7 @@ export function MediaGrid({
       }),
     [aheadPriorityMediaIds, loadedMediaById, thumbnailStatesByMediaId]
   );
-  // Which ahead tiles are currently READY (either the record says so or the
-  // polled state does). Keyed so the prefetch effect below re-fires when a
-  // freshly-scanned folder's thumbnail states resolve to ready — otherwise
-  // ahead prefetch would never start for a new folder (the record carries no
-  // per-row thumbnail state; readiness only arrives via the state poll).
+  // Restart neighbor prefetch only for changes inside this band.
   const aheadReadyStateKey = useMemo(
     () =>
       aheadPriorityMediaIds
@@ -1080,71 +1082,66 @@ export function MediaGrid({
   );
 
   useEffect(() => {
-    if (visiblePriorityMediaIds.length === 0) {
-      return;
-    }
+    if (fastScrolling || visiblePriorityMediaIds.length === 0) return;
     onRequestThumbnailStates(visiblePriorityMediaIds, "visible");
   }, [
+    fastScrolling,
     onRequestThumbnailStates,
     visiblePriorityMediaKey,
     visibleMediaSignatureKey
   ]);
 
   useEffect(() => {
-    if (aheadPriorityMediaIds.length === 0) {
-      return;
-    }
-    onRequestThumbnailStates(aheadPriorityMediaIds, "ahead");
+    if (fastScrolling) return;
+    const timer = window.setTimeout(() => {
+      onRequestThumbnailStates(aheadPriorityMediaIds, "ahead");
+    }, FAST_SCROLL_SETTLE_MS);
+    return () => window.clearTimeout(timer);
   }, [
+    fastScrolling,
     aheadPriorityMediaKey,
     aheadMediaSignatureKey,
     onRequestThumbnailStates
   ]);
 
-  // Prefetch the actual thumbnail BYTES for ahead tiles into the decoded
-  // object-URL cache, so a tile that scrolls into view renders instantly
-  // instead of blob-fetching + decoding + fading in at mount. Requesting only
-  // the thumbnail STATE (above) is not enough — that leaves the image fetch to
-  // fire on mount, which is exactly the "loads only once it scrolls in" the
-  // user reported. Blob prefetch runs at "ahead" resource priority so it yields
-  // to visible tiles in the request scheduler.
+  // Decode neighbors at lower priority while the viewport is stable.
   useEffect(() => {
-    if (aheadPriorityMediaIds.length === 0) {
-      return;
-    }
+    if (fastScrolling || aheadPriorityMediaIds.length === 0) return;
     for (const mediaId of aheadPriorityMediaIds) {
       const item = loadedMediaById.get(mediaId);
       if (!item) {
         continue;
       }
-      // Prefetch when the record OR the polled state reports ready. Passing the
-      // polled state lets a fresh folder start prefetching as soon as its state
-      // poll resolves, without waiting for the record to carry thumbnail state.
       const polledReady = thumbnailStatesByMediaId[mediaId]?.state === "ready";
       prefetchThumbnailBlob(item, { resourcePriority: "ahead", assumeReady: polledReady });
     }
-  }, [aheadPriorityMediaKey, aheadMediaSignatureKey, aheadReadyStateKey, loadedMediaById, thumbnailStatesByMediaId]);
+  }, [fastScrolling, aheadPriorityMediaKey, aheadMediaSignatureKey, aheadReadyStateKey]);
 
   useEffect(() => {
-    if (!hasVisiblePending && !hasAheadPending) {
+    if (fastScrolling || (!hasVisiblePending && !hasAheadPending)) {
       return;
     }
 
     const repollDelayMs = hasVisiblePending
       ? VISIBLE_THUMBNAIL_REPOLL_MS
       : AHEAD_THUMBNAIL_REPOLL_MS;
-    const timer = window.setTimeout(() => {
-      if (hasVisiblePending) {
-        onRequestThumbnailStates(visiblePriorityMediaIds, "visible");
+    // Check the first visible batch sooner, then return to the normal cadence.
+    const poll = () => {
+      if (!document.hidden) {
+        if (hasVisiblePending) {
+          onRequestThumbnailStates(visiblePriorityMediaIds, "visible");
+        } else if (hasAheadPending) {
+          onRequestThumbnailStates(aheadPriorityMediaIds, "ahead");
+        }
       }
-      if (hasAheadPending) {
-        onRequestThumbnailStates(aheadPriorityMediaIds, "ahead");
-      }
-    }, repollDelayMs);
+      timer = window.setTimeout(poll, repollDelayMs);
+    };
+    let timer = window.setTimeout(poll, hasVisiblePending ? repollDelayMs / 2 : repollDelayMs);
     return () => window.clearTimeout(timer);
   }, [
     aheadPriorityMediaKey,
     aheadMediaSignatureKey,
+    fastScrolling,
     hasAheadPending,
     hasVisiblePending,
     onRequestThumbnailStates,
@@ -1210,9 +1207,9 @@ export function MediaGrid({
   const exactRenderedEnd = exactRenderedSlotIndexes.length ? Math.max(...exactRenderedSlotIndexes) + 1 : null;
   useEffect(() => {
     if (exactRenderedStart !== null && exactRenderedEnd !== null) {
-      onRequestMediaWindow?.(exactRenderedStart, exactRenderedEnd);
+      requestViewportWindow(exactRenderedStart, exactRenderedEnd);
     }
-  }, [exactRenderedStart, exactRenderedEnd, onRequestMediaWindow]);
+  }, [exactRenderedStart, exactRenderedEnd, requestViewportWindow]);
   // Justified/masonry full-total prefetch: the rendered placement indices are
   // absolute slot indices, so request the media window covering the visible
   // range plus an ahead overscan. This loads real thumbnails before they scroll
@@ -1239,12 +1236,12 @@ export function MediaGrid({
     ? `${justifiedPrefetchRange.start}:${justifiedPrefetchRange.end}`
     : null;
   useEffect(() => {
-    if (!justifiedFullTotal || !onRequestMediaWindow || !justifiedPrefetchRange) {
+    if (!justifiedFullTotal || !justifiedPrefetchRange) {
       return;
     }
-    onRequestMediaWindow(justifiedPrefetchRange.start, justifiedPrefetchRange.end);
+    requestViewportWindow(justifiedPrefetchRange.start, justifiedPrefetchRange.end);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [justifiedFullTotal, onRequestMediaWindow, justifiedPrefetchKey]);
+  }, [justifiedFullTotal, requestViewportWindow, justifiedPrefetchKey]);
   const renderedFolderSegmentIndexes = virtualItems
     .map((item) => resolveVirtualSegment(item.index))
     .filter((segment): segment is Extract<VirtualSegment, { type: "folder-row" }> =>
@@ -1587,11 +1584,6 @@ export function MediaGrid({
           const placement = mediaWindow.resolvePlacement(mediaIndex);
           if (!placement) return null;
           const selected = item ? item.id === selectedMediaId : false;
-          const thumbnailLoadPriority: ThumbnailRequestPriority = selected
-            ? "selected"
-            : item && visiblePriorityMediaIdSet.has(item.id)
-              ? "visible"
-              : "ahead";
 
           return (
             <div
@@ -1626,8 +1618,7 @@ export function MediaGrid({
                     placement={placement}
                     selected={selected}
                     thumbnail={thumbnailStatesByMediaId[item.id]}
-                    thumbnailLoadPriority={thumbnailLoadPriority}
-                    allowOriginalFallback={thumbnailLoadPriority !== "ahead"}
+                    thumbnailLoadPriority={tileThumbnailPriority(item.id, selected)}
                   />
                 ) : (
                   <MediaTileSkeleton layoutMode={layoutMode} placement={placement} />
@@ -1667,11 +1658,6 @@ export function MediaGrid({
             );
           }
           const selected = item.id === selectedMediaId;
-          const thumbnailLoadPriority: ThumbnailRequestPriority = selected
-            ? "selected"
-            : visiblePriorityMediaIdSet.has(item.id)
-              ? "visible"
-              : "ahead";
 
           return (
             <div
@@ -1705,8 +1691,7 @@ export function MediaGrid({
                   placement={placement}
                   selected={selected}
                   thumbnail={thumbnailStatesByMediaId[item.id]}
-                  thumbnailLoadPriority={thumbnailLoadPriority}
-                  allowOriginalFallback={thumbnailLoadPriority !== "ahead"}
+                  thumbnailLoadPriority={tileThumbnailPriority(item.id, selected)}
                 />
               </div>
             </div>
@@ -1738,7 +1723,6 @@ function resolveFolderWindowPlacement(
 
 function MediaTile({
   hoverPlaybackEnabled,
-  allowOriginalFallback,
   labelGap,
   item,
   layoutMode,
@@ -1754,7 +1738,6 @@ function MediaTile({
   thumbnailLoadPriority
 }: {
   hoverPlaybackEnabled: boolean;
-  allowOriginalFallback: boolean;
   labelGap: number;
   item: MediaRecord;
   layoutMode: LibraryLayoutMode;
@@ -1767,7 +1750,7 @@ function MediaTile({
   placement: { frameHeight: number; thumbHeight: number; thumbWidth: number; width: number };
   selected: boolean;
   thumbnail?: ThumbnailResponse;
-  thumbnailLoadPriority: ThumbnailRequestPriority;
+  thumbnailLoadPriority: TileThumbnailPriority;
 }) {
   const listMode = layoutMode === "list";
   const thumbnailState = thumbnail?.state ?? normalizeMediaThumbnailState(item.thumbnailState);
@@ -1855,7 +1838,7 @@ function MediaTile({
         style={{ height: placement.thumbHeight, width: placement.thumbWidth }}
       >
         <ThumbnailStateView
-          allowOriginalFallback={allowOriginalFallback}
+          key={mediaFileContentSignature(item)}
           item={item}
           layoutMode={layoutMode}
           selected={selected}
@@ -1975,7 +1958,6 @@ function firstMissingMediaSlotIndex(
 }
 
 function ThumbnailStateView({
-  allowOriginalFallback,
   item,
   layoutMode,
   selected,
@@ -1984,12 +1966,11 @@ function ThumbnailStateView({
   thumbHeight,
   thumbWidth
 }: {
-  allowOriginalFallback: boolean;
   item: MediaRecord;
   layoutMode: LibraryLayoutMode;
   selected: boolean;
   thumbnail?: ThumbnailResponse;
-  thumbnailLoadPriority: ThumbnailRequestPriority;
+  thumbnailLoadPriority: TileThumbnailPriority;
   thumbHeight: number;
   thumbWidth: number;
 }) {
@@ -1997,14 +1978,7 @@ function ThumbnailStateView({
   const state = thumbnail?.state ?? rowState;
   const previewPlaceholderUrl = previewPlaceholderDataUrl(item);
   const hasLiveReadyThumbnail = thumbnail?.state === "ready" && thumbnail.updatedAt !== null;
-  // If the decoded thumbnail is ALREADY in the object-URL cache, the thumbnail
-  // is definitively ready and instantly displayable — render ReadyThumbnail even
-  // when neither the polled state nor the media record reports "ready". This is
-  // the fix for "already-loaded tiles reload on scroll-back": /api/media omits
-  // per-row thumbnail state and the polled state is not retained after a tile
-  // unmounts, so a remounted tile used to fall through to the loading
-  // placeholder and re-request — showing a reload — even though its blob was
-  // cached. Trusting the cache lets it render the cached image immediately.
+  // Decoded images remain available during fast scrolling, even before a state refresh.
   const hasCachedThumbnailBlob =
     readCachedThumbnailObjectUrl(
       thumbnailObjectUrlCacheKey(item.id, mediaFileContentSignature(item), null)
@@ -2017,11 +1991,11 @@ function ThumbnailStateView({
     : thumbnailLoadPriority === "visible"
       ? "visible"
       : "ahead";
-  const originalFallbackResourcePriority =
-    selected ? "preview" : thumbnailLoadPriority === "visible" ? "visible" : "fallback";
+  const allowOriginalFallback = selected || thumbnailLoadPriority === "visible";
+  const originalFallbackResourcePriority = selected ? "preview" : "fallback";
   const requestPriority = selected ? "interactive" : "resource";
 
-  if (canLoadCurrentThumbnailBlob) {
+  if (canLoadCurrentThumbnailBlob && (thumbnailLoadPriority !== "deferred" || hasCachedThumbnailBlob)) {
     return (
       <ReadyThumbnail
         alt={item.name}
@@ -2119,7 +2093,7 @@ function shouldRefreshThumbnailState(
   const rowState = normalizeMediaThumbnailState(item.thumbnailState);
   const hasLiveThumbnailMetadata = thumbnail?.state === "ready" && thumbnail.updatedAt !== null;
   if (!hasLiveThumbnailMetadata && rowState === "ready") {
-    return true;
+    return !item.contentVersion;
   }
   const state = thumbnail?.state ?? rowState;
   return state === "pending" || state === "queued";
@@ -2252,9 +2226,7 @@ function OriginalFallbackThumbnail({
     const controller = new AbortController();
     setError(false);
 
-    // The cache key captures media identity/content. Do not restart this request
-    // when thumbnail polling replaces the row object with the same file state.
-    requestOriginalPreviewBlob(itemRef.current, {
+    const loadOriginal = () => requestOriginalPreviewBlob(itemRef.current, {
       requestPriority,
       resourcePriority,
       signal: controller.signal
@@ -2313,8 +2285,19 @@ function OriginalFallbackThumbnail({
         setError(true);
       });
 
+    // Larger originals can cost several megabytes per tile over a share.
+    // Allow more time for the queued thumbnail before starting a second read.
+    const delay = itemRef.current.size >= 1024 * 1024
+      ? VISIBLE_ORIGINAL_FALLBACK_DELAY_MS * 2
+      : VISIBLE_ORIGINAL_FALLBACK_DELAY_MS;
+    const fallbackTimer = requestPriority === "interactive"
+      ? undefined
+      : window.setTimeout(loadOriginal, delay);
+    if (requestPriority === "interactive") void loadOriginal();
+
     return () => {
       revoked = true;
+      window.clearTimeout(fallbackTimer);
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       controller.abort();
     };
@@ -2384,11 +2367,7 @@ function ReadyThumbnail({
   style: CSSProperties;
   thumbnailUpdatedAt: number | null;
 }) {
-  // Key the durable object-URL cache by stable file-content identity
-  // (id:mtime:size), NOT by live thumbnail state/updatedAt. The key then stays
-  // constant across row-state -> live-state transitions and across scroll, so a
-  // tile scrolled out of and back into view reuses its cached image instead of
-  // re-fetching. A real content change (mtime/size) naturally busts it.
+  // Polling state changes must not evict the same source image.
   const cacheKey = thumbnailObjectUrlCacheKey(fileId, contentSignature, null);
   // Bridge the fallback -> ready swap. While a thumbnail is still generating the
   // tile shows OriginalFallbackThumbnail (the decoded original). When state
@@ -2418,9 +2397,7 @@ function ReadyThumbnail({
   useEffect(() => {
     const libraryEpochChanged = renderedEpochRef.current !== originalBridgeToken.epoch;
     renderedEpochRef.current = originalBridgeToken.epoch;
-    const cachedObjectUrl =
-      readCachedThumbnailObjectUrl(cacheKey) ??
-      readCachedOriginalFallbackObjectUrl(originalBridgeToken);
+    const cachedObjectUrl = readCachedThumbnailObjectUrl(cacheKey);
     if (cachedObjectUrl) {
       objectUrlRef.current = cachedObjectUrl;
       cacheOwnsObjectUrlRef.current = true;
@@ -2439,20 +2416,12 @@ function ReadyThumbnail({
     let revoked = false;
     let objectUrl: string | null = null;
     let retryTimer: number | null = null;
-    const controller = new AbortController();
     setError(false);
 
     requestThumbnailBlob(fileId, thumbnailUpdatedAt, {
+      contentVersion: file.contentVersion,
       requestPriority,
       resourcePriority
-      // Deliberately NO abort signal: if the tile scrolls out of view mid-fetch
-      // we let the (small) thumbnail fetch COMPLETE and cache it (the `revoked`
-      // branch below), instead of aborting and re-fetching on scroll-back. That
-      // abort+re-fetch was the "flashes once or twice then settles" churn — a
-      // tile scrolled past before its blob arrived discarded the in-flight fetch,
-      // so returning to it re-fetched. The scheduler (12 slots) + the client's
-      // request timeout bound the in-flight set; the `revoked` flag still guards
-      // against setState after unmount.
     })
       .then((blob) => {
         // Another tile or ahead prefetch may have populated the shared cache
@@ -2471,13 +2440,7 @@ function ReadyThumbnail({
         objectUrl = URL.createObjectURL(blob);
         const nextObjectUrl = objectUrl;
         if (revoked) {
-          // The tile unmounted while the fetch was in flight (scrolled past
-          // fast). DON'T throw the blob away — cache it so the next mount of
-          // this tile hits instead of re-fetching. Re-fetch-on-unmount was the
-          // "flashes once or twice then settles" churn: a tile scrolled past
-          // mid-fetch discarded its result, so scrolling back re-fetched. The
-          // cache owns the URL's lifetime (LRU + count floor); we only revoke
-          // our redundant URL if the cache already holds one for this content.
+          // Keep completed bytes for scroll-back without updating the unmounted tile.
           adoptThumbnailObjectUrl(cacheKey, nextObjectUrl, blob.size);
           objectUrl = null; // the cache helper consumed it; cleanup must not touch it
           return;
@@ -2535,10 +2498,17 @@ function ReadyThumbnail({
         if (revoked) {
           return;
         }
-        if (cause instanceof Error && cause.name === "AbortError") {
+        // A missing stored blob is repaired by the batched cache queue. Retry
+        // only while this tile is still mounted and leave the scheduler free.
+        const delay = cause instanceof Error && cause.name === "AbortError"
+          ? 80
+          : isThumbnailBlobMissing(cause) && retryToken < 3
+            ? 750 * 2 ** retryToken
+            : null;
+        if (delay !== null) {
           retryTimer = window.setTimeout(() => {
             if (!revoked) setRetryToken((current) => current + 1);
-          }, 80);
+          }, delay);
           return;
         }
         setError(true);
@@ -2547,7 +2517,6 @@ function ReadyThumbnail({
     return () => {
       revoked = true;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
-      controller.abort();
       if (objectUrl && objectUrlRef.current !== objectUrl) {
         URL.revokeObjectURL(objectUrl);
       }
@@ -2556,13 +2525,7 @@ function ReadyThumbnail({
         objectUrlRef.current = null;
       }
     };
-    // Deliberately NOT keyed on `thumbnailUpdatedAt` or `resourcePriority`: the
-    // blob is identified by content identity (`cacheKey` = id:mtime:size), so a
-    // live thumbnail-state update (updatedAt null -> timestamp) or a viewport
-    // priority shift (visible <-> ahead <-> selected) must NOT re-fetch and
-    // re-swap the object URL — that made a loaded tile flash its background and
-    // reload 1-2x as its state settled during a scan. A genuine content change
-    // bumps mtime/size -> cacheKey, which re-runs this effect correctly.
+    // Priority and poll timestamps do not change the file identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cacheKey, fileId, originalBridgeToken.cacheKey, retryToken]);
 

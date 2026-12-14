@@ -79,6 +79,7 @@ export function MediaPreview({
   const fallbackThumbnail = useThumbnailFallbackUrl(
     source === "original" && hasLiveReadyThumbnail ? media.id : null,
     mediaContentSignature(media),
+    media.contentVersion,
     hasLiveReadyThumbnail ? thumbnail.updatedAt : null
   );
   const fallbackUrl = fallbackThumbnail ?? previewPlaceholderUrl;
@@ -165,6 +166,7 @@ function schedulePreviewObjectUrlRevoke(objectUrl: string): void {
 function useThumbnailFallbackUrl(
   fileId: number | null,
   mediaSignature: string,
+  contentVersion: string | undefined,
   versionKey: number | null
 ): string | null {
   const cacheKey =
@@ -191,6 +193,7 @@ function useThumbnailFallbackUrl(
     setFallbackThumbnail(null);
 
     requestThumbnailBlob(fileId, versionKey, {
+      contentVersion,
       requestPriority: "interactive",
       resourcePriority: "preview",
       signal: controller.signal
@@ -209,7 +212,7 @@ function useThumbnailFallbackUrl(
       controller.abort();
       if (objectUrl) schedulePreviewObjectUrlRevoke(objectUrl);
     };
-  }, [cacheKey, fileId, versionKey]);
+  }, [cacheKey, contentVersion, fileId, versionKey]);
 
   return fallbackThumbnail;
 }
@@ -334,6 +337,7 @@ function ReadyPreviewMedia({
           signal: controller.signal
         })
       : requestThumbnailBlob(media.id, typeof versionKey === "number" ? versionKey : null, {
+          contentVersion: media.contentVersion,
           requestPriority: "interactive",
           resourcePriority: "preview",
           signal: controller.signal
@@ -427,6 +431,7 @@ function ReadyPreviewMedia({
     };
   }, [
     kind,
+    media.contentVersion,
     media.height,
     media.id,
     media.width,
