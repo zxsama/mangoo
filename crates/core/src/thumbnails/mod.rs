@@ -437,15 +437,35 @@ pub fn generate_video_thumbnail(
         fs::create_dir_all(parent)?;
     }
 
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            "00:00:01.0",
-            "-i",
-        ])
+    // Clips shorter than the normal one-second seek need the first frame.
+    // Both attempts share a single deadline.
+    let started = std::time::Instant::now();
+    if !write_video_frame(source_path, &cache_path, true, FFMPEG_THUMBNAIL_TIMEOUT)?
+        && !write_video_frame(
+            source_path,
+            &cache_path,
+            false,
+            FFMPEG_THUMBNAIL_TIMEOUT.saturating_sub(started.elapsed()),
+        )?
+    {
+        anyhow::bail!("thumbnail decode failed: ffmpeg returned no video frame");
+    }
+    read_video_poster(&cache_path)
+}
+
+fn write_video_frame(
+    source_path: &Path,
+    cache_path: &Path,
+    seek: bool,
+    timeout: Duration,
+) -> anyhow::Result<bool> {
+    let mut command = Command::new("ffmpeg");
+    command.args(["-hide_banner", "-loglevel", "error"]);
+    if seek {
+        command.args(["-ss", "00:00:01.0"]);
+    }
+    let mut child = command
+        .arg("-i")
         .arg(source_path)
         .args([
             "-frames:v",
@@ -458,7 +478,7 @@ pub fn generate_video_thumbnail(
             "webp",
             "-y",
         ])
-        .arg(&cache_path)
+        .arg(cache_path)
         // Never let ffmpeg block on stdin: a malformed `-` input or a
         // ffmpeg build that prompts for confirmation would otherwise hang
         // the worker forever. We pipe stdout/stderr so we can capture
@@ -469,13 +489,13 @@ pub fn generate_video_thumbnail(
         .spawn()
         .map_err(|error| anyhow::anyhow!("thumbnail decode failed: ffmpeg spawn: {error}"))?;
 
-    let outcome = wait_with_timeout(&mut child, FFMPEG_THUMBNAIL_TIMEOUT)
+    let outcome = wait_with_timeout(&mut child, timeout)
         .map_err(|error| anyhow::anyhow!("thumbnail decode failed: ffmpeg wait: {error}"))?;
 
     let status = match outcome {
         ChildWaitOutcome::Exited(status) => status,
         ChildWaitOutcome::TimedOut => {
-            let _ = fs::remove_file(&cache_path);
+            let _ = fs::remove_file(cache_path);
             return Err(anyhow::anyhow!(
                 "thumbnail decode failed: ffmpeg timed out after {}s",
                 FFMPEG_THUMBNAIL_TIMEOUT.as_secs()
@@ -495,8 +515,14 @@ pub fn generate_video_thumbnail(
     }
 
     if !status.success() {
-        let _ = fs::remove_file(&cache_path);
+        let _ = fs::remove_file(cache_path);
         let stderr = String::from_utf8_lossy(&stderr_buf);
+        if seek
+            && (stderr.contains("WebPAnimEncoderAssemble")
+                || stderr.contains("Output file is empty"))
+        {
+            return Ok(false);
+        }
         let code_display = match status.code() {
             Some(code) => code.to_string(),
             None => "signal".to_string(),
@@ -507,7 +533,12 @@ pub fn generate_video_thumbnail(
         ));
     }
 
-    let dimensions = ImageReader::open(&cache_path)
+    // Some encoders exit successfully with no output after seeking past EOF.
+    Ok(fs::metadata(cache_path).is_ok_and(|file| file.len() > 0))
+}
+
+fn read_video_poster(cache_path: &Path) -> anyhow::Result<GeneratedThumbnail> {
+    let dimensions = ImageReader::open(cache_path)
         .map_err(|error| anyhow::anyhow!("thumbnail decode failed: ffmpeg output open: {error}"))?
         .with_guessed_format()
         .map_err(|error| anyhow::anyhow!("thumbnail decode failed: ffmpeg output guess: {error}"))?
@@ -516,12 +547,11 @@ pub fn generate_video_thumbnail(
             anyhow::anyhow!("thumbnail decode failed: ffmpeg output dimensions: {error}")
         })?;
 
-    let metadata = fs::metadata(&cache_path)?;
-    let data = fs::read(&cache_path)?;
+    let data = fs::read(cache_path)?;
     Ok(GeneratedThumbnail {
         width: dimensions.0 as i64,
         height: dimensions.1 as i64,
-        byte_size: metadata.len() as i64,
+        byte_size: data.len() as i64,
         data,
         // ffmpeg's scale filter preserves aspect ratio, so the poster's
         // dimensions carry the source ratio exactly (the absolute resolution
@@ -532,18 +562,10 @@ pub fn generate_video_thumbnail(
 }
 
 pub fn generate_video_thumbnail_bytes(source_path: &Path) -> anyhow::Result<GeneratedThumbnail> {
-    let temp_root = std::env::temp_dir().join(format!(
-        "mangoo-video-thumbnail-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    let cache_key = "aa/bb/temp.webp";
-    let result = generate_video_thumbnail(&temp_root, cache_key, source_path);
-    let _ = fs::remove_dir_all(&temp_root);
-    result
+    let temp_root = tempfile::Builder::new()
+        .prefix("mangoo-video-thumbnail-")
+        .tempdir()?;
+    generate_video_thumbnail(temp_root.path(), "aa/bb/temp.webp", source_path)
 }
 
 fn target_dimensions(width: u32, height: u32, short_side_px: u32) -> (u32, u32) {
@@ -639,7 +661,9 @@ pub fn classify_thumbnail_failure(error: &str) -> ThumbnailFailureKind {
         "database is locked",
         "Memory limit exceeded",
     ];
-    if TRANSIENT_SIGNATURES.iter().any(|sig| error.contains(sig)) {
+    if TRANSIENT_SIGNATURES.iter().any(|sig| error.contains(sig))
+        || (error.contains("Could not open file") && error.contains("mangoo-video-thumbnail-"))
+    {
         ThumbnailFailureKind::Transient
     } else {
         ThumbnailFailureKind::Permanent
@@ -653,6 +677,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn video_poster_falls_back_to_the_first_frame_for_a_short_clip() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("short.mp4");
+        let fixture = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x180:d=0.5",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        if !fixture.success() {
+            eprintln!("SKIP short video poster: cannot encode the fixture");
+            return;
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let poster = generate_video_thumbnail_bytes(&source).unwrap();
+                    assert_eq!((poster.width, poster.height), (320, 180));
+                    assert_eq!(&poster.data[8..12], b"WEBP");
+                });
+            }
+        });
+    }
+
+    #[test]
     fn classify_thumbnail_failure_splits_transient_and_permanent() {
         use super::{classify_thumbnail_failure, ThumbnailFailureKind::*};
         // transient
@@ -660,6 +720,7 @@ mod tests {
             "thumbnail decode failed: 找不到网络路径。 (os error 53)",
             "database is locked",
             "thumbnail decode failed: Memory limit exceeded",
+            "thumbnail decode failed: ffmpeg exit -5 stderr: Could not open file : mangoo-video-thumbnail-temp/aa/bb/temp.webp",
             "read failed: network path not found",
             "thumbnail decode failed: 网络名不再可用。 (os error 64)",
             "read failed: The process cannot access the file because it is being used by another process. (os error 32)",
@@ -677,6 +738,7 @@ mod tests {
             "thumbnail decode failed: The file extension `.\"psd\"` was not recognized as an image format",
             "thumbnail decode failed: Format error decoding Jpeg: Error parsing image",
             "thumbnail decode failed: unsupported media kind \"text\"",
+            "thumbnail decode failed: ffmpeg exit -5 stderr: Could not open file : source.mp4",
         ] {
             assert!(matches!(classify_thumbnail_failure(e), Permanent), "should be permanent: {e}");
         }

@@ -24,15 +24,6 @@ fn rejects_zero_dimensions(width: u32, height: u32) -> anyhow::Result<()> {
     ensure_decode_pixel_budget("image_crate", u64::from(width), u64::from(height))
 }
 
-/// Header-only guard. Returns the source dimensions when they are decodable
-/// within budget. Cheap: `image_dimensions` parses the header and stops.
-fn checked_source_dimensions(path: &std::path::Path) -> anyhow::Result<(u32, u32)> {
-    let (width, height) = image::image_dimensions(path)
-        .map_err(|error| anyhow::anyhow!("image_crate dimensions: {error}"))?;
-    ensure_decode_pixel_budget("image_crate", u64::from(width), u64::from(height))?;
-    Ok((width, height))
-}
-
 impl MediaDecoder for ImageCrateDecoder {
     fn name(&self) -> &'static str {
         "image_crate"
@@ -44,7 +35,6 @@ impl MediaDecoder for ImageCrateDecoder {
 
     fn decode(&self, request: &DecodeRequest<'_>) -> anyhow::Result<DecodedImage> {
         let path = request.source.path();
-        checked_source_dimensions(path)?;
 
         // `with_guessed_format` sniffs the content, so a mis-extensioned file
         // still decodes — the extension only decides WHICH decoder is asked.
@@ -67,6 +57,9 @@ impl MediaDecoder for ImageCrateDecoder {
         let mut decoder = reader
             .into_decoder()
             .map_err(|error| anyhow::anyhow!("image_crate decoder: {error}"))?;
+        // Check the header from the same open file and format as the pixel decoder.
+        let (width, height) = decoder.dimensions();
+        ensure_decode_pixel_budget("image_crate", width.into(), height.into())?;
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
         let mut decoded = DynamicImage::from_decoder(decoder)
             .map_err(|error| anyhow::anyhow!("image_crate decode: {error}"))?;
@@ -187,6 +180,26 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (5, 5));
         assert_eq!(decoded.rgba.len(), 5 * 5 * 4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_png_with_jpeg_extension_for_browsing_and_preview() {
+        let dir = unique_temp_dir();
+        let path = dir.join("mislabeled.jpg");
+        std::fs::rename(write_image(&dir, "actual.png", 13, 7), &path).unwrap();
+        for purpose in [DecodePurpose::Thumbnail, DecodePurpose::Preview] {
+            let decoded = ImageCrateDecoder
+                .decode(&DecodeRequest {
+                    source: MediaSource::Path(&path),
+                    ext: ".jpg",
+                    target_max_px: None,
+                    purpose,
+                })
+                .unwrap();
+            assert_eq!((decoded.width, decoded.height), (13, 7));
+            assert_eq!(&decoded.rgba[..4], &[12, 34, 56, 255]);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
