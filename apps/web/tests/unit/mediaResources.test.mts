@@ -13,6 +13,7 @@ const {
   adoptThumbnailObjectUrl,
   captureOriginalFallbackObjectUrlToken,
   createOriginalFallbackObjectUrl,
+  gridOriginalLoad,
   inFlightOriginalPreviewRequests,
   invalidateFailedThumbnailState,
   originalPreviewBlobCache,
@@ -62,6 +63,24 @@ const thumbnail = (fileId: number, state = "ready") => ({
 });
 
 describe("viewport thumbnail state loading", () => {
+  it("avoids a second large read for passive tiles while keeping direct, cached and small previews", () => {
+    const large = { ...media(51), size: 1024 * 1024 };
+    assert.equal(gridOriginalLoad(large, "resource", false), "none");
+    assert.equal(gridOriginalLoad(large, "interactive", false), "immediate");
+    assert.equal(gridOriginalLoad(large, "resource", true), "immediate");
+    assert.equal(gridOriginalLoad(media(52), "resource", false), "delayed");
+    originalPreviewBlobCache.set(large.id, {
+      mediaSignature: mediaPreviewContentSignature(large),
+      blob: new Blob(["test"]), byteSize: 4
+    });
+    try {
+      assert.equal(gridOriginalLoad(large, "resource", false), "immediate");
+      assert.equal(gridOriginalLoad({ ...large, mtime: 200 }, "resource", false), "none");
+    } finally {
+      originalPreviewBlobCache.delete(large.id);
+    }
+  });
+
   it("groups by priority and content, bounds batches and isolates missing rows", async () => {
     const originalFetch = globalThis.fetch;
     const calls: Array<[string | null, number[]]> = [];

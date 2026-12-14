@@ -14,6 +14,7 @@ import {
   captureOriginalFallbackObjectUrlToken,
   createOriginalFallbackObjectUrl,
   discardOriginalFallbackObjectUrl,
+  gridOriginalLoad,
   mediaContentSignature,
   mediaPreviewKind,
   isThumbnailUnavailable,
@@ -2010,7 +2011,7 @@ function ThumbnailStateView({
     );
   }
 
-  if (previewPlaceholderUrl) {
+  if (previewPlaceholderUrl && (state !== "skipped_small" || !allowOriginalFallback)) {
     return (
       <PlaceholderThumbnail
         alt={item.name}
@@ -2021,12 +2022,13 @@ function ThumbnailStateView({
     );
   }
 
-  if (allowOriginalFallback && isLikelyImageMedia(item) && state !== "failed" && state !== "skipped_small" && state !== "unavailable") {
+  if (allowOriginalFallback && isLikelyImageMedia(item) && state !== "failed" && state !== "unavailable") {
     return (
       <OriginalFallbackThumbnail
         alt={item.name}
         className={`tile-thumb tile-thumb--${layoutMode}`}
-        fallbackUrl={null}
+        fallbackUrl={previewPlaceholderUrl}
+        skippedSmall={state === "skipped_small"}
         item={item}
         requestPriority={requestPriority}
         resourcePriority={originalFallbackResourcePriority}
@@ -2169,6 +2171,7 @@ function OriginalFallbackThumbnail({
   alt,
   className,
   fallbackUrl,
+  skippedSmall,
   item,
   requestPriority,
   resourcePriority,
@@ -2177,6 +2180,7 @@ function OriginalFallbackThumbnail({
   alt: string;
   className: string;
   fallbackUrl: string | null;
+  skippedSmall: boolean;
   item: MediaRecord;
   requestPriority: "interactive" | "resource";
   resourcePriority: "preview" | "visible" | "fallback";
@@ -2283,15 +2287,11 @@ function OriginalFallbackThumbnail({
         setError(true);
       });
 
-    // Larger originals can cost several megabytes per tile over a share.
-    // Allow more time for the queued thumbnail before starting a second read.
-    const delay = itemRef.current.size >= 1024 * 1024
-      ? VISIBLE_ORIGINAL_FALLBACK_DELAY_MS * 2
-      : VISIBLE_ORIGINAL_FALLBACK_DELAY_MS;
-    const fallbackTimer = requestPriority === "interactive"
-      ? undefined
-      : window.setTimeout(loadOriginal, delay);
-    if (requestPriority === "interactive") void loadOriginal();
+    const load = gridOriginalLoad(itemRef.current, requestPriority, skippedSmall);
+    const fallbackTimer = load === "delayed"
+      ? window.setTimeout(loadOriginal, VISIBLE_ORIGINAL_FALLBACK_DELAY_MS)
+      : undefined;
+    if (load === "immediate") void loadOriginal();
 
     return () => {
       revoked = true;
@@ -2299,7 +2299,7 @@ function OriginalFallbackThumbnail({
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       controller.abort();
     };
-  }, [cacheKey, requestPriority, resourcePriority, retryToken]);
+  }, [cacheKey, requestPriority, resourcePriority, retryToken, skippedSmall]);
 
   if (error) {
     if (fallbackUrl) {

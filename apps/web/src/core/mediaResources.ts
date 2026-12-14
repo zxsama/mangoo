@@ -493,6 +493,22 @@ export function configureOriginalPreviewBuffer(maxBytes: number): void {
   pruneOriginalPreviewCache();
 }
 
+// An automatic grid fallback competes with the worker reading the same source.
+// Reuse an existing preview and only race small files against thumbnail generation.
+const GRID_ORIGINAL_FALLBACK_LIMIT = 1024 * 1024;
+
+export function gridOriginalLoad(
+  media: MediaRecord,
+  priority: "interactive" | "resource",
+  skippedSmall: boolean
+): "immediate" | "delayed" | "none" {
+  if (priority === "interactive" || skippedSmall ||
+      originalPreviewBlobCache.get(media.id)?.mediaSignature === mediaPreviewContentSignature(media)) {
+    return "immediate";
+  }
+  return media.size < GRID_ORIGINAL_FALLBACK_LIMIT ? "delayed" : "none";
+}
+
 export function requestOriginalPreviewBlob(
   mediaRecord: MediaRecord,
   options: OriginalPreviewRequestOptions = {}
