@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
+import { temporaryDirectory } from "./notification-test-directory.mts";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
@@ -27,10 +26,6 @@ const NOW = Date.UTC(2026, 6, 20, 12);
 const LIBRARY_A: NotificationLibraryIdentity = { id: "library-a", name: "Library A" };
 const LIBRARY_B: NotificationLibraryIdentity = { id: "library-b", name: "Library B" };
 const TEST_WORKER_URL = new URL("../src/notification-store-worker.ts", import.meta.url);
-
-function temporaryDirectory(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "mangoo-notifications-"));
-}
 
 function testDatabasePath(): string {
   return notificationDatabasePath(temporaryDirectory());

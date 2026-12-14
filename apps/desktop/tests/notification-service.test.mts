@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import { randomInt } from "node:crypto";
-import fs from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import os from "node:os";
-import path from "node:path";
+import { temporaryDirectory } from "./notification-test-directory.mts";
 import { describe, it, type TestContext } from "node:test";
 import type {
   FileOperationRecord,
@@ -49,7 +47,7 @@ const SESSION_B = {
 const TEST_WORKER_URL = new URL("../src/notification-store-worker.ts", import.meta.url);
 
 function testDatabasePath(): string {
-  return notificationDatabasePath(fs.mkdtempSync(path.join(os.tmpdir(), "mangoo-service-")));
+  return notificationDatabasePath(temporaryDirectory());
 }
 
 function operation(
