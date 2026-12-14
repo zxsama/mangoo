@@ -19,8 +19,13 @@ if (process.platform !== "win32") {
   throw new Error("desktop packaging currently supports Windows only");
 }
 
-// Electron 43 downloads its runtime on first require, including on a clean production build.
-const electronDist = path.dirname(createRequire(import.meta.url)("electron"));
+// Requiring Electron also downloads the runtime on a clean build.
+const requireDesktop = createRequire(path.join(desktopDir, "package.json"));
+const electronDist = path.dirname(requireDesktop("electron"));
+const electronVersion = fs.readFileSync(path.join(electronDist, "version"), "utf8").trim();
+if (electronVersion !== requireDesktop("./package.json").dependencies.electron) {
+  throw new Error(`Electron ${electronVersion} does not match apps/desktop/package.json. Run npm ci before packaging.`);
+}
 
 function assertFile(filePath, label) {
   if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
@@ -87,7 +92,7 @@ await buildElectron({
     appId: "com.mangoo.desktop",
     productName: "Mangoo",
     executableName: "Mangoo",
-    electronVersion: "43.1.0",
+    electronVersion,
     electronDist,
     directories: {
       app: stageDir,

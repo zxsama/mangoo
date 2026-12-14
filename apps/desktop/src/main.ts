@@ -653,13 +653,17 @@ ipcMain.handle("mangoo:shell-open-path", async (event, targetPath: string) => {
   return error.length === 0;
 });
 
-ipcMain.handle("mangoo:clipboard-write-text", (event, text: string) => {
+ipcMain.handle("mangoo:clipboard-write-text", async (event, text: string) => {
   requireDesktopIpcAccess(event, "mangoo:clipboard-write-text");
   if (typeof text !== "string") {
     return false;
   }
-  clipboard.writeText(text);
-  return true;
+  try {
+    await clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
 });
 
 ipcMain.handle("mangoo:shell-ready", async (event) => {

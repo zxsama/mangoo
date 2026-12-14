@@ -1000,10 +1000,14 @@ export function createTodoNotesHost(electron: ElectronModule, options: TodoNotes
     }
   });
 
-  handle(TODO_CHANNELS.copyText, "plugin", (_event, text) => {
+  handle(TODO_CHANNELS.copyText, "plugin", async (_event, text) => {
     if (typeof text !== "string" || text.length > 256 * 1024) return { ok: false, error: "文本无效" };
-    clipboard.writeText(text);
-    return { ok: true };
+    try {
+      await clipboard.writeText(text);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "复制失败" };
+    }
   });
 
   handle(TODO_CHANNELS.setAlwaysOnTop, "todo", (event, value) => {

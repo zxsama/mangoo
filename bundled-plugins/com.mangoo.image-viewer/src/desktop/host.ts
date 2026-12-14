@@ -114,7 +114,7 @@ function run(command: string, args: string[]): Promise<{ code: number; stdout: s
 }
 
 export function createImageViewerHost(electron: ElectronModule, options: ImageViewerHostOptions): ImageViewerHost {
-  const { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, screen, shell } = electron;
+  const { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, nativeImage, screen, shell } = electron;
   const store = new DesktopStateStore(path.join(options.userDataDir, "image-viewer.json"));
   const access = new ViewerAccessPolicy();
   const launchPaths = extractOpenPaths(process.argv, { defaultApp: Boolean(process.defaultApp), cwd: process.cwd() });
@@ -699,12 +699,13 @@ export function createImageViewerHost(electron: ElectronModule, options: ImageVi
     }
     const image = nativeImage.createFromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
     if (image.isEmpty()) throw new Error("图像数据无效");
-    clipboard.writeImage(image);
+    const png = new Blob([bytes], { type: "image/png" });
+    return clipboard.write([new ClipboardItem({ "image/png": png })]);
   }));
 
   handle(IMAGE_VIEWER_CHANNELS.copyText, "viewer", (_event, text) => guarded(() => {
     if (typeof text !== "string" || text.length > 32_768) throw new Error("文本无效");
-    clipboard.writeText(text);
+    return clipboard.writeText(text);
   }));
 
   handle(IMAGE_VIEWER_CHANNELS.toggleFullscreen, "viewer", async (event) => {

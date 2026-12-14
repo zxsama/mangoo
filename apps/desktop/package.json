@@ -17,7 +17,7 @@
   "dependencies": {
     "@mangoo/core-client": "*",
     "@mangoo/notification-contract": "*",
-    "electron": "43.1.0",
+    "electron": "45.7.0",
     "@mangoo/plugin-image-viewer": "*",
     "@mangoo/plugin-todo-notes": "*"
   },

@@ -618,6 +618,11 @@ for (const legacyMainWindowControl of [
   }
 }
 
+const clipboardWrite = functionBody(main, 'ipcMain.handle("mangoo:clipboard-write-text"');
+if (!clipboardWrite?.includes("await clipboard.writeText(text)")) {
+  fail("desktop copyText must wait for the clipboard write before reporting success");
+}
+
 for (const script of ['"typecheck"', '"test"']) {
   if (!desktopPackage.includes(script)) fail(`desktop package missing ${script} script`);
 }
