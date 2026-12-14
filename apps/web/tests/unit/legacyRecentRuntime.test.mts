@@ -97,10 +97,12 @@ describe("legacy Recent runtime removal", () => {
       source.indexOf("const refreshCurrentScanView ="),
       source.indexOf("const loadLibrary =")
     );
+    const scanBackoffStart = source.indexOf("const scanRefreshInterval = scanRefreshIntervalMs(");
     const scanBackoffSection = source.slice(
-      source.indexOf("if (!scanActiveRootTask || scanRefreshFailures >= 3)"),
-      source.indexOf("if (!scanActiveRootTask) {", source.indexOf("if (!scanActiveRootTask || scanRefreshFailures >= 3)"))
+      scanBackoffStart,
+      source.indexOf("if (!scanActiveRootTask) {", scanBackoffStart)
     );
+    assert.match(scanBackoffSection, /!scanActiveRootTask \|\| scanRefreshFailures >= 3 \|\| scanRefreshInterval == null/);
     const loadTasksSection = source.slice(
       source.indexOf("const loadTasks ="),
       source.indexOf("const createScanRefreshSelectionToken =")

@@ -257,6 +257,16 @@ function FolderCoverPreview({
     requestThumbnailState(coverMediaItem, "visible", { signal: controller.signal })
       .then((thumbnail) => {
         if (thumbnail.state === "ready" && thumbnail.updatedAt !== null) {
+          if (revoked) return null;
+          const shared = readCachedThumbnailObjectUrl(
+            thumbnailObjectUrlCacheKey(coverMediaItem.id, mediaFileContentSignature(coverMediaItem), null)
+          );
+          if (shared) {
+            objectUrlRef.current = shared;
+            cacheOwnsObjectUrlRef.current = true;
+            setSrc(shared);
+            return null;
+          }
           return requestThumbnailBlob(coverMediaItem.id, thumbnail.updatedAt, {
             contentVersion: coverMediaItem.contentVersion,
             requestPriority: "resource",

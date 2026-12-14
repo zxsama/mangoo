@@ -9,7 +9,7 @@ const WATERFALL_MIN_BAND_PX = 120;
 const WATERFALL_BAND_SCALE = 0.9;
 const RATIO_PATTERN = [0.72, 1.08, 1.42, 0.86, 1.76, 1.18, 0.64, 1.55] as const;
 const WINDOWED_MEDIA_COUNT_THRESHOLD = 1_000;
-const JUSTIFIED_FULL_TOTAL_MAX_ITEMS = 20_000;
+export const JUSTIFIED_FULL_TOTAL_MAX_ITEMS = 20_000;
 // Chromium stops growing CSS layout boxes at roughly 33.5 million pixels.
 // Stay comfortably below that ceiling and map the full logical media height
 // onto this bounded physical scroll range instead of clamping away the tail.

@@ -257,17 +257,19 @@ export function App() {
   }, [interfaceStyle]);
   const fileOps = useFileOpsController(library);
   const previewMediaWindow = useMemo(
-    () => resolvePreviewMediaWindow(library.mediaSlots, library.selectedMediaId),
-    [library.mediaSlots, library.selectedMediaId]
+    () => previewOpen
+      ? resolvePreviewMediaWindow(library.mediaSlots, library.selectedMediaId)
+      : { loadedMedia: [], selectedAbsoluteIndex: -1, selectedLoadedIndex: -1 },
+    [previewOpen, library.mediaSlots, library.selectedMediaId]
   );
   const orderedPreviewMedia = previewMediaWindow.loadedMedia;
   const selectedMediaIndex = previewMediaWindow.selectedAbsoluteIndex;
-  const previewTitlePosition = resolvePreviewTitlePosition({
+  const previewTitlePosition = previewOpen ? resolvePreviewTitlePosition({
     media: library.media,
     mediaSlots: library.mediaSlots,
     mediaTotalCount: library.mediaTotalCount,
     selectedMediaId: library.selectedMediaId
-  });
+  }) : null;
   // The number of images the FOLDER holds, not the number currently loaded.
   //
   // Bounding navigation on the loaded slot count was a dead end: in a 220-image

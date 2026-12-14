@@ -13,7 +13,7 @@ type Scope = {
 export function useBrowseStatus(
   client: ReturnType<typeof createCoreClient>,
   { context, rootId, folderId, recursive, scanning }: Scope,
-  refresh: (status: BrowseStatus) => Promise<boolean>
+  refresh: (status: BrowseStatus, previous?: BrowseStatus) => Promise<boolean>
 ) {
   const scope = [context, rootId, folderId, recursive].join(":");
   const [snapshot, setSnapshot] = useState<{ scope: string; status: BrowseStatus }>();
@@ -29,6 +29,7 @@ export function useBrowseStatus(
     const { signal } = controller;
     let timer: number | undefined;
     let previous: BrowseStatus | undefined;
+    let countingSince = 0;
     // The first status can arrive after a change to an already displayed list.
     // Only reuse a revision confirmed by a refresh of this Library and root.
     const last = confirmed.current;
@@ -37,7 +38,9 @@ export function useBrowseStatus(
     let awaitingRefresh = false;
     let failures = 0;
     const display = (status: BrowseStatus) => {
+      if (status.counting && !previous?.counting) countingSince = performance.now();
       if (!previous || status.counting !== previous.counting || status.fileCount !== previous.fileCount
+        || status.orderedInventory !== previous.orderedInventory
         || status.coveredByWatch !== previous.coveredByWatch
         || (status.fileCount == null && status.revision !== previous.revision)) {
         setSnapshot({ scope, status });
@@ -54,10 +57,11 @@ export function useBrowseStatus(
             rootId, folderId: folderId ?? undefined, includeDescendants: recursive
           }, { signal });
           if (signal.aborted) return;
+          const before = previous;
           if (status.fileCount != null || !previous) display(status);
           awaitingRefresh = Number.isSafeInteger(status.revision) && status.revision !== applied;
           if (awaitingRefresh) {
-            const refreshed = await refreshRef.current(status);
+            const refreshed = await refreshRef.current(status, before);
             if (signal.aborted) return;
             if (refreshed) {
               applied = status.revision;
@@ -76,7 +80,8 @@ export function useBrowseStatus(
       if (signal.aborted) return;
       const delay = failures ? Math.min(15_000, 1000 * 2 ** failures)
         : document.hidden ? 2000
-        : previous?.counting || awaitingRefresh ? 100
+        : awaitingRefresh ? 100
+        : previous?.counting ? (performance.now() - countingSince > 5000 ? 350 : 100)
         : scanningRef.current && previous?.fileCount == null ? 350
         : previous?.fileCount != null ? 250 : 1200;
       timer = window.setTimeout(poll, delay);

@@ -30,6 +30,7 @@ import {
   thumbnailObjectUrlCacheKey,
   type ThumbnailRequestPriority
 } from "../../core/mediaResources";
+import { folderCoverWindow } from "../../core/mediaWindow";
 import { workbenchLayout } from "../../design/tokens";
 import type { LibraryGridPreferences } from "./gridPreferences";
 import type { LibraryLayoutMode } from "./layoutMode";
@@ -195,6 +196,20 @@ function buildFolderWindowGeometry({
     tileWidth,
     totalSize: rowCount * rowHeight
   };
+}
+
+// Keep the throttled callback independent of the grid's layout and media snapshots.
+function useViewportWindowRequest(
+  fastScrolling: boolean,
+  onRequestMediaWindow: MediaGridProps["onRequestMediaWindow"]
+) {
+  const lastWindowRequestAt = useRef(-Infinity);
+  return useCallback((start: number, end: number) => {
+    const now = performance.now();
+    if (fastScrolling && now - lastWindowRequestAt.current < FAST_SCROLL_WINDOW_INTERVAL_MS) return;
+    lastWindowRequestAt.current = now;
+    onRequestMediaWindow?.(start, end);
+  }, [fastScrolling, onRequestMediaWindow]);
 }
 
 export function MediaGrid({
@@ -983,13 +998,7 @@ export function MediaGrid({
     windowedMedia
   ]);
 
-  const lastWindowRequestAt = useRef(-Infinity);
-  const requestViewportWindow = useCallback((start: number, end: number) => {
-    const now = performance.now();
-    if (fastScrolling && now - lastWindowRequestAt.current < FAST_SCROLL_WINDOW_INTERVAL_MS) return;
-    lastWindowRequestAt.current = now;
-    onRequestMediaWindow?.(start, end);
-  }, [fastScrolling, onRequestMediaWindow]);
+  const requestViewportWindow = useViewportWindowRequest(fastScrolling, onRequestMediaWindow);
 
   useEffect(() => {
     if (!windowedMedia || !visibleMediaIndexRange) {
@@ -1299,21 +1308,10 @@ export function MediaGrid({
     scrollTop,
     viewportSize.height
   ]);
-  const prioritizedRenderedFolderIndexes = useMemo(() => {
-    const seen = new Set<number>();
-    const indexes: number[] = [];
-    for (const index of visibleFolderIndexes) {
-      if (seen.has(index)) continue;
-      seen.add(index);
-      indexes.push(index);
-    }
-    for (const index of renderedFolderIndexes) {
-      if (seen.has(index)) continue;
-      seen.add(index);
-      indexes.push(index);
-    }
-    return indexes;
-  }, [renderedFolderIndexes, visibleFolderIndexes]);
+  const prioritizedRenderedFolderIndexes = useMemo(
+    () => folderCoverWindow(visibleFolderIndexes, renderedFolderIndexes, folderWindow.columnCount, fastScrolling),
+    [visibleFolderIndexes, renderedFolderIndexes, folderWindow.columnCount, fastScrolling]
+  );
   const renderedFolderIndexKey = prioritizedRenderedFolderIndexes.join(":");
 
   useEffect(() => {

@@ -194,7 +194,7 @@ const loadLibraryDependenciesBlock =
   "";
 const scanRefreshEffectBlock = sourceMatch(
   useLibraryData,
-  /useEffect\(\(\)\s*=>\s*\{\s*if\s*\(\s*!scanActiveRootTask[\s\S]*?\},\s*\[refreshCurrentScanView,\s*scanActiveRootTask,\s*(?:taskPollFailures|scanRefreshFailures)\]\);/
+  /useEffect\(\(\)\s*=>\s*\{\s*if\s*\(\s*!scanActiveRootTask[\s\S]*?\},\s*\[refreshCurrentScanView,\s*scanActiveRootTask,\s*scanRefreshFailures,\s*scanRefreshInterval\]\);/
 );
 const requestThumbnailStatesBlock = sourceMatch(
   useLibraryData,
@@ -1479,7 +1479,7 @@ if (
     useLibraryData
   ) ||
   !/selectedMediaSnapshotRef/.test(useLibraryData) ||
-  !/const\s+mediaById\s*=\s*useMemo\(\(\)\s*=>\s*\{[\s\S]*?new\s+Map\(loadedMediaById\)[\s\S]*?selectedMediaSnapshotRef\.current[\s\S]*?next\.set\(selectedSnapshot\.id,\s*selectedSnapshot\)[\s\S]*?return\s+next[\s\S]*?\},\s*\[loadedMediaById\]\)/.test(
+  !/const\s+mediaById\s*=\s*useMemo\(\(\)\s*=>\s*\{\s*const selectedSnapshot = selectedMediaSnapshotRef\.current;\s*if \(!selectedSnapshot \|\| loadedMediaById\.has\(selectedSnapshot\.id\)\) return loadedMediaById;\s*return new Map\(loadedMediaById\)\.set\(selectedSnapshot\.id,\s*selectedSnapshot\);\s*\},\s*\[loadedMediaById\]\)/.test(
     useLibraryData
   ) ||
   !/liveSelectedMedia/.test(useLibraryData) ||
@@ -1633,8 +1633,16 @@ if (
 ) {
   fail("useLibraryData initial load effect must stay isolated from root/folder navigation changes");
 }
-if (!/SCAN_REFRESH_INTERVAL_MS/.test(useLibraryData)) {
-  fail("useLibraryData must define a scan-time current-view refresh interval");
+if (
+  !/const\s+scanRefreshInterval\s*=\s*scanRefreshIntervalMs\(\s*browseStatus,/.test(useLibraryData) ||
+  !/scanRefreshInterval\s*==\s*null/.test(scanRefreshEffectBlock) ||
+  !/setInterval\([\s\S]*?\},\s*scanRefreshInterval\);/.test(scanRefreshEffectBlock) ||
+  !/status\.orderedInventory\s*&&\s*status\.fileCount\s*===\s*total\)\s*return null/.test(
+    read("apps/web/src/core/mediaWindow.ts")
+  ) ||
+  !/status\.orderedInventory[\s\S]*?requestedMediaWindowRef\.current;[\s\S]*?requestMediaWindow\(start, end\)/.test(useLibraryData)
+) {
+  fail("Root scans must refresh the current view on a scoped interval and refill gaps in stable inventory windows");
 }
 if (!/scanActiveRootTask/.test(useLibraryData) || !/loadTasks/.test(useLibraryData)) {
   fail("useLibraryData must track active root scans for the selected root");

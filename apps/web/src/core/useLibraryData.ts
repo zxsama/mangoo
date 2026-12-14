@@ -47,7 +47,16 @@ import {
 } from "./mediaResources";
 import { runThumbnailCacheEnqueueBatches } from "./thumbnailCacheEnqueue";
 import { runCancellableMediaFocusLocate } from "./mediaFocusLocateWorkflow";
-import { mergeLoadedMediaRanges, missingMediaWindow } from "./mediaWindow";
+import {
+  excludeMediaSlots,
+  folderScanCovered,
+  INITIAL_MEDIA_WINDOW_LIMIT,
+  MEDIA_WINDOW_MAX_LIMIT,
+  mediaWindowEviction,
+  mergeLoadedMediaRanges,
+  missingMediaWindow,
+  scanRefreshIntervalMs
+} from "./mediaWindow";
 import { decideRootScanRefresh } from "./scanRefresh";
 import { decideRemoveRootRedirect, prepareRootRemoval } from "./removeRootRedirect";
 import {
@@ -63,13 +72,10 @@ import {
 import type { ThumbnailGenerationMode } from "../features/preview/previewPreferences";
 import { subscribePluginChanges } from "../features/plugins/pluginQuerySync";
 
-const INITIAL_MEDIA_WINDOW_LIMIT = 96;
-const MEDIA_WINDOW_MAX_LIMIT = 256;
 const FOLDER_PAGE_LIMIT = 500;
 export type DirectorySortTarget = { kind: "root" | "folder"; id: number };
 const SEARCH_DEBOUNCE_MS = 250;
 const INTERACTIVE_FOLDER_SCAN_DEBOUNCE_MS = 300;
-const SCAN_REFRESH_INTERVAL_MS = 800;
 const SELECTED_THUMBNAIL_REPOLL_MS = 150;
 // Coalescing window for visible/ahead priority-scope syncs during continuous
 // scroll. A leading sync fires immediately on the first change, subsequent
@@ -421,6 +427,8 @@ export function useLibraryData(
     []
   );
   const requestedMediaWindowRef = useRef({ start: 0, end: INITIAL_MEDIA_WINDOW_LIMIT });
+  const mediaSlotsRef = useRef(mediaSlots);
+  mediaSlotsRef.current = mediaSlots;
   const mediaTotalCountRef = useRef(mediaTotalCount);
   mediaTotalCountRef.current = mediaTotalCount;
   const loadedMediaRangesRef = useRef(loadedMediaRanges);
@@ -533,12 +541,9 @@ export function useLibraryData(
     return next;
   }, [media, mediaSlots]);
   const mediaById = useMemo(() => {
-    const next = new Map(loadedMediaById);
     const selectedSnapshot = selectedMediaSnapshotRef.current;
-    if (selectedSnapshot && !next.has(selectedSnapshot.id)) {
-      next.set(selectedSnapshot.id, selectedSnapshot);
-    }
-    return next;
+    if (!selectedSnapshot || loadedMediaById.has(selectedSnapshot.id)) return loadedMediaById;
+    return new Map(loadedMediaById).set(selectedSnapshot.id, selectedSnapshot);
   }, [loadedMediaById]);
   const mediaByIdRef = useRef(mediaById);
   mediaByIdRef.current = mediaById;
@@ -1995,6 +2000,7 @@ export function useLibraryData(
             signal: scope.signal
           })
         : client.listMedia({
+            ...(scope.offset !== undefined ? { preferInventory: true } : {}),
             cursor: scope.cursor,
             folderId: scope.folderId,
             includeDescendants: scope.includeDescendants,
@@ -2078,14 +2084,29 @@ export function useLibraryData(
           offset + mediaPage.items.length
         );
         setMediaTotalCount(totalCount);
-        setMediaSlots((current) => {
-          return applyMediaWindowToSlots(current, totalCount, offset, mediaPage.items);
-        });
-        setMedia((current) => appendUniqueMedia(current, mediaPage.items));
-        setLoadedMediaRanges((current) =>
-          mergeLoadedMediaRanges(current, offset, offset + mediaPage.items.length)
+        const end = offset + mediaPage.items.length;
+        const eviction = mediaWindowEviction(
+          mediaSlotsRef.current, totalCount, requestedMediaWindowRef.current,
+          { start: offset, end }, selectedMediaIdRef.current
         );
-        loadedMediaPageKeys.current.add(requestKey);
+        if (eviction) {
+          loadedMediaPageKeys.current.clear();
+          mediaCursorByStartIndexRef.current.clear();
+        }
+        setMediaSlots((current) =>
+          applyMediaWindowToSlots(current, totalCount, offset, mediaPage.items, eviction?.indexes)
+        );
+        setMedia((current) => appendUniqueMedia(
+          eviction ? current.filter((row) => !eviction.ids.has(row.id)) : current, mediaPage.items
+        ));
+        setLoadedMediaRanges((current) =>
+          mergeLoadedMediaRanges(eviction ? excludeMediaSlots(current, eviction.indexes) : current, offset, end)
+        );
+        // A staged window can return only its committed prefix. Keep the
+        // missing range eligible for the next scan revision.
+        if (mediaPage.items.length === limit || offset + mediaPage.items.length >= totalCount) {
+          loadedMediaPageKeys.current.add(requestKey);
+        }
         setMediaNextCursor(mediaPage.nextCursor);
         // Remember the cursor that fetches the page right after this window, so
         // the next sequential scroll step can keyset past it. Only meaningful on
@@ -3108,10 +3129,20 @@ export function useLibraryData(
     folderId: selectedFolderId ?? selectedRoot?.rootFolderId ?? null,
     recursive: showChildFolderContents,
     scanning: scanActiveRootTask || addingRoot
-  }, async (status) => {
+  }, async (status, previous) => {
     if (loading || scanRefreshInFlightRef.current) return false;
-    // Once the first page is visible, the scan timer refreshes it at a bounded rate.
-    if (scanActiveRootTask && status.fileCount != null && mediaTotalCountRef.current > 0) return true;
+    const lostOrder = previous?.orderedInventory && !status.orderedInventory;
+    if (!lostOrder && scanActiveRootTask && status.fileCount != null && mediaTotalCountRef.current > 0) {
+      // A completed inventory can satisfy a deep jump before the root scan
+      // catches up. Retry just the missing viewport when a batch commits.
+      if (!status.counting && status.fileCount === mediaTotalCountRef.current &&
+          !searchActiveRef.current && (status.orderedInventory ||
+            (showChildFolderContentsRef.current && selectedRoot?.rootFolderId === selectedFolderIdRef.current))) {
+        const { start, end } = requestedMediaWindowRef.current;
+        requestMediaWindow(start, end);
+      }
+      return true;
+    }
     scanRefreshInFlightRef.current = true;
     try {
       await refreshCurrentScanView();
@@ -3124,7 +3155,7 @@ export function useLibraryData(
     }
   });
 
-  const watchCoversSelection = browseStatus?.coveredByWatch === true;
+  const selectionCovered = folderScanCovered(browseStatus, scanActiveRootTask && selectedRoot?.lastScanAt == null);
 
   useEffect(() => {
     const folderId = selectedRoot?.rootFolderId;
@@ -3142,10 +3173,8 @@ export function useLibraryData(
       return;
     }
 
-    // Never recursively "interactive-scan" the root folder itself for very
-    // large libraries. On million-file roots this duplicates the background
-    // root scan and blocks folder browsing without adding useful disclosure.
-    if (selectedRoot?.rootFolderId === selectedFolderId || watchCoversSelection) {
+    // A redundant interactive scan would preempt the root and discard its inventory.
+    if (selectedRoot?.rootFolderId === selectedFolderId || selectionCovered) {
       pendingInteractiveScanRequestRef.current = null;
       return;
     }
@@ -3215,7 +3244,7 @@ export function useLibraryData(
     loadTasksSafely,
     reportLibraryFailure,
     selectedFolderId,
-    watchCoversSelection,
+    selectionCovered,
     selectedRoot?.rootFolderId
   ]);
 
@@ -3310,8 +3339,15 @@ export function useLibraryData(
     return () => window.clearInterval(timer);
   }, [loadTasksSafely, scanActive, taskPollFailures]);
 
+  const scanRefreshInterval = scanRefreshIntervalMs(
+    browseStatus,
+    !searchActive && (browseStatus?.orderedInventory === true ||
+      (showChildFolderContents && selectedRoot?.rootFolderId === selectedFolderId)),
+    mediaTotalCount
+  );
+
   useEffect(() => {
-    if (!scanActiveRootTask || scanRefreshFailures >= 3) {
+    if (!scanActiveRootTask || scanRefreshFailures >= 3 || scanRefreshInterval == null) {
       return;
     }
 
@@ -3331,9 +3367,9 @@ export function useLibraryData(
         .finally(() => {
           scanRefreshInFlightRef.current = false;
         });
-    }, SCAN_REFRESH_INTERVAL_MS);
+    }, scanRefreshInterval);
     return () => window.clearInterval(timer);
-  }, [refreshCurrentScanView, scanActiveRootTask, scanRefreshFailures]);
+  }, [refreshCurrentScanView, scanActiveRootTask, scanRefreshFailures, scanRefreshInterval]);
 
   useEffect(() => {
     if (!scanActiveRootTask) {
@@ -4392,9 +4428,12 @@ function applyMediaWindowToSlots(
   current: Map<number, MediaRecord>,
   totalCount: number,
   offset: number,
-  items: MediaRecord[]
+  items: MediaRecord[],
+  evicted?: ReadonlySet<number>
 ): Map<number, MediaRecord> {
+  if (!items.length) return current;
   const next = new Map(current);
+  if (evicted) for (const index of evicted) next.delete(index);
   items.forEach((item, index) => {
     const targetIndex = offset + index;
     if (targetIndex >= 0 && targetIndex < totalCount) {

@@ -1,4 +1,103 @@
+import type { BrowseStatus, MediaRecord } from "@mangoo/core-client";
+import { JUSTIFIED_FULL_TOTAL_MAX_ITEMS } from "../features/media-grid/windowedMediaGeometry.ts";
+
 type MediaRange = { start: number; end: number };
+
+export function folderScanCovered(status: BrowseStatus | undefined, initialRootScan: boolean): boolean {
+  return status?.coveredByWatch === true || status?.orderedInventory === true ||
+    (initialRootScan && (status === undefined || status.counting));
+}
+
+export function scanRefreshIntervalMs(
+  status: BrowseStatus | undefined,
+  useInventory: boolean,
+  total: number
+): number | null {
+  if (!useInventory || status?.fileCount == null) return 800;
+  // Ordered inventory pages retain their positions. The revision poller
+  // fills any gaps and replaces the snapshot when the scan ends.
+  if (status.orderedInventory && status.fileCount === total) return null;
+  return status.fileCount >= 1000 && (status.counting || status.fileCount === total) ? 4000 : 800;
+}
+
+export function folderCoverWindow(
+  visible: number[],
+  rendered: number[],
+  columns: number,
+  fastScrolling: boolean
+): number[] {
+  if (fastScrolling || visible.length === 0) return [];
+  // The virtualizer may retain distant folder rows after a jump into the media grid.
+  const first = visible[0] - columns;
+  const last = visible[visible.length - 1] + columns;
+  const indexes = new Set(visible);
+  for (const index of rendered) {
+    if (index >= first && index <= last) indexes.add(index);
+  }
+  return [...indexes];
+}
+
+export const INITIAL_MEDIA_WINDOW_LIMIT = 96;
+export const MEDIA_WINDOW_MAX_LIMIT = 256;
+const MAX_WINDOW_RECORDS = 4096;
+const RETAIN_WINDOW_RECORDS = 3072;
+
+// Only the absolute-index layouts can forget a slot without shifting other rows.
+// Trim in batches to avoid rebuilding range and cursor bookkeeping on every scroll.
+export function mediaWindowEviction(
+  slots: ReadonlyMap<number, Pick<MediaRecord, "id">>,
+  total: number,
+  viewport: MediaRange,
+  incoming: MediaRange,
+  selectedId: number | null
+) {
+  const added = incoming.end - incoming.start;
+  if (total <= JUSTIFIED_FULL_TOTAL_MAX_ITEMS || added <= 0 || slots.size + added <= MAX_WINDOW_RECORDS) {
+    return undefined;
+  }
+  let selectedIndex: number | undefined;
+  if (selectedId !== null) {
+    for (const [index, item] of slots) {
+      if (item.id === selectedId) {
+        selectedIndex = index;
+        break;
+      }
+    }
+  }
+
+  const indexes = new Set<number>();
+  const ids = new Set<number>();
+  for (const [index, item] of slots) {
+    if (slots.size - indexes.size <= RETAIN_WINDOW_RECORDS) break;
+    if (
+      index < INITIAL_MEDIA_WINDOW_LIMIT ||
+      (index >= viewport.start - MEDIA_WINDOW_MAX_LIMIT && index < viewport.end + MEDIA_WINDOW_MAX_LIMIT) ||
+      (index >= incoming.start - MEDIA_WINDOW_MAX_LIMIT && index < incoming.end + MEDIA_WINDOW_MAX_LIMIT) ||
+      (selectedIndex !== undefined && Math.abs(index - selectedIndex) <= INITIAL_MEDIA_WINDOW_LIMIT)
+    ) continue;
+    indexes.add(index);
+    ids.add(item.id);
+  }
+  if (!indexes.size) return undefined;
+  for (const [index, item] of slots) {
+    if (!indexes.has(index)) ids.delete(item.id);
+  }
+  return { indexes, ids };
+}
+
+export function excludeMediaSlots(ranges: readonly MediaRange[], indexes: ReadonlySet<number>): MediaRange[] {
+  const kept: MediaRange[] = [];
+  for (const { start, end } of ranges) {
+    let from = start;
+    for (let i = start; i < end; i++) {
+      if (!indexes.has(i)) continue;
+      if (from < i) kept.push({ start: from, end: i });
+      from = i + 1;
+    }
+    if (from < end) kept.push({ start: from, end });
+  }
+  return kept;
+}
 
 export function mergeLoadedMediaRanges(current: MediaRange[], start: number, end: number): MediaRange[] {
   if (end <= start) return current;
