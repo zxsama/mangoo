@@ -1,18 +1,22 @@
-# Tests
+# Cross-package scenarios
 
-This directory is reserved for correctness tests that should evolve with product code.
+For daily work, choose a level in the [testing strategy](../docs/testing-strategy.md). Run the following scenarios from the repository root when the change needs their environment. Interactive checks can activate windows, change focus or move the pointer. Use a dedicated test desktop for Windows input scenarios.
 
-Current Phase 1 runnable checks live under `tools/checks` because they validate contracts and migrations before Rust and frontend dependencies are installed:
+| Directory | Entry point | Coverage and prerequisites |
+| --- | --- | --- |
+| [visual](visual/) | `npm run test:visual` | Windows layout, pointer and native backdrop. Run `node tests/visual/desktop-ui-exhaustive-interaction-sweep.mjs` for the extended interaction sweep. |
+| [desktop](desktop/) | `npm run check:desktop-os-backdrop`, `npm run check:plugin-ui-desktop` | Windows capture or plugin UI. Plugin UI uses a built Web bundle and Core. |
+| [desktop](desktop/) | `node tests/desktop/media-grid-regression.mjs` | Connects to a running test renderer with an indexed Library. Set `REG_PORT` to its debugging port. |
+| [media](media/) | `node tests/media/all-file-library-desktop.mjs`, `node tests/media/file-decoder-integration.mjs`, `node tests/media/video-hover-integration.mjs` | Mixed files, decoder lifecycle and video playback. Use a built Core and the corresponding media tools. |
+| [notebook](notebook/) | `node tests/notebook/notebook-desktop.mjs`, `node tests/notebook/notebook-readers.mjs <fixture-directory>` | The [notebook guide](../bundled-plugins/com.mangoo.notebook/README.md) covers build steps and Office fixtures. The desktop run includes reading layout. |
+| [sync](sync/) | `npm run check:sync-integration` | Managed bootstrap, recovery, convergence and the Host fault matrix. |
+| [sync](sync/) | `npm run check:sync-release` | [Clean-commit qualification](../docs/sync-operations.md) with Docker, platform evidence and large transfers. |
 
-```text
-npm test
-```
+Keep launch and evidence helpers shared by scenarios and benchmarks in [support](support/). Generated media, profiles, logs and captures go under ignored output paths such as `.tmp/visual-check/`. The fast tier runs isolated helper tests without launching these scenarios.
 
-Upcoming test areas:
+## Other test locations
 
-- API contract compatibility
-- SQLite query behavior
-- root scan small-sample correctness
-- thumbnail policy correctness
-- file operation consistency
-- segmented grid and preview state behavior
+- [Web tests](../apps/web/tests/) use `unit/`, `integration/` and shared `fixtures/`. Shell, package and plugin tests live with their owners.
+- Rust unit tests share their source modules. Each crate's `tests/` directory holds integration tests.
+- [Repository checks](../tools/checks/README.md) cover structure, contracts, database schema and UI boundaries.
+- [Benchmarks](../tools/bench/) include the root `bench:*` commands. [Browsing benchmarks](../tools/bench/browsing/) use real media or an existing renderer. Set the input paths and ports documented in each driver.

@@ -9,7 +9,7 @@ Source: https://github.com/notofonts/noto-cjk/blob/f8d157532fbfaeda587e826d4cd5b
 SHA-256: ca094f6b0001fb048ca39ddd797a0cdb0179e1e55c6561e111c49c3e6a61d7b7
 License: https://github.com/notofonts/noto-cjk/blob/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/LICENSE
 
-Reproduction: install fonttools==4.60.1 in a scratch environment; download the pinned font into ignored scratch, then run `python tools/checks/generate-identity-typography.py --font <cached OTF> --output <scratch output>`. Compare/copy the two generated TypeScript files into this directory. The generator verifies the source digest and all transformed bounds. No complete font, installed system font, network asset or runtime text rendering is shipped.
+Reproduction: install fonttools==4.60.1 in a scratch environment; download the pinned font into ignored scratch, then run `python tools/build/generate-identity-typography.py --font <cached OTF> --output <scratch output>`. Compare/copy the two generated TypeScript files into this directory. The generator verifies the source digest and all transformed bounds. No complete font, installed system font, network asset or runtime text rendering is shipped.
 
 118 entries: 26 uppercase Latin, 26 lowercase Latin, 10 plain Arabic digits, 10 squared digits, 12 uppercase Roman U+2160–216B, 12 lowercase Roman U+2170–217B, 22 Chinese digits (〇, 零, 一–十, 壹–拾). The square frames are project-generated paths, not upstream Fluent artwork. All scaling is isotropic. Latin preserves a shared baseline and x-height; wide Roman glyphs fit within20units; CJK shares an em scale.
 

@@ -262,8 +262,8 @@ const notificationModel = read(notificationModelPath);
 const notificationStatusView = read(
   "apps/web/src/features/notifications/NotificationStatusView.tsx"
 );
-const notificationModelTests = read("apps/web/tests/notificationModel.test.mts");
-const notificationPopoverTests = read("apps/web/tests/notificationPopover.test.mts");
+const notificationModelTests = read("apps/web/tests/unit/notificationModel.test.mts");
+const notificationPopoverTests = read("apps/web/tests/unit/notificationPopover.test.mts");
 const processLogModel = read("apps/web/src/features/notifications/processLogModel.ts");
 const processLogView = read("apps/web/src/features/notifications/ProcessLogView.tsx");
 const notificationWindow = read("apps/web/src/features/notifications/NotificationWindow.tsx");
@@ -273,7 +273,7 @@ const notificationVisualFixturePath =
 const notificationVisualFixture = existsSync(path.join(root, notificationVisualFixturePath))
   ? read(notificationVisualFixturePath)
   : "";
-const desktopVisualHarness = read(".tmp/visual-check/desktop-ui-regression.mjs");
+const desktopVisualHarness = read("tests/visual/desktop-ui-regression.mjs");
 
 for (const [modulePath, source, requiredValues] of [
   [

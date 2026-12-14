@@ -52,8 +52,8 @@
 插件入口是同目录下的 `plugin.template.json`，宿主能力是 `notebook.v1`。Web 工作区通过 `@mangoo/web/plugin-host` 和 `@mangoo/core-client` 访问宿主。Core 在活动库、插件状态和资料库权限的约束下处理笔记请求。使用宿主已有的授权和绑定界面。
 
 - `npm test` 运行项目回归套件。
-- 先运行 `npm run build:bundled-plugins`，再运行 `cargo build -p mangoo-core`，使 Core 编入当前插件信任清单；完成 Desktop 和 Web 构建后，运行 `node tools/checks/notebook-desktop.mjs`。在 Windows 发行包上执行相同验收时追加 `--packaged`。验收使用独立临时目录，截图保存在 `.tmp/notebook-desktop/` 的当次运行目录中。
-- 要复验文档阅读器，可在安装了 Microsoft Office 的 Windows 机器上运行 `powershell -STA -File tools/checks/notebook-reader-office-fixtures.ps1 -OutputDirectory .tmp/reader-office` 生成 Word、Excel 和 PowerPoint 样本，再运行 `node tools/checks/notebook-readers.mjs .tmp/reader-office`。已有样本可以直接复用。此检查同时验证开发和生产前端中的旧版及新版 Office 文档、中文 PDF 翻页和 EPUB 章节切换。
+- 先运行 `npm run build:bundled-plugins`，再运行 `cargo build -p mangoo-core`，使 Core 编入当前插件信任清单；完成 Desktop 和 Web 构建后，运行 `node tests/notebook/notebook-desktop.mjs`。在 Windows 发行包上执行相同验收时追加 `--packaged`。验收使用独立临时目录，截图保存在 `.tmp/notebook-desktop/` 的当次运行目录中。
+- 要复验文档阅读器，可在安装了 Microsoft Office 的 Windows 机器上运行 `powershell -STA -File tests/notebook/notebook-reader-office-fixtures.ps1 -OutputDirectory .tmp/reader-office` 生成 Word、Excel 和 PowerPoint 样本，再运行 `node tests/notebook/notebook-readers.mjs .tmp/reader-office`。已有样本可以直接复用。此检查同时验证开发和生产前端中的旧版及新版 Office 文档、中文 PDF 翻页和 EPUB 章节切换。
 
 行内编辑和图片收集参考 Typora，目录树和附件管理参考 Joplin，多文档切换和标签重排参考 Obsidian。[Typora Markdown](https://support.typora.io/Markdown-Reference/) · [图片收集](https://support.typora.io/Images/) · [Joplin 子笔记本](https://joplinapp.org/help/apps/subnotebooks/) · [附件管理](https://joplinapp.org/help/apps/attachments/) · [Obsidian 标签页](https://obsidian.md/help/tabs)
 

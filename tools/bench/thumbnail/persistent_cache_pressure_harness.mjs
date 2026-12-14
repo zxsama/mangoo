@@ -4,7 +4,7 @@ import path from "node:path";
 import process from "node:process";
 
 const root = path.resolve(import.meta.dirname, "..", "..", "..");
-const sweepScript = path.join(root, "tools", "dev", "artists-million-desktop-sweep.mjs");
+const sweepScript = path.join(root, "tools", "bench", "browsing", "artists-million-desktop-sweep.mjs");
 const sweepSummaryPath = path.join(
   root,
   ".tmp",

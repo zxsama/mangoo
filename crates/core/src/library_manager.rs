@@ -8387,7 +8387,7 @@ mod tests {
     /// coordinator turns. A third Host repeats the no-Catalog restore after
     /// the concurrent event tail is published.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "invoked by tools/checks/sync-integration.mjs"]
+    #[ignore = "invoked by npm run check:sync-integration"]
     async fn real_provider_two_device_and_third_device_restore() {
         async fn discover_fixture_library(manager: &LibraryManager, library_uuid: &str) {
             // This single-library fake Provider exposes library-scoped Delta only;

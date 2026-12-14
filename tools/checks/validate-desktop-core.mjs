@@ -75,11 +75,12 @@ const prodRunner = read("tools/dev/run-prod.mjs");
 const managedLibraryHarness = read("tools/dev/managed-library-harness.mjs");
 const managedLibraryBench = read("tools/bench/managed-library-lifecycle-bench.mjs");
 const migratedHostHarnesses = [
-  [read("tools/dev/real-load-test.mts"), "real-load harness"],
-  [read("tools/dev/real-hot-loop-test.mts"), "real-hot-loop harness"],
-  [read("tools/dev/desktop-interaction-test.mjs"), "desktop interaction harness"],
-  [read("tools/dev/artists-million-desktop-sweep.mjs"), "Artists sweep harness"],
-  [read(".tmp/visual-check/desktop-ui-regression.mjs"), "desktop visual harness"],
+  [read("tools/bench/browsing/real-load-test.mts"), "real-load harness"],
+  [read("tools/bench/browsing/real-hot-loop-test.mts"), "real-hot-loop harness"],
+  [read("tools/bench/browsing/desktop-interaction-test.mjs"), "desktop interaction harness"],
+  [read("tools/bench/browsing/artists-million-desktop-sweep.mjs"), "Artists sweep harness"],
+  [read("tests/visual/desktop-ui-regression.mjs"), "desktop visual harness"],
+  [read("tests/visual/desktop-ui-exhaustive-interaction-sweep.mjs"), "desktop interaction sweep"],
   [managedLibraryBench, "managed Library lifecycle benchmark"]
 ];
 

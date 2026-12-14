@@ -13,15 +13,18 @@ The stack: Electron desktop shell, React + TypeScript + Vite UI, Rust + Axum Cor
 Run from the repo root.
 
 ```text
-npm test                  # full verification: structure, contracts, schema, typecheck, rust
+npm run test:fast         # boundaries, tools, contracts, schema, client and Web logic
+npm run test:node         # adds typechecks, plugins, SDK and Desktop tests
+npm test                  # adds Web integration and the Rust workspace
+npm run test:visual       # Windows desktop interaction and OS backdrop
 npm run dev               # vite dev server + build desktop + spawn electron (dev harness)
 npm run check:structure   # required dirs/files, package scripts, openapi paths, plugin caps
 npm run check:core-api    # validates contracts/core-api/openapi.yaml shape
 npm run check:core-client # @mangoo/core-client contract-vs-types check + typecheck
-npm run check:desktop     # desktop adapter check + typecheck
-npm run check:web         # web client check + typecheck
+npm run check:desktop     # desktop adapter, typecheck and tests
+npm run check:web         # Web boundary, typecheck, unit and integration tests
 npm run check:schema      # python: applies migrations to a temp sqlite, verifies tables/indexes
-npm run check:rust        # cargo fmt --check + cargo test --workspace (skips if cargo missing)
+npm run check:rust        # fmt, bundled plugin preparation and cargo test --workspace
 ```
 
 Workspace-scoped commands:
@@ -34,7 +37,7 @@ cargo test -p mangoo-core <test_name>     # run a single Rust test
 cargo run  -p mangoo-core                 # requires MANGOO_SESSION_TOKEN env var
 ```
 
-`check:schema` requires Python 3. `check:rust` falls back to `~/.cargo/bin` if cargo is not on PATH and prints `SKIP` rather than failing when the toolchain is unavailable. To run `cargo` directly (e.g. `cargo test -p mangoo-core <test>`) when it is not on the shell PATH, prepend it: `export PATH="$HOME/.cargo/bin:$PATH"` (MSVC toolchain on Windows; install rustfmt once with `rustup component add rustfmt`).
+`check:schema` requires Python 3. The Rust gate checks PATH and the Cargo home bin directory. Missing Rust tools fail the full gate. Use `test:node` for Node and Python work. Select one cumulative tier per change and add the focused checks in [the testing strategy](docs/testing-strategy.md).
 
 ## High-Level Architecture
 
@@ -182,7 +185,6 @@ Phase 1 skeleton with several routes already wired. When extending, build on wha
 - `GET /api/tasks` returns persisted task rows; `POST /api/tasks/scan` queues another root scan for an existing root.
 - Worker startup performs durable recovery: stale `running` root scans reset to `pending`, pending scans run in scheduler order, failed/succeeded tasks do not auto-retry. Enqueue send failure marks the created task `failed` before returning the API error.
 - Rust tests cover route display-name fallback, root upsert/listing, DB-backed media page/thumbnail state, scanning a temp root with image/video files (skipping non-media), token auth (missing/wrong/correct), and exact dev CORS preflight.
-- `npm test` currently passes end-to-end including `cargo fmt --all --check` and `cargo test --workspace`.
 - `npm audit` reports one high-severity issue. **Do not** run `npm audit fix --force` without reviewing package impact.
 
 ### Historical Phase Summary (1–10)

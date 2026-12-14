@@ -188,7 +188,7 @@ The named `mangoo-data` volume is preserved across rebuilds.
 
 ## Synchronization release qualification
 
-Run `node tools/checks/sync-release.mjs --renderer-evidence <clean-renderer-evidence.json>`
+Run `node tests/sync/sync-release.mjs --renderer-evidence <clean-renderer-evidence.json>`
 from a clean commit before publishing an image.
 The command builds from a hashed `git archive`, verifies the Windows gate, then
 requires an actual Docker/Linux build/runtime row plus a two-container volume

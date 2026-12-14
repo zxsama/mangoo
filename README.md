@@ -52,10 +52,12 @@ separate build step and retained compatibility boundaries.
 
 ## Verification
 
-Fast verification:
+Run the smallest check that covers your change. Each broader level includes the preceding one.
 
 ```text
-npm test
+npm run test:fast    # Contracts, schema, boundaries, tools, client and Web logic
+npm run test:node    # Adds types, SDK, plugins and Desktop process tests
+npm test             # Adds Web integration, Rust formatting and workspace tests
 ```
 
-The verification command checks repository structure, Core API alignment, SQLite migration behavior, Rust formatting, and Rust workspace tests. If the current terminal PATH has not picked up Rust yet, `tools/checks/verify-rust.mjs` also checks the standard `.cargo/bin` install path.
+The first two levels run without Electron or Rust. Windows desktop appearance changes also need `npm run test:visual`, which opens real windows. See the [testing strategy](docs/testing-strategy.md) for focused runs, failure logs and release checks.

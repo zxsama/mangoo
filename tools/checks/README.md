@@ -1,19 +1,14 @@
-# Checks
+# Repository checks
 
-Fast checks that should run during normal development:
+From the repository root, choose one [test level](../../docs/testing-strategy.md). `run-tests.mjs` runs fast checks first and adds the selected type, plugin, renderer and Rust suites. Use the [scenario index](../../tests/README.md) for desktop interaction, sync and release runs.
 
-- `validate-structure.mjs`: repository shape and contract presence.
-- `validate-core-api.mjs`: OpenAPI, Rust route constants, router, and migration-runner alignment.
-- `validate-desktop-core.mjs`: Electron/Core process lifecycle and session bridge checks.
-- `validate-web-client.mjs`: Web Core client package boundary and renderer safety checks.
-- `packages/core-client/scripts/check-contract.mjs`: `@mangoo/core-client` generated-boundary alignment with the Core API contract.
-- `validate_sqlite_schema.py`: SQLite migration smoke test and required tables/indexes.
-- `verify-rust.mjs`: Rust toolchain detector. It skips cleanly until Rust is installed.
+| Boundary | Verification |
+| --- | --- |
+| Project directories and script entry points | `npm run check:structure` |
+| OpenAPI, Core routes and generated client | `npm run check:core-api` and `npm run check:core-client` |
+| Notification snapshots and shared types | `npm run check:notification-contract` |
+| Plugin manifest fixtures and packaging | `npm run check:plugin-artifacts` |
+| SQLite migrations, constraints and query plans | `npm run check:schema` |
+| Desktop, Web and UI design | `npm run check:desktop`, `npm run check:web` and `npm run check:ui-design` |
 
-Run from the repository root:
-
-```text
-npm test
-```
-
-These checks intentionally avoid Rust and installed frontend dependencies until the toolchain is available.
+Keep `validate-*.mjs` fast and deterministic. The runner discovers them automatically. Add behavior tests to the owning package or Core module when a contract changes.

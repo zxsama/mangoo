@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --experimental-strip-types --test --test-concurrency=1 tests/*.test.mts",
+    "test": "node tests/run-tests.mjs",
+    "test:unit": "node tests/run-tests.mjs unit",
+    "test:integration": "node tests/run-tests.mjs integration",
     "build": "tsc -p tsconfig.json && vite build",
     "preview": "vite preview --host 127.0.0.1"
   },

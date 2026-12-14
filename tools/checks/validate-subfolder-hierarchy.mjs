@@ -1,34 +1,13 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { pathToFileURL } from "node:url";
-import ts from "typescript";
+import { readFileSync } from "node:fs";
+import { buildVisibleSubfolderEntries } from "../../apps/web/src/features/library/subfolderHierarchy.ts";
+import { normalizeLibraryGridPreferences } from "../../apps/web/src/features/media-grid/gridPreferences.ts";
 
-const sourcePath = new URL("../../apps/web/src/features/library/subfolderHierarchy.ts", import.meta.url);
-const source = await readFile(sourcePath, "utf8");
-const stripSourcePath = new URL("../../apps/web/src/features/library/SubfolderStrip.tsx", import.meta.url);
-const stripSource = await readFile(stripSourcePath, "utf8");
-const liquidGlassSurfacePath = new URL(
-  "../../apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx",
-  import.meta.url
-);
-const liquidGlassSurface = await readFile(liquidGlassSurfacePath, "utf8");
-const settingsSourcePath = new URL("../../apps/web/src/features/settings/settingsPanels.tsx", import.meta.url);
-const settingsSource = await readFile(settingsSourcePath, "utf8");
-const gridPreferencesSourcePath = new URL("../../apps/web/src/features/media-grid/gridPreferences.ts", import.meta.url);
-const gridPreferencesSource = await readFile(gridPreferencesSourcePath, "utf8");
-const mediaGridSourcePath = new URL("../../apps/web/src/features/media-grid/MediaGrid.tsx", import.meta.url);
-const mediaGridSource = await readFile(mediaGridSourcePath, "utf8");
-const stylesPath = new URL("../../apps/web/src/styles.css", import.meta.url);
-const styles = await readFile(stylesPath, "utf8");
-const compiled = ts.transpileModule(source, {
-  compilerOptions: {
-    module: ts.ModuleKind.ESNext,
-    target: ts.ScriptTarget.ES2022,
-    verbatimModuleSyntax: false
-  }
-});
-const moduleUrl = `data:text/javascript;base64,${Buffer.from(compiled.outputText).toString("base64")}`;
-const { buildVisibleSubfolderEntries } = await import(moduleUrl);
+const webSource = (file) => readFileSync(new URL(`../../apps/web/src/${file}`, import.meta.url), "utf8");
+const stripSource = webSource("features/library/SubfolderStrip.tsx");
+const settingsSource = webSource("features/settings/settingsPanels.tsx");
+const mediaGridSource = webSource("features/media-grid/MediaGrid.tsx");
+const styles = webSource("styles.css");
 
 const folder = (id, parentId, name) => ({ id, parentId, name, rootId: 1, status: "active" });
 const byParent = {
@@ -38,60 +17,39 @@ const byParent = {
   20: [folder(21, 20, "B-1")]
 };
 
-assert.deepEqual(
-  buildVisibleSubfolderEntries({
+function visible(expanded, options = {}) {
+  return buildVisibleSubfolderEntries({
     childFoldersByParentId: byParent,
-    expandedFolderIds: new Set(),
+    expandedFolderIds: new Set(expanded),
     parentFolderId: 1,
-    recursiveExpansionEnabled: true
-  }).map((entry) => [entry.folder.id, entry.depth]),
-  [
-    [10, 0],
-    [20, 0]
-  ],
-  "collapsed recursive mode should show only the first folder layer"
-);
+    recursiveExpansionEnabled: true,
+    ...options
+  });
+}
 
+const positions = (entries) => entries.map(({ folder, depth }) => [folder.id, depth]);
+const firstLayer = [[10, 0], [20, 0]];
+const children = visible([10]);
+const descendants = visible([10, 11]);
+assert.deepEqual(visible([], { parentFolderId: null }), []);
+assert.deepEqual(positions(visible([])), firstLayer, "collapsed mode should show only the first folder layer");
 assert.deepEqual(
-  buildVisibleSubfolderEntries({
-    childFoldersByParentId: byParent,
-    expandedFolderIds: new Set([10, 11]),
-    parentFolderId: 1,
-    recursiveExpansionEnabled: true
-  }).map((entry) => [entry.folder.id, entry.depth]),
-  [
-    [10, 0],
-    [11, 1],
-    [111, 2],
-    [12, 1],
-    [20, 0]
-  ],
-  "expanded recursive mode should insert children directly after their parent"
+  positions(visible([10], { recursiveExpansionEnabled: false })),
+  firstLayer,
+  "non-recursive mode should ignore nested expansion state"
 );
-
 assert.deepEqual(
-  buildVisibleSubfolderEntries({
-    childFoldersByParentId: byParent,
-    expandedFolderIds: new Set([10]),
-    parentFolderId: 1,
-    recursiveExpansionEnabled: true
-  }).map((entry) => [entry.folder.id, entry.depth]),
-  [
-    [10, 0],
-    [11, 1],
-    [12, 1],
-    [20, 0]
-  ],
+  positions(children),
+  [[10, 0], [11, 1], [12, 1], [20, 0]],
   "recursive mode should not auto-open grandchildren until that folder is expanded"
 );
-
 assert.deepEqual(
-  buildVisibleSubfolderEntries({
-    childFoldersByParentId: byParent,
-    expandedFolderIds: new Set([10]),
-    parentFolderId: 1,
-    recursiveExpansionEnabled: true
-  })
+  positions(descendants),
+  [[10, 0], [11, 1], [111, 2], [12, 1], [20, 0]],
+  "expanded recursive mode should insert children directly after their parent"
+);
+assert.deepEqual(
+  children
     .filter((entry) => entry.depth === 1)
     .map((entry) => [entry.folder.id, entry.siblingPosition, entry.siblingIndex, entry.siblingCount]),
   [
@@ -102,12 +60,7 @@ assert.deepEqual(
 );
 
 assert.deepEqual(
-  buildVisibleSubfolderEntries({
-    childFoldersByParentId: byParent,
-    expandedFolderIds: new Set([10, 11]),
-    parentFolderId: 1,
-    recursiveExpansionEnabled: true
-  })
+  descendants
     .filter((entry) => entry.depth > 0)
     .map((entry) => [entry.folder.id, entry.depth, entry.inheritedGroupPosition, entry.siblingPosition]),
   [
@@ -119,17 +72,9 @@ assert.deepEqual(
 );
 
 assert.deepEqual(
-  buildVisibleSubfolderEntries({
-    childFoldersByParentId: byParent,
-    expandedFolderIds: new Set([10]),
-    parentFolderId: 1,
-    recursiveExpansionEnabled: false
-  }).map((entry) => [entry.folder.id, entry.depth]),
-  [
-    [10, 0],
-    [20, 0]
-  ],
-  "non-recursive mode should ignore nested expansion state"
+  visible([10, 20]).map(({ inheritedGroupPosition }) => inheritedGroupPosition),
+  [null, "first", "last", null, "single"],
+  "adjacent expanded folders must keep separate descendant groups through the last row"
 );
 
 assert.match(
@@ -258,40 +203,64 @@ assert.doesNotMatch(
   "subfolder cover buttons must keep hover pointer feedback instead of disabling the global pointer border"
 );
 assert.match(
-  liquidGlassSurface,
-  /INTERACTIVE_POINTER_TARGET_SELECTOR_ATTRIBUTE[\s\S]*data-interactive-pointer-target-selector[\s\S]*interactiveAffordanceVisualTarget[\s\S]*querySelector<HTMLElement>/,
-  "interactive pointer routing should support explicit visual targets for controls whose hit box differs from their painted surface"
-);
-assert.match(
   styles,
   /\.subfolder-card-pointer-surface\s*\{[^}]*position:\s*absolute;[^}]*inset:\s*0;[^}]*z-index:\s*1;[^}]*border-radius:\s*inherit;[^}]*pointer-events:\s*none;/s,
   "subfolder pointer surface should sit exactly over the clipped cover and inherit stitched corner radii"
 );
-assert.match(
-  mediaGridSource,
-  /"--subfolder-label-height":\s*`\$\{gridPreferences\.folderTileLabelHeight\}px`/,
-  "MediaGrid should drive folder name spacing independently from content name spacing"
+assert.deepEqual(
+  normalizeLibraryGridPreferences({
+    tileGap: 9,
+    labelGap: 5,
+    labelLineHeight: 18,
+    folderTileGap: 17,
+    folderTileLabelHeight: 41
+  }),
+  { tileGap: 9, labelGap: 5, labelLineHeight: 18, folderEdgeShadowAlpha: 25 },
+  "stored folder overrides must not split shared grid spacing"
+);
+assert.deepEqual(
+  normalizeLibraryGridPreferences({ tileGap: 0, labelGap: -1, labelLineHeight: 30, folderEdgeShadowAlpha: 100 }),
+  { tileGap: 4, labelGap: 0, labelLineHeight: 26, folderEdgeShadowAlpha: 75 },
+  "out-of-range settings must stay within the grid and shadow limits"
 );
 assert.match(
   mediaGridSource,
-  /"--subfolder-tile-gap":\s*`\$\{gridPreferences\.folderTileGap\}px`/,
-  "MediaGrid should drive folder thumbnail gaps independently from content thumbnail gaps"
+  /const labelBlockHeight\s*=\s*gridPreferences\.labelGap\s*\+\s*gridPreferences\.labelLineHeight\s*\*\s*2/,
+  "grid rows should reserve the label gap and two lines"
+);
+for (const geometry of ["buildLayoutGeometry", "buildWindowedMediaGeometry", "buildFolderWindowGeometry"]) {
+  const options = mediaGridSource.match(new RegExp(`^\\s*${geometry}\\(\\{([^}]*)`, "m"))?.[1];
+  assert.ok(
+    options && /gap:\s*gridPreferences\.tileGap\b/.test(options) && /labelHeight:\s*labelBlockHeight\b/.test(options),
+    `${geometry} must use the shared tile gap and label height`
+  );
+}
+assert.match(
+  mediaGridSource,
+  /"--subfolder-label-height":\s*`\$\{labelBlockHeight\}px`/,
+  "folder labels should use the same two-line height as the grid geometry"
+);
+assert.match(
+  mediaGridSource,
+  /"--subfolder-tile-gap":\s*`\$\{gridPreferences\.tileGap\}px`/,
+  "folder covers should use the shared tile gap"
 );
 assert.match(
   mediaGridSource,
   /"--subfolder-edge-shadow-alpha":\s*`\$\{gridPreferences\.folderEdgeShadowAlpha \/ 100\}`/,
   "MediaGrid should drive folder edge shadow alpha from settings"
 );
-assert.match(
-  gridPreferencesSource,
-  /folderEdgeShadowAlpha:\s*25[^]*?folderTileGap:\s*clampPreference\([^]*?tileGap[^]*?folderTileLabelHeight:\s*clampPreference\([^]*?tileLabelHeight/s,
-  "stored preferences without folder-specific values should inherit the existing content spacing"
-);
-assert.match(
-  settingsSource,
-  /文件夹网格[\s\S]*library-folder-grid-gap[\s\S]*folderTileGap[\s\S]*library-folder-grid-label-height[\s\S]*folderTileLabelHeight[\s\S]*library-folder-edge-shadow-alpha[\s\S]*folderEdgeShadowAlpha/,
-  "Settings should expose separate folder-area thumbnail, name spacing, and edge shadow sliders"
-);
+const sliders = settingsSource.match(/<StyleSlider\b[\s\S]*?\/>/g) ?? [];
+for (const [id, field] of [
+  ["library-grid-gap", "tileGap"],
+  ["library-grid-label-gap", "labelGap"],
+  ["library-grid-label-line-height", "labelLineHeight"],
+  ["library-folder-edge-shadow-alpha", "folderEdgeShadowAlpha"]
+]) {
+  const slider = sliders.find((element) => element.includes(`id="${id}"`));
+  assert.ok(slider?.includes(`value={gridPreferences.${field}}`), `${id} should read ${field}`);
+  assert.ok(slider.includes(`onGridPreferencesChange({ ${field} })`), `${id} should update ${field}`);
+}
 assert.match(
   styles,
   /\.subfolder-card\s*\{[^}]*--subfolder-cover-radius-top-left:\s*10px;[^}]*--subfolder-cover-radius-bottom-left:\s*10px;/s,
@@ -304,8 +273,8 @@ assert.match(
 );
 assert.match(
   styles,
-  /\.library-thumbnail-interaction-ring\s*\{[^}]*box-sizing:\s*border-box;[^}]*border:\s*var\(--library-thumbnail-idle-ring\);[^}]*border-radius:\s*inherit;[^}]*box-shadow:\s*none;/s,
-  "selected subfolder highlight should use the same shared interaction ring as content thumbnails"
+  /\.library-thumbnail-interaction-ring\s*\{[^}]*box-sizing:\s*border-box;[^}]*box-shadow:\s*none;/s,
+  "the thumbnail ring must stay inside the cover without a second shadow edge"
 );
 assert.match(
   styles,
@@ -331,16 +300,6 @@ assert.doesNotMatch(
   styles,
   /\.folder-gridcell--row-end\s+\.subfolder-card\[data-nested="true"\]\s*\{[^}]*--subfolder-cover-radius-(?:top|bottom)-right/s,
   "wrapped row ends must not add right cover radius inside a stitched child-folder group"
-);
-assert.match(
-  styles,
-  /\.subfolder-card\.selected\s+\.library-thumbnail-interaction-ring\s*\{[^}]*border:\s*var\(--library-thumbnail-selected-ring\);/s,
-  "selected subfolder state should reveal the shared thumbnail interaction ring instead of styling a separate image frame"
-);
-assert.match(
-  styles,
-  /\.subfolder-card\.selected\s+\.subfolder-card-cover\s*\{[^}]*z-index:\s*3;[^}]*opacity:\s*1;/s,
-  "selected subfolder cover should paint above adjacent stitched folder covers"
 );
 assert.match(
   styles,

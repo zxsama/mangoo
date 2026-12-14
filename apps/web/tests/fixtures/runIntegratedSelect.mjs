@@ -1,4 +1,5 @@
-import { app, BrowserWindow } from "electron";
+import { app } from "electron";
+import { createRendererWindow } from "./rendererWindow.mjs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -6,11 +7,9 @@ app.commandLine.appendSwitch("disable-gpu");
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function main() {
   await app.whenReady();
-  const window = new BrowserWindow({ width: 1000, height: 760, show: true, opacity: 0, skipTaskbar: true,
-    webPreferences: { contextIsolation: true, sandbox: true, backgroundThrottling: false } });
+  const window = await createRendererWindow({ width: 1000, height: 760,
+    webPreferences: { contextIsolation: true, sandbox: true } });
   await window.loadURL(process.argv[2]);
-  window.focus();
-  window.webContents.debugger.attach("1.3");
   let handled = 0;
   const deadline = Date.now() + 55_000;
   while (Date.now() < deadline) {

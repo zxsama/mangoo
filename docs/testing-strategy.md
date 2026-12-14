@@ -1,68 +1,53 @@
-# Testing Strategy
+# Testing strategy
 
-## Provider verification ownership
+Run from the repository root after `npm ci`. Pick **one** cumulative level for the change. During iteration, a single relevant test is enough. Documentation-only edits need a link or command check where appropriate.
 
-Mangoo tests the generic runtime and synchronization policy with its fake
-Provider, including the 16-case Host fault matrix. OneDrive unit/process tests,
-four vendor fault groups, copied-artifact checks, benchmark and live release
-requirements run in the independent
-[`Mangoo_OneDriveSync` repository](../../Mangoo_OneDriveSync/README.md).
-The former Host OneDrive commands are no longer available. Emulator success
-does not qualify live-account or product OAuth evidence; see the
-[extraction note](onedrive-extraction.md).
+| Level | Command | Coverage and cost |
+| --- | --- | --- |
+| Fast feedback | `npm run test:fast` | Structure, API, package and UI boundaries, tool self-tests, SQLite migrations, Core client tests and Web logic. Uses Node and Python. No Electron, Cargo or TypeScript build. |
+| TypeScript and plugins | `npm run test:node` | Fast level plus typechecks, SDK, plugin artifacts, built-in plugins and Desktop process tests. Builds client and Host plugin outputs once. No Electron or Cargo. |
+| Full verification | `npm test` | Node level plus Web integration, Rust formatting, debug plugin staging and workspace tests. Required for broad or release-facing changes. |
+| Scenario checks | Choose below | Real windows, external processes, high-volume workloads and release evidence run explicitly when the change calls for them. |
 
-Tests and code should move together. Phase 1 starts with fast checks that enforce the repository shape, API contract, and database schema before the full Rust/Electron build is available.
+Use a recent Node 22 with TypeScript stripping, npm 10 and Python 3 on PATH. Full verification needs Electron, FFmpeg for video fixture generation, the platform build tools, Cargo, rustc and rustfmt. Rust verification also searches `CARGO_HOME/bin` or `~/.cargo/bin`. A missing tool fails its level. A lower level passing qualifies only that level.
 
-## Test Layers
+### Reading results
 
-1. Structural checks
-   - Verify required directories and contract files exist.
-   - Verify generated benchmark directories are not kept in the repo tree.
-   - Verify package scripts point to runnable checks.
+The root runner prints phase times. A failing phase returns a nonzero status, prints a diagnostic excerpt and keeps its full log under `.tmp/test-results/`. Successful phases discard their logs. Use `npm.cmd test -- --verbose` on Windows for live output or `npm.cmd test -- --serial` to isolate resource contention. Other shells can use `npm` in place of `npm.cmd`. Serial mode orders phases. Each underlying suite still controls its workers.
 
-2. Schema checks
-   - Execute SQLite migrations against a temporary database.
-   - Verify required tables and hot-path indexes exist.
-   - Keep this runnable with Python so it works before Rust is installed.
+Web logic uses at most four workers. Web integration files run one at a time because they share renderer resources. The full gate can run Rust alongside Web integration. Renderer tests use transparent, non-activating windows with controlled page focus where keyboard interaction is needed. Native activation and compositing require the Windows scenario below.
 
-3. API contract checks
-   - Validate that Phase 1 endpoint groups exist in `contracts/core-api/openapi.yaml`.
-   - Later generate TypeScript and Rust DTOs from the contract or a single schema source.
+## Choose a focused check
 
-4. App and Core tests
-   - Web UI: component tests for grid, preview, keyboard selection, task panel.
-   - Desktop: smoke tests for window startup and Core launch/token handoff.
-   - Rust Core: unit tests per crate plus integration tests for API, scan, thumbnail, and file ops.
+| Change | Smallest useful check | Additional coverage |
+| --- | --- | --- |
+| Repository layout or test commands | `npm run check:structure` | Update `docs/project-structure.md` and `tools/checks/validate-structure.mjs` together. |
+| HTTP contract or client | `npm run check:core-api`, `npm run check:core-client` | Start in OpenAPI and run the affected Core route tests. |
+| SQLite or Rust behavior | `npm run check:schema` or `cargo test -p mangoo-core <filter>` | Check the filter executed tests. Use `npm run check:rust` for cross-module changes. Add a numbered migration and upgrade assertions for schema changes. |
+| Web logic or mounted interaction | `npm run test:web:unit` or `npm run test:web:integration` | `npm run check:web` covers types, boundaries and both groups. |
+| Desktop process, IPC or notifications | `npm run check:desktop` or `npm run check:notification-contract` | Include the affected Web consumers for shared changes. |
+| Plugin packaging or behavior | `npm run check:plugin-artifacts`, `check:plugin-sdk` or the matching `check:plugin-*` script | Test plugin manifests against `contracts/plugins/manifest.schema.json`. Notebook renderer tests live in Web. |
+| Windows shell, materials or pointer behavior | `check:web`, `check:desktop`, `check:ui-design` and `npm run test:visual` | The visual harness opens real windows, captures the OS backdrop and writes to `.tmp/visual-check/`. For layout and popup changes also exercise layout switching, preview return, subfolders and popup layering. |
+| Sync, native integrations or performance | Use the [scenario index](../tests/README.md) | Run only the relevant scenarios. Record inputs, platform and measurements for comparisons. |
 
-5. Performance regression checks
-   - Keep heavy tests under `tools/bench`.
-   - Run small smoke variants locally.
-   - Run 1M/5M gates before major architecture changes.
+For one Web test, run this from the repository root, replacing the filename as needed.
 
-## Current Runnable Commands
-
-```text
-npm run check:structure
-npm run check:core-api
-npm run check:desktop
-npm run check:web
-npm run check:schema
-npm run check:rust
-npm test
+```powershell
+Push-Location apps/web
+try { node --experimental-strip-types --test tests/unit/icons.test.mts } finally { Pop-Location }
 ```
 
-`npm run check:rust` verifies workspace files and then runs Rust checks when `rustc`/`cargo` are available in PATH or the standard `.cargo/bin` install path:
+## Adding or retiring tests
 
-```text
-cargo fmt --all --check
-cargo test --workspace
-```
+- Put behavioral coverage beside its owner. A small reproducible case should fail before the fix and assert an observable result. Reserve source checks for boundaries that cannot be exercised directly.
+- Put Web `*.test.mts` files in `apps/web/tests/unit/` for logic or `apps/web/tests/integration/` for renderer, server or process tests. The runner assigns the suite by directory and rejects unassigned files. Keep mixed files in integration until their pure cases are separated. Shared renderer pages live in `fixtures/`.
+- Put cross-package scenarios under `tests/<area>/` and register the command and prerequisites in the [scenario index](../tests/README.md). Keep reusable launch and evidence helpers in `tests/support/`. Only the isolated `*.test.mjs` self-tests in `support/` and `visual/` run in the fast tier.
+- Keep fast checks local and deterministic. Use generated fixtures, isolated profiles and OS-assigned ports. Close connections, workers and servers before removing only the run's own temporary data. Wait for observable state with a deadline. Preserve assertion failures and useful diagnostics.
+- Keep large workloads in `tools/bench/` or explicitly named Rust scenarios. Run ignored Rust tests individually with their documented environment. Some are child-process entry points. Never enable them all as a routine check.
+- When retiring a feature, check its owning code, replacement coverage, fixtures, package scripts and active documentation together. Keep regression checks for supported behavior. Do not bypass a failure with a retry, a looser expectation or a missing-fixture skip.
 
-If Rust is unavailable in a future session, the check exits with a skip message instead of blocking Node/Python-only work.
+## Release ownership
 
-## Gates Before Feature Work
+`npm run check:sync-release` verifies an archived clean commit and runs `npm test` inside it. It also runs the Host fault matrix, renderer, native Windows evidence where applicable, large transfers and Docker/Linux checks. See the [release checklist](release-checklist.md) and [sync runbook](sync-operations.md).
 
-- New directory: update `docs/project-structure.md` and `tools/checks/validate-structure.mjs`.
-- New table/index: add a migration and update `tools/checks/validate_sqlite_schema.py`.
-- New API path: update `contracts/core-api/openapi.yaml` before wiring UI/Core.
-- New plugin capability: update `contracts/plugins/manifest.schema.json`.
+Mangoo owns the generic runtime and 16 Host fault cases using the fake Provider. Vendor-specific process tests, four vendor fault groups, artifact, benchmark and live release evidence belong to [Mangoo_OneDriveSync](../../Mangoo_OneDriveSync/README.md). See the [extraction note](onedrive-extraction.md) for the live-account requirements.

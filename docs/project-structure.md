@@ -18,12 +18,17 @@ Mangoo uses a contract-first monorepo so the desktop shell, reusable Web UI, Rus
 ```text
 apps/
   desktop/          Electron shell and Windows desktop adapter.
+    tests/          Shell, process and bridge tests.
   web/              React UI reused by desktop and future Web/Docker.
     src/design/overlays/ Shared overlay geometry, stack, focus, material, menu, dialog, and field primitives.
+    tests/
+      unit/         Fast logic and source-boundary tests.
+      integration/  Serial renderer, server and process tests.
+      fixtures/     Shared renderer pages and helpers.
 contracts/
   core-api/         HTTP API contract shared by UI, desktop, Core, and tests.
   plugins/          Plugin manifest and permission contracts.
-bundled-plugins/     Fake Provider manifest used by the default build.
+bundled-plugins/    Built-in Host plugins, decoder and fake Provider manifests.
 crates/
   core/             Rust Core service binary and Phase 1 backend modules.
     tests/           Cross-process Core integration and fault tests.
@@ -33,9 +38,19 @@ packages/
   notification-contract/ Shared type-only Desktop/Web notification IPC contract.
   plugin-sdk/       Versioned plugin UI bridge, public DTOs and canonical design primitive packaging.
 docs/               Product, architecture, decisions, benchmark reports.
+tests/
+  desktop/          Desktop capture, plugin UI and live media-grid checks.
+  media/            File browsing, decoding and video playback.
+  notebook/         Editor and reader scenarios, including Office fixtures.
+  support/          Desktop launch and evidence helpers shared with benchmarks.
+  sync/             Integration, fault matrix and clean-commit release checks.
+  visual/           Windows visual regression, interaction sweep and diagnostics.
 tools/
   bench/            Reproducible performance benchmarks and generated-data tools.
-  checks/           Fast structural/schema checks used during normal development.
+    browsing/       Real-library load, scrolling and thumbnail latency benchmarks.
+  build/            Packaging and source asset generators.
+  checks/           Test runner and fast repository checks.
+  dev/              Development entry points and reusable local launch helpers.
 ```
 
 ## Ownership Rules
@@ -56,20 +71,17 @@ tools/
 - `apps/web/src/features/plugins/PluginContributionsSlot.tsx` and `PluginView.tsx` own generic extension locations and isolated view lifecycle; `pluginUiBridge.ts` owns restricted method dispatch. Installed package contributions provide view titles and contents. Host never chooses a built-in sync component based on plugin availability.
 - `tools/bench` is for heavier performance experiments. It may generate large ignored artifacts.
 - `tools/bench/file-decoder-resources.mjs` and its PowerShell monitor compare Windows Core/decoder memory for fixed-pixel inputs of different lengths and verify process exit after disable, using isolated fixture Libraries.
-- `tools/checks` is for quick checks that should run every time the structure changes.
-- `tools/checks/all-file-library-desktop.mjs` validates the real mixed-file Library, four layouts, static fallback and accountless decoder enable/disable through Desktop. `video-hover-integration.mjs` verifies native video playback with bounded Core Range reads. Both write isolated evidence under `.tmp/`.
-- `tools/checks/file-decoder-integration.mjs` exercises real P3/P6 bytes through the Core task/preview pipeline, decoder lifecycle, cached images and source changes without configuring an account.
-- `tools/checks/sync-integration.mjs` and `sync-fault-matrix.mjs` aggregate
+- `tools/checks/run-tests.mjs` selects the cumulative [test levels](testing-strategy.md). `apps/web/tests/run-tests.mjs` discovers Web tests by directory. The [scenario index](../tests/README.md) lists environment requirements for cross-package checks. Visual runs write logs, profiles, generated media and screenshots to `.tmp/visual-check/`.
+- `tests/media/all-file-library-desktop.mjs` validates the real mixed-file Library, four layouts, static fallback and accountless decoder enable/disable through Desktop. `video-hover-integration.mjs` verifies native video playback with bounded Core Range reads. Both write isolated evidence under `.tmp/`.
+- `tests/media/file-decoder-integration.mjs` exercises real P3/P6 bytes through the Core task/preview pipeline, decoder lifecycle, cached images and source changes without configuring an account.
+- `tests/sync/sync-integration.mjs` and `sync-fault-matrix.mjs` aggregate
   production sync correctness/fault evidence, including 16 Host fault cases.
   `sync-release.mjs` owns clean
   `git archive` platform qualification and fail-closed external rows.
 - `tools/bench/sync-integration-bench.mjs` owns million-scale, media-inventory
   and physical large-transfer measurements. `renderer-sync-performance.mjs`
   records paired frame evidence from the real Electron renderer.
-- `tools/checks/desktop-os-backdrop.mjs` is the committed Windows native-capture
-  harness; `sync-legacy-absence.mjs` asserts retired Library selectors and root
-  adoption branches stay absent. All raw output stays under ignored
-  `.tmp/sync-release/` run directories.
+- `tests/desktop/desktop-os-backdrop.mjs` captures Windows compositor evidence for release verification. `tools/checks/sync-legacy-absence.mjs` checks for retired Library selectors and root adoption branches. Release runs store evidence under `.tmp/sync-release/` by default.
 
 ## Unified Notification Center Modules
 

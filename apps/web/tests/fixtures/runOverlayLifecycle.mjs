@@ -1,4 +1,5 @@
-import { app, BrowserWindow } from "electron";
+import { app } from "electron";
+import { createRendererWindow } from "./rendererWindow.mjs";
 
 app.commandLine.appendSwitch("disable-gpu");
 
@@ -16,11 +17,11 @@ async function dispatchNativeInput(window, request) {
     window.webContents.setZoomFactor(request.zoom);
   } else if (request.type === "window-hidden-cycle") {
     window.hide();
+    await window.webContents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false });
     await delay(180);
-    window.show();
-    window.focus();
+    window.showInactive();
+    await window.webContents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
   } else if (request.type === "cdp-key") {
-    if (!window.webContents.debugger.isAttached()) window.webContents.debugger.attach("1.3");
     const key = request.keyCode;
     const windowsVirtualKeyCode = { Tab: 9, Enter: 13, Escape: 27 }[key];
     await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", key, code: key, windowsVirtualKeyCode, text: key === "Enter" ? "\r" : "" });
@@ -74,22 +75,16 @@ async function dispatchNativeInput(window, request) {
 
 async function main() {
   await app.whenReady();
-  const window = new BrowserWindow({
-    show: true,
-    opacity: 0,
-    skipTaskbar: true,
+  const window = await createRendererWindow({
     width: 800,
     height: 600,
     webPreferences: {
-      backgroundThrottling: false,
       contextIsolation: true,
       sandbox: true
     }
   });
 
   await window.loadURL(fixtureUrl);
-  window.show();
-  window.focus();
   await delay(100);
   const followup = new URL(fixtureUrl).searchParams.get("followup");
   const deadline = Date.now() + (followup !== null ? 140_000 : 30_000);

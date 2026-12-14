@@ -19,8 +19,10 @@
     }
   },
   "scripts": {
-    "build": "npm --workspace @mangoo/core-client run build && tsc -p tsconfig.desktop.json",
-    "typecheck": "npm run build && tsc -p tsconfig.web.json --noEmit",
+    "build": "npm --workspace @mangoo/core-client run build && npm run build:desktop",
+    "build:desktop": "tsc -p tsconfig.desktop.json",
+    "typecheck": "npm run build && npm run typecheck:web",
+    "typecheck:web": "tsc -p tsconfig.web.json --noEmit",
     "test": "node --no-warnings --experimental-strip-types --test tests/*.test.mts"
   },
   "dependencies": {

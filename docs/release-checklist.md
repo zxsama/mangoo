@@ -6,7 +6,7 @@ end-to-end, in order. Anyone who is not the original author should be able to fo
 
 ## 1. Pre-release verification
 
-Run from the repo root.
+Run from the repository root on a clean commit. The release script runs `npm test` inside the extracted commit, followed by sync integration, renderer measurements, large transfers, platform checks and Docker verification. Allow time and disk space for a second build tree and the transfer fixtures.
 
 Default artifacts contain only the fake conformance Provider. Optional external
 plugins require an explicit artifact selection before Core is rebuilt; use the
@@ -14,25 +14,21 @@ plugins require an explicit artifact selection before Core is rebuilt; use the
 requirements are maintained in its independent repository.
 
 ```bash
-npm test
+npm run check:sync-release
 npm --workspace @mangoo/web run build
 npm --workspace @mangoo/desktop run build
-cargo build --release -p mangoo-core
-npm run check:sync-integration
-npm run check:desktop-os-backdrop
-node tools/bench/renderer-sync-performance.mjs --output .tmp/sync-release/renderer-evidence.json
-node tools/bench/sync-integration-bench.mjs --renderer-evidence .tmp/sync-release/renderer-evidence.json
-node tools/checks/sync-release.mjs --renderer-evidence .tmp/sync-release/renderer-evidence.json
+node tools/build/build-bundled-plugins.mjs --release
 ```
 
 `check:sync-release` automatically runs the committed renderer and OS-backdrop
 harnesses inside the extracted exact tree on Windows. An explicitly supplied
 `--renderer-evidence <file>` (or `MANGOO_SYNC_RENDERER_EVIDENCE`) is accepted for
-controlled reruns; missing or invalid evidence is a blocking release row.
+controlled reruns only when it is bound to the same clean commit and archive.
+Missing or invalid evidence blocks release.
 
 Expected:
 
-- `npm test` is green (structure + contracts + schema + typecheck + cargo test).
+- The archived `npm test` row passes all [verification levels](testing-strategy.md).
 - Web build emits `apps/web/dist/` without TypeScript or Vite errors.
 - Desktop build emits `apps/desktop/dist/main.js` and `apps/desktop/dist/preload.cjs`.
 - `cargo build --release -p mangoo-core` produces `target/release/mangoo-core[.exe]`.
@@ -114,7 +110,7 @@ disclosure, thumbnail priority, or preview loading. It uses a clean temporary DB
 and the real Stable Diffusion outputs directory by default:
 
 ```bash
-node --experimental-strip-types tools/dev/real-load-test.mts
+node --experimental-strip-types tools/bench/browsing/real-load-test.mts
 ```
 
 Expected:

@@ -3,7 +3,7 @@ import process from "node:process";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
 import { readFile, rm } from "node:fs/promises";
-import { createRunDirectory, environmentFacts, requiredFailures, root, runCommand, writeJson } from "../checks/sync-release-lib.mjs";
+import { createRunDirectory, environmentFacts, requiredFailures, root, runCommand, writeJson } from "../../tests/support/run-evidence.mjs";
 
 function parseArgs(argv) {
   const options = {

@@ -1,8 +1,8 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
-import { root } from "./sync-release-lib.mjs";
 
+const root = path.resolve(import.meta.dirname, "../..");
 const checks = [
   {
     file: "crates/core/src/main.rs",
@@ -11,8 +11,13 @@ const checks = [
   },
   {
     file: "crates/core/src/library_manager.rs",
-    required: ["create_library", "restore_active", "atomic_write_marker_guarded"],
+    required: ["create_library", "restore_active", "crate::library_path::atomic_write_marker_with_ownership("],
     forbidden: ["MANGOO_DB_PATH", "legacy_root", "adopt_existing_root", "select_catalog_path"],
+  },
+  {
+    file: "crates/core/src/library_path.rs",
+    required: ["pub fn atomic_write_marker_with_ownership("],
+    forbidden: ["MANGOO_DB_PATH", "adopt_existing_root", "select_catalog_path"],
   },
   {
     file: "apps/desktop/src/core-process.ts",

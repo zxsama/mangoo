@@ -1,4 +1,5 @@
-import { app, BrowserWindow } from "electron";
+import { app } from "electron";
+import { createRendererWindow } from "./rendererWindow.mjs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -8,7 +9,7 @@ app.commandLine.appendSwitch("disable-gpu");
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function main() {
 await app.whenReady();
-const window = new BrowserWindow({ show: true, opacity: 0, skipTaskbar: true, frame: false, width: 726, height: 516, webPreferences: { backgroundThrottling: false, contextIsolation: true, sandbox: true } });
+const window = await createRendererWindow({ frame: false, width: 726, height: 516, webPreferences: { contextIsolation: true, sandbox: true } });
 const errors = [];
 window.webContents.on("console-message", (_event, level, message) => { if (level === 3) errors.push(message); });
 let lastSource = "";
@@ -31,9 +32,7 @@ const nativeClick = async (selector) => {
   await delay(240);
 };
 const key = async (keyCode, modifiers = []) => {
-  window.focus();
   if (keyCode === "Enter") {
-    if (!window.webContents.debugger.isAttached()) window.webContents.debugger.attach("1.3");
     await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
     await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
   } else {

@@ -646,6 +646,9 @@ const requiredDirs = [
   "apps/desktop/src",
   "apps/web/src",
   "apps/web/src/design/overlays",
+  "apps/web/tests/fixtures",
+  "apps/web/tests/integration",
+  "apps/web/tests/unit",
   "contracts/core-api",
   "contracts/plugins",
   "bundled-plugins/com.mangoo.fake-sync",
@@ -671,8 +674,14 @@ const requiredDirs = [
   "packages/core-client",
   "packages/notification-contract",
   "packages/plugin-sdk",
-  "tests",
+  "tests/desktop",
+  "tests/media",
+  "tests/notebook",
+  "tests/support",
+  "tests/sync",
+  "tests/visual",
   "tools/bench",
+  "tools/bench/browsing",
   "tools/build",
   "tools/checks",
   "tools/dev"
@@ -789,24 +798,50 @@ const requiredFiles = [
   "docs/performance-results/managed-library-lifecycle-2026-08-16.md",
   "docs/performance-results/plugin-runtime-sync-provider-2026-08-21.md",
   "docs/testing-strategy.md",
+  "apps/web/tests/run-tests.mjs",
+  "tests/README.md",
+  "tests/desktop/desktop-os-backdrop.mjs",
+  "tests/desktop/media-grid-regression.mjs",
+  "tests/desktop/plugin-ui-desktop.mjs",
+  "tests/media/all-file-library-desktop.mjs",
+  "tests/media/file-decoder-integration.mjs",
+  "tests/media/video-hover-integration.mjs",
+  "tests/notebook/notebook-desktop.mjs",
+  "tests/notebook/notebook-readers.mjs",
+  "tests/notebook/notebook-reading-layout.mjs",
+  "tests/support/desktop-harness.mjs",
+  "tests/support/run-evidence.mjs",
+  "tests/support/run-evidence.test.mjs",
+  "tests/sync/sync-integration.mjs",
+  "tests/sync/sync-fault-matrix.json",
+  "tests/sync/sync-fault-matrix.mjs",
+  "tests/sync/sync-release.mjs",
+  "tests/visual/desktop-ui-regression.mjs",
+  "tests/visual/desktop-ui-exhaustive-interaction-sweep.mjs",
+  "tests/visual/harness-reproducibility.test.mjs",
+  "tools/checks/run-tests.mjs",
+  "tools/checks/sync-legacy-absence.mjs",
+  "tools/checks/validate-core-api.mjs",
+  "tools/checks/validate-desktop-core.mjs",
+  "tools/checks/validate-web-client.mjs",
+  "tools/checks/validate-subfolder-hierarchy.mjs",
+  "tools/checks/validate-ui-design.mjs",
+  "tools/checks/validate-artists-sweep.mjs",
+  "tools/checks/validate_sqlite_schema.py",
+  "tools/checks/verify-rust.mjs",
+  "tools/bench/browsing/budgets.json",
+  "tools/bench/browsing/desktop-scroll-trace.mjs",
   "tools/bench/managed-library-lifecycle-bench.mjs",
   "tools/bench/plugin-runtime-bench.mjs",
   "tools/bench/sync-orchestration-bench.mjs",
   "tools/bench/sync-integration-bench.mjs",
   "tools/bench/renderer-sync-performance.mjs",
-  "tools/checks/desktop-harness-lib.mjs",
-  "tools/checks/desktop-os-backdrop.mjs",
   "tools/build/build-bundled-plugins.mjs",
   "tools/build/plugin-artifacts.mjs",
   "tools/build/plugin-artifacts.test.mjs",
   "tools/build/generate-desktop-icon.mjs",
+  "tools/build/generate-identity-typography.py",
   "tools/build/package-desktop.mjs",
-  "tools/checks/sync-integration.mjs",
-  "tools/checks/sync-fault-matrix.json",
-  "tools/checks/sync-fault-matrix.mjs",
-  "tools/checks/sync-release.mjs",
-  "tools/checks/sync-release-lib.mjs",
-  "tools/checks/sync-legacy-absence.mjs",
   "tools/dev/managed-library-harness.mjs",
   "tools/dev/run-dev.mjs"
 ];
@@ -854,14 +889,27 @@ for (const scriptName of [
   "check:sync-integration",
   "check:sync-legacy-absence",
   "check:desktop-os-backdrop",
+  "check:plugin-ui-desktop",
   "bench:sync-integration",
   "bench:renderer-sync",
   "check:sync-release",
   "check:plugin-artifacts",
+  "test:fast",
+  "test:node",
+  "test:web:unit",
+  "test:web:integration",
+  "test:visual",
   "test"
 ]) {
-  if (!packageJson.scripts?.[scriptName]) {
+  const command = packageJson.scripts?.[scriptName];
+  if (!command) {
     fail(`package.json missing script ${scriptName}`);
+  }
+}
+for (const [name, command] of Object.entries(packageJson.scripts)) {
+  for (const [, entry] of command.matchAll(/(?:^|\s)(\S+\.mjs)(?=\s|$)/g)) {
+    if (entry.startsWith(".tmp/")) fail(`${name} cannot depend on temporary files`);
+    requireFile(entry);
   }
 }
 
@@ -943,7 +991,7 @@ for (const marker of ["cargo:rerun-if-changed", "OUT_DIR", "bundled-plugins/.inv
 for (const marker of ["--external-plugin", "assertNoLinks", "manifestSha256", "assertSelectedInventory"]) {
   if (!artifactRules.includes(marker)) fail(`artifact validation missing ${marker}`);
 }
-for (const source of [artifactBuilder, readText("tools/checks/sync-release.mjs")]) {
+for (const source of [artifactBuilder, readText("tests/sync/sync-release.mjs")]) {
   if (["mangoo-onedrive-provider", "com.mangoo.onedrive", "MANGOO_ONEDRIVE_"].some((marker) => source.includes(marker))) fail("Host build/release tooling must not depend on a vendor-specific Provider");
 }
 const retiredBundledClientIdVariable = ["MANGOO", "BUNDLED", "ONEDRIVE", "CLIENT", "ID"].join("_");
@@ -954,7 +1002,7 @@ for (const sourcePath of [
   "crates/core/src/host_registry.rs",
   "packages/core-client/src/generated-contract.ts",
   "tools/build/build-bundled-plugins.mjs",
-  "tools/checks/sync-release.mjs",
+  "tests/sync/sync-release.mjs",
   "tools/dev/run-prod.mjs",
 ]) {
   if (readText(sourcePath).includes(retiredBundledClientIdVariable)) {

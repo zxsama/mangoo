@@ -1,10 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import process from "node:process";
 
 const root = process.cwd();
-const cargoHome = process.env.CARGO_HOME ?? path.join(process.env.USERPROFILE ?? "", ".cargo");
+const cargoHome = process.env.CARGO_HOME ?? path.join(homedir(), ".cargo");
 
 const rustcCandidates = ["rustc"];
 const cargoCandidates = ["cargo"];
@@ -20,7 +21,7 @@ if (process.platform === "win32") {
 function commandVersion(command) {
   const result = spawnSync(command, ["--version"], {
     encoding: "utf8",
-    shell: command === "rustc" || command === "cargo"
+    windowsHide: true
   });
 
   if (result.error || result.status !== 0) {
@@ -46,7 +47,7 @@ function run(command, args) {
   const result = spawnSync(command, args, {
     cwd: root,
     stdio: "inherit",
-    shell: command === "cargo" || command === "rustc"
+    windowsHide: true
   });
 
   if (result.error) {
@@ -67,13 +68,14 @@ const rustc = findCommand(rustcCandidates);
 const cargo = findCommand(cargoCandidates);
 
 if (!rustc || !cargo) {
-  console.log("SKIP: Rust toolchain unavailable; install rustc/cargo to enable cargo checks");
-  process.exit(0);
+  console.error("FAIL: Rust verification requires rustc and cargo. Use npm run test:node for Node/Python checks only.");
+  process.exit(1);
 }
 
 console.log(`PASS: ${rustc.version}`);
 console.log(`PASS: ${cargo.version}`);
 
-run(process.execPath, ["tools/build/build-bundled-plugins.mjs"]);
+process.env.PATH = [process.env.PATH, path.join(cargoHome, "bin")].filter(Boolean).join(path.delimiter);
 run(cargo.command, ["fmt", "--all", "--check"]);
+run(process.execPath, ["tools/build/build-bundled-plugins.mjs"]);
 run(cargo.command, ["test", "--workspace"]);

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 
 const root = process.cwd();
-const scriptPath = path.join(root, "tools", "dev", "artists-million-desktop-sweep.mjs");
+const scriptPath = path.join(root, "tools", "bench", "browsing", "artists-million-desktop-sweep.mjs");
 const script = readFileSync(scriptPath, "utf8");
 
 function fail(message) {

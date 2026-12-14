@@ -12,6 +12,7 @@ Mangoo is a Windows-first, contract-first local media browser. The main stack is
 - `packages/core-client/`: TypeScript Core API client/types boundary.
 - Multi-library: Desktop starts one Host Core from `MANGOO_HOST_DB_PATH` + `MANGOO_LIBRARIES_DIR`. Core owns the registry, managed-root identity/journals, and atomic active-Library runtime; switching uses the `/libraries/{libraryUuid}/activate` API without restarting Core or reloading the renderer. Web uses `@mangoo/core-client` for Library lifecycle and ordinary mutations carry the active context revision.
 - `tools/checks/`: fast structure, contract, schema, desktop, web, and UI-design checks.
+- `tests/` holds cross-package scenarios and their shared helpers. See the [scenario index](tests/README.md).
 - `tools/bench/`: heavier benchmark harnesses and generated-data tooling.
 - `docs/`: durable architecture, product, design, plans, benchmark reports, and release documentation.
 
@@ -22,6 +23,8 @@ Keep the repository root clean. Root-level files are only for repository entrypo
 - Put durable documentation under `docs/`.
 - Put implementation plans and design work under `docs/superpowers/plans/` or `docs/superpowers/specs/`.
 - Put fast validation tooling under `tools/checks/`.
+- Keep package tests with their owners. Put Web logic in `apps/web/tests/unit/`, renderer and process tests in `apps/web/tests/integration/`, and shared pages in `apps/web/tests/fixtures/`.
+- Keep visual harness source in `tests/visual/` and generated output under `.tmp/visual-check/`.
 - Put benchmark and reproducible experiment tooling under `tools/bench/`.
 - Put temporary logs, screenshots, generated visual-check output, local databases, and scratch files under ignored folders such as `.tmp/`, `tmp/`, `.data/`, `.serena/`, or tool-specific ignored result directories.
 - Do not commit `node_modules/`, `target/`, build output, SQLite databases, transient logs, benchmark result dumps, Serena cache/log files, or generated thumbnail/cache artifacts.
@@ -31,15 +34,17 @@ Keep the repository root clean. Root-level files are only for repository entrypo
 Run from the repository root.
 
 - `npm run dev`: start Vite, build desktop main, and launch Electron/Core dev harness.
-- `npm test`: full verification gate: structure, contracts, Core client, desktop, web, UI design, SQLite schema, and Rust checks.
+- `npm run test:fast` runs the boundaries, contracts, SQLite schema, tooling, Core client tests and Web logic without Electron or Rust.
+- `npm run test:node` includes the fast tier, typechecks, SDK, plugin and Desktop tests. It does not launch Electron.
+- `npm test` includes the Node tier, serial Web integration fixtures, Rust formatting and workspace tests. It requires the Rust toolchain.
 - `npm run check:structure`: required directory, script, and boundary checks.
 - `npm run check:core-api`: validate OpenAPI/Core API alignment.
 - `npm run check:core-client`: validate `@mangoo/core-client` contract alignment, typecheck, and tests.
-- `npm run check:desktop`: desktop boundary validation and TypeScript typecheck.
-- `npm run check:web`: web boundary validation and TypeScript typecheck.
+- `npm run check:desktop` validates the desktop boundary, types, process and bridge tests.
+- `npm run check:web` validates the Web boundary, types, unit and integration tests. Run just one group with `npm run test:web:unit` or `npm run test:web:integration`.
 - `npm run check:ui-design`: acrylic/frosted-glass / desktop shell / UI design guardrails.
 - `npm run check:schema`: apply migrations to a temporary SQLite DB and verify schema/indexes.
-- `npm run check:rust`: `cargo fmt --all --check` and `cargo test --workspace` when Rust is available.
+- `npm run check:rust` checks formatting, prepares debug plugin artifacts and runs `cargo test --workspace`.
 
 Workspace-scoped commands:
 
@@ -49,11 +54,7 @@ Workspace-scoped commands:
 - `cargo test -p mangoo-core <test_name>`
 - `cargo run -p mangoo-core` with `MANGOO_SESSION_TOKEN` set.
 
-Desktop glass regressions require the explicit OS-backdrop harness:
-
-```powershell
-$env:MANGOO_VISUAL_OS_BACKDROP='1'; node .tmp\visual-check\desktop-ui-regression.mjs; Remove-Item Env:\MANGOO_VISUAL_OS_BACKDROP
-```
+Desktop glass regressions require `npm run test:visual` on Windows. This enables the full OS-backdrop harness and can activate windows.
 
 ## Coding Style & Naming Conventions
 
@@ -82,7 +83,7 @@ The approved UI direction is documented in `docs/superpowers/specs/2026-05-16-ma
 
 ## Testing Guidelines
 
-Code and tests move together.
+Code and tests move together. Follow [the testing strategy](docs/testing-strategy.md). Use a focused test for a local edit, `test:fast` for short feedback, or `test:node` for shared TypeScript changes. Each broader tier includes the preceding one. Avoid running them back to back on the same revision. Keep GUI, large data and release checks explicit.
 
 - New directory: update `docs/project-structure.md` and `tools/checks/validate-structure.mjs`.
 - New API path: update OpenAPI first, then client/Core/UI, then checks.

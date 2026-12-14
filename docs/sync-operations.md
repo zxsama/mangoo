@@ -10,12 +10,13 @@ metadata.
 Run these from a clean commit:
 
 ```powershell
-npm run check:sync-integration
-npm run check:desktop-os-backdrop
-node tools/bench/renderer-sync-performance.mjs --output .tmp/sync-release/renderer-evidence.json
-node tools/bench/sync-integration-bench.mjs --renderer-evidence .tmp/sync-release/renderer-evidence.json
-node tools/checks/sync-release.mjs --renderer-evidence .tmp/sync-release/renderer-evidence.json
+npm run check:sync-release
 ```
+
+For development, run `npm run check:sync-integration` or the relevant
+[focused check](testing-strategy.md). The release script collects its own
+renderer evidence on Windows. Standalone local measurements lack the archive
+identity required by the release benchmark.
 
 Raw data is written to the ignored `.tmp/sync-release/<run-id>/` directory.
 `check:sync-release` archives `HEAD`, hashes the archive, extracts it into an

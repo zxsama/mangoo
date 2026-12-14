@@ -1,4 +1,5 @@
-import { app, BrowserWindow } from "electron";
+import { app } from "electron";
+import { createRendererWindow } from "./rendererWindow.mjs";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -10,17 +11,11 @@ const outputDir = process.env.MANGOO_SINGLE_OUTLINE_CAPTURE_DIR;
 async function main() {
 try {
   await app.whenReady();
-  window = new BrowserWindow({ show: true, opacity: 0, skipTaskbar: true, width: 800, height: 800, webPreferences: { backgroundThrottling: false } });
+  window = await createRendererWindow({ width: 800, height: 800 });
   await window.loadURL(process.argv[2]);
   const run = (source) => window.webContents.executeJavaScript(source, true);
   await delay(500);
-  window.webContents.debugger.attach("1.3");
-  // This fixture asserts renderer focus styling, not native window activation.
-  // Keep unrelated desktop focus changes from resetting :focus-visible midway;
-  // native activation and acrylic are verified by the separate desktop pass.
-  await window.webContents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
   const key = async (key) => {
-    window.focus();
     await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", key, code: key, windowsVirtualKeyCode: key === "Tab" ? 9 : 27 });
     await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", key, code: key });
     await delay(60);

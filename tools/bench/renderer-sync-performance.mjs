@@ -4,8 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
-import { launchDesktopHarness, stopDesktopHarness } from "../checks/desktop-harness-lib.mjs";
-import { createRunDirectory, hashJson, root, runId as createRunId, writeJson } from "../checks/sync-release-lib.mjs";
+import { launchDesktopHarness, stopDesktopHarness } from "../../tests/support/desktop-harness.mjs";
+import { createRunDirectory, hashJson, root, runId as createRunId, writeJson } from "../../tests/support/run-evidence.mjs";
 
 function parseArgs(argv) {
   const options = { output: null, quick: false, port: 9510 };
