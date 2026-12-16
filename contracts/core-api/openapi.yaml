@@ -1403,6 +1403,44 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /media/{fileId}/custom-thumbnail:
+    put:
+      operationId: setCustomThumbnail
+      description: Replace the Library cover using a PNG, JPEG or WebP up to 12 MiB. Does not modify the source. Independent from generated caches.
+      parameters:
+        - $ref: "#/components/parameters/fileId"
+      requestBody:
+        required: true
+        content:
+          image/jpeg:
+            schema: { type: string, format: binary }
+          image/png:
+            schema: { type: string, format: binary }
+          image/webp:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: Updated media record with a versioned custom cover.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MediaRecord" }
+        "404": { description: File missing. }
+        "409": { description: Active Library changed. }
+        "413": { description: Upload too large. }
+        "415": { description: Invalid or unsupported image. }
+    delete:
+      operationId: resetCustomThumbnail
+      description: Restore the generated thumbnail or format icon without changing the original.
+      parameters:
+        - $ref: "#/components/parameters/fileId"
+      responses:
+        "200":
+          description: Updated media record.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MediaRecord" }
+        "404": { description: File missing. }
+        "409": { description: Active Library changed. }
   /media/{fileId}/thumbnail:
     get:
       operationId: getThumbnail
@@ -1444,7 +1482,7 @@ paths:
         - name: v
           in: query
           required: false
-          description: Media contentVersion. A lowercase 64-digit hex fingerprint must match the current file. Unversioned reads and legacy cache hints do not receive immutable caching.
+          description: Media customThumbnailVersion if set, otherwise contentVersion. A lowercase 64-digit hex fingerprint must match the current thumbnail. Unversioned reads and legacy cache hints do not receive immutable caching.
           schema:
             type: string
         - name: sessionOnly
@@ -5429,6 +5467,9 @@ components:
           type: integer
         mtime:
           type: integer
+        customThumbnailVersion:
+          type: string
+          description: Digest of a user-selected cover. When present, use it instead of contentVersion for thumbnail blob reads only.
         contentVersion:
           type: string
           description: Opaque local cache identity, including same-size rewrites within one second.

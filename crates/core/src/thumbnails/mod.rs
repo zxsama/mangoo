@@ -274,6 +274,51 @@ pub fn generate_image_thumbnail_bytes(source_path: &Path) -> anyhow::Result<Gene
     generate_image_thumbnail_bytes_with_checkpoint(source_path, || Ok(()))
 }
 
+pub(crate) fn custom_thumbnail(bytes: &[u8]) -> anyhow::Result<GeneratedThumbnail> {
+    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+    let format = image::guess_format(bytes)?;
+    anyhow::ensure!(
+        matches!(
+            format,
+            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP
+        ),
+        "unsupported cover image"
+    );
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(160 * 1024 * 1024);
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    anyhow::ensure!(
+        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 32_000_000,
+        "cover pixel limit"
+    );
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let rgba = if image.width().max(image.height()) > 640 {
+        image.thumbnail(640, 640).into_rgba8()
+    } else {
+        image.into_rgba8()
+    };
+    let data = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
+        .encode(85.0)
+        .to_vec();
+    Ok(GeneratedThumbnail {
+        width: rgba.width() as i64,
+        height: rgba.height() as i64,
+        byte_size: data.len() as i64,
+        data,
+        source_width: width as i64,
+        source_height: height as i64,
+    })
+}
+
 pub fn generate_image_thumbnail_bytes_with_checkpoint(
     source_path: &Path,
     mut checkpoint: impl FnMut() -> anyhow::Result<()>,

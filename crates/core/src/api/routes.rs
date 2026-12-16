@@ -173,6 +173,7 @@ pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/media/{fileId}",
     "/api/media/{fileId}/position",
     "/api/media/{fileId}/thumbnail",
+    "/api/media/{fileId}/custom-thumbnail",
     "/api/media/{fileId}/thumbnail/blob",
     "/api/thumbnails/blobs",
     "/api/thumbnails/states",
@@ -1044,6 +1045,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/media/:file_id", get(get_media))
         .route("/api/media/:file_id/position", get(get_media_position))
         .route("/api/media/:file_id/thumbnail", get(get_thumbnail))
+        .route("/api/media/:file_id/custom-thumbnail", put(set_custom_thumbnail)
+            .delete(reset_custom_thumbnail).layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)))
         .route(
             "/api/media/:file_id/thumbnail/blob",
             get(get_thumbnail_blob),
@@ -7520,6 +7523,54 @@ async fn get_media_position(
     Ok(Json(MediaPositionResponse { index }))
 }
 
+async fn set_custom_thumbnail(
+    State(state): State<AppState>,
+    Path(file_id): Path<i64>,
+    bytes: axum::body::Bytes,
+) -> ApiResult<Json<MediaRecord>> {
+    let permit = state
+        .preview_decode_gate()?
+        .acquire_owned()
+        .await
+        .map_err(|_| CoreError::not_found("Library unavailable".into()))?;
+    let cover = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::thumbnails::custom_thumbnail(&bytes)
+    })
+    .await
+    .map_err(|_| CoreError::internal("Cover processing failed".into()))?
+    .map_err(|_| {
+        CoreError::coded(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_cover",
+            "Choose a PNG, JPEG or WebP cover of up to 32 megapixels.".into(),
+        )
+    })?;
+    save_custom_thumbnail(state, file_id, Some(cover)).await
+}
+
+async fn reset_custom_thumbnail(
+    State(state): State<AppState>,
+    Path(file_id): Path<i64>,
+) -> ApiResult<Json<MediaRecord>> {
+    save_custom_thumbnail(state, file_id, None).await
+}
+
+async fn save_custom_thumbnail(
+    state: AppState,
+    file_id: i64,
+    cover: Option<crate::thumbnails::GeneratedThumbnail>,
+) -> ApiResult<Json<MediaRecord>> {
+    let browse = state.resources()?.browse.clone();
+    let item = run_shared_database(state, move |db| {
+        db.set_custom_thumbnail(file_id, cover)?
+            .ok_or_else(|| CoreError::not_found("File unavailable".into()))
+    })
+    .await?;
+    browse.thumbnail_published(file_id);
+    Ok(Json(item))
+}
+
 async fn get_thumbnail(
     State(state): State<AppState>,
     Path(file_id): Path<i64>,
@@ -12903,6 +12954,101 @@ mod tests {
             .await
             .unwrap();
         assert!(tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn custom_thumbnail_survives_cache_clear_and_restores_automatic_state() {
+        let database = test_database();
+        let (_, ids) = seed_media_files_in_one_root(&database, &["book.epub", "clip.mp4"]);
+        let id = ids[0];
+        database
+            .connection_for_fsops()
+            .execute("DELETE FROM media WHERE file_id=?1", [id])
+            .unwrap();
+        database
+            .connection_for_fsops()
+            .execute("UPDATE files SET ext='.epub' WHERE id=?1", [id])
+            .unwrap();
+        let original = database.get_media(id).unwrap().unwrap().content_version;
+        let state = AppState::new(database);
+        let app = router(state.clone());
+        let path = format!("/api/media/{id}/custom-thumbnail");
+        let request = |method: &str, url: &str, bytes: Vec<u8>| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(url)
+                    .header("content-type", "image/png")
+                    .body(Body::from(bytes))
+                    .unwrap(),
+            )
+        };
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(800, 400)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let put = request("PUT", &path, png.into_inner()).await.unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let item = response_json(put).await;
+        assert_eq!(item["contentVersion"], original);
+        assert_eq!(item["thumbnailState"], "ready");
+        assert_eq!(item["presentation"]["thumbnail"], "available");
+        let version = item["customThumbnailVersion"].as_str().unwrap();
+        assert_eq!(version.len(), 64);
+        let bad = request("PUT", &path, b"not an image".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        state
+            .writer()
+            .unwrap()
+            .write(|db| db.clear_thumbnail_cache())
+            .await
+            .unwrap();
+        let detail = request("GET", &format!("/api/media/{id}/thumbnail"), vec![])
+            .await
+            .unwrap();
+        let thumbnail = response_json(detail).await;
+        assert_eq!(thumbnail["state"], "ready");
+        assert_eq!(thumbnail["width"], 640);
+        assert_eq!(thumbnail["height"], 320);
+        let blob_url = format!("/api/media/{id}/thumbnail/blob?v={version}");
+        let stale = request(
+            "GET",
+            &format!("/api/media/{id}/thumbnail/blob?v={original}"),
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+        let image = request("GET", &blob_url, vec![]).await.unwrap();
+        assert_eq!(image.headers()[header::CONTENT_TYPE], "image/webp");
+        let data = to_bytes(image.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(&data[8..12], b"WEBP");
+        let multi = request(
+            "GET",
+            &format!("/api/thumbnails/blobs?fileIds={id}&versions={version}"),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let parts = to_bytes(multi.into_body(), 1024 * 1024).await.unwrap();
+        assert!(parts.windows(4).any(|part| part == b"WEBP"));
+        for url in ["/api/media", "/api/search?extension=epub"] {
+            let result = response_json(request("GET", url, vec![]).await.unwrap()).await;
+            assert!(result["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == id && item["customThumbnailVersion"] == version));
+        }
+        let deleted = response_json(request("DELETE", &path, vec![]).await.unwrap()).await;
+        assert!(deleted.get("customThumbnailVersion").is_none());
+        assert_eq!(deleted["thumbnailState"], "unavailable");
+        assert_eq!(
+            request("GET", &blob_url, vec![]).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]

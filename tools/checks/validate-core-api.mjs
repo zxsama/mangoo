@@ -87,6 +87,7 @@ const expectedAxumRoutes = [
   "/api/media/:file_id",
   "/api/media/:file_id/position",
   "/api/media/:file_id/thumbnail",
+  "/api/media/:file_id/custom-thumbnail",
   "/api/thumbnails/cache/failures",
   "/api/media/:file_id/preview",
   "/api/media/:file_id/text-preview",

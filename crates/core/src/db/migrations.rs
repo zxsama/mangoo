@@ -96,3 +96,5 @@ pub const FOLDER_KIND_COUNTS_MIGRATION: &str =
 pub const SMALL_IMAGE_INDEX_MIGRATION: &str =
     include_str!("../../migrations/0050_small_image_index.sql");
 pub const FORMAT_FILTER_MIGRATION: &str = include_str!("../../migrations/0051_format_filter.sql");
+pub const CUSTOM_THUMBNAILS_MIGRATION: &str =
+    include_str!("../../migrations/0052_custom_thumbnails.sql");

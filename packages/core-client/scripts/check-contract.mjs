@@ -492,6 +492,8 @@ assertInterfaceMatchesSchema("MediaRecord");
 assertInterfaceMatchesSchema("PlaybackSession");
 assertInterfaceMatchesSchema("PlaybackCompatibility");
 assertInterfaceMatchesSchema("TextPreviewResponse");
+assertOperationRoute("setCustomThumbnail", "put", "/media/{fileId}/custom-thumbnail");
+assertOperationRoute("resetCustomThumbnail", "delete", "/media/{fileId}/custom-thumbnail");
 assertOperationRoute("getTextPreview", "get", "/media/{fileId}/text-preview");
 assertOperationRoute("getPlaybackCompatibility", "get", "/playback-sessions/{sessionId}/compatibility");
 assertOperationRoute("getPlaybackSegment", "get", "/playback-sessions/{sessionId}/segments/{index}");

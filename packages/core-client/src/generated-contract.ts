@@ -580,6 +580,7 @@ export interface MediaRecord {
   size: number;
   mtime: number;
   contentVersion?: string;
+  customThumbnailVersion?: string;
   kind?: string | null;
   presentation?: FilePresentation;
   width?: number | null;

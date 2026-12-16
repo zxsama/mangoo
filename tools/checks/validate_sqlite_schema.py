@@ -83,6 +83,7 @@ MIGRATIONS = [
     ROOT / "crates" / "core" / "migrations" / "0049_folder_kind_counts.sql",
     ROOT / "crates" / "core" / "migrations" / "0050_small_image_index.sql",
     ROOT / "crates" / "core" / "migrations" / "0051_format_filter.sql",
+    ROOT / "crates" / "core" / "migrations" / "0052_custom_thumbnails.sql",
 ]
 
 TASK_PROGRESS_COLUMNS = {
@@ -117,6 +118,7 @@ REQUIRED_TABLES = {
     "file_operations",
     "media_fts",
     "thumb_blobs",
+    "custom_thumbnails",
     "preview_blobs",
     "preview_failures",
     "notification_operation_heads",
@@ -219,6 +221,7 @@ REQUIRED_INDEXES = {
     "idx_file_operations_status_created",
     "idx_thumb_blobs_profile_updated_at",
     "idx_thumb_blobs_metadata",
+    "idx_custom_thumbnails_metadata",
     "idx_media_grid_small",
     "idx_files_root_extension_mtime",
     "idx_preview_blobs_updated_at",
@@ -1604,12 +1607,23 @@ def verify_thumbnail_worker_queues(conn: sqlite3.Connection) -> None:
             fail(f"expected bounded ordered thumbnail queue lookup on {name}: {plan}")
 
 
-def verify_thumbnail_metadata_index(conn: sqlite3.Connection) -> None:
+def verify_format_filter_index(conn: sqlite3.Connection) -> None:
     if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=51").fetchone():
         fail("format filter migration was not recorded")
     assert_query_plan_uses(conn, """SELECT id FROM files WHERE status='active' AND root_id=?
         AND lower(ltrim(ext, '.')) IN (?) ORDER BY mtime DESC, id DESC LIMIT 100""",
         (1, "mp4"), "idx_files_root_extension_mtime")
+
+
+def verify_thumbnail_metadata_index(conn: sqlite3.Connection) -> None:
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=52").fetchone():
+        fail("custom thumbnail migration was not recorded")
+    fields = [row[1] for row in conn.execute("PRAGMA table_info(custom_thumbnails)")]
+    if fields != ["file_id", "version", "width", "height", "byte_size", "updated_at", "data"]:
+        fail(f"custom thumbnail metadata must precede its blob: {fields}")
+    foreign_keys = conn.execute("PRAGMA foreign_key_list(custom_thumbnails)").fetchall()
+    if not any(row[2:5] == ("files", "file_id", "id") and row[6] == "CASCADE" for row in foreign_keys):
+        fail("custom covers must follow permanent file removal")
     if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=50").fetchone():
         fail("small original image index migration was not recorded")
     small = ("SELECT file_id FROM media INDEXED BY idx_media_grid_small "
@@ -1623,6 +1637,8 @@ def verify_thumbnail_metadata_index(conn: sqlite3.Connection) -> None:
     plan = " | ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, ("[1,2]", "grid_320")))
     if "COVERING INDEX idx_thumb_blobs_metadata" not in plan or "b.data" in sql:
         fail(f"thumbnail state reads must use the covering metadata index: {plan}")
+    if "COVERING INDEX idx_custom_thumbnails_metadata" not in plan or "cover.data" in sql:
+        fail(f"custom cover state must use only its covering metadata index: {plan}")
 
 
 def verify_sync_query_plans(conn: sqlite3.Connection) -> None:
@@ -2176,6 +2192,7 @@ def main() -> None:
             if missing_indexes:
                 fail(f"missing indexes: {sorted(missing_indexes)}")
             verify_thumbnail_worker_queues(conn)
+            verify_format_filter_index(conn)
             verify_thumbnail_metadata_index(conn)
             verify_file_sort_indexes(conn, indexes)
             verify_sync_query_plans(conn)

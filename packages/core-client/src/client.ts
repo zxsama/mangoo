@@ -877,6 +877,15 @@ export function createCoreClient(config: CoreClientConfig) {
       requestNoContent(`/playback-sessions/${encodeURIComponent(sessionId)}`, {
         ...options, method: "DELETE", requestPriority: options.requestPriority ?? "interactive"
       }),
+    setCustomThumbnail: (fileId: number, image: Blob, options: CoreRequestOptions = {}) =>
+      request<MediaRecord>(`/media/${fileId}/custom-thumbnail`, {
+        ...options, method: "PUT", headers: { "content-type": image.type || "application/octet-stream" },
+        body: image, requestPriority: options.requestPriority ?? "interactive"
+      }),
+    resetCustomThumbnail: (fileId: number, options: CoreRequestOptions = {}) =>
+      request<MediaRecord>(`/media/${fileId}/custom-thumbnail`, {
+        ...options, method: "DELETE", requestPriority: options.requestPriority ?? "interactive"
+      }),
     getTextPreview: (fileId: number, options: CoreRequestOptions = {}) =>
       request<TextPreviewResponse>(`/media/${fileId}/text-preview`, {
         ...options, requestPriority: options.requestPriority ?? "interactive"

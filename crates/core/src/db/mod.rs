@@ -484,6 +484,8 @@ pub struct MediaRecord {
     pub size: i64,
     pub mtime: i64,
     pub content_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_thumbnail_version: Option<String>,
     pub kind: Option<String>,
     pub presentation: FilePresentation,
     pub width: Option<i64>,
@@ -1211,26 +1213,44 @@ impl Database {
         Ok(())
     }
     fn project_decoder_media(&self, media: &mut MediaRecord) -> anyhow::Result<()> {
-        if FilePresentation::builtin(media.kind.as_deref()).thumbnail != "unavailable" {
+        if media.custom_thumbnail_version.is_some() {
+            media.presentation.thumbnail = "available";
+            media.thumbnail_state = Some("ready".into());
+            media.thumbnail_cache_key = None;
+            if media.kind.is_none() {
+                media.presentation.generation = self.decoder_snapshot().generation;
+            }
+            return Ok(());
+        }
+        if media.presentation.thumbnail != "unavailable" {
             return Ok(());
         }
         let snapshot = self.decoder_snapshot();
         media.presentation.generation = snapshot.generation;
-        if snapshot
-            .matching(
+        let purpose = crate::plugins::decoder::DecoderPurpose::Thumbnail;
+        let available = snapshot.matching(&media.ext, purpose).is_some();
+        // The window query already normalized source identity. Only a terminal
+        // result can require a decoder provenance lookup.
+        if matches!(media.thumbnail_state.as_deref(), Some("ready" | "failed"))
+            && !self.decoder_cache_matches_candidates(
+                media.id,
+                GRID_320_PROFILE,
+                &media.content_version,
+                &snapshot,
                 &media.ext,
-                crate::plugins::decoder::DecoderPurpose::Thumbnail,
-            )
-            .is_some()
+                purpose,
+                media.thumbnail_state.as_deref() == Some("failed"),
+            )?
         {
-            media.presentation.thumbnail = "available";
+            media.thumbnail_state = None;
         }
-        if let Some(thumbnail) = self.get_thumbnail(media.id, GRID_320_PROFILE)? {
-            if thumbnail.state == "ready" {
-                media.presentation.thumbnail = "available";
+        if available || media.thumbnail_state.as_deref() == Some("ready") {
+            media.presentation.thumbnail = "available";
+            if media.thumbnail_state.is_none() {
+                media.thumbnail_state = Some("pending".into());
             }
-            media.thumbnail_state = Some(thumbnail.state);
-            media.thumbnail_cache_key = thumbnail.cache_key;
+        } else {
+            media.thumbnail_state = Some("unavailable".into());
         }
         Ok(())
     }
@@ -2099,6 +2119,10 @@ impl Database {
         if !self.migration_applied(51)? {
             self.connection
                 .execute_batch(migrations::FORMAT_FILTER_MIGRATION)?;
+        }
+        if !self.migration_applied(52)? {
+            self.connection
+                .execute_batch(migrations::CUSTOM_THUMBNAILS_MIGRATION)?;
         }
         self.backfill_media_fts_if_empty()?;
         self.checkpoint_wal_if_larger_than(WAL_TRUNCATE_THRESHOLD_BYTES)?;
@@ -4816,44 +4840,49 @@ impl Database {
     }
 
     pub fn get_media(&self, file_id: i64) -> anyhow::Result<Option<MediaRecord>> {
-        let media = {
-            let mut statement = self.connection.prepare(
-                r#"
-                SELECT files.id, files.root_id, files.folder_id, files.name, files.ext,
-                       files.size, files.mtime, media.kind, media.width, media.height,
-                       media.duration_ms, media.codec,
-                       media.preview_placeholder, media.preview_placeholder_format,
-                       media.metadata_status, files.cache_file_key,
-                       thumbs.profile, thumbs.state, thumbs.short_side_px,
-                       thumbs.output_format, thumbs.cache_key, thumbs.width, thumbs.height,
-                       thumbs.byte_size, thumbs.error, thumbs.source_fingerprint, thumbs.served_by,
-                       thumbs.updated_at,
-                       user_metadata.rating, user_metadata.favorite, user_metadata.note
-                FROM files
-                LEFT JOIN media ON media.file_id = files.id
-                LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'
-                LEFT JOIN user_metadata ON user_metadata.file_id = files.id
-                JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
-                WHERE files.id = ?1 AND files.status = 'active'
-                "#,
-            )?;
-            let mut rows = statement.query([file_id])?;
-            let Some(row) = rows.next()? else {
-                return Ok(None);
-            };
-            let mut media = media_from_row(row)?;
-            let rating: Option<i64> = row.get(28)?;
-            let favorite: Option<i64> = row.get(29)?;
-            let note: Option<String> = row.get(30)?;
-            media.rating = rating;
-            media.favorite = favorite.map(|value| value != 0).unwrap_or(false);
-            media.note = note;
-            media
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {MEDIA_WINDOW_FIELDS}, user_metadata.rating, user_metadata.favorite, user_metadata.note
+             FROM files
+             LEFT JOIN media ON media.file_id = files.id
+             LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'
+             LEFT JOIN user_metadata ON user_metadata.file_id = files.id
+             JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
+             WHERE files.id = ?1 AND files.status = 'active'"
+        ))?;
+        let Some(mut media) = statement
+            .query_row([file_id], search_media_from_row)
+            .optional()?
+        else {
+            return Ok(None);
         };
-        let mut media = media;
         media.tag_ids = self.list_file_tag_ids(file_id)?;
         self.project_decoder_media(&mut media)?;
         Ok(Some(media))
+    }
+
+    pub(crate) fn set_custom_thumbnail(
+        &self,
+        file_id: i64,
+        cover: Option<crate::thumbnails::GeneratedThumbnail>,
+    ) -> anyhow::Result<Option<MediaRecord>> {
+        use sha2::{Digest, Sha256};
+        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM files f JOIN roots r ON r.id=f.root_id WHERE f.id=?1 AND f.status='active' AND r.enabled=1)", [file_id], |row| row.get::<_, bool>(0))? {
+            return Ok(None);
+        }
+        if let Some(cover) = cover {
+            let version = format!("{:x}", Sha256::digest(&cover.data));
+            tx.execute("INSERT INTO custom_thumbnails(file_id, version, width, height, byte_size, updated_at, data)
+                        VALUES(?1,?2,?3,?4,?5,?6,?7)
+                        ON CONFLICT(file_id) DO UPDATE SET version=excluded.version, width=excluded.width, height=excluded.height,
+                        byte_size=excluded.byte_size, updated_at=excluded.updated_at, data=excluded.data",
+                rusqlite::params![file_id, version, cover.width, cover.height, cover.byte_size, unix_timestamp_millis(), cover.data])?;
+        } else {
+            tx.execute("DELETE FROM custom_thumbnails WHERE file_id=?1", [file_id])?;
+        }
+        let updated = self.get_media(file_id)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// A viewport needs metadata from the actual blob, never its compressed bytes.
@@ -4872,7 +4901,8 @@ impl Database {
                    f.id, f.root_id, f.folder_id, f.name, f.size, f.mtime, f.cache_file_key,
                    m.kind, m.width, m.height, m.metadata_status,
                    b.width, b.height, b.byte_size, b.output_format,
-                   task.id, task.attempt_generation, task.priority, task.status = 'pending'
+                   task.id, task.attempt_generation, task.priority, task.status = 'pending',
+                   cover.width, cover.height, cover.byte_size, cover.updated_at
             FROM json_each(?1) ids
             JOIN files f ON f.id = ids.value AND f.status = 'active'
             JOIN roots r ON r.id = f.root_id AND r.enabled = 1
@@ -4880,6 +4910,8 @@ impl Database {
             LEFT JOIN thumbs t ON t.file_id = f.id AND t.profile = ?2
             LEFT JOIN thumb_blobs b INDEXED BY idx_thumb_blobs_metadata
               ON t.state = 'ready' AND b.file_id = f.id AND b.profile = ?2
+            LEFT JOIN custom_thumbnails cover INDEXED BY idx_custom_thumbnails_metadata
+              ON cover.file_id = f.id AND ?2 = 'grid_320'
             LEFT JOIN tasks task ON task.id = CASE WHEN t.state = 'queued' THEN (
                 SELECT id FROM tasks
                 WHERE kind = 'thumbnail' AND file_id = f.id AND status IN ('pending', 'running')
@@ -4894,6 +4926,26 @@ impl Database {
         let mut snapshots = Vec::with_capacity(file_ids.len());
         while let Some(row) = rows.next()? {
             let mut thumbnail = thumbnail_from_row(row, profile)?;
+            if let Some(width) = row.get::<_, Option<i64>>(32)? {
+                thumbnail.state = "ready".into();
+                thumbnail.output_format = GENERATED_FORMAT.into();
+                thumbnail.served_by = Some("db_blob".into());
+                thumbnail.updated_at = row.get(35)?;
+                thumbnail.cache_key = None;
+                thumbnail.error = None;
+                let blob = Some(ThumbBlobMetadata {
+                    width,
+                    height: row.get(33)?,
+                    byte_size: row.get(34)?,
+                    output_format: GENERATED_FORMAT.into(),
+                });
+                snapshots.push(ThumbnailSnapshot {
+                    thumbnail,
+                    blob,
+                    task: None,
+                });
+                continue;
+            }
             let source = thumbnail_source_from_row_at(row, 13)?;
             normalize_thumbnail_record_for_source(&mut thumbnail, &source);
             self.project_decoder_thumbnail(&mut thumbnail, &source)?;
@@ -7610,6 +7662,13 @@ impl Database {
     ) -> anyhow::Result<Vec<DisplayThumbBlob>> {
         let mut statement = self.connection.prepare_cached(
             r#"
+            SELECT cover.file_id, 'custom', 'image/webp', cover.data
+            FROM json_each(?1) requested
+            CROSS JOIN custom_thumbnails cover ON cover.file_id = json_extract(requested.value, '$[0]')
+            JOIN files f ON f.id=cover.file_id AND f.status='active'
+            JOIN roots r ON r.id=f.root_id AND r.enabled=1
+            WHERE ?2='grid_320' AND cover.version = coalesce(json_extract(requested.value, '$[1]'), cover.version)
+            UNION ALL
             SELECT b.file_id, m.kind, b.output_format, b.data
             FROM json_each(?1) requested
             CROSS JOIN thumb_blobs b ON b.file_id = json_extract(requested.value, '$[0]') AND b.profile = ?2
@@ -7617,7 +7676,8 @@ impl Database {
             JOIN roots r ON r.id = f.root_id AND r.enabled = 1
             JOIN thumbs t ON t.file_id = f.id AND t.profile = b.profile AND t.state = 'ready'
             LEFT JOIN media m ON m.file_id = f.id
-            WHERE t.source_fingerprint = coalesce(json_extract(requested.value, '$[1]'), t.source_fingerprint)
+            WHERE NOT EXISTS (SELECT 1 FROM custom_thumbnails c WHERE c.file_id = f.id AND ?2 = 'grid_320')
+              AND t.source_fingerprint = coalesce(json_extract(requested.value, '$[1]'), t.source_fingerprint)
               AND t.source_fingerprint = mangoo_thumb_fingerprint(
                   f.id, f.root_id, f.folder_id, f.name, f.size, f.mtime, f.cache_file_key, t.profile)
             "#,
@@ -7627,7 +7687,7 @@ impl Database {
         while let Some(row) = rows.next()? {
             let file_id = row.get(0)?;
             let kind = row.get::<_, Option<String>>(1)?;
-            if !matches!(kind.as_deref(), Some("image" | "video"))
+            if !matches!(kind.as_deref(), Some("image" | "video" | "custom"))
                 && !self
                     .get_thumbnail(file_id, profile)?
                     .is_some_and(|thumbnail| thumbnail.state == "ready")
@@ -8886,16 +8946,7 @@ impl Database {
 
         let sql = format!(
             r#"
-            SELECT files.id, files.root_id, files.folder_id, files.name, files.ext,
-                   files.size, files.mtime, media.kind, media.width, media.height,
-                   media.duration_ms, media.codec,
-                   media.preview_placeholder, media.preview_placeholder_format,
-                   media.metadata_status, files.cache_file_key,
-                   thumbs.profile, thumbs.state, thumbs.short_side_px,
-                   thumbs.output_format, thumbs.cache_key, thumbs.width, thumbs.height,
-                   thumbs.byte_size, thumbs.error, thumbs.source_fingerprint, thumbs.served_by,
-                   thumbs.updated_at,
-                   user_metadata.rating, user_metadata.favorite, user_metadata.note
+            SELECT {MEDIA_WINDOW_FIELDS}, user_metadata.rating, user_metadata.favorite, user_metadata.note
             FROM files{fts_join}
             LEFT JOIN media ON media.file_id = files.id
             LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'
@@ -10185,13 +10236,14 @@ const MEDIA_WINDOW_FIELDS: &str = r#"
             media.metadata_status, files.cache_file_key,
             thumbs.profile, thumbs.state, thumbs.short_side_px, thumbs.output_format, thumbs.cache_key,
             thumbs.width, thumbs.height, thumbs.byte_size, thumbs.error, thumbs.source_fingerprint,
-            thumbs.served_by, thumbs.updated_at"#;
+            thumbs.served_by, thumbs.updated_at,
+            (SELECT version FROM custom_thumbnails INDEXED BY idx_custom_thumbnails_metadata WHERE file_id=files.id)"#;
 
 fn search_media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
     let mut media = media_from_row(row)?;
-    media.rating = row.get(28)?;
-    media.favorite = row.get::<_, Option<bool>>(29)?.unwrap_or(false);
-    media.note = row.get(30)?;
+    media.rating = row.get(29)?;
+    media.favorite = row.get::<_, Option<bool>>(30)?.unwrap_or(false);
+    media.note = row.get(31)?;
     Ok(media)
 }
 
@@ -10234,6 +10286,7 @@ fn media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
         size,
         mtime,
         content_version: source.source_fingerprint(GRID_320_PROFILE),
+        custom_thumbnail_version: row.get(28)?,
         presentation: FilePresentation::builtin(kind.as_deref()),
         kind,
         width,
