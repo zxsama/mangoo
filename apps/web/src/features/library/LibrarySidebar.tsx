@@ -235,7 +235,9 @@ function TreeFileCount({ library, selected, stored, pending }: {
 }) {
   const useInventory = selected && library.showChildFolderContents && !library.searchActive;
   const inventory = useInventory ? library.inventoryCount : undefined;
-  const count = inventory ?? stored;
+  const count = selected && library.showChildFolderContents && library.inventoryCount != null
+    ? Math.max(stored, library.inventoryCount)
+    : stored;
   const counting = useInventory && library.countingFiles;
   const unconfirmed = count === 0 && (useInventory && library.loading || pending && inventory == null);
   if (counting || unconfirmed || !Number.isFinite(count) || count < 0) {
@@ -321,7 +323,7 @@ function RootNode({
           <FolderGlyph icon={root.icon} color={root.color} open={folderShowsOpenIcon({ expanded, knownChildless, selected })} size={18} />
           <span data-button-content className="tree-name">{root.displayName}</span>
           {root.reachable === false ? <FolderX size={14} className="tree-root-offline" aria-label="资源库离线" /> : null}
-          <TreeFileCount library={library} selected={selected} pending={pending} stored={root.fileCount} />
+          <TreeFileCount library={library} selected={selected} stored={root.fileCount ?? root.mediaCount} pending={pending || root.fileCount == null} />
         </button>
       </div>
       {expanded ? (
@@ -411,7 +413,7 @@ function FolderNode({
         >
           <FolderGlyph icon={folder.icon} color={folder.color} open={showsOpenIcon} size={18} />
           <span data-button-content className="tree-name">{folder.name}</span>
-          <TreeFileCount library={library} selected={selected} pending={pending} stored={folder.fileCount} />
+          <TreeFileCount library={library} selected={selected} stored={folder.fileCount ?? folder.mediaCount} pending={pending || folder.fileCount == null} />
         </button>
       </div>
       {expanded ? (
