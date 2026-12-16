@@ -38,18 +38,38 @@ function FilterChoice({ active, children, onClick }: {
   active: boolean; children: ReactNode; onClick: () => void;
 }) {
   return <button aria-checked={active} className="filter-menu-item" data-overlay-menu-item="true"
-    role="menuitemcheckbox" onClick={onClick} type="button">{children}</button>;
+    role="menuitemcheckbox" onClick={onClick} type="button">
+    {active && <Check aria-hidden="true" className="filter-menu-check" size={12} weight="bold" />}
+    {children}
+  </button>;
 }
 
-function filterCount(value: LibraryFilters) {
-  return [value.fileGroups?.length || value.extensions?.length, value.minRating || value.unrated, value.favorite !== undefined,
-    value.tagIds.length || value.untagged, value.minBytes !== undefined || value.maxBytes !== undefined, value.modifiedSince]
-    .filter(Boolean).length;
+export function summarizeFilters(value: LibraryFilters, tags?: ReadonlyMap<number, TagRecord>): string[] {
+  const labels: string[] = [];
+  const types = TYPES.filter(([key]) => value.fileGroups?.includes(key)).map(([, label]) => label);
+  const formats = value.extensions?.join("、");
+  const fileTypes = [types.join("、"), formats].filter(Boolean).join(" / ");
+  if (fileTypes) labels.push(fileTypes);
+  if (value.modifiedSince !== undefined) {
+    const preset = DAYS.find(([days]) => since(days) === value.modifiedSince);
+    labels.push(preset?.[1] ?? `${new Date(value.modifiedSince * 1000).toLocaleDateString()} 起`);
+  }
+  const size = SIZES.find(([, min, max]) => min === value.minBytes && max === value.maxBytes);
+  if (size) labels.push(size[0]);
+  if (value.minRating) labels.push(`${value.minRating} 星及以上`);
+  if (value.unrated) labels.push("未评分");
+  if (value.favorite !== undefined) labels.push(value.favorite ? "已收藏" : "未收藏");
+  if (value.untagged) labels.push("无标签");
+  if (value.tagIds.length) {
+    const names = value.tagIds.map(id => tags?.get(id)?.name).filter(Boolean);
+    labels.push(names.length === value.tagIds.length ? names.join(" + ") : `${value.tagIds.length} 个标签`);
+  }
+  return labels;
 }
 
 export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterMenuProps) {
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const count = filterCount(value);
+  const count = summarizeFilters(value).length;
   return <div className="filter-menu">
     <LiquidGlassButton ref={buttonRef} active={open || count > 0} aria-controls="filter-root"
       aria-expanded={open} aria-haspopup="menu" aria-label="筛选文件" className="filter-menu-trigger"
@@ -85,7 +105,7 @@ function FilterEditor({ value, tags, onApply }: Pick<FilterMenuProps, "value" | 
   const apply = () => {
     if (!invalid) onApply(extensionText.trim() ? { ...draft, extensions: extensions.length ? extensions : undefined } : draft);
   };
-  const count = filterCount(draft);
+  const count = summarizeFilters(draft).length;
   return <OverlayMenuList ariaLabel="筛选文件" className="filter-menu-content">
     <div className="filter-menu-heading"><strong>筛选文件</strong>
       <span>{count ? `已选 ${count} 组` : "可组合条件"}</span></div>
@@ -160,6 +180,7 @@ function FilterEditor({ value, tags, onApply }: Pick<FilterMenuProps, "value" | 
           return <button aria-checked={active} className="filter-menu-item filter-menu-tag" type="button"
             data-overlay-menu-item="true" role="menuitemcheckbox" key={tag.id}
             onClick={() => patch({ untagged: undefined, tagIds: active ? draft.tagIds.filter(id => id !== tag.id) : [...draft.tagIds, tag.id] })}>
+            {active && <Check aria-hidden="true" className="filter-menu-check" size={12} weight="bold" />}
             {tag.color && <span aria-hidden="true" className="filter-menu-tag-swatch" style={{ background: tag.color }} />}
             <span>{tag.name}</span>
           </button>;

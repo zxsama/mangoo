@@ -308,6 +308,7 @@ export function useLibraryData(
   libraryAdmissionRef.current = libraryAdmission;
   const refreshLibraryAdmissionRef = useRef<(() => Promise<void>) | null>(null);
   const mediaPageGeneration = useRef(0);
+  const mediaRefreshGeneration = useRef(0);
   const [presentationRevision, setPresentationRevision] = useState(0);
   const inFlightMediaPageKeys = useRef<Set<string>>(new Set());
   const loadedMediaPageKeys = useRef<Set<string>>(new Set());
@@ -547,9 +548,11 @@ export function useLibraryData(
   }, [media, mediaSlots]);
   const mediaById = useMemo(() => {
     const selectedSnapshot = selectedMediaSnapshotRef.current;
-    if (!selectedSnapshot || loadedMediaById.has(selectedSnapshot.id)) return loadedMediaById;
+    if (!selectedSnapshot || selectedSnapshot.id !== selectedMediaId || loadedMediaById.has(selectedSnapshot.id)) {
+      return loadedMediaById;
+    }
     return new Map(loadedMediaById).set(selectedSnapshot.id, selectedSnapshot);
-  }, [loadedMediaById]);
+  }, [loadedMediaById, selectedMediaId]);
   const mediaByIdRef = useRef(mediaById);
   mediaByIdRef.current = mediaById;
   const tasksRef = useRef(tasks);
@@ -2130,7 +2133,8 @@ export function useLibraryData(
           );
         }
         if (scope.selectFirst) {
-          selectMedia((current) => current ?? mediaPage.items[0]?.id ?? null);
+          selectMedia(current => current !== null && mediaPage.items.some(item => item.id === current)
+            ? current : mediaPage.items[0]?.id ?? null);
         }
         await yieldToBrowser();
       } catch (cause) {
@@ -2256,6 +2260,7 @@ export function useLibraryData(
       scanRefreshSelectionToken?: ScanRefreshSelectionToken;
       setLoadingState?: boolean;
       incremental?: boolean;
+      changedFileId?: number;
     }) => {
       if (scope?.incremental) {
         const rootId = scope.rootId ?? selectedRootIdRef.current;
@@ -2265,7 +2270,8 @@ export function useLibraryData(
           return;
         }
         const generation = mediaPageGeneration.current;
-        const isCurrent = () => generation === mediaPageGeneration.current &&
+        const refresh = ++mediaRefreshGeneration.current;
+        const isCurrent = () => generation === mediaPageGeneration.current && refresh === mediaRefreshGeneration.current &&
           rootId === selectedRootIdRef.current &&
           (!scanRefreshSelectionToken || isCurrentScanRefreshSelection(scanRefreshSelectionToken));
         const params = {
@@ -2288,8 +2294,10 @@ export function useLibraryData(
         visible?.items.forEach((item, index) => slots.set(start + index, item));
         const items = [...slots.values()];
         const selectedId = selectedMediaIdRef.current;
-        let missing = false;
-        if (selectedId !== null && !items.some((item) => item.id === selectedId)) {
+        const outsideWindow = selectedId !== null && !items.some(item => item.id === selectedId);
+        let missing = outsideWindow && searchActiveRef.current &&
+          (scope.changedFileId === selectedId || total === first.items.length);
+        if (outsideWindow && !missing) {
           try {
             const selected = await client.getMedia(selectedId);
             if (!isCurrent()) return;
@@ -2318,7 +2326,11 @@ export function useLibraryData(
         setMediaSlots(slots);
         setMedia(items);
         setLoadedMediaRanges(ranges);
-        if (missing) selectMedia((current) => current === selectedId ? null : current);
+        if (missing) {
+          const previousIndex = [...mediaSlotsRef.current].find(([, item]) => item.id === selectedId)?.[0] ?? 0;
+          const next = scope.changedFileId === selectedId ? slots.get(Math.min(previousIndex, total - 1)) : null;
+          selectMedia(current => current === selectedId ? next?.id ?? null : current);
+        }
         setPresentationRevision((value) => value + 1);
         return;
       }
@@ -2871,6 +2883,7 @@ export function useLibraryData(
     }
     if (!libraryAdmissionRef.current?.library || selectedRootIdRef.current === null) return;
     const attempt = createReportingAttempt();
+    setSelectedFolderInfoState(null);
     void reloadCurrentMedia({ setLoadingState: true }).catch(cause => {
       if (!isAbortError(cause)) void reportLibraryFailure(cause, "library-load", "search", "load-failed", attempt);
     });
@@ -3766,6 +3779,22 @@ export function useLibraryData(
     [patchLoadedMedia]
   );
 
+  const refreshEditedSearch = useCallback((fileId: number, change: UserMetadataUpdate | "tags") => {
+    if (!searchActiveRef.current) return;
+    const filters = searchStateRef.current;
+    const keyword = Boolean(debouncedQRef.current.trim());
+    const affectsResults = change === "tags"
+      ? keyword || filters.untagged || filters.tagIds.length > 0
+      : ("rating" in change && (filters.unrated || filters.minRating || filters.sort.startsWith("rating"))) ||
+        ("favorite" in change && filters.favorite !== undefined) ||
+        ("note" in change && keyword);
+    if (!affectsResults) return;
+    const attempt = createReportingAttempt();
+    void reloadCurrentMedia({ incremental: true, changedFileId: fileId }).catch(cause => {
+      if (!isAbortError(cause)) void reportLibraryFailure(cause, "library-load", "search", "load-failed", attempt);
+    });
+  }, [createReportingAttempt, reloadCurrentMedia, reportLibraryFailure]);
+
   const updateMetadata = useCallback(
     async (fileId: number, patch: UserMetadataUpdate) => {
       const reportingAttempt = createReportingAttempt();
@@ -3780,6 +3809,7 @@ export function useLibraryData(
         const record = await client.updateUserMetadata(fileId, patch);
         if (generation !== libraryRequestGenerationRef.current) return;
         reflectMetadataLocally(fileId, confirmedMetadataPatch(patch, record));
+        refreshEditedSearch(fileId, patch);
       } catch (cause) {
         if (generation !== libraryRequestGenerationRef.current) return;
         if (previousMetadata) {
@@ -3809,6 +3839,7 @@ export function useLibraryData(
       createReportingAttempt,
       patchLoadedMedia,
       reflectMetadataLocally,
+      refreshEditedSearch,
       reportLibraryFailure,
       selectedMetadata
     ]
@@ -3841,13 +3872,17 @@ export function useLibraryData(
   const setFileTags = useCallback(
     async (fileId: number, tagIds: number[]) => {
       const reportingAttempt = createReportingAttempt();
+      const generation = libraryRequestGenerationRef.current;
       const previous = capturePreviousTagIds(fileId);
       metadataEditGenerationRef.current += 1;
       reflectFileTagsLocally(fileId, tagIds);
       try {
         const response = await client.setFileTags(fileId, { tagIds });
+        if (generation !== libraryRequestGenerationRef.current) return;
         reflectFileTagsLocally(fileId, response.tagIds);
+        refreshEditedSearch(fileId, "tags");
       } catch (cause) {
+        if (generation !== libraryRequestGenerationRef.current) return;
         if (previous) reflectFileTagsLocally(fileId, previous);
         reportLibraryFailure(
           cause,
@@ -3863,6 +3898,7 @@ export function useLibraryData(
       client,
       createReportingAttempt,
       reflectFileTagsLocally,
+      refreshEditedSearch,
       reportLibraryFailure
     ]
   );
@@ -3870,14 +3906,18 @@ export function useLibraryData(
   const addFileTag = useCallback(
     async (fileId: number, tagId: number) => {
       const reportingAttempt = createReportingAttempt();
+      const generation = libraryRequestGenerationRef.current;
       const previous = capturePreviousTagIds(fileId);
       const optimistic = previous && previous.includes(tagId) ? previous : [...(previous ?? []), tagId];
       metadataEditGenerationRef.current += 1;
       reflectFileTagsLocally(fileId, optimistic);
       try {
         const response = await client.addFileTag(fileId, { tagId });
+        if (generation !== libraryRequestGenerationRef.current) return;
         reflectFileTagsLocally(fileId, response.tagIds);
+        refreshEditedSearch(fileId, "tags");
       } catch (cause) {
+        if (generation !== libraryRequestGenerationRef.current) return;
         if (previous) reflectFileTagsLocally(fileId, previous);
         reportLibraryFailure(
           cause,
@@ -3893,6 +3933,7 @@ export function useLibraryData(
       client,
       createReportingAttempt,
       reflectFileTagsLocally,
+      refreshEditedSearch,
       reportLibraryFailure
     ]
   );
@@ -3900,14 +3941,18 @@ export function useLibraryData(
   const removeFileTag = useCallback(
     async (fileId: number, tagId: number) => {
       const reportingAttempt = createReportingAttempt();
+      const generation = libraryRequestGenerationRef.current;
       const previous = capturePreviousTagIds(fileId);
       const optimistic = (previous ?? []).filter((id) => id !== tagId);
       metadataEditGenerationRef.current += 1;
       reflectFileTagsLocally(fileId, optimistic);
       try {
         const response = await client.removeFileTag(fileId, tagId);
+        if (generation !== libraryRequestGenerationRef.current) return;
         reflectFileTagsLocally(fileId, response.tagIds);
+        refreshEditedSearch(fileId, "tags");
       } catch (cause) {
+        if (generation !== libraryRequestGenerationRef.current) return;
         if (previous) reflectFileTagsLocally(fileId, previous);
         reportLibraryFailure(
           cause,
@@ -3923,6 +3968,7 @@ export function useLibraryData(
       client,
       createReportingAttempt,
       reflectFileTagsLocally,
+      refreshEditedSearch,
       reportLibraryFailure
     ]
   );
@@ -4366,7 +4412,7 @@ export function useLibraryData(
     selectedFolderInfo,
     selectedMediaId,
     selectedMedia,
-    selectedMetadata,
+    selectedMetadata: selectedMetadata?.fileId === selectedMediaId ? selectedMetadata : null,
     folderChildrenByParent,
     folderDescendantsByParent,
     updateFolderAppearance,

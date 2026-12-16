@@ -348,6 +348,8 @@ async function run() {
       ensure(tile, `${mode}: tile mounted`);
       const artwork = tile.querySelector<HTMLElement>(".file-format-artwork");
       ensure(artwork, `${mode}: immediate artwork`);
+      ensure(!artwork.querySelector<HTMLElement>(".file-format-artwork-label")?.offsetHeight,
+        `${mode}: a separate badge avoids duplicate format labels`);
       const face = artwork.querySelector<SVGElement>("svg > rect:last-of-type")!;
       const color = getComputedStyle(artwork).getPropertyValue("--file-format-color").trim();
       const components = color.match(/[a-f0-9]{2}/gi)?.map(channel => parseInt(channel, 16));

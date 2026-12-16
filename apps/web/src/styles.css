@@ -2286,7 +2286,44 @@ button:disabled {
   padding: 0;
 }
 
+.library-filter-summary {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.library-filter-clear {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 0 6px;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-tight);
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.library-no-matches {
+  display: grid;
+  height: 100%;
+  grid-template-columns: minmax(0, 1fr);
+  place-content: center;
+  justify-items: center;
+  gap: 6px;
+  color: var(--text-soft);
+  font-size: 13px;
+}
+
 .library-browser-content-title {
+  flex: none;
   color: var(--text-soft);
   font-size: 12.5px;
   font-weight: 520;
@@ -2660,7 +2697,10 @@ button:disabled {
   max-width: calc(100% - 27px);
 }
 
-.media-tile--list .file-format-artwork-label { display: none; }
+.media-tile--list .file-format-artwork-label,
+:is(.media-tile-thumb-shell, .preview-stage, .subfolder-card-cover-image-frame):has(> .file-format-badge) .file-format-artwork-label {
+  display: none;
+}
 .media-tile--list .file-format-artwork > svg { width: 74%; height: 74%; }
 .preview-stage, .subfolder-card-cover-image-frame { position: relative; }
 .preview-placeholder.file-fallback { min-width: 100px; min-height: 100px; }

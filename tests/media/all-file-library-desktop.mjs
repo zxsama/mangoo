@@ -168,6 +168,11 @@ try {
   await delay(500);
   assert.ok(await evaluate(main, `document.querySelector('${fixtureRootSelector}').closest('.tree-item').getAttribute('aria-selected') === 'true'`), "launch keeps the first explicit root selection");
   await main.screenshot(path.join(directory, "expanded-tree.png"));
+  const setField = (selector, value) => evaluate(main, `(() => {
+    const input=document.querySelector(${JSON.stringify(selector)});
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(value)});
+    input.dispatchEvent(new Event("input",{bubbles:true}));
+  })()`);
   const folderFilter = async () => {
     await click(main, '[data-titlebar-control="library-filter"]');
     await wait(
@@ -194,6 +199,7 @@ try {
   await choose("小于 1 MB");
   await choose("未评分");
   await delay(380);
+  assert.equal(await evaluate(main, "document.querySelectorAll('#filter-root .filter-menu-item[aria-checked=true] .filter-menu-check').length"), 4);
   await main.screenshot(path.join(directory, "combined-filter.png"));
   assert.equal(await searches(), beforeFilter);
   await submitFilter();
@@ -208,6 +214,7 @@ try {
     8000
   );
   assert.equal(await searches(), beforeFilter + 1);
+  assert.equal(await evaluate(main, "document.querySelector('.metadata-list dd')?.textContent"), code.name);
   report.singleFilterQuery = true;
   await folderFilter();
   await choose("压缩包");
@@ -225,11 +232,29 @@ try {
   assert.deepEqual(groupParams.getAll("fileGroup"), ["code", "archive"]);
   assert.equal(groupParams.has("extension"), false);
   report.multiGroupQuery = true;
-  await folderFilter();
-  await click(main, ".filter-menu-clear");
-  await submitFilter();
+  assert.equal(await evaluate(main, "document.querySelector('.library-browser-content-title').textContent"), "筛选结果 (2)");
+  assert.ok(await evaluate(main, "document.querySelector('.library-filter-summary').textContent.includes('代码、压缩包')"));
+  assert.ok(await evaluate(main, "!!document.querySelector('.subfolder-strip.is-collapsed')"));
+  await main.screenshot(path.join(directory, "filtered-files.png"));
+  await click(main, '.rating-star[aria-label="4 星"]');
+  await wait(() => evaluate(main, `document.querySelectorAll('.media-tile').length===1 &&
+    !!document.querySelector(${JSON.stringify(tile(archive.id))}) &&
+    document.querySelector('.metadata-list dd')?.textContent===${JSON.stringify(archive.name)}`),
+    "rating removes item from unrated results and moves selection", 8000);
+  report.filteredEditsUpdateSelection = true;
+  await setField(".search-bar .overlay-field-input", "exampletype");
+  await wait(() => evaluate(main, "!!document.querySelector('.library-no-matches .library-filter-clear')"), "clear from no results", 8000);
+  assert.ok(await evaluate(main, "!document.querySelector('.inspector-metadata, .metadata-list')"));
+  await main.screenshot(path.join(directory, "filtered-empty.png"));
+  await click(main, ".library-no-matches .library-filter-clear");
+  await wait(() => evaluate(main, `document.querySelectorAll('.media-tile').length===1 &&
+    !!document.querySelector(${JSON.stringify(tile(unknown.id))}) && document.querySelector('.search-bar input').value==="exampletype"`),
+    "clearing filters preserves keyword", 8000);
+  await click(main, ".library-filter-clear");
+  report.clearFiltersKeepsKeyword = true;
   await wait(
-    () => evaluate(main, `!!document.querySelector(${JSON.stringify(tile(unknown.id))})`),
+    () => evaluate(main, `!!document.querySelector(${JSON.stringify(tile(unknown.id))}) &&
+      !!document.querySelector('.subfolder-strip:not(.is-collapsed)') && document.querySelectorAll('.media-tile').length>1`),
     "restored after filtering",
     8000
   );
@@ -567,29 +592,24 @@ try {
     6500
   );
   report.windowsFileActions = { renameFile: true, moveFile: true, renameFolder: true, identityPreserved: true };
-  const setLinkField = (id, value) => evaluate(main, `(() => {
-    const input=document.getElementById(${JSON.stringify(id)});
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(value)});
-    input.dispatchEvent(new Event("input",{bubbles:true}));
-  })()`);
   const newAddress = address + "new-link?x=1&y=2";
   const addLink = async (selector) => {
     await contextAction(selector, "添加网页链接…");
     await wait(() => evaluate(main, "!!document.getElementById('web-link-address')"), "new web link address", 4000);
-    await setLinkField("web-link-address", "file:///unsupported");
+    await setField("#web-link-address", "file:///unsupported");
     assert.ok(await evaluate(main, "document.querySelector('#web-link-dialog button[type=submit]').disabled"));
-    await setLinkField("web-link-address", newAddress);
+    await setField("#web-link-address", newAddress);
     await wait(() => evaluate(main, "document.querySelector('#web-link-name').value === '127.0.0.1'"), "suggest filename", 4000);
   };
   await addLink(fixtureRootSelector);
-  await setLinkField("web-link-name", "13-website");
+  await setField("#web-link-name", "13-website");
   await click(main, "#web-link-dialog button[type=submit]");
   await wait(() => evaluate(main, "document.getElementById('web-link-dialog')?.innerText.includes('同名文件')"), "existing shortcut kept", 6000);
   assert.equal(await readFile(path.join(mediaRoot, "13-website.url"), "utf8"), `[InternetShortcut]\r\nURL=${address}\r\n`);
   await escape(main);
   await wait(() => evaluate(main, "!document.getElementById('web-link-dialog')"), "cancel duplicate", 4500);
   await addLink(nestedSelector);
-  await setLinkField("web-link-name", "网页 示例.url");
+  await setField("#web-link-name", "网页 示例.url");
   await delay(270);
   await main.screenshot(path.join(directory, "add-web-link.png"));
   await click(main, "#web-link-dialog button[type=submit]");

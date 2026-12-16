@@ -512,8 +512,17 @@
 }
 
 .filter-menu-item[aria-checked="true"] {
-  background: var(--accent-muted);
+  background: rgb(var(--accent-rgb) / 0.25);
   color: var(--text-primary);
+}
+
+.filter-menu-check {
+  color: var(--accent);
+  flex: none;
+}
+
+.filter-menu-rating .filter-menu-check {
+  display: none;
 }
 
 .filter-menu-tag {

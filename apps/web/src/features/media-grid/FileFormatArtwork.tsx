@@ -27,7 +27,7 @@ const glyphs: Record<FileCategory, ReactNode> = {
 export function FileFormatArtwork({ file }: { file: FormatFile }) {
   const format = resolveFileFormat(file);
   return (
-    <span className="file-format-artwork" data-file-category={format.category} role="img" aria-label={`${format.label} file`} style={{ "--file-format-color": format.color } as FormatStyle}>
+    <span className="file-format-artwork" data-file-category={format.category} role="img" aria-label={format.extension ? `${format.label} 文件` : "文件"} style={{ "--file-format-color": format.color } as FormatStyle}>
       <svg aria-hidden="true" viewBox="0 0 84 88" focusable="false" fill="none">
         <path d="M22 6h25l19 19v48a8 8 0 0 1-8 8H22a8 8 0 0 1-8-8V14a8 8 0 0 1 8-8Z" fill="var(--file-format-color)" />
         <path d="M22 6h25l19 19v47a7 7 0 0 1-7 7H21a7 7 0 0 1-7-7V14a8 8 0 0 1 8-8Z" fill="white" opacity=".83" />

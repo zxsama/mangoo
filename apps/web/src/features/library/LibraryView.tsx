@@ -7,6 +7,8 @@ import type { LibraryLayoutMode } from "../media-grid/layoutMode";
 import { CentralPreviewStage } from "../preview/CentralPreviewStage";
 import { InspectorMetadata } from "../preview/InspectorMetadata";
 import { PreviewPanel } from "../preview/PreviewPanel";
+import { X } from "../../design/icons";
+import { summarizeFilters } from "./FilterMenu";
 import { SubfolderCard, SubfolderStrip } from "./SubfolderStrip";
 import { buildVisibleSubfolderEntries } from "./subfolderHierarchy";
 import { useFolderCovers } from "./useFolderCovers";
@@ -140,7 +142,7 @@ export function LibraryCenterPane({
   const selectedRoot = library.roots.find((root) => root.id === library.selectedRootId) ?? null;
   const selectedMedia = library.selectedMedia;
   const previewMedia = previewOpen && selectedMedia ? selectedMedia : null;
-  const mediaScrollKey = mediaScrollPositionKey(
+  const mediaScrollKey = library.searchActive ? undefined : mediaScrollPositionKey(
     layoutMode,
     library.selectedRootId,
     library.selectedFolderId
@@ -148,6 +150,10 @@ export function LibraryCenterPane({
   const [subfolderStripCollapsed, setSubfolderStripCollapsed] = useState<boolean>(() =>
     readStoredSubfolderStripCollapsed()
   );
+  const [showSearchFolders, setShowSearchFolders] = useState(false);
+  const foldersCollapsed = library.searchActive ? !showSearchFolders : subfolderStripCollapsed;
+  useEffect(() => setShowSearchFolders(false), [library.searchActive, library.selectedFolderId, library.selectedRootId]);
+
   const [folderCoverPriorityIndexes, setFolderCoverPriorityIndexes] = useState<number[]>([]);
   const [expandedSubfolderIds, setExpandedSubfolderIds] = useState<Set<number>>(() => new Set());
   // Dedup which subfolders we've already asked to load children / paginate for.
@@ -204,7 +210,7 @@ export function LibraryCenterPane({
     return folders;
   }, [folderCoverPriorityIndexes, visibleSubfolderEntries]);
   const coverMediaByFolderId = useFolderCovers(folderCoverPriorityFolders, {
-    disabled: library.loading || library.countingFiles,
+    disabled: foldersCollapsed || library.loading || library.countingFiles,
     activeScan: library.scanActive,
     revision: library.folderCoverRevision
   });
@@ -213,14 +219,17 @@ export function LibraryCenterPane({
   const folderSection =
     showSubfolderStrip
       ? {
-          collapsed: subfolderStripCollapsed,
+          collapsed: foldersCollapsed,
           header: (
             <SubfolderStrip
-              collapsed={subfolderStripCollapsed}
+              collapsed={foldersCollapsed}
               folderCount={visibleSubfolderEntries.length}
               loading={childFoldersLoading}
               showChildContents={library.showChildFolderContents}
-              onToggleCollapsed={() => setSubfolderStripCollapsed((current) => !current)}
+              onToggleCollapsed={() => {
+                if (library.searchActive) setShowSearchFolders(current => !current);
+                else setSubfolderStripCollapsed(current => !current);
+              }}
               onToggleShowChildContents={library.toggleShowChildFolderContents}
             />
           ),
@@ -293,11 +302,38 @@ export function LibraryCenterPane({
           }
         }
       : undefined;
+  const filterSummary = useMemo(
+    () => library.searchActive ? summarizeFilters(library.searchState, library.tagsById).join(" · ") : "",
+    [library.searchActive, library.searchState, library.tagsById]
+  );
+  const contentTitle = filterSummary ? "筛选结果" : library.searchActive ? "搜索结果" : "内容";
+  const filterActions = library.searchActive && (
+    <>
+      {filterSummary && <span className="library-filter-summary" title={filterSummary}>{filterSummary}</span>}
+      <button
+        className="library-filter-clear"
+        onClick={() => filterSummary ? library.applyFilters({ tagIds: [] }) : library.setQ("")}
+        type="button"
+      >
+        <X size={13} aria-hidden="true" />
+        {filterSummary ? "清除筛选" : "清除搜索"}
+      </button>
+    </>
+  );
   const contentHeader = contentCount > 0 ? (
     <div className="library-browser-content-header">
-      <div className="library-browser-content-title">{`内容 (${contentCountLabel})`}</div>
+      <div className="library-browser-content-title">{`${contentTitle} (${contentCountLabel})`}</div>
+      {filterActions}
     </div>
   ) : null;
+  const emptyContent = library.countingFiles
+    ? <span role="status">正在统计文件…</span>
+    : library.searchActive && !library.loading
+      ? <div className="library-no-matches">
+          <span role="status">没有符合条件的文件</span>
+          {filterActions}
+        </div>
+      : undefined;
 
   useEffect(() => {
     if (previewOpen && !selectedMedia) {
@@ -330,7 +366,7 @@ export function LibraryCenterPane({
   }, [library.showChildFolderContents]);
 
   useEffect(() => {
-    if (!library.showChildFolderContents || subfolderStripCollapsed) {
+    if (!library.showChildFolderContents || foldersCollapsed) {
       return;
     }
     const probeIndexes =
@@ -383,12 +419,12 @@ export function LibraryCenterPane({
     library.loadingFolderIds,
     library.requestFolderChildren,
     library.showChildFolderContents,
-    subfolderStripCollapsed,
+    foldersCollapsed,
     visibleSubfolderEntries
   ]);
 
   useEffect(() => {
-    if (!library.showChildFolderContents || folderCoverPriorityIndexes.length === 0) {
+    if (!library.showChildFolderContents || foldersCollapsed || folderCoverPriorityIndexes.length === 0) {
       return;
     }
     const parentIds = new Set<number>();
@@ -418,6 +454,7 @@ export function LibraryCenterPane({
     }
   }, [
     folderCoverPriorityIndexes,
+    foldersCollapsed,
     library.folderChildNextCursorByParent,
     library.folderChildrenByParent,
     library.loadMoreFolderChildren,
@@ -449,7 +486,7 @@ export function LibraryCenterPane({
               hoverPlaybackEnabled={!previewOpen}
               aheadRowCount={AHEAD_THUMBNAIL_ROW_COUNT}
               contentHeader={contentHeader}
-              emptyContent={library.countingFiles ? <span role="status">正在统计文件…</span> : undefined}
+              emptyContent={emptyContent}
               folderSection={folderSection}
               gridPreferences={gridPreferences}
               items={library.media}
