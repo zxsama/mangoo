@@ -341,7 +341,13 @@ async function run() {
       await act(async () => { root.render(<Fixture key={mode} mode={mode} />); await delay(80); });
       const tile = document.querySelector<HTMLElement>(".media-tile");
       ensure(tile, `${mode}: tile mounted`);
-      ensure(tile.querySelector(".file-format-artwork"), `${mode}: immediate artwork`);
+      const artwork = tile.querySelector<HTMLElement>(".file-format-artwork");
+      ensure(artwork, `${mode}: immediate artwork`);
+      const face = artwork.querySelector<SVGElement>("svg > rect:last-of-type")!;
+      const color = getComputedStyle(artwork).getPropertyValue("--file-format-color").trim();
+      const components = color.match(/[a-f0-9]{2}/gi)?.map(channel => parseInt(channel, 16));
+      ensure(components?.length === 3 && getComputedStyle(face).fill === "rgb(" + components.join(", ") + ")",
+        `${mode}: tile foreground must preserve the file format color`);
       const badge = tile.querySelector<HTMLElement>(".file-format-badge")!;
       const shell = tile.querySelector<HTMLElement>(".media-tile-thumb-shell")!;
       ensure(getComputedStyle(badge).pointerEvents === "none", `${mode}: passive metadata`);

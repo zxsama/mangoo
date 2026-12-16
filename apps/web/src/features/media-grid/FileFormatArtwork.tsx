@@ -29,13 +29,13 @@ export function FileFormatArtwork({ file }: { file: FormatFile }) {
   return (
     <span className="file-format-artwork" data-file-category={format.category} role="img" aria-label={`${format.label} file`} style={{ "--file-format-color": format.color } as FormatStyle}>
       <svg aria-hidden="true" viewBox="0 0 84 88" focusable="false" fill="none">
-        <path d="M22 6h25l19 19v48a8 8 0 0 1-8 8H22a8 8 0 0 1-8-8V14a8 8 0 0 1 8-8Z" fill="currentColor" />
+        <path d="M22 6h25l19 19v48a8 8 0 0 1-8 8H22a8 8 0 0 1-8-8V14a8 8 0 0 1 8-8Z" fill="var(--file-format-color)" />
         <path d="M22 6h25l19 19v47a7 7 0 0 1-7 7H21a7 7 0 0 1-7-7V14a8 8 0 0 1 8-8Z" fill="white" opacity=".83" />
-        <path d="M47 7v13a8 8 0 0 0 8 8h11v-3z" fill="currentColor" opacity=".36" />
-        <path d="M47 6v12a7 7 0 0 0 7 7h12Z" fill="currentColor" />
+        <path d="M47 7v13a8 8 0 0 0 8 8h11v-3z" fill="var(--file-format-color)" opacity=".36" />
+        <path d="M47 6v12a7 7 0 0 0 7 7h12Z" fill="var(--file-format-color)" />
         <path d="M47 6v12a7 7 0 0 0 7 7h12Z" fill="white" opacity=".36" />
-        <rect x="18" y="34" width="52" height="38" rx="8" fill="currentColor" opacity=".22" />
-        <rect x="18" y="30" width="52" height="38" rx="8" fill="currentColor" />
+        <rect x="18" y="34" width="52" height="38" rx="8" fill="var(--file-format-color)" opacity=".22" />
+        <rect x="18" y="30" width="52" height="38" rx="8" fill="var(--file-format-color)" />
         <g stroke="white" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">{glyphs[format.category]}</g>
       </svg>
       <span className="file-format-artwork-label" title={format.label}>{format.label}</span>
