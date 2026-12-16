@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { isMangooWebServerReady, resolveWebDevUrl, waitForMangooWebServer } from "./web-dev-url.mjs";
 
 const root = process.cwd();
+if (process.platform === "win32") run(process.execPath, ["tools/dev/ensure-desktop-deps.mjs"]);
 const webUrl = await resolveWebDevUrl({ defaultUrl: "http://127.0.0.1:5173" });
 console.log(`[mangoo] Starting Desktop with Web at ${webUrl}`);
 const parsedWebUrl = new URL(webUrl);

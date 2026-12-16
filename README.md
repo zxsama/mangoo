@@ -20,7 +20,7 @@ Mangoo includes a persistent all-library notification center with aggregated tas
 
 ## Start Here
 
-Both Windows launchers require Node.js, npm, and the Rust MSVC toolchain with Visual Studio C++ Build Tools. On the first launch they run `npm ci --include=dev` from the repository root. Later launches reuse the installed dependencies.
+Both Windows launchers require Node.js, npm, and the Rust MSVC toolchain with Visual Studio C++ Build Tools. They check installed packages and workspace links against `package-lock.json` before starting. Missing or outdated dependencies trigger `npm ci --include=dev` from the repository root. Matching installations are reused. The same check runs for `npm run dev` on Windows.
 
 - `start-desktop.cmd` starts the development app with hot reload.
 - `start-desktop-prod.bat` builds and opens the packaged app. The first build also downloads the Electron runtime if it is missing.

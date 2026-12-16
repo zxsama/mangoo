@@ -10,7 +10,7 @@ REM Pass a media folder as the first argument to add it on launch.
 
 if not "%~1"=="" set "MANGOO_AUTO_ADD_ROOT=%~1"
 
-call tools\dev\ensure-desktop-deps.cmd
+node tools\dev\ensure-desktop-deps.mjs
 if errorlevel 1 exit /b %errorlevel%
 
 node tools\dev\run-prod.mjs
