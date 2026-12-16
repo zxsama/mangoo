@@ -1490,6 +1490,7 @@ function query(params: QueryParams): string {
 
 function searchQuery(params: SearchParams): string {
   const search = new URLSearchParams();
+  for (const group of params.fileGroups ?? []) search.append("fileGroup", group);
   for (const extension of params.extensions ?? []) search.append("extension", extension);
   for (const field of ["minBytes", "maxBytes", "modifiedSince", "untagged", "unrated"] as const) {
     if (params[field] !== undefined) search.set(field, String(params[field]));

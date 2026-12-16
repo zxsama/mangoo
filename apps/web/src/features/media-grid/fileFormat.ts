@@ -1,22 +1,19 @@
 import type { MediaRecord } from "../../core/types";
-import formats from "../../../../../contracts/core-api/text-formats.json" with { type: "json" };
+import formats from "../../../../../contracts/core-api/file-formats.json" with { type: "json" };
 
 export type FileCategory = "image" | "video" | "document" | "archive" | "code" | "audio" | "font" | "model" | "web" | "file";
 
 const categories: ReadonlyArray<readonly [FileCategory, readonly string[]]> = [
-  ["image", ["jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "bmp", "avif", "heic", "heif", "svg", "psd", "ai", "ico", "ppm"]],
+  ["image", ["jpg", "jpeg", "png", "apng", "gif", "webp", "tif", "tiff", "bmp", "avif", "heic", "heif", "psd", ...formats.artwork]],
   ["video", ["3g2", "3gp", "3gpp", "asf", "avi", "divx", "f4v", "flv", "m2p", "m2t", "m2ts", "m2v", "m4v", "mkv", "mov", "mp4", "mpe", "mpeg", "mpg", "mts", "mxf", "ogv", "qt", "rm", "rmvb", "vob", "webm", "wmv"]],
-  ["document", ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "odt", "epub", ...formats.plain]],
-  ["archive", ["zip", "7z", "rar", "tar", "gz", "bz2", "xz"]],
+  ["document", [...formats.document, ...formats.plain]],
+  ["archive", formats.archive],
   ["web", [...formats.pages, ...formats.links]],
   ["code", formats.code],
-  ["audio", ["mp3", "wav", "flac", "aac", "ogg", "m4a", "opus", "aiff"]],
+  ["audio", formats.audio],
   ["font", ["ttf", "otf", "woff", "woff2"]],
   ["model", ["obj", "stl", "fbx", "gltf", "glb", "blend", "3ds"]]
 ];
-export function categoryExtensions(category: FileCategory | "other"): string[] {
-  return [...(categories.find(([key]) => key === category)?.[1] ?? [])];
-}
 
 type FormatFile = Pick<MediaRecord, "name" | "ext"> & Partial<Pick<MediaRecord, "kind">>;
 const namedSources = new Set(formats.names);

@@ -2426,6 +2426,17 @@ paths:
           schema:
             type: string
             enum: [image, video, other]
+        - name: fileGroup
+          in: query
+          description: Match any selected file group before pagination. Detected media takes precedence over suffixes. Named sources such as Dockerfile are code. Other excludes the seven named groups.
+          style: form
+          explode: true
+          schema:
+            type: array
+            maxItems: 8
+            items:
+              type: string
+              enum: [image, video, audio, document, code, web, archive, other]
         - name: extension
           in: query
           description: Match any of the specified extensions, case insensitive, with or without a leading dot.

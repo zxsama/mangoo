@@ -1,5 +1,7 @@
 pub(crate) mod custom_thumbnails;
 mod directory_preferences;
+mod file_filters;
+pub use file_filters::{FileFilters, FileGroup};
 pub mod notebook;
 pub mod plugin_records;
 pub use directory_preferences::{
@@ -773,44 +775,6 @@ pub struct SearchQuery {
     pub limit: i64,
     pub offset: Option<i64>,
     pub cursor: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct FileFilters {
-    pub extensions: Vec<String>,
-    pub min_bytes: Option<i64>,
-    pub max_bytes: Option<i64>,
-    pub modified_since: Option<i64>,
-    pub untagged: bool,
-    pub unrated: bool,
-}
-
-impl FileFilters {
-    fn append_predicates(&self, predicates: &mut Vec<String>, parameters: &mut Vec<Value>) {
-        if !self.extensions.is_empty() {
-            let placeholders = std::iter::repeat_n("?", self.extensions.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            predicates.push(format!("lower(ltrim(files.ext, '.')) IN ({placeholders})"));
-            parameters.extend(self.extensions.iter().cloned().map(Value::Text));
-        }
-        for (value, predicate) in [
-            (self.min_bytes, "files.size >= ?"),
-            (self.max_bytes, "files.size <= ?"),
-            (self.modified_since, "files.mtime >= ?"),
-        ] {
-            if let Some(n) = value {
-                predicates.push(predicate.into());
-                parameters.push(Value::Integer(n));
-            }
-        }
-        if self.untagged {
-            predicates.push("NOT EXISTS (SELECT 1 FROM file_tags WHERE file_id = files.id)".into());
-        }
-        if self.unrated {
-            predicates.push("user_metadata.rating IS NULL".into());
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -23645,6 +23609,91 @@ mod tests {
     }
 
     #[test]
+    fn search_media_groups_are_disjoint_and_recognize_names_and_detected_streams() {
+        use FileGroup::*;
+        let db = migrated_database();
+        let (root_id, folder_id, _) = seed_search_fixture(&db);
+        for (name, ext, kind) in [
+            ("Dockerfile", "", "other"),
+            ("CMakeLists.txt", ".txt", "other"),
+            ("app.ts", ".ts", "other"),
+            ("stream.ts", ".ts", "video"),
+            ("site.url", ".url", "other"),
+            ("drawing.SVG", ".SVG", "other"),
+            ("mix.flac", ".flac", "other"),
+            ("icons.7z", ".7z", "other"),
+            ("unknown", "", "other"),
+        ] {
+            let id = db
+                .upsert_file(FileUpsert {
+                    root_id,
+                    folder_id,
+                    name: name.to_string(),
+                    ext: ext.to_string(),
+                    size: 345,
+                    mtime: 456,
+                    ctime: None,
+                    file_key: None,
+                })
+                .unwrap();
+            db.upsert_media_kind(id, kind).unwrap();
+        }
+        let search = |file_groups| {
+            let page = db
+                .search_media_page(SearchQuery {
+                    filters: FileFilters {
+                        file_groups,
+                        ..Default::default()
+                    },
+                    q: None,
+                    root_id: Some(root_id),
+                    folder_id: None,
+                    include_descendants: true,
+                    kind: None,
+                    min_rating: None,
+                    favorite: None,
+                    tag_ids: vec![],
+                    sort: "name_asc".into(),
+                    limit: 100,
+                    offset: Some(0),
+                    cursor: None,
+                })
+                .unwrap();
+            assert_eq!(page.total_count, Some(page.items.len() as i64));
+            let mut names: Vec<_> = page.items.into_iter().map(|row| row.name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            search(vec![Code]),
+            ["CMakeLists.txt", "Dockerfile", "app.ts"]
+        );
+        assert_eq!(search(vec![Document]), ["readme.txt"]);
+        assert_eq!(search(vec![Other]), ["unknown"]);
+        assert_eq!(search(vec![Video]), ["clip.mp4", "stream.ts"]);
+        assert_eq!(
+            search(vec![Image]),
+            ["alpha sunset.jpg", "beach photo.jpg", "drawing.SVG"]
+        );
+        assert_eq!(
+            search(vec![Web, Archive, Audio]),
+            ["icons.7z", "mix.flac", "site.url"]
+        );
+        assert_eq!(
+            search(vec![Other, Code]),
+            ["CMakeLists.txt", "Dockerfile", "app.ts", "unknown"]
+        );
+        assert_eq!(search(vec![Other, Document]), ["readme.txt", "unknown"]);
+        assert_eq!(
+            search(vec![
+                Image, Video, Audio, Document, Code, Web, Archive, Other
+            ])
+            .len(),
+            13
+        );
+    }
+
+    #[test]
     fn search_media_page_filters_before_paging_and_counts_unmarked_files() {
         let db = migrated_database();
         let (root, folder, files) = seed_search_fixture(&db);
@@ -23657,6 +23706,7 @@ mod tests {
             .unwrap();
         let mut query = SearchQuery {
             filters: FileFilters {
+                file_groups: vec![],
                 extensions: vec!["jpg".into(), "mp4".into()],
                 min_bytes: Some(1001),
                 max_bytes: Some(1002),

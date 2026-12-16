@@ -692,6 +692,7 @@ export interface ListMediaParams {
 }
 
 export interface SearchParams {
+  fileGroups?: ("image" | "video" | "audio" | "document" | "code" | "web" | "archive" | "other")[];
   extensions?: string[];
   minBytes?: number;
   maxBytes?: number;

@@ -120,7 +120,6 @@ export type LibrarySort =
   | "rating_desc"
   | "rating_asc";
 
-export type MediaKindFilter = "image" | "video" | "other";
 export type MinRatingFilter = 1 | 2 | 3 | 4 | 5;
 
 export interface FileOpResult {
@@ -130,8 +129,7 @@ export interface FileOpResult {
   operations?: FileOperationRecord[];
 }
 
-export interface LibraryFilters extends Pick<SearchParams, "extensions" | "minBytes" | "maxBytes" | "modifiedSince" | "untagged" | "unrated"> {
-  kind?: MediaKindFilter;
+export interface LibraryFilters extends Pick<SearchParams, "fileGroups" | "extensions" | "minBytes" | "maxBytes" | "modifiedSince" | "untagged" | "unrated"> {
   minRating?: MinRatingFilter;
   favorite?: boolean;
   tagIds: number[];
@@ -494,7 +492,6 @@ export function useLibraryData(
   const [tags, setTags] = useState<TagRecord[]>([]);
   const [searchState, setSearchState] = useState<SearchState>({
     q: "",
-    kind: undefined,
     minRating: undefined,
     favorite: undefined,
     tagIds: [],
@@ -602,7 +599,7 @@ export function useLibraryData(
   const scanActiveRootTask = selectedRootId !== null && scanningRootIds.has(selectedRootId);
   const tagsById = useMemo(() => new Map(tags.map((tag) => [tag.id, tag])), [tags]);
 
-  const searchActive = Boolean(debouncedQ.trim() || searchState.kind || searchState.minRating ||
+  const searchActive = Boolean(debouncedQ.trim() || searchState.fileGroups?.length || searchState.minRating ||
     searchState.favorite !== undefined || searchState.tagIds.length || searchState.extensions?.length ||
     searchState.minBytes !== undefined || searchState.maxBytes !== undefined || searchState.modifiedSince !== undefined ||
     searchState.untagged || searchState.unrated);
@@ -2650,7 +2647,6 @@ export function useLibraryData(
           if (searchActiveRef.current) skipNextFilterReloadRef.current = true;
           const nextSearchState: SearchState = {
             q: "",
-            kind: undefined,
             minRating: undefined,
             favorite: undefined,
             tagIds: [],
@@ -2884,7 +2880,7 @@ export function useLibraryData(
     searchState.modifiedSince,
     searchState.unrated,
     searchState.untagged,
-    searchState.kind,
+    searchState.fileGroups?.join(","),
     searchState.minRating,
     searchState.favorite,
     searchState.sort,
@@ -4809,7 +4805,11 @@ function buildSearchParams(
   }
   const q = debouncedQ.trim();
   if (q) params.q = q;
-  if (state.kind) params.kind = state.kind;
+  if (state.fileGroups?.length === 1 && state.fileGroups[0] === "video") {
+    params.kind = "video";
+  } else if (state.fileGroups?.length) {
+    params.fileGroups = state.fileGroups;
+  }
   if (state.minRating !== undefined) params.minRating = state.minRating;
   if (state.favorite !== undefined) params.favorite = state.favorite;
   if (state.tagIds.length > 0) params.tagIds = [...state.tagIds];

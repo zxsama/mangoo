@@ -6,6 +6,27 @@
 //! `.heif` did not.
 
 use std::path::Path;
+use std::sync::LazyLock;
+
+#[derive(serde::Deserialize)]
+pub(crate) struct FileFormats {
+    pub artwork: Vec<String>,
+    pub audio: Vec<String>,
+    pub document: Vec<String>,
+    pub archive: Vec<String>,
+    pub code: Vec<String>,
+    pub plain: Vec<String>,
+    pub pages: Vec<String>,
+    pub links: Vec<String>,
+    pub names: Vec<String>,
+}
+
+pub(crate) static FILE_FORMATS: LazyLock<FileFormats> = LazyLock::new(|| {
+    serde_json::from_str(include_str!(
+        "../../../../contracts/core-api/file-formats.json"
+    ))
+    .expect("valid file format catalog")
+});
 
 /// Extensions indexed as `media.kind = "image"`. The decode registry mirrors
 /// this set across browser-native, PSD, camera RAW, and ffmpeg-backed decoders.

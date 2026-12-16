@@ -939,6 +939,8 @@ for (const value of [
   "mtime_desc",
   "name_asc",
   "minRating",
+  "name: fileGroup",
+  "enum: [image, video, audio, document, code, web, archive, other]",
   "name: extension",
   "minBytes",
   "maxBytes",

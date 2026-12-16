@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { fileTypeLabel, documentKind, resolveFileFormat, categoryExtensions } from "../../src/features/media-grid/fileFormat.ts";
+import { fileTypeLabel, documentKind, resolveFileFormat } from "../../src/features/media-grid/fileFormat.ts";
 
 describe("file format presentation", () => {
   it("hides only JPG/JPEG/PNG case-insensitively", () => {
@@ -23,7 +23,9 @@ describe("file format presentation", () => {
       assert.equal(documentKind({ name: "src." + ext, ext: "." + ext }), "source");
       assert.equal(resolveFileFormat({ name: "src." + ext, ext }).category, "code");
     }
-    assert.ok(categoryExtensions("code").length <= 128);
+    assert.equal(resolveFileFormat({ name: "CMakeLists.txt", ext: ".txt" }).category, "code");
+    assert.equal(resolveFileFormat({ name: "source.txt", ext: ".txt" }).category, "document");
+    assert.equal(resolveFileFormat({ name: "icons.zst", ext: ".zst" }).category, "archive");
     assert.equal(documentKind({ name: "Dockerfile", ext: "" }), "source");
     assert.equal(documentKind({ name: "index.html", ext: ".html" }), "page");
     assert.equal(documentKind({ name: "site.url", ext: "url" }), "link");

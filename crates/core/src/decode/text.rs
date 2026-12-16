@@ -1,29 +1,14 @@
+use super::formats::FILE_FORMATS;
 use encoding_rs::{Encoding, GB18030, UTF_8};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::io::Read;
 use std::path::Path;
-use std::sync::LazyLock;
 
 const BYTE_LIMIT: usize = 512 * 1024;
 
-#[derive(Deserialize)]
-struct Formats {
-    code: Vec<String>,
-    plain: Vec<String>,
-    pages: Vec<String>,
-    links: Vec<String>,
-    names: Vec<String>,
-}
-static FORMATS: LazyLock<Formats> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(
-        "../../../../contracts/core-api/text-formats.json"
-    ))
-    .expect("valid text format catalog")
-});
-
 pub(crate) fn supported(name: &str, ext: &str) -> bool {
     let extension = ext.trim_start_matches('.').to_ascii_lowercase();
-    let formats = &*FORMATS;
+    let formats = &*FILE_FORMATS;
     formats
         .names
         .iter()

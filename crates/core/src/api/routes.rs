@@ -637,6 +637,8 @@ struct SetFileTagsRequestBody {
 
 #[derive(Debug, Deserialize)]
 struct SearchMediaQuery {
+    #[serde(default, rename = "fileGroup")]
+    file_group: Vec<crate::db::FileGroup>,
     #[serde(default)]
     extension: Vec<String>,
     #[serde(rename = "minBytes")]
@@ -10676,7 +10678,8 @@ async fn remove_file_tag(
 }
 
 fn file_filters(query: &SearchMediaQuery) -> ApiResult<crate::db::FileFilters> {
-    if query.extension.len() > 128
+    if query.file_group.len() > 8
+        || query.extension.len() > 128
         || query.untagged && !query.tag_id.is_empty()
         || query.unrated && query.min_rating.is_some()
         || [query.min_bytes, query.max_bytes, query.modified_since]
@@ -10704,6 +10707,7 @@ fn file_filters(query: &SearchMediaQuery) -> ApiResult<crate::db::FileFilters> {
     extensions.sort_unstable();
     extensions.dedup();
     Ok(crate::db::FileFilters {
+        file_groups: query.file_group.clone(),
         extensions,
         min_bytes: query.min_bytes,
         max_bytes: query.max_bytes,

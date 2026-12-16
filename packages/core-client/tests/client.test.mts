@@ -810,10 +810,12 @@ describe("createCoreClient", () => {
   test("searchMedia carries format, cleanup, size and time filters", async () => {
     mockFetch({ items: [], nextCursor: null });
     await client().searchMedia({
+      fileGroups: ["image", "video"],
       extensions: ["mp4", "mkv"], minBytes: 0, maxBytes: 4096, modifiedSince: 123, untagged: true, unrated: true
     });
     const params = new URL(recorded[0].url).searchParams;
     assert.deepEqual(params.getAll("extension"), ["mp4", "mkv"]);
+    assert.deepEqual(params.getAll("fileGroup"), ["image", "video"]);
     assert.deepEqual(["minBytes", "maxBytes", "modifiedSince", "untagged", "unrated"].map(key => params.get(key)),
       ["0", "4096", "123", "true", "true"]);
   });

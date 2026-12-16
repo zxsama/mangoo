@@ -208,6 +208,22 @@ try {
   assert.equal(await searches(), beforeFilter + 1);
   report.singleFilterQuery = true;
   await folderFilter();
+  await choose("压缩包");
+  await submitFilter();
+  const archive = media.find((item) => item.name === "07-archive.zip");
+  await wait(
+    () => evaluate(main, `document.querySelectorAll('.media-tile').length===2 &&
+      !!document.querySelector(${JSON.stringify(tile(code.id))}) && !!document.querySelector(${JSON.stringify(tile(archive.id))})`),
+    "code and archive filter union",
+    8000
+  );
+  assert.equal(await searches(), beforeFilter + 2);
+  const groupUrl = await evaluate(main, "window.__allFileRequests.findLast(r=>r.path.startsWith('/api/search')).path");
+  const groupParams = new URL(groupUrl, origin).searchParams;
+  assert.deepEqual(groupParams.getAll("fileGroup"), ["code", "archive"]);
+  assert.equal(groupParams.has("extension"), false);
+  report.multiGroupQuery = true;
+  await folderFilter();
   await click(main, ".filter-menu-clear");
   await submitFilter();
   await wait(

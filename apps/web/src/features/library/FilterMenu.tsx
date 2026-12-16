@@ -5,7 +5,6 @@ import { Check, Heart, SlidersHorizontal, Star } from "../../design/icons";
 import { AnchoredOverlay, OverlayMenuItem, OverlayMenuList, OverlayMenuSearchField } from "../../design/overlays";
 import { LiquidGlassButton } from "../../design/liquid-glass";
 import { titlebarIcon } from "../../design/tokens";
-import { categoryExtensions } from "../media-grid/fileFormat";
 
 interface FilterMenuProps {
   open: boolean;
@@ -43,7 +42,7 @@ function FilterChoice({ active, children, onClick }: {
 }
 
 function filterCount(value: LibraryFilters) {
-  return [value.kind || value.extensions?.length, value.minRating || value.unrated, value.favorite !== undefined,
+  return [value.fileGroups?.length || value.extensions?.length, value.minRating || value.unrated, value.favorite !== undefined,
     value.tagIds.length || value.untagged, value.minBytes !== undefined || value.maxBytes !== undefined, value.modifiedSince]
     .filter(Boolean).length;
 }
@@ -71,10 +70,8 @@ function FilterEditor({ value, tags, onApply }: Pick<FilterMenuProps, "value" | 
   const [draft, setDraft] = useState(value);
   const [tagText, setTagText] = useState("");
   const [tagLimit, setTagLimit] = useState(20);
-  const [extensionText, setExtensionText] = useState(() => {
-    if (!value.extensions || TYPES.some(([key]) => categoryExtensions(key).join() === value.extensions?.join())) return "";
-    return value.extensions.join(", ");
-  });
+  const [extensionText, setExtensionText] = useState(() => value.extensions?.join(", ") ?? "");
+  const groups = draft.fileGroups ?? [];
   const selectedTags = useMemo(() => new Set(draft.tagIds), [draft.tagIds]);
   const filteredTags = useMemo(() => {
     const q = tagText.trim().toLowerCase();
@@ -93,23 +90,20 @@ function FilterEditor({ value, tags, onApply }: Pick<FilterMenuProps, "value" | 
     <div className="filter-menu-heading"><strong>筛选文件</strong>
       <span>{count ? `已选 ${count} 组` : "可组合条件"}</span></div>
     <div className="filter-menu-section" aria-label="Kind" role="group">
-      <div className="filter-menu-section-title">文件类型</div>
+      <div className="filter-menu-section-title">文件类型 · 可多选</div>
       <div className="filter-menu-options">
         {TYPES.map(([key, label]) => {
-          const kind = key === "image" || key === "video" || key === "other" ? key : undefined;
-          const list = kind ? undefined : categoryExtensions(key);
-          const active = kind ? draft.kind === kind && !draft.extensions?.length : !!list?.length && list.join() === draft.extensions?.join();
+          const active = groups.includes(key);
           return <FilterChoice active={active} key={key} onClick={() => {
-            setExtensionText("");
-            patch({ kind: active ? undefined : key === "code" ? "other" : kind, extensions: active ? undefined : list });
+            patch({ fileGroups: active ? groups.filter(group => group !== key) : [...groups, key] });
           }}>{label}</FilterChoice>;
         })}
       </div>
-      <OverlayMenuSearchField aria-label="按扩展名筛选" placeholder="指定格式，如 png, webp" value={extensionText}
+      <OverlayMenuSearchField aria-label="按扩展名筛选" placeholder={groups.length ? "在所选类型中限定扩展名" : "指定格式，如 png, webp"} value={extensionText}
         aria-invalid={invalid} onChange={event => {
           const text = event.target.value;
           setExtensionText(text);
-          patch({ kind: undefined, extensions: text.trim() ? [text] : undefined });
+          patch({ extensions: text.trim() ? [text] : undefined });
         }} onKeyDown={event => {
           if (event.key !== "Escape") event.stopPropagation();
           if (event.key === "Enter" && !event.nativeEvent.isComposing) apply();
