@@ -808,12 +808,12 @@ async function runExhaustiveSweep(client) {
   results.push("filter menu sweep");
 
   for (const label of [
-    "Newest first",
-    "Oldest first",
-    "Name A",
-    "Name Z",
-    "Highest rated",
-    "Lowest rated"
+    "最近修改优先",
+    "最早修改优先",
+    "名称升序",
+    "名称降序",
+    "评分从高到低",
+    "评分从低到高"
   ]) {
     await invokeSelector(client, '[data-titlebar-control="library-sort"]');
     await waitFor(client, `Boolean(document.querySelector('#sort-root'))`, 10_000, `sort popover ${label}`);

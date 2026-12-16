@@ -25,12 +25,12 @@ interface SortMenuProps {
 }
 
 const SORT_OPTIONS: Array<{ value: SortOption; label: string }> = [
-  { value: "mtime_desc", label: "Newest first" },
-  { value: "mtime_asc", label: "Oldest first" },
-  { value: "name_asc", label: "Name A–Z" },
-  { value: "name_desc", label: "Name Z–A" },
-  { value: "rating_desc", label: "Highest rated" },
-  { value: "rating_asc", label: "Lowest rated" }
+  { value: "mtime_desc", label: "最近修改优先" },
+  { value: "mtime_asc", label: "最早修改优先" },
+  { value: "name_asc", label: "名称升序" },
+  { value: "name_desc", label: "名称降序" },
+  { value: "rating_desc", label: "评分从高到低" },
+  { value: "rating_asc", label: "评分从低到高" }
 ];
 
 const SORT_LABEL: Record<SortOption, string> = Object.fromEntries(
@@ -60,13 +60,13 @@ export function SortMenu({
         aria-controls="sort-root"
         aria-expanded={open}
         aria-haspopup="listbox"
-        aria-label={`Sort: ${selectedLabel}`}
+        aria-label={`排序 · ${selectedLabel}`}
         className={`sort-menu-trigger${iconOnly ? " sort-menu-trigger-icon-only" : ""}${
           open ? " sort-menu-trigger-open" : ""
         }`}
         data-titlebar-control="library-sort"
         onClick={() => onOpenChange(!open)}
-        title={`Sort: ${selectedLabel}`}
+        title={`排序 · ${selectedLabel}`}
         tone="control"
         type="button"
       >
@@ -76,7 +76,7 @@ export function SortMenu({
 
       <AnchoredOverlay
         anchor={buttonRef.current}
-        ariaLabel="Sort options"
+        ariaLabel="文件排序"
         className="overlay-titlebar-popover sort-menu-root"
         id="sort-root"
         onDismiss={() => onOpenChange(false)}
@@ -88,7 +88,7 @@ export function SortMenu({
         rootId="sort"
       >
         <OverlayMenuList
-          ariaLabel="Sort options"
+          ariaLabel="文件排序"
           className="overlay-titlebar-menu sort-menu-options"
           role="listbox"
         >

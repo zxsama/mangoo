@@ -258,6 +258,17 @@ try {
     "restored after filtering",
     8000
   );
+  const sortFiles = async (label, expected) => {
+    await click(main, '[data-titlebar-control="library-sort"]');
+    await wait(() => evaluate(main, "!!document.querySelector('#sort-root [role=option]')"), "sort open", 4000);
+    await evaluate(main, `[...document.querySelectorAll('#sort-root [role=option]')].find(el=>el.textContent.trim()===${JSON.stringify(label)}).click()`);
+    await wait(() => evaluate(main, `!document.querySelector('#sort-root') &&
+      document.querySelector('.media-tile')?.matches(${JSON.stringify(tile(expected.id))})`),
+      label + " first file", 8000);
+  };
+  await sortFiles("评分从高到低", code);
+  await sortFiles("名称升序", media[0]);
+  report.unfilteredRatingOrder = true;
   const openDocument = async (file, selector) => {
     await evaluate(
       main,

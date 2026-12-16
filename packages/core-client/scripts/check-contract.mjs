@@ -690,6 +690,12 @@ assertOperationParameters("listMedia", ["rootId", "preferInventory", "folderId",
 assertOperationParameters("getMedia", ["fileId"]);
 assertOperationParameters("getMediaPosition", ["fileId", "rootId", "folderId", "includeDescendants", "sort"]);
 assertOperationRoute("getMediaPosition", "get", "/media/{fileId}/position");
+const mediaSorts = operationParameter("listMedia", "sort")?.schema?.enum;
+for (const operation of ["getMediaPosition", "searchMedia"]) {
+  if (JSON.stringify(operationParameter(operation, "sort")?.schema?.enum) !== JSON.stringify(mediaSorts)) {
+    fail(`${operation} must support the same sort orders as listMedia`);
+  }
+}
 assertOperationRoute("listLibraries", "get", "/libraries");
 assertOperationRoute("createLibrary", "post", "/libraries");
 assertOperationRoute("getActiveLibrary", "get", "/libraries/active");

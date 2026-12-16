@@ -2015,14 +2015,14 @@ export function useLibraryData(
             signal: scope.signal
           })
         : client.listMedia({
-            ...(scope.offset !== undefined ? { preferInventory: true } : {}),
+            ...(scope.offset !== undefined && !sort.startsWith("rating") ? { preferInventory: true } : {}),
             cursor: scope.cursor,
             folderId: scope.folderId,
             includeDescendants: scope.includeDescendants,
             limit: scope.limit,
             offset: scope.offset,
             rootId: scope.rootId,
-            sort: listMediaSort(sort)
+            sort
           }, {
             signal: scope.signal
           });
@@ -2640,7 +2640,7 @@ export function useLibraryData(
     const signal = locateOptions.signal ?? new AbortController().signal;
     if (signal.aborted) return false;
     try {
-      const sort = listMediaSort(searchStateRef.current.sort);
+      const sort = searchStateRef.current.sort;
       const includeDescendants = showChildFolderContentsRef.current;
       return await runCancellableMediaFocusLocate({
         resolveTarget: async () => {
@@ -3172,7 +3172,7 @@ export function useLibraryData(
       // A completed inventory can satisfy a deep jump before the root scan
       // catches up. Retry just the missing viewport when a batch commits.
       if (!status.counting && status.fileCount === mediaTotalCountRef.current &&
-          !searchActiveRef.current && (status.orderedInventory ||
+          !searchActiveRef.current && !searchStateRef.current.sort.startsWith("rating") && (status.orderedInventory ||
             (showChildFolderContentsRef.current && selectedRoot?.rootFolderId === selectedFolderIdRef.current))) {
         const { start, end } = requestedMediaWindowRef.current;
         requestMediaWindow(start, end);
@@ -3375,9 +3375,10 @@ export function useLibraryData(
     return () => window.clearInterval(timer);
   }, [loadTasksSafely, scanActive, taskPollFailures]);
 
+  const usesBrowseInventory = !searchActive && !searchState.sort.startsWith("rating");
   const scanRefreshInterval = scanRefreshIntervalMs(
     browseStatus,
-    !searchActive && (browseStatus?.orderedInventory === true ||
+    usesBrowseInventory && (browseStatus?.orderedInventory === true ||
       (showChildFolderContents && selectedRoot?.rootFolderId === selectedFolderId)),
     mediaTotalCount
   );
@@ -3780,7 +3781,6 @@ export function useLibraryData(
   );
 
   const refreshEditedSearch = useCallback((fileId: number, change: UserMetadataUpdate | "tags") => {
-    if (!searchActiveRef.current) return;
     const filters = searchStateRef.current;
     const keyword = Boolean(debouncedQRef.current.trim());
     const affectsResults = change === "tags"
@@ -4396,7 +4396,7 @@ export function useLibraryData(
     mediaSlots,
     mediaGeneration: mediaPageGeneration.current,
     mediaTotalCount,
-    inventoryCount: searchActive ? undefined : browseStatus?.fileCount ?? knownCount,
+    inventoryCount: usesBrowseInventory ? browseStatus?.fileCount ?? knownCount : undefined,
     countingFiles: !searchActive && browseStatus?.counting,
     folderCoverRevision: browseStatus?.fileCount == null && !browseStatus?.counting
       ? browseStatus?.revision
@@ -4838,17 +4838,6 @@ function shouldRepollThumbnailState(
     return false;
   }
   return thumbnail?.state === undefined || thumbnail.state === "pending" || thumbnail.state === "queued";
-}
-
-function listMediaSort(sort: LibrarySort): "mtime_desc" | "mtime_asc" | "name_asc" | "name_desc" {
-  switch (sort) {
-    case "mtime_asc":
-    case "name_asc":
-    case "name_desc":
-      return sort;
-    default:
-      return "mtime_desc";
-  }
 }
 
 function isTaskActive(task: TaskRecord): boolean {

@@ -687,7 +687,7 @@ export interface ListMediaParams {
   limit?: number;
   offset?: number;
   cursor?: string;
-  sort?: "mtime_desc" | "mtime_asc" | "name_asc" | "name_desc";
+  sort?: "mtime_desc" | "mtime_asc" | "name_asc" | "name_desc" | "rating_desc" | "rating_asc";
   kind?: "image" | "video" | "other";
 }
 

@@ -4503,6 +4503,23 @@ impl Database {
     }
 
     pub fn list_media_page(&self, query: MediaPageQuery) -> anyhow::Result<Page<MediaRecord>> {
+        if matches!(query.sort.as_str(), "rating_asc" | "rating_desc") {
+            return self.search_media_page(SearchQuery {
+                root_id: query.root_id,
+                folder_id: query.folder_id,
+                include_descendants: query.include_descendants,
+                kind: query.kind,
+                sort: query.sort,
+                limit: query.limit,
+                offset: query.offset,
+                cursor: query.cursor,
+                filters: Default::default(),
+                q: None,
+                min_rating: None,
+                favorite: None,
+                tag_ids: Vec::new(),
+            });
+        }
         self.ordered_media_page(query, false)
     }
 
@@ -4776,20 +4793,30 @@ impl Database {
             }
             append_media_kind_predicate(&mut predicates, &mut parameters, kind);
         }
-        let (key, value) = match sort {
-            "name_asc" | "name_desc" => ("files.name", Value::Text(target.name)),
-            _ => ("files.mtime", Value::Integer(target.mtime)),
-        };
-        let before = if matches!(sort, "name_asc" | "mtime_asc") {
-            "<"
+        let join = if matches!(sort, "rating_asc" | "rating_desc") {
+            let (after, bindings) =
+                build_rating_keyset_predicate(target.rating, target.id, sort == "rating_asc");
+            predicates.push(format!("files.id <> ? AND NOT ({after})"));
+            parameters.push(Value::Integer(target.id));
+            parameters.extend(bindings);
+            "LEFT JOIN user_metadata ON user_metadata.file_id = files.id"
         } else {
-            ">"
+            let (key, value) = match sort {
+                "name_asc" | "name_desc" => ("files.name", Value::Text(target.name)),
+                _ => ("files.mtime", Value::Integer(target.mtime)),
+            };
+            let before = if matches!(sort, "name_asc" | "mtime_asc") {
+                "<"
+            } else {
+                ">"
+            };
+            predicates.push(format!("({key}, files.id) {before} (?, ?)"));
+            parameters.extend([value, Value::Integer(target.id)]);
+            ""
         };
-        predicates.push(format!("({key}, files.id) {before} (?, ?)"));
-        parameters.extend([value, Value::Integer(target.id)]);
         let sql = format!(
             "SELECT COUNT(*) FROM files
-             JOIN roots ON roots.id = files.root_id AND roots.enabled = 1 WHERE {}",
+             JOIN roots ON roots.id = files.root_id AND roots.enabled = 1 {join} WHERE {}",
             predicates.join(" AND ")
         );
         let index = self
@@ -8659,7 +8686,7 @@ impl Database {
 
     pub fn search_media_page(&self, query: SearchQuery) -> anyhow::Result<Page<MediaRecord>> {
         let limit = query.limit.clamp(1, MAX_MEDIA_PAGE_SIZE);
-        let sort = normalize_search_sort(&query.sort);
+        let sort = normalize_media_sort(&query.sort);
         let offset = query.offset.unwrap_or(0).max(0);
         let use_offset = query.offset.is_some();
         let trimmed_query = query
@@ -11930,6 +11957,8 @@ fn normalize_media_sort(sort: &str) -> &'static str {
         "mtime_asc" => "mtime_asc",
         "name_asc" => "name_asc",
         "name_desc" => "name_desc",
+        "rating_desc" => "rating_desc",
+        "rating_asc" => "rating_asc",
         _ => "mtime_desc",
     }
 }
@@ -12193,17 +12222,6 @@ enum SearchCursorKey {
     Mtime(i64),
     Name(String),
     Rating(Option<i64>),
-}
-
-fn normalize_search_sort(sort: &str) -> &'static str {
-    match sort {
-        "mtime_asc" => "mtime_asc",
-        "name_asc" => "name_asc",
-        "name_desc" => "name_desc",
-        "rating_desc" => "rating_desc",
-        "rating_asc" => "rating_asc",
-        _ => "mtime_desc",
-    }
 }
 
 fn encode_search_cursor(sort: &str, item: &MediaRecord) -> String {
@@ -17486,6 +17504,61 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("D:/")));
+    }
+
+    #[test]
+    fn rating_order_matches_cursor_offsets_and_positions_for_unfiltered_media() {
+        let db = migrated_database();
+        let (root_id, folder_id) = seed_media_page_fixture(&db);
+        let base = MediaPageQuery {
+            root_id: Some(root_id),
+            folder_id: Some(folder_id),
+            include_descendants: true,
+            limit: 10,
+            offset: Some(0),
+            cursor: None,
+            sort: "name_asc".to_owned(),
+            kind: None,
+        };
+        let files = db.list_media_page(base.clone()).unwrap().items;
+        for (index, rating) in [(0, 3), (1, 5), (2, 3)] {
+            db.upsert_user_metadata_partial(
+                files[index].id,
+                UserMetadataPatch {
+                    rating: Some(Some(rating)),
+                    favorite: None,
+                    note: None,
+                },
+            )
+            .unwrap();
+        }
+        for (sort, expected) in [("rating_desc", [1, 2, 0, 3]), ("rating_asc", [0, 2, 1, 3])] {
+            let mut query = MediaPageQuery {
+                sort: sort.to_owned(),
+                limit: 1,
+                offset: None,
+                ..base.clone()
+            };
+            for (index, expected_index) in expected.into_iter().enumerate() {
+                let id = files[expected_index].id;
+                let page = db.list_media_window(query.clone(), true).unwrap();
+                assert_eq!(page.items[0].id, id, "{sort} cursor at {index}");
+                assert_eq!(db.media_position(id, &query).unwrap(), Some(index as i64));
+                let jump = db
+                    .list_media_window(
+                        MediaPageQuery {
+                            offset: Some(index as i64),
+                            cursor: None,
+                            ..query.clone()
+                        },
+                        true,
+                    )
+                    .unwrap();
+                assert_eq!(jump.items[0].id, id, "{sort} jump at {index}");
+                query.cursor = page.next_cursor;
+                assert_eq!(query.cursor.is_some(), index < 3);
+            }
+        }
     }
 
     #[test]

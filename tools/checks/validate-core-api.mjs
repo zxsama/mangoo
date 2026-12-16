@@ -235,7 +235,7 @@ if (apiModRs.includes("AllowOrigin::any") || apiModRs.includes("Any")) {
   fail("Core API CORS must not use wildcard origins");
 }
 
-for (const value of ["mtime_desc", "mtime_asc", "name_asc", "name_desc"]) {
+for (const value of ["mtime_desc", "mtime_asc", "name_asc", "name_desc", "rating_desc", "rating_asc"]) {
   if (!openApi.includes(value) || !routesRs.includes(value)) {
     fail(`media sort value is not aligned: ${value}`);
   }

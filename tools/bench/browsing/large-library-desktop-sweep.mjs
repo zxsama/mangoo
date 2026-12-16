@@ -2327,9 +2327,9 @@ function buildFocusedOperationFactories(client) {
 
   add(24, async (i) => {
     const targets = [
-      { label: "Name A-Z", menuLabel: "Name A–Z" },
-      { label: "Name Z-A", menuLabel: "Name Z–A" },
-      { label: "Newest first", menuLabel: "Newest first" }
+      { label: "Name A-Z", menuLabel: "名称升序" },
+      { label: "Name Z-A", menuLabel: "名称降序" },
+      { label: "Newest first", menuLabel: "最近修改优先" }
     ];
     const target = targets[i % targets.length];
     return runOperation(client, `sort ${target.label} ${i}`, async () => {

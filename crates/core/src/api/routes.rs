@@ -46,7 +46,7 @@ static RECENT_THUMBNAIL_TASK_WAKEUPS: LazyLock<Mutex<HashMap<(usize, i64, i64), 
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[allow(dead_code)]
-pub const MEDIA_SORT_VALUES: &[&str] = &["mtime_desc", "mtime_asc", "name_asc", "name_desc"];
+pub const MEDIA_SORT_VALUES: &[&str] = SEARCH_SORT_VALUES;
 #[allow(dead_code)]
 pub const SEARCH_SORT_VALUES: &[&str] = &[
     "mtime_desc",
