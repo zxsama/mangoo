@@ -427,16 +427,10 @@ export function PreviewTitlebarToolbar({
       >
         {selectedName}
       </div>
-      {renderActions ? (
-        <div className="titlebar-preview-actions no-drag" data-no-drag="true">
-          {renderActions}
-        </div>
-      ) : null}
-      {shellActions ? (
-        <div className="titlebar-shell-actions no-drag">{shellActions}</div>
-      ) : (
-        <div className="titlebar-preview-spacer" aria-hidden="true" />
-      )}
+      <div className="titlebar-preview-actions">
+        {renderActions}
+        {shellActions && <div className="titlebar-shell-actions no-drag">{shellActions}</div>}
+      </div>
     </div>
   );
 }

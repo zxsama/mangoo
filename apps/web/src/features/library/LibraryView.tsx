@@ -481,6 +481,7 @@ export function LibraryCenterPane({
           <div className="central-preview-overlay">
             <CentralPreviewStage
               selectedMedia={previewMedia}
+              scrubberSource={library}
               thumbnail={library.thumbnailStatesByMediaId[previewMedia.id]}
               onClosePreview={onClosePreview}
               onCommandChange={onPreviewCommandChange}

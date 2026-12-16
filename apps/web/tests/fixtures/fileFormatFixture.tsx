@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import type { MediaRecord, ThumbnailResponse } from "../../src/core/types";
 import { MediaGrid } from "../../src/features/media-grid/MediaGrid";
 import { MediaPreview } from "../../src/features/preview/MediaPreview";
+import { PreviewScrubberBar } from "../../src/features/preview/PreviewScrubberBar";
+import { PreviewTitlebarToolbar } from "../../src/app-shell/ShellTopBar";
 import { PreviewPanel } from "../../src/features/preview/PreviewPanel";
 import { SubfolderCard } from "../../src/features/library/SubfolderStrip";
 import { DEFAULT_LIBRARY_GRID_PREFERENCES } from "../../src/features/media-grid/gridPreferences";
@@ -240,10 +242,49 @@ async function verifyPresentationInvalidation() {
   ensure(readPendingStatus()?.aborted, "last subscriber cancels pending Host read");
 }
 
+async function verifyPreviewControls() {
+  const visits: number[] = [];
+  const load: number[] = [];
+  const noop = () => {};
+  for (const hidden of [false, true]) {
+    await act(async () => root.render(<div className="app-shell" style={{ display: "block", width: 600 }}>
+      <PreviewTitlebarToolbar canGoPrevious canGoNext mode="fit-long-edge" scale={1}
+        selectedName={file.name.repeat(8)} sidebarsHidden={hidden}
+        renderActions={<button id="render-test">设置</button>}
+        shellActions={hidden ? <button id="shell-test">窗口</button> : undefined}
+        onBack={noop} onGoNext={noop} onGoPrevious={noop} onToggleActualSize={noop} />
+      <div className="central-preview-stage" style={{ height: 240, width: 336 }}>
+        <PreviewScrubberBar current={1} total={101} pointerNearBottom pinned={false} previewOpen
+          source={{ mediaSlots: new Map([[50, file]]), thumbnailStatesByMediaId: {}, requestMediaWindow: i => load.push(i) }}
+          onScrubTo={i => visits.push(i)} onTogglePinned={noop} />
+      </div>
+    </div>));
+    const bar = document.querySelector(".titlebar-preview-toolbar")!.getBoundingClientRect();
+    for (const control of document.querySelectorAll(".titlebar-preview-toolbar button")) {
+      const rect = control.getBoundingClientRect();
+      ensure(Math.abs(bar.top + bar.height / 2 - rect.top - rect.height / 2) < 1 && rect.right <= bar.right + 1, "preview controls share one row");
+    }
+  }
+  const track = document.querySelector<HTMLElement>(".preview-scrubber-track")!;
+  const box = track.getBoundingClientRect();
+  const move = (fraction: number) => track.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: box.left + fraction * box.width }));
+  await act(async () => { move(0.5); await delay(40); });
+  ensure(document.querySelector(".preview-scrubber-tooltip")?.textContent?.includes(file.name), "scrubber previews hovered file without navigation");
+  ensure(!visits.length && !load.length, "loaded hover changes neither selection nor range");
+  await act(async () => { move(1); await delay(40); });
+  await act(async () => { await delay(140); });
+  ensure(load.length === 1 && load[0] === 100, "a settled hover requests only the missing slot");
+  await act(async () => {
+    for (const key of ["End", "Home", "PageDown", "ArrowRight"]) track.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key }));
+  });
+  ensure(visits.join() === "100,0,10,1", "scrubber keyboard positions use absolute indices");
+}
+
 async function run() {
   const modes: string[] = [];
   try {
     resetMediaCachesForLibrarySwitch();
+    await verifyPreviewControls();
     for (const mode of ["adaptive", "waterfall", "grid", "list"] as const) {
       await act(async () => { root.render(<Fixture key={mode} mode={mode} />); await delay(80); });
       const tile = document.querySelector<HTMLElement>(".media-tile");

@@ -1576,7 +1576,7 @@ button:disabled {
 }
 
 .titlebar-preview-toolbar {
-  --titlebar-preview-side-width: calc((var(--titlebar-control-size) * 6) + 1px + (8px * 6));
+  --titlebar-preview-side-width: calc(var(--titlebar-control-size) * 4 + 33px);
   display: grid;
   grid-template-columns:
     var(--titlebar-preview-side-width)
@@ -1590,13 +1590,26 @@ button:disabled {
   grid-template-columns: auto minmax(0, 1fr) auto;
 }
 
-.titlebar-preview-controls,
-.titlebar-preview-spacer {
-  width: var(--titlebar-preview-side-width);
+.titlebar-preview-controls {
+  margin-right: 0;
+  padding-right: 0;
 }
 
-.titlebar-preview-spacer {
+.titlebar-preview-actions,
+.titlebar-preview-actions .preview-render-menu {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
   min-width: 0;
+}
+
+.titlebar-preview-actions .preview-render-menu {
+  -webkit-app-region: no-drag;
+}
+
+.titlebar-preview-actions .titlebar-shell-actions {
+  padding-left: 8px;
+  margin-left: 0;
 }
 
 .titlebar-preview-divider {
@@ -6695,73 +6708,153 @@ details[open] > .section-disclosure > .section-disclosure-chevron {
 /* Floating browsing control bar, bottom-centre of the preview stage. */
 .preview-scrubber {
   position: absolute;
-  bottom: 18px;
+  bottom: 16px;
   left: 50%;
+  width: min(680px, max(68%, 380px), calc(100% - 24px));
   transform: translateX(-50%);
-  z-index: 4;
+  z-index: 5;
   opacity: 0;
-  /* `visibility` rather than `display` so the fade can play both ways, and
-     `pointer-events: none` while hidden so it cannot swallow clicks on the
-     image underneath. */
-  visibility: hidden;
   pointer-events: none;
-  transition: opacity 140ms ease, visibility 0s linear 140ms;
+  transition: opacity 140ms ease;
 }
 
-.preview-scrubber[data-preview-scrubber-visible="true"] {
+.central-preview-stage[data-preview-video="true"] .preview-scrubber {
+  bottom: 50px;
+}
+
+.preview-scrubber[data-preview-scrubber-visible="true"],
+.preview-scrubber:focus-within {
   opacity: 1;
-  visibility: visible;
   pointer-events: auto;
-  transition: opacity 140ms ease, visibility 0s linear 0s;
+}
+
+.preview-scrubber .preview-scrubber-shell,
+.preview-scrubber .preview-scrubber-tooltip {
+  --glass-fill: rgba(32, 32, 32, 0.32);
+  --glass-blur-current: 18px;
+  --glass-saturation: 0;
+  --glass-border-current: rgba(255, 255, 255, 0.24);
+  color: #fff;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
 }
 
 .preview-scrubber-shell {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
+  gap: 12px;
+  padding: 2px 4px 2px 17px;
   border-radius: 999px;
 }
 
 .preview-scrubber-track {
-  position: relative;
-  width: min(46vw, 620px);
-  height: 22px;
-  border-radius: 999px;
-  background: rgba(0, 0, 0, 0.42);
+  flex: 1;
+  height: 30px;
   cursor: pointer;
   touch-action: none;
+  user-select: none;
+  outline: none;
+}
+
+.preview-scrubber-line,
+.preview-scrubber-thumb,
+.preview-scrubber-marker {
+  position: absolute;
+  top: 50%;
+  pointer-events: none;
+  border-radius: 999px;
+}
+
+.preview-scrubber-line {
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.35);
+}
+
+.preview-scrubber-line > span {
+  display: block;
+  height: 100%;
+  background: rgba(255, 255, 255, 0.9);
 }
 
 .preview-scrubber-thumb {
-  position: absolute;
-  top: 50%;
-  width: 16px;
-  height: 16px;
-  margin-left: -8px;
+  width: 11px;
+  height: 11px;
+  transform: translate(-50%, -50%);
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.32);
+}
+
+.preview-scrubber-track[data-dragging="true"] { cursor: grabbing; }
+.preview-scrubber-track[data-dragging="true"] .preview-scrubber-thumb,
+.preview-scrubber-track:focus-visible .preview-scrubber-thumb {
+  width: 15px;
+  height: 15px;
+}
+.preview-scrubber-track:focus-visible .preview-scrubber-line { height: 2px; }
+.preview-scrubber-marker {
+  width: 2px;
+  height: 10px;
+  transform: translate(-50%, -50%);
+  background: rgba(255, 255, 255, 0.8);
+}
+
+.preview-scrubber-count {
+  white-space: nowrap;
+  user-select: none;
+}
+
+.preview-scrubber .preview-scrubber-pin {
+  --glass-fill: transparent;
+  flex: 0 0 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
   border-radius: 50%;
-  background: #fff;
-  transform: translateY(-50%);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  color: inherit;
+}
+
+.preview-scrubber .preview-scrubber-pin[aria-pressed="true"] {
+  --glass-fill: rgba(255, 255, 255, 0.16);
+}
+
+.preview-scrubber-bubble {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  width: min(152px, 100%);
   pointer-events: none;
 }
 
 .preview-scrubber-tooltip {
-  position: absolute;
-  bottom: calc(100% + 10px);
-  transform: translateX(-50%);
-  padding: 2px 8px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  background: rgba(20, 20, 20, 0.82);
-  color: #fff;
-  pointer-events: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+  padding: 7px;
+  text-align: center;
+  border-radius: 12px;
 }
 
-.preview-scrubber-pin {
-  flex: 0 0 auto;
+.preview-scrubber-tooltip > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.preview-scrubber-image {
+  display: grid;
+  height: min(88px, 14vh);
+  overflow: hidden;
+  border-radius: 6px;
+}
+
+.preview-scrubber-image .preview-placeholder,
+.preview-scrubber-image .preview-image {
+  width: 100%;
+  height: 100%;
+  max-height: min(88px, 14vh);
+  object-fit: contain;
 }
 
 .managed-library-wizard,

@@ -44,11 +44,11 @@ export function PreviewRenderMenu({
         aria-controls="preview-render-root"
         aria-expanded={open}
         aria-haspopup="dialog"
-        aria-label="Render settings"
+        aria-label="预览渲染设置"
         className="titlebar-icon-button"
         data-titlebar-control="preview-render"
         onClick={() => onOpenChange(!open)}
-        title="Render settings"
+        title="预览渲染设置"
         tone="control"
         type="button"
       >

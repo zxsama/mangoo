@@ -14,7 +14,7 @@ import {
   useShortcutBindings
 } from "../shortcuts/shortcutBindings";
 import { MediaPreview } from "./MediaPreview";
-import { PreviewScrubberBar } from "./PreviewScrubberBar";
+import { PreviewScrubberBar, type ScrubberSource } from "./PreviewScrubberBar";
 import { SCRUBBER_REVEAL_BAND_PX } from "./previewScrubber";
 import { MediaLoadingIndicator, MediaLoadingRing } from "../loading/MediaLoadingRing";
 import { DampedMotionAxis, normalizeWheelDelta } from "../../core/dampedMotion";
@@ -48,6 +48,7 @@ interface CentralPreviewStageProps {
   onScrubTo: (index: number) => void;
   onToggleScrubberPinned: () => void;
   scrubberCurrent: number;
+  scrubberSource: ScrubberSource;
   scrubberPinned: boolean;
   scrubberTotal: number;
 }
@@ -77,6 +78,7 @@ export function CentralPreviewStage({
   onScrubTo,
   onToggleScrubberPinned,
   scrubberCurrent,
+  scrubberSource,
   scrubberPinned,
   scrubberTotal
 }: CentralPreviewStageProps) {
@@ -584,11 +586,6 @@ export function CentralPreviewStage({
   }
 
   function handlePointerMove(event: PointerEvent<HTMLDivElement>) {
-    const proximityStage = stageRef.current;
-    if (proximityStage) {
-      const rect = proximityStage.getBoundingClientRect();
-      setPointerNearBottom(event.clientY >= rect.bottom - SCRUBBER_REVEAL_BAND_PX);
-    }
     const videoPress = videoPressRef.current;
     if (videoPress?.pointerId === event.pointerId) {
       const delta = pointerDisplacement(
@@ -704,7 +701,12 @@ export function CentralPreviewStage({
 
   return (
     <section className="central-preview" aria-label={`Preview for ${selectedMedia.name}`}>
-      <div className="central-preview-stage" data-preview-video={isVideo ? "true" : undefined}>
+      <div className="central-preview-stage" data-preview-video={isVideo ? "true" : undefined}
+        onPointerLeave={() => setPointerNearBottom(false)}
+        onPointerMove={event => {
+          const rect = event.currentTarget.getBoundingClientRect();
+          setPointerNearBottom(event.clientY >= rect.bottom - SCRUBBER_REVEAL_BAND_PX);
+        }}>
         <div
           aria-label={`Preview media for ${selectedMedia.name}`}
           className="central-preview-viewport"
@@ -715,7 +717,6 @@ export function CentralPreviewStage({
           onLostPointerCapture={handlePointerCancel}
           onPointerCancel={handlePointerCancel}
           onPointerDown={handlePointerDown}
-          onPointerLeave={() => setPointerNearBottom(false)}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           ref={stageRef}
@@ -759,6 +760,7 @@ export function CentralPreviewStage({
         ) : null}
         <PreviewScrubberBar
           current={scrubberCurrent}
+          source={scrubberSource}
           onScrubTo={onScrubTo}
           onTogglePinned={onToggleScrubberPinned}
           pinned={scrubberPinned}
