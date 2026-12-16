@@ -8,6 +8,8 @@ import type {
 } from "@mangoo/core-client";
 import { CoreApiError } from "@mangoo/core-client";
 import { createCoreClient } from "../../core/client";
+import { orderPlugins } from "./pluginPresentation";
+import { listenForFolderSyncPanel } from "./pluginPanelNavigation";
 import { PLUGINS_QUERY_KEY } from "./usePluginAuth";
 import { broadcastPluginChange, usePluginQuerySync } from "./pluginQuerySync";
 
@@ -128,7 +130,7 @@ export function usePluginsData(): PluginsState {
     queryFn: () => client.listPlugins(),
     refetchInterval: PLUGIN_LIST_REFRESH_MS
   });
-  const plugins = pluginsResponse?.items ?? EMPTY_PLUGINS;
+  const plugins = useMemo(() => pluginsResponse ? orderPlugins(pluginsResponse.items) : EMPTY_PLUGINS, [pluginsResponse]);
 
   const discoveryCoordinator = useMemo(
     () =>
@@ -169,6 +171,8 @@ export function usePluginsData(): PluginsState {
   useEffect(() => {
     setSelectedPluginId((current) => reconcilePluginSelection(current, plugins));
   }, [plugins]);
+
+  useEffect(() => listenForFolderSyncPanel(plugins, setSelectedPluginId), [plugins]);
 
   const selectedPlugin = useMemo(
     () => plugins.find((plugin) => plugin.pluginId === selectedPluginId) ?? null,

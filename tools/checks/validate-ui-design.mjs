@@ -1554,8 +1554,17 @@ for (const retiredValue of ["配置状态", "configurationStatus", "configuratio
     fail(`Plugin setup must keep connection state in one location; found ${retiredValue}`);
   }
 }
-if (!statusPill.includes('ready: "Enable"')) {
-  fail('Plugin ready status must use the product label "Enable"');
+for (const label of ['ready: "运行中"', 'disabled: "已停用"', '"permission-required": "待授权"', '"configuration-required": "待设置"']) {
+  if (!statusPill.includes(label)) fail(`Plugin state label missing ${label}`);
+}
+for (const part of ["plugin-detail-heading", "plugin-detail-subtitle", "plugin-access", "<Permissions plugin={plugin}", "<SyncFolderPanel"]) {
+  if (!pluginDetail.includes(part)) fail(`Plugin panel is missing the shared heading, access or setup pattern: ${part}`);
+}
+for (const selector of [".plugin-status-pill-ready", ".plugin-setting-row", ".plugin-path-row", ".plugin-sync-confirm"]) {
+  if (!stylesForChecks.includes(selector)) fail(`Plugin panel styles missing ${selector}`);
+}
+if (latestDeclarationValue(cssBlocksForExactSelector(stylesForChecks, ".plugin-card").join("\n"), "padding") !== "0") {
+  fail("Keep the whole plugin navigation row clickable by putting its padding on the button");
 }
 if (pluginDetail.includes("账号或资源库仍引用此 Provider 时无法移除。")) {
   fail("PluginDetail must show the dependency explanation only after a rejected removal");

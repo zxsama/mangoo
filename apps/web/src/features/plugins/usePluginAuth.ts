@@ -10,7 +10,7 @@ import { broadcastPluginChange, usePluginQuerySync } from "./pluginQuerySync";
 export const PLUGINS_QUERY_KEY = ["plugins"] as const;
 export const pluginConfigurationQueryKey = (pluginId: string) => ["plugins", pluginId, "configuration"] as const;
 
-function errorMessage(cause: unknown): string {
+export function errorMessage(cause: unknown): string {
   if (cause instanceof CoreApiError) {
     const body = cause.body;
     if (body && typeof body === "object") {

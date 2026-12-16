@@ -5,6 +5,7 @@ import type {
   LibraryPreflightResponse,
   LibrarySummary,
 } from "./libraryTypes";
+import { shellPath } from "./libraryPath.ts";
 import { createCoreClient, getCoreClientConfig } from "./client.ts";
 import type { PluginExternalLinkRequest } from "@mangoo/core-client";
 import type {
@@ -253,11 +254,11 @@ export function getDesktopShellActions(): DesktopShellActions | null {
 }
 
 export async function revealPath(path: string): Promise<boolean> {
-  return (await getDesktopShellActions()?.revealPath(path)) ?? false;
+  return (await getDesktopShellActions()?.revealPath(shellPath(path))) ?? false;
 }
 
 export async function openPath(path: string): Promise<boolean> {
-  return (await getDesktopShellActions()?.openPath(path)) ?? false;
+  return (await getDesktopShellActions()?.openPath(shellPath(path))) ?? false;
 }
 
 export async function openPluginExternalLink(
@@ -311,7 +312,8 @@ export async function readDesktopDiagnostics(): Promise<DesktopDiagnostics | nul
 }
 
 export async function listLibraries(): Promise<LibrarySummary[]> {
-  return (await createCoreClient().listLibraries()).items;
+  const { items } = await createCoreClient().listLibraries();
+  return items.map(library => ({ ...library, databasePath: shellPath(library.databasePath) }));
 }
 export async function getActiveLibraryId(): Promise<string | null> {
   return (await createCoreClient().getActiveLibrary()).library?.libraryUuid ?? null;
@@ -380,17 +382,20 @@ export async function forgetLibraryEntry(libraryId: string): Promise<{ ok: boole
   try {
     return await forget();
   } finally {
-    publishLibraryRegistryChange();
-    libraryContextChannel?.postMessage("registry-settled");
+    broadcastLibraryRegistryChange();
   }
 }
 export async function setLibraryIcon(libraryId: string, icon: string, color: string): Promise<{ ok: boolean }> {
   const { contextRevision } = await createCoreClient().getActiveLibrary();
   await createCoreClient().updateLibrary(libraryId, contextRevision, { icon, color });
+  broadcastLibraryRegistryChange();
+  return { ok: true };
+}
+
+export function broadcastLibraryRegistryChange() {
   ensureLibraryContextChannel();
   publishLibraryRegistryChange();
   libraryContextChannel?.postMessage("registry-settled");
-  return { ok: true };
 }
 export async function deleteLibraryFile(libraryId: string): Promise<{ ok: boolean; error?: string }> {
   const client = createCoreClient();

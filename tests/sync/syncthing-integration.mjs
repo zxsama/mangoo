@@ -14,6 +14,7 @@ import {
 } from "../../tools/dev/managed-library-harness.mjs";
 
 const pluginId = "com.mangoo.syncthing";
+const desktop = process.argv.includes("--desktop");
 const root = path.resolve(import.meta.dirname, "../..");
 const output = path.join(root, ".tmp/syncthing-integration");
 await mkdir(output, { recursive: true });
@@ -155,7 +156,9 @@ async function start(tag) {
     MANGOO_CORE_ADDR: addr,
     MANGOO_BASIC_AUTH: "",
     MANGOO_PARENT_PID: String(process.pid),
-    MANGOO_SERVE_WEB: "0",
+    MANGOO_SERVE_WEB: desktop && tag === "b" ? "1" : "0",
+    MANGOO_WEB_DIR: path.join(root, "apps/web/dist"),
+    MANGOO_ALLOWED_ORIGIN: "http://" + addr,
     MANGOO_PLUGINS_DIR: path.join(path.dirname(bin), "bundled-plugins"),
     MANGOO_PLUGIN_STATE_DIR: path.join(dir, "private")
   });
@@ -288,14 +291,30 @@ try {
   ];
   const prep = await b.client.preflightSyncRestore({ items });
   assert.equal(prep.ok, true, JSON.stringify(prep));
-  const restored = await b.client.startSyncRestore({
-    items,
-    preflightToken: prep.preflightToken,
-    operationUuid: randomUUID()
-  });
+  let restoreUuid;
+  if (desktop) {
+    const { restoreFromDesktop } = await import("./syncthing-restore-ui.mjs");
+    restoreUuid = await restoreFromDesktop({
+      root,
+      host: b,
+      libraryUuid: id,
+      placementBase,
+      debugPort: await port(),
+      launch,
+      until
+    });
+    summary.firstRunRestore = true;
+  } else {
+    const restored = await b.client.startSyncRestore({
+      items,
+      preflightToken: prep.preflightToken,
+      operationUuid: randomUUID()
+    });
+    restoreUuid = restored.items[0].restoreUuid;
+  }
   const plan = await until(
     "catalog and media restore",
-    () => b.client.getSyncRestore(restored.items[0].restoreUuid),
+    () => b.client.getSyncRestore(restoreUuid),
     (p) => p.catalogReady && p.mediaItemsDone >= 1,
     90000
   );

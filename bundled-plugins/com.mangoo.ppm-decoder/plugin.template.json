@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.mangoo.ppm-decoder",
-  "name": "PPM Decoder",
+  "name": "PPM 解码器",
   "version": "0.1.0",
   "engine": "process",
   "entry": {

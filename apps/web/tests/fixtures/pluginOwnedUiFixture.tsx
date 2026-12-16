@@ -131,7 +131,7 @@ try {
   const setupPlugin: HostPluginProjection = { ...plugin, permissionRequired: true, contributions: { ...plugin.contributions!, configuration: [{ id: 'app', label: 'Application', description: 'Example', format: 'text', required: true, environment: 'EXAMPLE_APP', defaultValue: null, choices: [], hidden: false, debugOnly: false }] } };
   await act(async () => root.render(<QueryClientProvider client={queryClient}><LiquidGlassLayer><OverlayProvider><PluginDetail plugin={setupPlugin} busy={false} onApprovePermissions={() => {}} onToggleEnabled={() => {}} onRetry={() => {}} onRemove={() => {}} onRefresh={() => {}} /></OverlayProvider></LiquidGlassLayer></QueryClientProvider>));
   await delay();
-  const pluginOwnedSetup = { noConfigurationReads: requests.filter((path) => path.endsWith('/configuration')).length === configurationReads, explicitEnable: Boolean(document.querySelector('input[type="checkbox"]')), explicitGrants: document.body.textContent!.includes('Approve permissions'), noHostSetup: document.querySelector('.plugin-account-setup') === null };
+  const pluginOwnedSetup = { noConfigurationReads: requests.filter((path) => path.endsWith('/configuration')).length === configurationReads, explicitEnable: Boolean(document.querySelector('input[type="checkbox"]')), explicitGrants: document.body.textContent!.includes('允许所列权限'), noHostSetup: document.querySelector('.plugin-account-setup') === null };
   const unexpectedNotificationCall = () => { throw new Error('Unexpected notification action'); };
   const notificationBridge: DesktopNotificationsBridge = {
     getCompactSnapshot: async () => notificationSnapshot,

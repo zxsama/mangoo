@@ -94,6 +94,9 @@ The current plan is component-based. We are not forking an existing image-manage
 
 ## Supporting
 
+- [插件面板规范](plugin-panels.md)
+  导航、授权、设置、诊断和桌面验证。
+
 - [Product Brief](product-brief.md)
   - Product goals and boundaries.
 

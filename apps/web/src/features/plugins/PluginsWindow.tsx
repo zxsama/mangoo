@@ -30,7 +30,7 @@ export function PluginsWindow() {
       bodyClassName="plugins-window-body"
       onRequestClose={handleClose}
       role="plugins"
-      title="Plugins"
+      title="插件"
       windowClassName="plugins-window"
     >
       <PluginsView />

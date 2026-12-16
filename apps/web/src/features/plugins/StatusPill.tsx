@@ -1,15 +1,15 @@
 import type { PluginRuntimeState } from "@mangoo/core-client";
 
 const STATUS_LABEL: Record<PluginRuntimeState, string> = {
-  disabled: "Disabled",
-  stopping: "Stopping",
-  "permission-required": "Permission required",
-  starting: "Starting",
-  ready: "Enable",
-  degraded: "Degraded",
-  "crashed-backoff": "Backoff",
-  incompatible: "Incompatible",
-  "configuration-required": "Configuration required"
+  disabled: "已停用",
+  stopping: "停止中",
+  "permission-required": "待授权",
+  starting: "启动中",
+  ready: "运行中",
+  degraded: "运行异常",
+  "crashed-backoff": "待重试",
+  incompatible: "不兼容",
+  "configuration-required": "待设置"
 };
 
 interface StatusPillProps {

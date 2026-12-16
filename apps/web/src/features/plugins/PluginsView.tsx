@@ -10,12 +10,17 @@ export function PluginsView() {
   const plugins = usePluginsData();
   const selected = plugins.selectedPlugin;
   const totalCount = plugins.plugins.length;
+  const enabledCount = plugins.plugins.filter(plugin => plugin.enabledIntent).length;
 
   return (
     <section className="workspace simple-workspace" aria-label="Plugins workbench">
       <div className="plugins-body">
         <div className="plugins-layout">
           <aside className="plugins-sidebar">
+            <div className="plugins-list-heading">
+              <h2>已安装 <span>{totalCount}</span></h2>
+              <span>已启用 {enabledCount}</span>
+            </div>
             {plugins.error ? (
               <div className="plugins-error" role="alert">
                 <AlertTriangle aria-hidden="true" size={14} />
@@ -27,14 +32,13 @@ export function PluginsView() {
               <div className="plugins-discovery-errors" role="alert">
                 <AlertTriangle aria-hidden="true" size={14} />
                 <span className="plugins-discovery-summary">
-                  {plugins.lastDiscovery.errors.length} installed plugin
-                  {plugins.lastDiscovery.errors.length === 1 ? "" : "s"} could not be loaded.
+                  有 {plugins.lastDiscovery.errors.length} 个插件未能加载。
                 </span>
               </div>
             ) : null}
 
             <div
-              aria-label="Installed plugins"
+              aria-label="已安装的插件"
               aria-orientation="vertical"
               className="plugins-list"
               role="tablist"
@@ -45,9 +49,9 @@ export function PluginsView() {
                 </div>
               ) : totalCount === 0 ? (
                 <div className="plugins-empty">
-                  <p className="plugins-empty-title">No plugins discovered.</p>
+                  <p className="plugins-empty-title">尚未发现插件</p>
                   <p className="plugins-empty-hint">
-                    Trusted bundled plugins are detected automatically.
+                    内置插件会自动显示在这里。
                   </p>
                 </div>
               ) : (
@@ -65,6 +69,7 @@ export function PluginsView() {
           <LiquidGlassSurface
             as="div"
             className="plugins-detail-pane"
+            key={selected?.pluginId}
             interactive
             scrollable
             tone="panel"
@@ -88,8 +93,8 @@ export function PluginsView() {
             ) : (
               <div className="plugins-detail-empty">
                 {totalCount === 0
-                  ? "Installed plugins will appear here automatically."
-                  : "Select a plugin to inspect capabilities, permissions, and manifest details."}
+                  ? "安装后，插件会自动显示在这里。"
+                  : "选择插件以查看功能和权限。"}
               </div>
             )}
           </LiquidGlassSurface>

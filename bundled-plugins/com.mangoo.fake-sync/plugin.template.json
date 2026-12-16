@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.mangoo.fake-sync",
-  "name": "Mangoo Bundled Fake Sync Provider",
+  "name": "同步测试服务",
   "version": "1.0.0",
   "engine": "process",
   "entry": {

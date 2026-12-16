@@ -1,6 +1,7 @@
 import type { HostPluginProjection } from "@mangoo/core-client";
-import { Cloud, Database, Plug } from "../../design/icons";
+import { CheckSquare, Cloud, Database, FileCode2, Images, LayoutGrid, Notepad, Plug, RefreshCw } from "../../design/icons";
 import type { KeyboardEvent } from "react";
+import { presentationCapability } from "./pluginPresentation";
 import { StatusPill } from "./StatusPill";
 
 interface PluginCardProps {
@@ -42,7 +43,15 @@ export function PluginCard({
 }: PluginCardProps) {
   const errorTooltip = plugin.lastErrorDetail ?? undefined;
   const icon = plugin.contributions?.presentation?.icon;
-  const PluginIcon = icon === "cloud" ? Cloud : icon === "storage" ? Database : Plug;
+  const capability = presentationCapability(plugin);
+  const PluginIcon = capability ? {
+    "image-viewer.v1": Images,
+    "todo-notes.v1": CheckSquare,
+    "notebook.v1": Notepad,
+    "infinite-desktop.v1": LayoutGrid,
+    "file-decoder.v1": FileCode2,
+    "sync-provider.v1": plugin.requestedPermissions.some(p => p.kind === "sync-folder") ? RefreshCw : Cloud
+  }[capability] : (icon === "storage" ? Database : icon === "cloud" ? Cloud : Plug);
 
   return (
     <div
@@ -63,8 +72,8 @@ export function PluginCard({
         type="button"
         title={plugin.name}
       >
-        <span data-button-content className="plugin-card-icon" data-direct-contact-content>
-          <PluginIcon aria-hidden="true" size={16} weight="regular" />
+        <span data-button-content className="plugin-card-icon" data-capability={capability} data-direct-contact-content>
+          <PluginIcon aria-hidden="true" size={21} weight="regular" />
         </span>
         <span data-button-content className="plugin-card-identity" data-direct-contact-content>
           <span className="plugin-card-name">{plugin.name}</span>

@@ -142,7 +142,7 @@ describe("plugin automatic discovery", () => {
     assert.match(hookSource, /window\.addEventListener\("online", discover\)/);
     assert.doesNotMatch(hookSource, /queryFn:\s*\(\)\s*=>\s*client\.discoverPlugins/);
     assert.doesNotMatch(viewSource, /Re-scan|registered\s*·|plugins-rescan/);
-    assert.match(viewSource, /detected automatically/);
+    assert.match(viewSource, /内置插件会自动显示/);
     assert.match(viewSource, /role="tablist"/);
     assert.match(viewSource, /aria-orientation="vertical"/);
     assert.match(hookSource, /cause instanceof CoreApiError && cause\.status === 409/);

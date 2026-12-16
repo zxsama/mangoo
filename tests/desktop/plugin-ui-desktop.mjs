@@ -14,7 +14,7 @@ const root = process.cwd();
 const args = process.argv.slice(2);
 const value = (flag, fallback) => args.includes(flag) ? args[args.indexOf(flag) + 1] : fallback;
 const mode = value("--mode", "local");
-assert.ok(["local", "plugin", "notification"].includes(mode));
+assert.ok(["local", "plugin", "notification", "syncthing"].includes(mode));
 const output = path.resolve(value("--output", ".tmp/plugin-ui-extraction-20260923/desktop"));
 await mkdir(output, { recursive: true });
 const directory = await mkdtemp(path.join(output, `${mode}-`));
@@ -107,13 +107,15 @@ try {
   await main.run("document.querySelector('.shell-library-switcher-button').click()");
   await wait(() => main.evalJson("Boolean(document.querySelector('.library-switcher'))"), "library menu");
   assert.equal(await main.evalJson("document.querySelector('.library-switcher').textContent.includes('从远端恢复')"), false);
+  await wait(() => main.evalJson("Boolean(document.querySelector('.library-switcher-path'))"), "library location");
+  assert.equal(await main.evalJson("document.querySelector('.library-switcher-path').textContent"), path.join(libraryBase,"Database"));
   await main.screenshot(path.join(directory, "local-library-menu.png"));
   await main.run("window.mangooDesktop.openSettingsWindow()");
   const settings = await connect("#/settings");
   await settings.send("Page.bringToFront");
   await wait(() => settings.evalJson("[...document.querySelectorAll('button')].some(b => b.textContent.trim() === '资源库')"), "settings tabs");
   await clickText(settings, "资源库");
-  await wait(() => settings.evalJson("document.body.textContent.includes('资源库列表')"), "library settings");
+  await wait(() => settings.evalJson("document.querySelector('.host-settings-library-footer')?.textContent.includes('已登记 1 个资源库') && document.body.innerText.includes('Fixture Library')"), "library settings");
   for (const text of ["从远端恢复", "同步与恢复", "同步文件夹"]) assert.equal(await settings.evalJson(`document.body.textContent.includes(${JSON.stringify(text)})`), false);
   // Secondary windows reveal through a compositor animation after DOM mounting.
   await delay(700);
@@ -131,8 +133,8 @@ try {
     }
     const enabled = await wait(async () => { const p = await api("/plugins/com.mangoo.onedrive"); return p.enabledIntent ? p : false; }, "enabled intent");
     if (enabled.permissionRequired) {
-      await wait(() => manager.evalJson("[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Approve permissions' && !b.disabled)"), "permission approval");
-      await clickText(manager, "Approve permissions");
+      await wait(() => manager.evalJson("[...document.querySelectorAll('button')].some(b => b.textContent.trim() === '允许所列权限' && !b.disabled)"), "permission approval");
+      await clickText(manager, "允许所列权限");
     }
     const current = await wait(async () => { const p = await api("/plugins/com.mangoo.onedrive"); return p.enabledIntent && !p.permissionRequired ? p : false; }, "plugin enabled");
     const entry = current.contributions.ui.views.find((v) => v.slot === "plugin-detail");
@@ -156,6 +158,81 @@ try {
     await clickText(frame, "刷新");
     await wait(() => manager.evalJson("!document.querySelector('.plugin-view-frame')"), "disabled view revocation");
     pluginSummary = { viewId: entry.id, version: current.selectedVersion, lifecycleEpoch: current.lifecycleEpoch, uiSha256: current.contributions.ui.sha256, nativeCapture: true, disabledViewRevoked: true };
+  } else if (mode === "syncthing") {
+    const share = path.join(directory, "shared");
+    await mkdir(share);
+    const showSync = async () => {
+      await main.send("Page.bringToFront");
+      if (!await main.evalJson("Boolean(document.querySelector('.library-switcher'))")) {
+        await main.run("document.querySelector('.shell-library-switcher-button').click()");
+      }
+      await wait(() => main.evalJson("Boolean(document.querySelector('.library-switcher'))"), "open library menu");
+      await clickText(main, "打开其它资源库…");
+      await wait(() => main.evalJson("Boolean(document.querySelector('#library-open-dialog'))"), "open library dialog");
+      await delay(350);
+      await main.screenshot(path.join(directory, "library-open.png"));
+      await clickText(main, "从同步目录恢复…");
+    };
+    await showSync();
+    const manager = await connect("#/plugins");
+    const activeTab = 'document.querySelector(".plugin-card-body[aria-selected=true]")';
+    const click = async (label) => {
+      const target = `[...document.querySelectorAll('.plugin-detail button')].find(b => b.textContent.trim() === ${JSON.stringify(label)} && !b.disabled)`;
+      await wait(() => manager.evalJson(`Boolean(${target})`), label, 12000);
+      await manager.run(`${target}.click()`);
+    };
+    const phase = (name) => wait(() => manager.evalJson(
+      `document.querySelector('[data-sync-state]')?.dataset.syncState === ${JSON.stringify(name)}`
+    ), name, 30000);
+    const layout = async (stage) => {
+      await delay(400);
+      const sizes = await manager.evalJson(`[...document.querySelectorAll('.plugins-list, .plugin-card-body,.plugin-detail,.plugin-setting-row,.plugin-path-row,.plugin-action-row')].map(el=>[el.className,el.clientWidth,el.scrollWidth])`);
+      assert.ok(sizes.length >= 3 && sizes.every(([,w,s]) => w > 0 && s <= w + 1), JSON.stringify(sizes));
+      await manager.screenshot(path.join(directory, "syncthing-" + stage + ".png"));
+    };
+    const tab = "document.getElementById('plugin-tab-com.mangoo.syncthing')";
+    await wait(() => manager.evalJson(`Boolean(${tab})`), "Syncthing card");
+    await wait(() => manager.evalJson(`${activeTab}.id === ${tab}.id`), "Syncthing selected",8000);
+    await manager.run("document.getElementById('plugin-tab-com.mangoo.image-viewer').click()");
+    await wait(() => manager.evalJson("Boolean(document.querySelector('.iv-plugin-intro'))"), "viewer panel");
+    await layout("viewer");
+    await showSync();
+    await wait(() => manager.evalJson(`${activeTab}.id === ${tab}.id`), "reused sync window",8000);
+    await delay(650);
+    await layout("off");
+    await manager.run('document.querySelector(".plugin-toggle input").click()');
+    await click("允许所列权限");
+    await wait(() => manager.evalJson("Boolean(document.querySelector('input[aria-label=同步目录]'))"), "local directory");
+    const setFolder = async (folder) => {
+      await manager.run(`(() => {
+        const input = document.querySelector("input[aria-label=同步目录]");
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,${JSON.stringify(folder)});
+        input.dispatchEvent(new Event("input",{bubbles:true}));
+      })()`);
+      await click("保存目录");
+    };
+    await setFolder(mediaRoot);
+    await wait(() => manager.evalJson("Boolean(document.querySelector('.plugin-sync-panel [role=alert]'))"), "rejected overlapping source", 8000);
+    await layout("invalid");
+    await setFolder(share);
+    await phase("local-only");
+    await layout("configured");
+    await click("启用同步");
+    await layout("confirm");
+    await click("开始同步");
+    await phase("syncing");
+    await click("暂停");
+    await phase("paused");
+    await click("继续");
+    await phase("syncing");
+    await layout("active");
+    await manager.send("Emulation.setDeviceMetricsOverride", { width: 720, height: 550, deviceScaleFactor: 1.25, mobile: false });
+    await layout("compact");
+    await manager.send("Emulation.clearDeviceMetricsOverride");
+    await click("断开");
+    await click("取消");
+    await phase("syncing");
+    pluginSummary = { pluginId: "com.mangoo.syncthing", published: true, pauseResume: true, rejectSource: true, cancelUnbind: true };
   } else if (mode === "notification") {
     const pluginId = "org.example.notification-status";
     const initial = await api(`/plugins/${pluginId}`);
@@ -187,7 +264,7 @@ try {
     const captured = await evaluate(main, "window.mangooDesktop.visual.capturePage()");
     assert.ok(Buffer.from(captured, "base64").length > 1000);
   }
-  const result = { passed: true, mode, directory, packagedDesktop: Boolean(desktopExecutable), libraryUuid: created.library.libraryUuid, notificationHealth, plugin: pluginSummary, noAccountConfigured: true, noRemoteWrites: true };
+  const result = { passed: true, mode, directory, packagedDesktop: Boolean(desktopExecutable), libraryUuid: created.library.libraryUuid, notificationHealth, plugin: pluginSummary, noAccountConfigured: mode !== "syncthing", noRemoteWrites: true };
   await writeFile(path.join(directory, "result.json"), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
 } catch (error) {

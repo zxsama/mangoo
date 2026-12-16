@@ -2,11 +2,13 @@
 
 ## External Provider ownership
 
-The default bundled Provider is the fake conformance process. OneDrive source,
+The bundled Providers include the local Syncthing folder adapter and the fake
+conformance process. The shared [plugin panel](plugin-panels.md) supports the
+declared folder permission and leaves device pairing to Syncthing. OneDrive source,
 manifest template, emulator and release checks live in the independent
 [`Mangoo_OneDriveSync` repository](../../Mangoo_OneDriveSync/README.md).
 Mangoo retains the generic plugin runtime, configuration/authentication UI,
-Secret Broker and synchronization engine. Feature-specific settings, restore,
+Secret Broker and synchronization engine. OneDrive-specific settings, restore,
 enrollment and folder-management views are delivered inside the independent
 plugin artifact, not imported by Host. See the
 [extraction and compatibility note](onedrive-extraction.md).
@@ -28,7 +30,7 @@ apps/
 contracts/
   core-api/         HTTP API contract shared by UI, desktop, Core, and tests.
   plugins/          Plugin manifest and permission contracts.
-bundled-plugins/    Built-in Host plugins, decoder and fake Provider manifests.
+bundled-plugins/    Built-in Host plugins, decoder and sync Provider manifests.
 crates/
   core/             Rust Core service binary and Phase 1 backend modules.
     tests/           Cross-process Core integration and fault tests.
