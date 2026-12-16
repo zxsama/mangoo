@@ -13,14 +13,17 @@ and no Vite preview or fixed port `4173` is required. Use
 `npm run build:desktop-package` to rebuild the unpacked product without
 launching it. This local directory package is unsigned and is not an installer.
 
-Default artifacts include only the fake conformance Provider. To package and
+Default artifacts include the [Syncthing shared-folder Provider](sync-operations.md#syncthing-文件夹同步)
+and a fake conformance Provider. Install Syncthing separately on participating devices.
+The Windows build uses `ffmpeg` and `ffprobe` on the Core process's PATH for
+[video compatibility playback](library-browsing.md#视频预览). To package and
 launch with an independently built plugin, use
 `node tools/dev/run-prod.mjs --external-plugin <artifact-root>` so its exact
 trust record is generated before Core rebuilds. See the
 [extraction and integration note](onedrive-extraction.md).
 
 The Windows x64 release uses the Visual Studio C++ build tools and Windows SDK.
-The Explorer thumbnail provider and both bundled process plugin executables link
+The Explorer thumbnail provider and the bundled process plugin executables link
 the CRT statically, since Explorer loads the provider into its own process and
 each plugin executable runs from a manifest-verified directory. The packager
 inspects regular and delay-load PE imports, resolves required CRT libraries

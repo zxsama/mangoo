@@ -19,6 +19,10 @@ Mangoo 使用服务进程读取和写入 `MangooSync/v1` 下的不可变对象�
 
 「暂停」暂停此库在 Mangoo 的工作，Syncthing 仍可以接收文件。「断开」先完成待发布的变更，保留本机文件和共享目录中的数据。更换目录前核对将暂停的资源库。若另一端没有出现资源库，检查两台设备的共享目录是否对应、共享服务是否已完成传输、两边插件是否运行、接收端是否已经登记了同一个库。
 
+### 本机验证
+
+默认执行 `npm run check:sync-syncthing`，三个隔离的 Core 实例会使用同一个临时共享目录。若设置 `MANGOO_SYNCTHING_BINARY` 指向本机 Syncthing 可执行文件，测试会启动两个仅在本机互连的独立进程，为前两端分别创建共享目录。第三个 Core 从第一端已更新的共享目录恢复，核对来自两端的文件、子目录、收藏、评分、备注及自定义封面重置。构建桌面端和 Web 后执行 `node tests/sync/syncthing-integration.mjs --desktop` 还会通过首次启动界面恢复第二端。
+
 ## Release gates
 
 Run these from a clean commit:

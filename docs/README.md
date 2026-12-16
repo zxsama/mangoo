@@ -15,6 +15,12 @@ process-based plugin architecture
 
 The current plan is component-based. We are not forking an existing image-management product.
 
+## 使用指南
+
+- [浏览文件、筛选与预览](library-browsing.md)
+- [Syncthing 共享目录与跨设备恢复](sync-operations.md#syncthing-文件夹同步)
+- [插件面板设计规范](plugin-panels.md)
+
 ## Read First
 
 1. [Final Solution](final-solution.md)

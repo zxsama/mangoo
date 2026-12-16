@@ -25,6 +25,8 @@ Both Windows launchers require Node.js, npm, and the Rust MSVC toolchain with Vi
 - `start-desktop.cmd` starts the development app with hot reload.
 - `start-desktop-prod.bat` builds and opens the packaged app. The first build also downloads the Electron runtime if it is missing.
 
+- [浏览文件、筛选与预览](docs/library-browsing.md)
+- [Syncthing 文件夹同步](docs/sync-operations.md#syncthing-文件夹同步)
 - [Docs index](docs/README.md)
 - [Final solution](docs/final-solution.md)
 - [Project structure](docs/project-structure.md)
@@ -32,8 +34,9 @@ Both Windows launchers require Node.js, npm, and the Rust MSVC toolchain with Vi
 
 ## Optional process plugins
 
-Mangoo's default build contains only the fake sync Provider used for development
-and conformance. OneDrive Sync is maintained in the independent
+Mangoo ships a [shared-folder Provider for Syncthing](docs/sync-operations.md#syncthing-文件夹同步)
+and a fake Provider for development and conformance. Syncthing runs separately
+on each device. OneDrive Sync is maintained in the independent
 [`Mangoo_OneDriveSync` repository](../Mangoo_OneDriveSync/README.md).
 
 To include an independently built plugin in a packaged Windows launch, select

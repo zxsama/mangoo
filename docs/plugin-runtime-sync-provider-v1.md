@@ -76,6 +76,11 @@ Secret values stay behind the scoped Secret Broker.
 
 OneDrive-specific setup and release requirements moved to its independent
 [authorization guide](../../Mangoo_OneDriveSync/docs/authorization-and-release.md).
-The default Host bundle contains only the fake conformance Provider; optional
-external artifacts require explicit build-time selection and a Core rebuild as
+The default Host bundle includes a fake conformance Provider and the
+[Syncthing shared-folder Provider](sync-operations.md#syncthing-文件夹同步).
+The latter declares a required visible folder field and requests the
+`sync-folder` grant. The Host checks the configured directory against registered
+databases and content roots. This Provider uses local files and requires no
+service credentials or network grant. The user's Syncthing service handles pairing
+and transport. Optional external artifacts need explicit build-time selection and a Core rebuild as
 described in the [extraction note](onedrive-extraction.md).

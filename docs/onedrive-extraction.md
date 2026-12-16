@@ -6,11 +6,11 @@ links assume sibling checkouts for local navigation; builds accept an explicit
 artifact path and do not depend on that directory layout.
 
 The plugin repository owns the Rust Provider, OAuth and Graph transport,
-manifest template, **all synchronization UI and user workflows**, emulator
+manifest template, **OneDrive UI and user workflows**, emulator
 process tests, benchmark, and provider release requirements. This includes
 account setup, remote restore, enrollment and synchronized-folder management.
-Mangoo's default build includes only the fake conformance
-Provider. The former `crates/onedrive-provider/`,
+Mangoo's default build includes the fake conformance Provider and the
+[Syncthing shared-folder Provider](sync-operations.md#syncthing-文件夹同步). The former `crates/onedrive-provider/`,
 `bundled-plugins/com.mangoo.onedrive/`, and
 `tools/bench/onedrive-provider-bench.mjs` are no longer Host source paths.
 

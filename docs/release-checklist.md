@@ -8,8 +8,9 @@ end-to-end, in order. Anyone who is not the original author should be able to fo
 
 Run from the repository root on a clean commit. The release script runs `npm test` inside the extracted commit, followed by sync integration, renderer measurements, large transfers, platform checks and Docker verification. Allow time and disk space for a second build tree and the transfer fixtures.
 
-Default artifacts contain only the fake conformance Provider. Optional external
-plugins require an explicit artifact selection before Core is rebuilt; use the
+Default artifacts contain the fake conformance Provider and the Syncthing
+shared-folder Provider. Verify the latter with `npm run check:sync-syncthing`.
+Optional external plugins require explicit artifact selection before Core is rebuilt. See the
 [documented build order](onedrive-extraction.md). OneDrive-specific release
 requirements are maintained in its independent repository.
 
