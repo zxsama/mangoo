@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { hostname } from "node:os";
 import { execFile } from "node:child_process";
@@ -19,8 +20,9 @@ const channel = "mangoo:infinite-desktop";
 const eventChannel = "mangoo:infinite-desktop-event";
 type Core = { baseUrl: string; sessionToken: string };
 type Target = { id: string; label: string; kind: string; path: string; fingerprint: string };
-type CanvasItem = { id: string; rect: Rectangle; clip: Rectangle; occlusions?: (Rectangle & { radius?: number })[]; mirror?: boolean;
-  controls?: Rectangle; selectionMark?: boolean; moving?: boolean; oversized?: boolean; radius?: number; minimap?: boolean;
+type CanvasCutout = Rectangle & { radius?: number };
+type CanvasItem = { id: string; rect: Rectangle; clip: Rectangle; occlusions?: CanvasCutout[]; mirror?: boolean;
+  controls?: Rectangle; selectionMark?: boolean; waypoint?: string; moving?: boolean; oversized?: boolean; radius?: number; minimap?: boolean; dimmed?: boolean;
   contentSize?: Pick<Rectangle, "width" | "height">; maximized?: boolean; zoomPreview?: boolean; caption?: boolean };
 type Session = {
   lease: Lease; core: Core; win: BrowserWindow; helper: NativeClient; expires: number;
@@ -36,10 +38,11 @@ type Session = {
   softwareCompositing?: boolean;
   hostFrame?: Rectangle;
   restoreWindow?: ReturnType<typeof enterWorkspaceWindow>;
+  usedFullscreen?: boolean;
   closing: boolean; busy: boolean; renewing: boolean; timer?: ReturnType<typeof setInterval>;
 };
 type Options = {
-  binary: string; expectedDigest?: string; packaged: boolean; dataDir: string;
+  binary: string; expectedDigest?: string; expectedDragDigest?: string; packaged: boolean; dataDir: string;
   getCore: () => Promise<Core>; mainWindow: () => BrowserWindow | null;
   expectedOrigin: (core: Core) => string;
 };
@@ -53,6 +56,18 @@ function helperAvailable(options: Options): boolean {
     const digest = typeof expected === "string" ? expected : expected?.protocolVersion === 1 && expected.sha256;
     return Boolean(digest && createHash("sha256").update(fs.readFileSync(options.binary)).digest("hex") === digest);
   } catch { return false; }
+}
+
+function loadHostDrag(options: Options): ((hwnd: bigint) => boolean) | undefined {
+  const directory = path.dirname(options.binary);
+  try {
+    const digest = options.packaged ? options.expectedDragDigest :
+      readLocal<{ dragSha256?: string } | null>(path.join(directory, "inventory.json"), null)?.dragSha256;
+    const file = path.join(directory, "mangoo-host-drag.node");
+    if (!digest || createHash("sha256").update(fs.readFileSync(file)).digest("hex") !== digest) return;
+    const arm = createRequire(options.binary)(file);
+    if (typeof arm === "function") return arm;
+  } catch { /* The out-of-process helper also reconciles completed moves. */ }
 }
 
 function identity(dir: string): string {
@@ -132,9 +147,9 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
       emit(session, "revoked");
       // Native clients must still be released if the shell closes mid-restore.
       try {
-        const physical = minimize && !session.win.isDestroyed() &&
-          electron.screen.getDisplayMatching(session.win.getBounds()).scaleFactor !== 1;
-        fallbackBounds = session.restoreWindow?.(physical);
+        const physical = minimize && !session.win.isDestroyed() && (session.usedFullscreen ||
+          electron.screen.getDisplayMatching(session.win.getBounds()).scaleFactor !== 1);
+        fallbackBounds = session.restoreWindow?.(physical, session.usedFullscreen);
       }
       catch { /* The host may already be tearing down its native window. */ }
       session.restoreWindow = undefined;
@@ -203,13 +218,18 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
     let helper: NativeClient | undefined;
     try {
       if (win.isDestroyed() || version !== generation) throw Error("页面已离开");
-      const hwnd = win.getNativeWindowHandle().readBigUInt64LE().toString();
-      helper = new NativeClient(options.binary, ["--session", lease.sessionId, "--state", store, "--host-pid", String(process.pid), "--host-window", hwnd], event => {
+      const hwnd = win.getNativeWindowHandle().readBigUInt64LE();
+      helper = new NativeClient(options.binary, ["--session", lease.sessionId, "--state", store, "--host-pid", String(process.pid), "--host-window", hwnd.toString()], event => {
         if (current?.lease.sessionId !== lease.sessionId) return;
         if (event.event === "released") { remember(current.outcomes, event); return; }
-        if (event.event === "zoomWheel" && !current.closing && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+        if ((event.event === "navigation" || event.event === "zoomWheel") && !current.closing && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+          if (event.event === "navigation") {
+            if (typeof event.modifier !== "boolean") return;
+            win.webContents.send(eventChannel, { session: lease.sessionId, kind: "zoomWheel", wheel: { modifier: event.modifier } });
+            return;
+          }
           const scale = win.webContents.getZoomFactor() * electron.screen.getDisplayMatching(win.getContentBounds()).scaleFactor;
-          if (event.pan === "start" || event.pan === "move" || event.pan === "end") {
+          if (event.pan === "start" || event.pan === "move" || event.pan === "end" || event.pan === "cancel") {
             if (typeof event.x === "number" && typeof event.y === "number" && Number.isFinite(event.x) && Number.isFinite(event.y))
               win.webContents.send(eventChannel, { session: lease.sessionId, kind: "zoomWheel",
                 wheel: { pan: event.pan, x: event.x / scale, y: event.y / scale } });
@@ -309,21 +329,29 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
         media: new DroppedMedia(path.join(store, "media.json")), working: [], closing: false, renewing: false, busy: false };
       s.restoreWindow = enterWorkspaceWindow(win);
       current = s;
-      const captureChanged = 0x0215;
-      const finish = !win.isWindowMessageHooked(captureChanged) ? workspaceDragEnd() : undefined;
+      const armDrag = loadHostDrag(options);
+      const captureChanged = 0x0215, positionChanging = 0x0046;
+      const finish = !armDrag && !win.isWindowMessageHooked(captureChanged) ? workspaceDragEnd() : undefined;
+      const watchPlacement = finish && !win.isWindowMessageHooked(positionChanging);
       const canMove = () => current === s && !s.closing && !win.isDestroyed() && !win.isMaximized() &&
         !win.isFullScreen() && performance.now() < s.expires;
-      const settle = () => {
-        const position = finish?.correction(() => win.getBounds());
-        if (!position || !canMove() || !win.isFocused()) return;
+      const requestSettle = (ended = false) => {
+        if (current !== s || s.closing || performance.now() >= s.expires) return;
         // Only the helper knows whether capture ended on a mouse release
         // or Escape. It also has the unrounded rectangle at fractional DPI.
-        void s.helper.request("finishHostMove", {}, 120).catch(() => {});
+        void s.helper.request("finishHostMove", { ended }, 120).catch(() => {});
+      };
+      const settle = () => {
+        if (finish?.correction(() => win.getBounds()) && canMove() && win.isFocused()) requestSettle();
+      };
+      const dragEnded = () => {
+        finish?.reset();
+        requestSettle(true);
       };
       const drag = workspaceDrag(async rect => {
         usable(s);
-        const from = win.getBounds();
-        const moved = finish?.begin(from, electron.screen.getDisplayMatching(from).scaleFactor);
+        const from = finish && win.getBounds();
+        const moved = from && finish.begin(from, electron.screen.getDisplayMatching(from).scaleFactor);
         const ok = (await s.helper.request("moveHost", { rect }, 120)).moved === true;
         if (ok && canMove()) moved?.(win.getBounds());
         return ok;
@@ -336,14 +364,21 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
         const displays = electron.screen.getAllDisplays();
         const screen = { single: displays.length === 1, scale: display.scaleFactor,
           workAreas: () => displays.filter(d => d.scaleFactor === display.scaleFactor).map(d => physical(d.workArea)) };
-        if (drag(physical(requested), physical(display.workArea), s.hostFrame, physical(client), screen)) event.preventDefault();
-        else finish?.reset();
+        if (drag(physical(requested), physical(display.workArea), s.hostFrame, physical(client), screen)) {
+          armDrag?.(hwnd);
+          event.preventDefault();
+        } else finish?.reset();
       };
       win.on("will-move", willMove);
+      win.on("moved", dragEnded);
       if (finish) {
         win.hookWindowMessage(captureChanged, finish.release);
+        // Start the physical check before Electron emits move. If the helper
+        // runs before Windows commits the replay, move verifies it again.
+        if (watchPlacement) win.hookWindowMessage(positionChanging, () => {
+          if (finish.takePlacement()) requestSettle();
+        });
         win.on("move", settle);
-        win.on("moved", finish.reset);
       }
       const graphicsChanged = () => {
         const mode = electron.app.getGPUFeatureStatus().gpu_compositing;
@@ -355,10 +390,13 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
       s.timer = setInterval(() => { void renew(s); }, 850);
       void helper.exited.then(() => {
         win.removeListener("will-move", willMove);
+        win.removeListener("moved", dragEnded);
         if (finish) {
           win.removeListener("move", settle);
-          win.removeListener("moved", finish.reset);
-          if (!win.isDestroyed()) win.unhookWindowMessage(captureChanged);
+          if (!win.isDestroyed()) {
+            win.unhookWindowMessage(captureChanged);
+            if (watchPlacement) win.unhookWindowMessage(positionChanging);
+          }
         }
         electron.app.off("gpu-info-update", graphicsChanged);
         if (current === s && !s.closing) invalidate();
@@ -508,14 +546,40 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
     if (box.x < work.x || box.y < work.y || box.x + box.width > work.x + work.width || box.y + box.height > work.y + work.height) throw Error("请将工作区移入同一显示器");
     return electron.screen.dipToScreenRect(win, box);
   }
-  function canvasItems(s: Session, input: unknown, bounds: Rectangle, factor: number, scale: number) {
-    if (!Array.isArray(input) || input.length > 256) throw Error("窗口布局无效");
-    const convert = (r: Rectangle) => {
+  function clientPixels(scale: number) {
+    return (r: Rectangle) => {
       if (!r || ![r.x,r.y,r.width,r.height].every(n=>Number.isFinite(n) && Math.abs(n) <= 65536) || r.width <= 0 || r.height <= 0)
         throw Error("窗口区域无效");
       return { x: Math.round(r.x * scale), y: Math.round(r.y * scale),
         width: Math.max(1, Math.round((r.x+r.width)*scale) - Math.round(r.x*scale)), height: Math.max(1, Math.round((r.y+r.height)*scale) - Math.round(r.y*scale)) };
     };
+  }
+  function pixelRadius(scale: number, radius?: number) {
+    return radius && Number.isFinite(radius) ? Math.max(0, Math.min(48, Math.round(radius * scale))) : 0;
+  }
+  function panFrame(input: unknown, scale: number, bounds: Rectangle, factor: number) {
+    if (!input || typeof input !== "object") return;
+    const { dx, dy, areas, blockers, viewport, marquee, markerOnly, scale: ratio } = input as {
+      scale?: number;
+      dx: number; dy: number; areas?: Rectangle[]; blockers: (Rectangle & { radius?: number })[];
+      viewport?: Rectangle; marquee?: Rectangle; markerOnly?: boolean;
+    };
+    if ((ratio !== undefined && (!Number.isFinite(ratio) || ratio < 1 / 64 || ratio > 64)) ||
+      ![dx, dy].every(v => Number.isFinite(v) && Math.abs(v * scale) < 65536) ||
+      !Array.isArray(blockers) || blockers.length > 128 ||
+      (areas && (!Array.isArray(areas) || !areas.length || areas.length > 96 || areas.some(r => !r ||
+        r.x < -1 || r.y < 29 || r.x + r.width > bounds.width / factor + 1 || r.y + r.height > bounds.height / factor + 1))))
+      return;
+    const convert = clientPixels(scale);
+    return { dx: Math.round(dx * scale), dy: Math.round(dy * scale), factor: ratio && Math.round(ratio * 65536),
+      areas: areas?.map(convert), markerOnly: markerOnly === true,
+      blockers: blockers.map(r => ({ ...convert(r), radius: pixelRadius(scale, r.radius) })),
+      marquee: marquee && convert(marquee),
+      viewport: viewport && convert(viewport), stroke: Math.max(1, Math.round(2 * scale)) };
+  }
+  function canvasItems(s: Session, input: unknown, bounds: Rectangle, factor: number, scale: number) {
+    if (!Array.isArray(input) || input.length > 256) throw Error("窗口布局无效");
+    const convert = clientPixels(scale);
     const seen = new Set<string>();
     return (input as CanvasItem[]).filter(item => {
       if (!item || !s.objects.has(item.id) || seen.has(item.id)) return false;
@@ -529,16 +593,17 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
       const size = item.contentSize;
       if (size && ![size.width,size.height].every(n => Number.isFinite(n) && n >= 1 && n*scale <= 32767))
         throw Error("窗口内容尺寸无效");
-      const radius = (r?: number) => r && Number.isFinite(r) ? Math.max(0, Math.min(48, Math.round(r * scale))) : 0;
       return { objectId:item.id, rect:convert(rect), clip:convert(clip),
-        occlusions:holes.map(hole => ({ ...convert(hole), radius: radius(hole.radius) })),
+        occlusions:holes.map(hole => ({ ...convert(hole), radius: pixelRadius(scale, hole.radius) })),
         selectionMark: item.selectionMark === true || undefined,
-        radius: radius(item.radius), controls: item.controls && convert(item.controls), moving: item.moving === true,
+        waypoint: item.mirror === true && typeof item.waypoint === "string" ? item.waypoint.slice(0, 180) : undefined,
+        radius: pixelRadius(scale, item.radius), controls: item.controls && convert(item.controls), moving: item.moving === true,
         oversized: item.oversized === true && (rect.width > bounds.width / factor - 3 ||
           rect.height > bounds.height / factor - Math.max(clip.y, 29) - 3),
         content: size && { width: Math.round(size.width*scale), height: Math.round(size.height*scale) },
         mirror:item.mirror === true, maximized:item.maximized === true, caption:item.caption === true,
         minimap:item.minimap === true,
+        dimmed:item.mirror === true && item.dimmed === true,
         zoomPreview:item.mirror === true && item.zoomPreview === true };
     });
   }
@@ -590,7 +655,7 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
       return current === s && !s.closing && performance.now() < s.expires ? icon : null;
     }
     if (action === "syncWindows") {
-      const data = arg as { items?: unknown; thumbnails?: unknown };
+      const data = arg as { items?: unknown; thumbnails?: unknown; pan?: unknown };
       const thumbnails = Array.isArray(arg) ? [] : data?.thumbnails;
       if (!Array.isArray(thumbnails) || thumbnails.length > 32) throw Error("小地图窗口数量无效");
       try {
@@ -599,6 +664,7 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
         const bounds = s.win.getContentBounds(), factor = s.win.webContents.getZoomFactor();
         const scale = factor * electron.screen.getDisplayMatching(bounds).scaleFactor;
         const result = await s.helper.request("syncCanvas", { clientRelative: true,
+          pan: panFrame(data.pan, scale, bounds, factor),
           items: canvasItems(s, Array.isArray(arg) ? arg : data.items, bounds, factor, scale),
           thumbnails: canvasItems(s, thumbnails, bounds, factor, scale) });
         s.hostFrame = result.hostFrame as Session["hostFrame"];
@@ -633,6 +699,7 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
     }
     if (action === "setFullscreen") {
       if (typeof arg !== "boolean") throw Error("全屏状态无效");
+      if (arg) s.usedFullscreen = true;
       return setWorkspaceFullscreen(win, arg, enabled => observe(s, "fullscreen", { enabled }));
     }
     if (action === "closeWindow") {
@@ -640,7 +707,15 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
       await s.helper.request("closeWindow", { objectId: arg });
       return;
     }
-    if (action === "launchTarget" || action === "duplicateWindow") {
+    if (action === "windowTarget") {
+      if (typeof arg !== "string" || !s.objects.has(arg)) throw Error("请先选取窗口");
+      const result = await s.helper.request("windowTarget", { objectId: arg });
+      const target = result.target as { kind: string; path: string } | null;
+      if (!s.objects.has(arg) || !target || !["application", "folder"].includes(target.kind)) return null;
+      const { id, kind, label } = await registerTarget(s, target.kind, target.path);
+      return { id, kind, label };
+    }
+    if (action === "launchTarget" || action === "launchGroupWindow" || action === "duplicateWindow") {
       if (typeof arg !== "string") throw Error("启动目标无效");
       if (action === "duplicateWindow" && !s.objects.has(arg)) throw Error("请先选取窗口");
       s.launches ??= new Set();
@@ -657,7 +732,7 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
         const target = readLocal<Target[]>(targetFile, []).find(t => t.id === arg);
         if (!target || await fingerprint(target.path, target.kind) !== target.fingerprint) throw Error("启动目标已变更，请重新选择");
         usable(s);
-        const reply = await s.helper.request("launch", { kind:target.kind, path:target.path }, 18000);
+        const reply = await s.helper.request("launch", { kind:target.kind, path:target.path, groupWindow:action === "launchGroupWindow" }, 18000);
         usable(s);
         const item = reply.window as { objectId:string; title:string; app:string; instanceKey?:string; iconPng?:string;
         contentSize?: { width:number; height:number }; caption?: { inset:number; width:number; height:number; top?:number; right?:number } } | null;

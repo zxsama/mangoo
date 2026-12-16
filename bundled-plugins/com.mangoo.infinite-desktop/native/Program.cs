@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
@@ -42,6 +43,7 @@ class Server : ApplicationContext
     long expires;
     volatile bool leased, ending, closed;
     bool capturing;
+    bool wheeling;
     Rectangle libraryBounds;
     IntPtr libraryMonitor;
     Action closeChooser;
@@ -60,6 +62,11 @@ class Server : ApplicationContext
         }));
         bool panQueued = false;
         int panX = 0, panY = 0;
+        workspace.NavigationInput = held => dispatch.BeginInvoke((Action)(() => {
+            if (!workspace.Permitted()) return;
+            Send(new { @event = "navigation", modifier = held });
+            if (held) zoomRelease.Start();
+        }));
         workspace.PanInput = (phase, x, y) => {
             if (phase == "move")
             {
@@ -107,6 +114,8 @@ class Server : ApplicationContext
             if (Win.GetAsyncKeyState(0x5b) < 0 || Win.GetAsyncKeyState(0x5c) < 0) return;
             zoomRelease.Stop();
             var point = workspace.EndWheelGesture();
+            if (!wheeling) return;
+            wheeling = false;
             if (workspace.Permitted()) Send(new { @event = "zoomWheel", end = true, x = point.X, y = point.Y });
         };
         watch.Start();
@@ -226,8 +235,10 @@ class Server : ApplicationContext
     bool RestoreHost()
     {
         var r = libraryBounds;
-        if (r.IsEmpty || HostBounds().IsEmpty || libraryMonitor == IntPtr.Zero ||
+        var current = HostBounds();
+        if (r.IsEmpty || current.IsEmpty || libraryMonitor == IntPtr.Zero ||
             Win.MonitorFromWindow(workspace.Host, 2) != libraryMonitor) return false;
+        if (current == r) return true;
         return Win.SetWindowPos(workspace.Host, IntPtr.Zero, r.X, r.Y, r.Width, r.Height, 0x0214) && HostBounds() == r;
     }
     void Stop(long? id, bool minimize = false, bool restoreHost = false)
@@ -272,7 +283,8 @@ class Server : ApplicationContext
     {
         Placement baseline = new Placement();
         Rectangle frame = Rectangle.Empty;
-        Candidate[] list;
+        Task<IEnumerable<Candidate>> list;
+        var reading = new CancellationTokenSource();
         try
         {
             if (drag)
@@ -290,12 +302,12 @@ class Server : ApplicationContext
                         Send(new { id = id, ok = true, result = new { windows = new object[0] } });
                     return;
                 }
-                list = new[] { strip.Choice };
+                list = Task.FromResult<IEnumerable<Candidate>>(new[] { strip.Choice });
                 baseline = strip.Baseline;
                 frame = strip.InitialFrame;
             }
             else
-                list = workspace.WindowChoices(layoutKeys, canvas).ToArray();
+                list = workspace.PickerChoices(layoutKeys, canvas, reading.Token);
             if (!workspace.Permitted())
                 return;
             var picker = new Picker(list, theme, drag);
@@ -331,6 +343,8 @@ class Server : ApplicationContext
         }
         finally
         {
+            reading.Cancel();
+            reading.Dispose();
             closeChooser = null;
         }
     }
@@ -359,7 +373,7 @@ class Server : ApplicationContext
         var windows = new List<object>();
         using (var lifetime = new PickerLifetime())
         {
-            foreach (var c in workspace.WindowChoices(layoutKeys, true, savedOnly: true).Where(c => c.InSavedLayout))
+            foreach (var c in workspace.SavedChoices(layoutKeys).Where(c => c.InSavedLayout))
             {
                 if (!workspace.Permitted()) break;
                 if (!lifetime.Continuous(c)) continue;
@@ -400,6 +414,7 @@ class Server : ApplicationContext
                                        HoleRadii = occlusions.Cast<Dictionary<string, object>>().Select(Radius).ToArray(),
                                        Moving = row.ContainsKey("moving") && true.Equals(row["moving"]),
                                        Minimap = thumbnails && row.ContainsKey("minimap") && true.Equals(row["minimap"]),
+                                       Dimmed = !thumbnails && row.ContainsKey("dimmed") && true.Equals(row["dimmed"]),
                                        Oversized = row.ContainsKey("oversized") && true.Equals(row["oversized"]),
                                        Content = content,
                                        Caption = row.ContainsKey("caption") && true.Equals(row["caption"]),
@@ -416,9 +431,54 @@ class Server : ApplicationContext
                     !controls.IntersectsWith(mark) && !holes.Take(holes.Length - 1).Any(mark.IntersectsWith))
                     item.Selection = mark;
             }
+            int last = holes.Length - (item.Selection.IsEmpty ? 1 : 2);
+            object waypoint;
+            if (!thumbnails && item.Mirror && last >= 0 && row.TryGetValue("waypoint", out waypoint) &&
+                waypoint is string && ((string)waypoint).Length <= 180)
+            {
+                var label = holes[last];
+                if (label.Height >= 10 && label.Height <= 160 && label.Width <= 1024 && label.Width >= label.Height - 2 &&
+                    rect.Contains(label) && item.Clip.Contains(label) && !controls.IntersectsWith(label) &&
+                    !holes.Take(last).Any(label.IntersectsWith)) item.Waypoint = (string)waypoint;
+            }
             items.Add(item);
         }
         return items.ToArray();
+    }
+    long layoutRevision;
+    static PanFrame ReadPan(Dictionary<string, object> row)
+    {
+        var frame = new PanFrame { Delta = new Point(Number(row, "dx"), Number(row, "dy")), Stroke = Number(row, "stroke") };
+        object value;
+        frame.MarkerOnly = row.TryGetValue("markerOnly", out value) && true.Equals(value);
+        if (row.TryGetValue("factor", out value) && value != null)
+        {
+            int factor = Number(row, "factor");
+            if (factor < 1024 || factor > 4194304) throw new ArgumentException();
+            frame.Factor = factor / 65536.0;
+        }
+        if (row.TryGetValue("areas", out value) && value != null)
+        {
+            var areas = value as System.Collections.IList;
+            if (areas == null || areas.Count < 1 || areas.Count > 96 || !frame.Delta.IsEmpty) throw new ArgumentException();
+            frame.Areas = areas.Cast<Dictionary<string, object>>().Select(RectValue).ToArray();
+        }
+        var blockers = row["blockers"] as System.Collections.IList;
+        if (blockers == null || blockers.Count > 128 || frame.Stroke < 1 || frame.Stroke > 32 ||
+            Math.Abs((long)frame.Delta.X) > 65536 || Math.Abs((long)frame.Delta.Y) > 65536) throw new ArgumentException();
+        frame.Blockers = blockers.Cast<Dictionary<string, object>>().Select(RectValue).ToArray();
+        frame.BlockerRadii = blockers.Cast<Dictionary<string, object>>().Select(Radius).ToArray();
+        if (row.TryGetValue("viewport", out value) && value != null)
+        {
+            frame.Viewport = RectValue((Dictionary<string, object>)value);
+            if (frame.Viewport.Width > 4096 || frame.Viewport.Height > 4096) throw new ArgumentException();
+        }
+        if (row.TryGetValue("marquee", out value) && value != null)
+        {
+            frame.Marquee = RectValue((Dictionary<string, object>)value);
+            if (frame.Marquee.Width > 32768 || frame.Marquee.Height > 32768) throw new ArgumentException();
+        }
+        return frame;
     }
     async void Handle(long id, string op, Dictionary<string, object> request, long received)
     {
@@ -443,11 +503,12 @@ class Server : ApplicationContext
             }
             if (op == "watchZoom")
             {
-                if (!true.Equals(request["enabled"])) zoomRelease.Stop();
+                if (!true.Equals(request["enabled"])) { zoomRelease.Stop(); wheeling = false; }
                 workspace.WatchZoom(true.Equals(request["enabled"]) ? ReadRect(request) : Rectangle.Empty,
                     (x, y, deltaY) => dispatch.BeginInvoke((Action)(() => {
                         if (!workspace.Permitted()) return;
                         Send(new { @event = "zoomWheel", x, y, deltaY, held = true });
+                        wheeling = true;
                         zoomRelease.Start();
                     })));
                 Send(new { id, ok = true, result = new {} });
@@ -475,6 +536,7 @@ class Server : ApplicationContext
                         dropReceiver = new DirectDropReceiver(workspace, theme,
                             () => receiveDrops && closeChooser == null, choice => Send(new { @event = "dropped", windows = new[] { choice } }));
                         dropTheme = key;
+                        Picker.PrepareTemplates();
                     }
                 }
                 Send(new { id, ok = true, result = new {} });
@@ -514,8 +576,11 @@ class Server : ApplicationContext
             }
             else if (op == "release")
                 result = new { results = new[] { workspace.Release(request["objectId"] as string) } };
+            else if (op == "windowTarget")
+                result = new { target = await workspace.WindowTarget(workspace.Find(request["objectId"] as string)) };
             else if (op == "launch")
-                result = new { window = await workspace.Launch(request["kind"] as string, request["path"] as string) };
+                result = new { window = await workspace.Launch(request["kind"] as string, request["path"] as string,
+                    groupWindow: request.ContainsKey("groupWindow") && true.Equals(request["groupWindow"])) };
             else if (op == "duplicateWindow")
                 result = new { window = await workspace.Duplicate(workspace.Find(request["objectId"] as string)) };
             else if (op == "closeWindow")
@@ -527,15 +592,30 @@ class Server : ApplicationContext
                 result = new { focused = await workspace.FocusCanvas(workspace.Find(request["objectId"] as string)) };
             else if (op == "syncCanvas")
             {
-                object thumbnails;
+                long revision = ++layoutRevision;
+                object thumbnails, pan;
                 var previews = request.TryGetValue("thumbnails", out thumbnails) ? ReadSurfaces(thumbnails, 32, true) : new CanvasItem[0];
-                result = workspace.SyncCanvas(ReadSurfaces(request["items"], 256), previews,
-                    request.ContainsKey("clientRelative") && true.Equals(request["clientRelative"]));
+                var items = ReadSurfaces(request["items"], 256);
+                bool relative = request.ContainsKey("clientRelative") && true.Equals(request["clientRelative"]);
+                var frame = relative && request.TryGetValue("pan", out pan) && pan is Dictionary<string, object>
+                    ? ReadPan((Dictionary<string, object>)pan) : null;
+                var pixels = frame != null && frame.Areas != null && items.Any(item => item.Moving)
+                    ? await WidgetPlane.Prepare(workspace.Host, frame.Areas) : null;
+                if (closed || revision != layoutRevision)
+                {
+                    if (pixels != null) pixels.Dispose();
+                    result = new { unavailable = new string[0] };
+                }
+                else result = workspace.SyncCanvas(items, previews, relative, frame, pixels);
             }
             else if (op == "finishHostMove")
+            {
                 result = new { moved = StopwatchDeadline.Now - received < 48 && workspace.FinishHostMove() };
+                object ended;
+                if (request.TryGetValue("ended", out ended) && true.Equals(ended)) workspace.EndHostDrag();
+            }
             else if (op == "moveHost")
-                result = new { moved = StopwatchDeadline.Now - received < 48 && workspace.MoveHost(ReadRect(request)) };
+                result = new { moved = StopwatchDeadline.Now - received < 48 && await workspace.MoveHost(ReadRect(request)) };
             else if (op == "pair")
             {
                 var items = request["items"] as System.Collections.IList;

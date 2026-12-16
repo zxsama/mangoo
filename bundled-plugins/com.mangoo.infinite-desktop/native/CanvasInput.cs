@@ -11,6 +11,8 @@ partial class Workspace
     public int CanvasTop { get; private set; }
     Action<int, int, int> zoomWheel;
     public Action<string,int,int> PanInput;
+    public Action<bool> NavigationInput;
+    bool navigating;
     bool middlePan;
     Record entrySource;
     Pt entryPoint;
@@ -191,7 +193,8 @@ partial class Workspace
         if (!viewport.IsEmpty) CanvasTop = viewport.Top;
         zoomViewport = viewport;
         zoomWheel = viewport.IsEmpty ? null : notify;
-        if (zoomWheel == null) { zoomEditor = null; middlePan = false; }
+        if (zoomWheel == null) { zoomEditor = null; middlePan = false; navigating = false; }
+        else if (WinModifier() != 0) SetNavigation(true);
         WatchCanvasClicks(zoomWheel != null || dropPress != null || journal.Windows.Any(r => r.Canvas != null));
         if (zoomWheel != null && mouseHook == IntPtr.Zero)
             throw new InvalidOperationException("wheel-unavailable");
@@ -199,6 +202,7 @@ partial class Workspace
     }
     public Point EndWheelGesture()
     {
+        SetNavigation(false);
         zoomModifier = 0;
         zoomReleased = true;
         var cursor = System.Windows.Forms.Cursor.Position;
@@ -210,15 +214,47 @@ partial class Workspace
         return Win.GetAsyncKeyState(0x5b) < 0 ? (ushort)0x5b :
                Win.GetAsyncKeyState(0x5c) < 0 ? (ushort)0x5c : (ushort)0;
     }
+    [StructLayout(LayoutKind.Sequential, Size = 48)]
+    struct NativeMessage { }
+    [DllImport("user32.dll", EntryPoint="PeekMessageW")]
+    static extern bool PeekMessage(out NativeMessage message, IntPtr window, uint first, uint last, uint flags);
+    void ServiceNavigationInput()
+    {
+        if (!navigating || zoomWheel == null) return;
+        // WH_MOUSE_LL and WH_KEYBOARD_LL arrive as sent messages. Service them
+        // between compositor waits without dispatching queued layout changes.
+        NativeMessage unused;
+        PeekMessage(out unused, IntPtr.Zero, 0, 0, 0x00400000); // PM_QS_SENDMESSAGE | PM_NOREMOVE
+    }
+    void SetNavigation(bool held)
+    {
+        if (navigating == held || zoomWheel == null || NavigationInput == null) return;
+        if (held)
+        {
+            if (!Win.IsWindowVisible(Host) || Win.IsIconic(Host) || !Win.IsWindowEnabled(Host)) return;
+            var pos = System.Windows.Forms.Cursor.Position;
+            var origin = HostOrigin();
+            var hit = Win.GetAncestor(Win.WindowFromPoint(new Pt { X = pos.X, Y = pos.Y }), 2);
+            if (!zoomViewport.Contains(pos.X - origin.X, pos.Y - origin.Y) ||
+                (hit != Host && !canvasBand.Contains(hit))) return;
+            var foreground = Win.GetForegroundWindow();
+            zoomEditor = journal.Windows.Find(r => r.Handle == foreground && canvasShown.Contains(r.ObjectId));
+            zoomReleased = false;
+        }
+        navigating = held;
+        NavigationInput(held);
+    }
     bool BeginWindowEntry(IntPtr hit, Record live, Pt point)
     {
-        if (zoomWheel == null || CaptionInput == null || middlePan || !canvasVisible || (hit != Host && live == null))
+        if (zoomWheel == null || CaptionInput == null || middlePan || (hit != Host && live == null))
             return false;
         ushort key = WinModifier();
         if (key == 0 || Win.GetAsyncKeyState(0x10) < 0 || Win.GetAsyncKeyState(0x11) < 0 ||
             Win.GetAsyncKeyState(0x12) < 0 || !Win.IsWindowEnabled(Host) || Win.IsIconic(Host)) return false;
         var origin = HostOrigin();
         if (!zoomViewport.Contains(point.X - origin.X, point.Y - origin.Y)) return false;
+        if (hit == Host) MaskWinRelease(key);
+        if (!canvasVisible) return false;
         var slotPoint = new Point(point.X - liveOffset.X, point.Y - liveOffset.Y);
         // Projected surfaces pass input to the host. Use the last presented
         // clip and occlusions so a popup, map or foreground card wins the hit.
@@ -227,6 +263,9 @@ partial class Workspace
             item.Clip.Contains(slotPoint) && !item.Controls.Contains(slotPoint) &&
             !item.Holes.Any(hole => hole.Contains(slotPoint)));
         if (slot == null) return false;
+        // The projected title can start a drag or a click. Leave both
+        // halves of that gesture with the canvas so the threshold is shared.
+        if (hit == Host && slot.Moving && !slot.Controls.IsEmpty && slotPoint.Y < slot.Controls.Bottom) return false;
         var target = live ?? journal.Windows.Find(r => r.ObjectId == slot.Id);
         if (target == null || Win.GetProp(target.Handle, target.Tag) != new IntPtr(1)) return false;
         entrySource = target;
@@ -255,6 +294,11 @@ partial class Workspace
     bool RouteCanvasGesture(int message, IntPtr data)
     {
         const int move = 0x0200, middleDown = 0x0207, middleUp = 0x0208, wheel = 0x020a;
+        if (middlePan && (message == middleDown || message == 0x0201 || message == 0x0204))
+        {
+            middlePan = false;
+            PanInput("cancel", 0, 0);
+        }
         if (middlePan)
         {
             if (message != move && message != middleUp) return message == wheel || message == middleDown;
@@ -274,16 +318,21 @@ partial class Workspace
         int x = point.X - origin.X, y = point.Y - origin.Y;
         if (!zoomViewport.Contains(x, y)) return false;
         var hit = Win.GetAncestor(Win.WindowFromPoint(point), 2);
-        if (hit != Host && !CaptionWindows.Any(c => c.Showing && c.Handle == hit))
+        if (hit != Host && !CaptionWindows.Any(c => c.Showing && c.Handle == hit) &&
+            !(canvasVisible && canvasBand.Contains(hit) && (hit == plane.Handle || hit == mapPlane.Handle ||
+                (widgets != null && hit == widgets.Handle) || (mapMarker != null && hit == mapMarker.Handle))))
         {
-            var editor = journal.Windows.Find(r => r.Handle == hit && canvasShown.Contains(r.ObjectId)
-                && Win.GetProp(hit, r.Tag) == new IntPtr(1));
+            var editor = journal.Windows.Find(r => r.Handle == hit && (canvasShown.Contains(r.ObjectId) ||
+                navigating && reflected.Contains(r.ObjectId) && canvasItems.Any(item => item.Id == r.ObjectId &&
+                    item.Clip.Contains(point.X - liveOffset.X, point.Y - liveOffset.Y))) &&
+                Win.GetProp(hit, r.Tag) == new IntPtr(1));
             if (editor == null) return false;
             zoomEditor = hit == Win.GetForegroundWindow() ? editor : null;
             zoomReleased = false;
         }
         else if (zoomReleased) zoomEditor = null;
         MaskWinRelease(winKey);
+        SetNavigation(true);
         if (message == middleDown)
         {
             middlePan = true;
@@ -352,17 +401,25 @@ partial class Workspace
             cursor = Win.GetWindow(cursor, 2);
             if (cursor == IntPtr.Zero) break;
             if (canvasBand.Contains(cursor)) last = cursor;
-            else if (Win.IsWindowVisible(cursor)) break;
+            else if (VisibleSibling(cursor)) break;
         }
         return last != Host && Win.SetWindowPos(Host, last, 0, 0, 0, 0, 0x0213);
     }
     void OnForeground(IntPtr hook, uint kind, IntPtr window, int objectId, int childId, uint thread, uint time)
     {
-        if (!Permitted() || DispatchCanvas == null ||
-            (window != Host && !journal.Windows.Any(w => w.Canvas != null && w.Handle == window))) return;
+        if (!Permitted() || DispatchCanvas == null) return;
         // The host has just been raised above its editors. Restore their Z
         // order on this message turn, without waiting for the health timer.
-        if (window == Host && !KeepHostBehindEditors()) CheckHostActivation();
+        if (window == Host)
+        {
+            if (!KeepHostBehindEditors()) CheckHostActivation();
+        }
+        else
+        {
+            var editor = journal.Windows.Find(w => w.Canvas != null && w.Handle == window);
+            if (editor == null) return;
+            FollowActiveCaption(editor);
+        }
         if (activationPending) return;
         activationPending = true;
         DispatchCanvas(() => {
@@ -454,8 +511,15 @@ partial class Workspace
         {
             int key = Marshal.ReadInt32(data);
             bool up = message.ToInt32() == 0x101 || message.ToInt32() == 0x105;
+            if ((key == 0x5b || key == 0x5c) && !up) SetNavigation(true);
             if (key == 0x1b && !up)
             {
+                if (middlePan)
+                {
+                    middlePan = false;
+                    PanInput("cancel", 0, 0);
+                    return new IntPtr(1);
+                }
                 if (hostTitlePressed)
                 {
                     hostMoveCanceled = true;

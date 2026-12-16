@@ -13,7 +13,7 @@ using System.Windows.Threading;
 using Point = System.Drawing.Point;
 using Rectangle = System.Drawing.Rectangle;
 
-// Live clients never resize on a pan. A zoom can also resize their controls.
+// Place application surfaces and their acrylic controls in one compositor batch.
 sealed class CanvasMoves
 {
     [DllImport("user32.dll")] static extern IntPtr BeginDeferWindowPos(int count);
@@ -27,10 +27,18 @@ sealed class CanvasMoves
         public uint Flags;
     }
     readonly List<Placement> positions = new List<Placement>();
+    public event Action Projecting;
     public event Action Presented;
     public void Add(IntPtr handle, Rectangle bounds, bool resize = false)
     {
         positions.Add(new Placement { Handle = handle, Bounds = bounds, Flags = resize ? 0x0214u : 0x0215u });
+    }
+    public void ReplacePlane(IntPtr before, IntPtr after, Rectangle bounds)
+    {
+        const uint keepOrder = 0x0214u; // NOACTIVATE | NOZORDER | NOOWNERZORDER
+        const uint show = 0x40u, hideInPlace = 0x83u;
+        if (after != IntPtr.Zero) positions.Add(new Placement { Handle = after, Bounds = bounds, Flags = keepOrder | show });
+        positions.Add(new Placement { Handle = before, Flags = keepOrder | hideInPlace });
     }
     public void ResizePlane(IntPtr handle, Rectangle bounds)
     {
@@ -41,6 +49,7 @@ sealed class CanvasMoves
     }
     public void Commit()
     {
+        if (Projecting != null) Projecting();
         PlaceAll();
         if (Presented != null) Presented();
     }
@@ -72,9 +81,6 @@ sealed class CaptionGlass : PickerSurface
     readonly UniformGrid controls = new UniformGrid { Rows = 1, Columns = 3, Background = Brushes.Transparent };
     readonly Action<string, Pt> send;
     readonly Button maximize;
-    readonly Border backing = new Border { IsHitTestVisible = false, Visibility = Visibility.Hidden };
-    CanvasMirror.Piece projection;
-    bool projected, projectionUnavailable;
     bool maximized;
     Rectangle last, lastClip;
     Button Add(string icon, string name, string phase)
@@ -97,17 +103,13 @@ sealed class CaptionGlass : PickerSurface
         WindowStartupLocation = WindowStartupLocation.Manual;
         ShowActivated = false;
         Focusable = false;
-        // A thumbnail contains the glyphs but not the system backdrop.
-        backing.Background = (Brush)Resources["PopupFill"];
-        backing.Opacity = theme.Solid ? 1 : .68;
-        Content = new Canvas { ClipToBounds = true, Children = { backing, controls } };
+        Content = new Canvas { ClipToBounds = true, Children = { controls } };
         Add("Minus", "最小化窗口", "collapse");
         maximize = Add("ArrowsOutSimple", "最大化窗口", "toggle");
         Add("DotsThree", "更多操作", "menu");
         // Windows raises the host and its owned projection planes as a unit
         // when a system move ends. Keep the controls in that same group.
         Handle = new WindowInteropHelper(this) { Owner = host }.EnsureHandle();
-        Closed += (s, e) => EndProjection();
         SetStyle(Handle, -20, GetStyle(Handle, -20) | 0x08000080);
         HwndSource.FromHwnd(Handle).AddHook((IntPtr hwnd, int msg, IntPtr wp, IntPtr lp, ref bool handled) => {
             if (msg != 0x21) return IntPtr.Zero;
@@ -115,65 +117,9 @@ sealed class CaptionGlass : PickerSurface
             return new IntPtr(3);
         });
     }
-    // Scale the whole strip in the same destination as the document. WPF
-    // would otherwise redraw its icons one composition behind each resize.
-    void CommitStrip()
-    {
-        if (projection == null) return;
-        try { projection.Commit(); }
-        catch (InvalidOperationException)
-        {
-            projectionUnavailable = true;
-            EndProjection();
-        }
-    }
-    public bool Project(CanvasPlane plane, CanvasItem item, Point offset, Rectangle clip, CanvasMoves moves)
-    {
-        if (projectionUnavailable || !Showing || lastClip.Size != last.Size || maximized != item.Maximized) return false;
-        var area = item.Controls;
-        var source = CanvasMirror.Crop(new Rectangle(Point.Empty, area.Size), clip, last.Size);
-        clip.Offset(area.X + offset.X - plane.Bounds.X, area.Y + offset.Y - plane.Bounds.Y);
-        try
-        {
-            if (projection == null) projection = new CanvasMirror.Piece(plane.Handle, Handle);
-            projection.Position(clip, source, false, 255);
-            if (projected && plane.Visible) moves.Presented += CommitStrip;
-            else projection.Commit();
-            if (!projected)
-            {
-                backing.Width = controls.Width;
-                backing.Height = controls.Height;
-                backing.CornerRadius = new CornerRadius(controls.Height * .34);
-                backing.Visibility = Visibility.Visible;
-                projected = CanvasWindow.CloakOverlay(Handle, true);
-                if (!projected)
-                {
-                    projectionUnavailable = true;
-                    EndProjection();
-                }
-            }
-            return projected;
-        }
-        catch (InvalidOperationException)
-        {
-            projectionUnavailable = true;
-            EndProjection();
-            return false;
-        }
-    }
-    void EndProjection()
-    {
-        if (projection == null) return;
-        if (projected) CanvasWindow.CloakOverlay(Handle, false);
-        projection.Dispose();
-        projection = null;
-        backing.Visibility = Visibility.Hidden;
-        projected = false;
-    }
     public void Suspend()
     {
         if (Showing) Hide();
-        EndProjection();
         Showing = false;
     }
     public void Translate(int dx, int dy, CanvasMoves moves)
@@ -219,7 +165,6 @@ sealed class CaptionGlass : PickerSurface
     public void Place(IntPtr source, CanvasItem item, Point offset, Rectangle clip, CanvasMoves moves, HashSet<IntPtr> strips,
                       bool atEdge)
     {
-        if (projected) moves.Presented += EndProjection;
         var area = item.Controls;
         area.Offset(offset);
         bool full = item.Maximized;
@@ -244,7 +189,7 @@ sealed class CaptionGlass : PickerSurface
             controls.Height = area.Height / dpi;
             Canvas.SetLeft(controls, -clip.Left / dpi);
             Canvas.SetTop(controls, -clip.Top / dpi);
-            double icon = Math.Max(1, Math.Round(Math.Min(area.Height * .50, area.Width * .14))) / dpi;
+            double icon = Math.Min(22, Math.Max(1, Math.Round(Math.Min(area.Height * .50, area.Width * .14))) / dpi);
             foreach (Button button in controls.Children)
                 ((Path)button.Content).Width = ((Path)button.Content).Height = icon;
             if (!Showing)
@@ -279,6 +224,18 @@ partial class Workspace
 {
     readonly Dictionary<string,List<CaptionGlass>> captions = new Dictionary<string,List<CaptionGlass>>();
     IEnumerable<CaptionGlass> CaptionWindows { get { return captions.Values.SelectMany(group => group); } }
+    void FollowActiveCaption(Record editor)
+    {
+        // Activation raises the actual client above its controls. Restore only
+        // this strip now, before the slower scan of all the other windows.
+        List<CaptionGlass> group;
+        if (!canvasVisible || presenting || !canvasShown.Contains(editor.ObjectId) ||
+            !captions.TryGetValue(editor.ObjectId, out group) || Win.Topmost(editor.Handle) ||
+            Win.GetForegroundWindow() != editor.Handle) return;
+        foreach (var strip in group)
+            if (strip.Showing)
+                Win.SetWindowPos(strip.Handle, IntPtr.Zero, 0, 0, 0, 0, 0x0213);
+    }
     PickerTheme captionTheme;
     string captionKey;
     DispatcherOperation captionWork;
@@ -286,10 +243,13 @@ partial class Workspace
     {
         if (captionTheme != null && captionKey == key) return;
         captionTheme = theme;
+        ClearMarker();
+        ClearSelectionEdges();
         plane.Theme = theme;
+        if (sparePlane != null) sparePlane.Theme = theme;
         captionKey = key;
         foreach (var id in captions.Keys.ToArray()) DropCaption(id);
-        if (canvasItems.Length > 0) ApplyCanvas(true);
+        if (canvasItems.Length > 0 || widgetFrame != null) ApplyCanvas(true);
     }
     void DropCaption(string id)
     {
@@ -326,7 +286,12 @@ partial class Workspace
         List<PendingCaption> pending = null;
         var visible = new HashSet<CaptionGlass>();
         var strips = new HashSet<IntPtr>(CaptionWindows.Select(c => c.Handle));
-        var abovePlane = handovers == null ? null : AboveWindow(plane.Handle);
+        // During a frame exchange the outgoing plane is still visible until
+        // the batch commits. Never insert a strip between the two planes.
+        var front = plane.Handle;
+        if (sparePlane != null && sparePlane.Visible && AboveWindow(front).Contains(sparePlane.Handle))
+            front = sparePlane.Handle;
+        var abovePlane = handovers == null ? null : AboveWindow(front);
         var inner = CaptionInterior(allowed);
         if (enabled && CaptionInput != null)
         foreach (var slot in canvasItems)
@@ -343,7 +308,7 @@ partial class Workspace
                 // Until the first projection is presented the original may
                 // still cover it. Keep its controls above both surfaces.
                 if (handovers == null || !handovers.Contains(record) || !abovePlane.Contains(source))
-                    source = plane.Handle;
+                    source = front;
                 // A client may enforce a minimum size or a fixed aspect ratio.
                 // Track the rendered pixels even when the requested box is larger.
                 item = slot.Fitted(mirror.Content);
@@ -366,7 +331,7 @@ partial class Workspace
                 for (int index = 0; index < count; index++)
                 {
                     var part = parts == null ? clip : parts[index];
-                    if (group == null || index >= group.Count || !group[index].Showing)
+                    if (group == null || index >= group.Count || !group[index].Showing && !item.Moving)
                     {
                         if (pending == null) pending = new List<PendingCaption>();
                         pending.Add(new PendingCaption { Record = record, Source = source, Item = item, Clip = part,
@@ -375,16 +340,18 @@ partial class Workspace
                     }
                     var overlay = group[index];
                     overlay.SetWorkspaceActive(workspaceActive);
-                    if (!scalingProjection || !item.Moving || !item.Mirror || source != plane.Handle ||
-                        !overlay.Project(plane, item, offset, part, moves))
-                        overlay.Place(source, item, offset, part, moves, strips, edge);
+                    overlay.Place(source, item, offset, part, moves, strips, edge);
                     visible.Add(overlay);
                 }
             }
             catch (InvalidOperationException) { DropCaption(item.Id); }
         }
         foreach (var overlay in CaptionWindows)
-            if (!visible.Contains(overlay)) overlay.Suspend();
+            if (!visible.Contains(overlay))
+            {
+                if (scalingProjection && !plane.Visible && overlay.Showing) moves.Presented += overlay.Suspend;
+                else overlay.Suspend();
+            }
         return pending;
     }
     void AttachCaptions(List<PendingCaption> pending, Point offset, bool workspaceActive, int start = 0)

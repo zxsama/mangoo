@@ -9,7 +9,7 @@ $view = $assembly.GetType('GroupedExplorerView')
 
 # Inspect links read-only. Never activate, move, open or close a user's tabs.
 $tabs = @($win.GetMethod('Candidates', $flags).Invoke($null, @(0,$true,$null)) | Where-Object GroupedExplorer)
-$folders = $assembly.GetType('Workspace').GetMethod('ReadShellWindows', $flags).Invoke($null, @($null,$true))
+$folders = $assembly.GetType('Workspace').GetMethod('ReadShellWindows', $flags).Invoke($null, @($null,$true,0L))
 $resolved = $active = 0
 foreach ($tab in $tabs) {
     $bar = $win::GroupyStrip($tab.Handle)
@@ -61,6 +61,20 @@ try {
     if (!$canvas::Parked($record) -or !$form.ShowInTaskbar -or $form.ClientSize -ne $bounds.Size) {
         throw 'Changed original size or lost independent taskbar/parking state.'
     }
+    $second = [Activator]::CreateInstance($view, @($null, $folder.FullName, $bounds))
+    $other = [Activator]::CreateInstance($assembly.GetType('Record'))
+    $other.ObjectId = [Guid]::NewGuid().ToString('N')
+    $other.Hwnd = $second.Handle.ToInt64()
+    $other.Canvas = $canvas::Snapshot($second.Handle)
+    if (!$canvas::Hide($other)) { throw 'Could not park second view.' }
+    $second.Open()
+    $wait.Restart()
+    while (![TestShellDrop]::HasListTarget($second.Handle)) {
+        if ($wait.ElapsedMilliseconds -gt 5000) { throw 'Second Shell view did not attach.' }
+        [Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 20
+    }
+    if ($second.Handle -eq $form.Handle -or !$canvas::Parked($other)) { throw 'Second view reused the first.' }
     [void]$win::ShowWindowAsync($form.Handle, 7) # SW_SHOWMINNOACTIVE
     $wait.Restart()
     while (!$win::IsIconic($form.Handle)) {
@@ -69,8 +83,11 @@ try {
     }
     $form.RestoreWindow()
     if ($win::IsIconic($form.Handle) -or !$canvas::Parked($record)) { throw 'Synchronous restore failed.' }
-    Write-Output 'Independent Shell view kept its size, registered file drop and restored while parked.'
+    $form.Dispose()
+    if (!$canvas::Parked($other) -or ![TestShellDrop]::HasListTarget($second.Handle)) { throw 'Lost sibling Shell view.' }
+    Write-Output 'Two Shell views of one directory kept their independent size, file drops and lifetime.'
 } finally {
+    if ($second) { $second.Dispose() }
     if ($form) { $form.Dispose() }
     $folder.Delete()
 }

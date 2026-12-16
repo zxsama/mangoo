@@ -137,7 +137,7 @@ partial class Workspace
         var source = r.GroupedView == null ? null : r.GroupedView.Source;
         return source != null && source.Handle == c.Handle && source.Pid == c.Pid && source.Started == c.Started;
     }
-    void MergeGroupedFolders(Dictionary<IntPtr,Candidate> candidates)
+    static void ResolveGroupedFolders(Dictionary<IntPtr,Candidate> candidates)
     {
         var tabs = candidates.Values.Where(c => c.GroupedExplorer).ToArray();
         if (tabs.Length == 0) return;
@@ -152,10 +152,6 @@ partial class Workspace
             string folder;
             if (!folders.TryGetValue(c.Handle.ToInt64(), out folder)) { candidates.Remove(c.Handle); continue; }
             c.GroupedPath = folder;
-            var existing = journal.Windows.Find(w => SameGroupSource(w,c) && Identity(w));
-            if (existing == null) continue;
-            candidates.Remove(existing.Handle);
-            c.Collected = true;
         }
     }
     object OpenGroupTab(Candidate candidate)
@@ -178,17 +174,21 @@ partial class Workspace
         return new { objectId = r.ObjectId, title = r.Title, app = r.App, instanceKey = r.GroupedView.Key,
                      sourceId = "window:" + r.Hwnd + ":0", state = r.State, canPreview = false,
                      contentSize = r.OriginalContentSize, caption = Win.Caption(r.Handle),
-                     iconPng = TargetIcon.Window(r.Handle),
+                     iconPng = r.CanvasIcon = TargetIcon.Window(r.Handle),
                      reopenTarget = Path.IsPathRooted(r.GroupedView.Folder)
                          ? new { kind = "folder", path = r.GroupedView.Folder } : null };
     }
-    object OpenGroupFolder(Candidate source, string folder, bool independent = false)
+    object OpenGroupFolder(Candidate source, string folder)
     {
         if (!Permitted()) throw new InvalidOperationException("lease-expired");
-        var existing = journal.Windows.Find(w => w.GroupedView != null && Identity(w) &&
-            (source != null ? SameGroupSource(w,source) :
-             String.Equals(w.GroupedView.Folder, folder, StringComparison.OrdinalIgnoreCase)));
-        if (!independent && existing != null) return GroupFolderLink(existing);
+        // Only the specific shell tab identifies an existing view. Two
+        // launches of a directory have separate navigation and selection.
+        if (source != null)
+        {
+            var existing = journal.Windows.Find(w => SameGroupSource(w, source) && Identity(w));
+            if (existing != null) return GroupFolderLink(existing);
+        }
+        if (journal.Windows.Count >= 256) throw new InvalidOperationException("window-busy");
         var area = Screen.FromHandle(Host).WorkingArea;
         var size = source == null ? null : source.DragContentSize ?? Win.OriginalContentSize(source.Handle);
         if (size == null) size = new ContentSize { width = 1080, height = 720 };

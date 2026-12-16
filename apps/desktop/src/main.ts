@@ -2295,12 +2295,14 @@ const hasSingleInstanceLock = !app.isPackaged || app.requestSingleInstanceLock()
 const windowMaterial = createWindowMaterial(userDataDir());
 const { applyWindowMaterial } = windowMaterial;
 declare const __MANGOO_INFINITE_DESKTOP_SHA256__: string;
+declare const __MANGOO_HOST_DRAG_SHA256__: string;
 const helperProfile = process.env.MANGOO_CORE_PROFILE === "release" ? "release" : "debug";
 const helperRoot = app.isPackaged ? process.resourcesPath :
   path.join(process.env.CARGO_TARGET_DIR ?? fileURLToPath(new URL("../../../target/", import.meta.url)), helperProfile);
 const infiniteDesktop = hasSingleInstanceLock && process.platform === "win32" ? createInfiniteDesktopHost(electronModule, {
   binary: path.join(helperRoot, "desktop-helpers", "infinite-desktop", "mangoo-infinite-desktop.exe"),
   expectedDigest: typeof __MANGOO_INFINITE_DESKTOP_SHA256__ === "string" ? __MANGOO_INFINITE_DESKTOP_SHA256__ : undefined,
+  expectedDragDigest: typeof __MANGOO_HOST_DRAG_SHA256__ === "string" ? __MANGOO_HOST_DRAG_SHA256__ : undefined,
   packaged: app.isPackaged, dataDir: app.getPath("userData"), getCore: () => ensureCoreReady(), mainWindow: () => mainWindow,
   expectedOrigin: core => new URL(process.env.MANGOO_WEB_URL ?? core.baseUrl).origin
 }) : null;

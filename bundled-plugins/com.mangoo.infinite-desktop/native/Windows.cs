@@ -589,9 +589,16 @@ static class Win
         if (!IsIconic(h) && (!GetClientRect(h, out client) || client.Right <= 0 || client.Bottom <= 0)) return null;
         var title = new StringBuilder(1024);
         GetWindowText(h, title, title.Capacity);
-        // Named nonactivating palettes can receive input while their document
-        // retains focus. Skip anonymous passive surfaces such as drag images.
-        if (noActivate && String.IsNullOrWhiteSpace(title.ToString())) return null;
+        if (String.IsNullOrWhiteSpace(title.ToString()))
+        {
+            if (noActivate) return null;
+            // Some editors leave a borderless notification beside the document indefinitely.
+            // Keep standalone untitled windows and named tool palettes selectable.
+            var owner = GetWindow(h, 4);
+            int ownerPid;
+            if (owner != IntPtr.Zero && IsWindowVisible(owner) && GetWindowThreadProcessId(owner, out ownerPid) != 0 &&
+                IsFloatingNotice(h, ownerPid)) return null;
+        }
         try
         {
             using (var p = Process.GetProcessById(pid))

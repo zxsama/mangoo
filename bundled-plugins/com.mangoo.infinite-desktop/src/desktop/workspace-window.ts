@@ -75,18 +75,19 @@ export function workspaceDrag(move: (rect: Rectangle) => Promise<boolean>, now =
 // capture and exiting the move loop. Only correct that exact echo, once.
 export function workspaceDragEnd() {
   type Step = { from: Rectangle; to?: Rectangle };
-  let start: Rectangle | undefined, last: Step | undefined, released = false;
+  let start: Rectangle | undefined, last: Step | undefined;
+  let released = false, pendingPlacement = false;
   const same = (a: Rectangle, b: Rectangle) =>
     a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
   function reset() {
     start = last = undefined;
-    released = false;
+    released = pendingPlacement = false;
   }
   return {
     reset,
     begin(from: Rectangle, scale = 1) {
       start ??= from;
-      released = false;
+      released = pendingPlacement = false;
       const step: Step = last = { from };
       return (to: Rectangle) => {
         // A physical translation can round opposing DIP edges in different directions.
@@ -96,8 +97,14 @@ export function workspaceDragEnd() {
       };
     },
     release() {
+      pendingPlacement = !!last;
       // Returning to the original rectangle can be an Escape cancellation.
       released = !!(start && last?.to && !same(start, last.from));
+    },
+    takePlacement() {
+      const pending = pendingPlacement;
+      pendingPlacement = false;
+      return pending;
     },
     correction(read: () => Rectangle) {
       if (!released || !last?.to) return;
@@ -128,7 +135,7 @@ export function enterWorkspaceWindow(win: Host) {
   const maximized = win.isMaximized();
   const bounds = win.getNormalBounds();
 
-  return (preferPhysical = false) => {
+  return (preferPhysical = false, usedFullscreen = false) => {
     if (win.isDestroyed()) return;
     if (win.isFullScreen()) win.setFullScreen(false);
     // Normally the OS still has the right restore rectangle. Avoid a second
@@ -137,8 +144,9 @@ export function enterWorkspaceWindow(win: Host) {
     const moved = bounds.x !== current.x || bounds.y !== current.y ||
       bounds.width !== current.width || bounds.height !== current.height;
     if ((!maximized || moved) && win.isMaximized()) win.unmaximize();
-    // Restoring fractional DIP bounds can grow the window on each switch.
-    if (moved && preferPhysical && !maximized && !fullscreen) return bounds;
+    // A fullscreen round trip may change individual physical edges without
+    // changing the normal DIP bounds reported by Electron.
+    if ((moved || usedFullscreen) && preferPhysical && !maximized && !fullscreen) return bounds;
     if (moved) win.setBounds(bounds);
     if (maximized && !win.isMaximized()) win.maximize();
     if (fullscreen) win.setFullScreen(true);

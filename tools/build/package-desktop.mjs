@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { assertCoreTrust, assertNoLinks, INVENTORY_FILE, readInventory, sha256 } from "./plugin-artifacts.mjs";
 
 import { installWindowsRuntimes, staticWindowsDirectory } from "./windows-release.mjs";
-import { helperDirectory, helperFilename, readDesktopHelper, verifyDesktopHelper, verifyHelperProtocol } from "./infinite-desktop-helper.mjs";
+import { dragFilename, helperDirectory, helperFilename, readDesktopHelper, verifyDesktopHelper, verifyHelperProtocol } from "./infinite-desktop-helper.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const releaseDir = path.resolve(root, process.env.CARGO_TARGET_DIR ?? "target", "release");
@@ -74,7 +74,10 @@ await buildJavaScript({
     path.join(desktopDir, "src", "notification-store-worker.ts")
   ],
   bundle: true,
-  define: { __MANGOO_INFINITE_DESKTOP_SHA256__: JSON.stringify(helper.sha256) },
+  define: {
+    __MANGOO_INFINITE_DESKTOP_SHA256__: JSON.stringify(helper.sha256),
+    __MANGOO_HOST_DRAG_SHA256__: JSON.stringify(helper.dragSha256)
+  },
   platform: "node",
   format: "esm",
   target: "node22",
@@ -124,6 +127,7 @@ await buildElectron({
     asar: true,
     extraResources: [
       { from: path.join(releaseDir, helperDirectory, helperFilename), to: helperDirectory + "/" + helperFilename },
+      { from: path.join(releaseDir, helperDirectory, dragFilename), to: helperDirectory + "/" + dragFilename },
       {
         from: path.join(root, "apps", "web", "dist"),
         to: "web"
@@ -172,8 +176,10 @@ for (const [relativePath, label] of [
 }
 installWindowsRuntimes(path.join(outputDir, "win-unpacked"));
 const archive = fs.readFileSync(path.join(outputDir, "win-unpacked", "resources", "app.asar"));
-if (!archive.includes(Buffer.from(helper.sha256))) throw new Error("packaged Desktop is missing the pinned helper digest");
-verifyHelperProtocol(verifyDesktopHelper(path.join(outputDir, "win-unpacked", "resources", helperDirectory), helper.sha256));
+if (![helper.sha256, helper.dragSha256].every(digest => archive.includes(Buffer.from(digest)))) {
+  throw new Error("packaged Desktop is missing a pinned helper digest");
+}
+verifyHelperProtocol(verifyDesktopHelper(path.join(outputDir, "win-unpacked", "resources", helperDirectory), helper));
 const packagedInventory = readInventory(path.join(outputDir, "win-unpacked", "resources", "core", "bundled-plugins"));
 if (JSON.stringify(packagedInventory) !== JSON.stringify(inventory)) throw new Error("packaged plugin inventory differs from release build");
 assertCoreTrust(path.join(outputDir, "win-unpacked", "resources", "core", "mangoo-core.exe"), packagedInventory);

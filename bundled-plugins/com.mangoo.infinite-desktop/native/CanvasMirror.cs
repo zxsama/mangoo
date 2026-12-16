@@ -4,37 +4,126 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
-// One invisible, input-transparent source supplies all selection checks on
-// the projection plane. Its thumbnails move in the same batch as the clients.
-sealed class SelectionGlyph : NativeWindow, IDisposable
+// Selection checks and window names stay on the same projection as the application.
+sealed class CanvasGlyph : NativeWindow, IDisposable
 {
     public const int Side = 80;
-    public static readonly Rectangle Bounds = new Rectangle(0, 0, Side, Side);
+    public Rectangle Bounds { get; private set; }
+    readonly string text;
+    readonly Bitmap icon;
+    readonly Font font;
+    readonly int capacity;
+    int radius;
     PickerTheme palette;
-    public SelectionGlyph(IntPtr owner, PickerTheme theme)
+    static Bitmap Artwork(string png)
+    {
+        if (String.IsNullOrEmpty(png)) return null;
+        using (var stream = new System.IO.MemoryStream(Convert.FromBase64String(png)))
+        using (var image = Image.FromStream(stream)) return new Bitmap(image);
+    }
+    public CanvasGlyph(IntPtr owner, PickerTheme theme, Size size, int corner, string label = null, string png = null)
     {
         palette = theme;
-        CreateHandle(new CreateParams {
-            Parent = owner, Style = unchecked((int)0x80000000), ExStyle = 0x080800a0,
-            Width = Side, Height = Side
-        });
+        text = label;
+        radius = corner;
+        Bounds = new Rectangle(Point.Empty, size);
+        capacity = text == null ? size.Width : Math.Max(size.Width, Math.Min(1024, size.Height * 10));
         try
         {
+            icon = Artwork(png);
+            if (!String.IsNullOrEmpty(text))
+                using (var system = SystemFonts.MessageBoxFont)
+                    font = new Font(system.FontFamily, size.Height * .44f, FontStyle.Bold, GraphicsUnit.Pixel);
+            CreateHandle(new CreateParams {
+                Parent = owner, Style = unchecked((int)0x80000000), ExStyle = 0x080800a0,
+                Width = capacity, Height = size.Height
+            });
             if (!CanvasWindow.SetLayeredWindowAttributes(Handle, 0, 0, 2))
                 throw new InvalidOperationException("mark-unavailable");
-            CanvasWindow.RoundMark(Handle, Side);
-            if (!Win.SetWindowPos(Handle, IntPtr.Zero, 0, 0, Side, Side, 0x0254))
+            CanvasWindow.RoundGlyph(Handle, size, radius);
+            if (!Win.SetWindowPos(Handle, IntPtr.Zero, 0, 0, capacity, size.Height, 0x0254))
                 throw new InvalidOperationException("mark-unavailable");
+            Recolor(theme);
         }
         catch { Dispose(); throw; }
+    }
+    public bool Fit(PickerTheme theme, Size size, int corner, string label)
+    {
+        if (label != text || size.Width > capacity ||
+            Math.Abs(size.Height - Bounds.Height) > 1) return false;
+        if (Math.Abs(size.Width - Bounds.Width) > 1 || corner != radius)
+        {
+            Bounds = new Rectangle(0, 0, size.Width, Bounds.Height);
+            radius = corner;
+            CanvasWindow.RoundGlyph(Handle, Bounds.Size, radius);
+            Recolor(theme);
+        }
+        else if (palette != theme) Recolor(theme);
+        return true;
     }
     public void Recolor(PickerTheme theme)
     {
         palette = theme;
         using (var graphics = Graphics.FromHwnd(Handle)) Paint(graphics);
     }
+    void PaintLabel(Graphics graphics)
+    {
+        // A remote desktop can turn off font smoothing on the window DC.
+        // Rasterize just the small label at double density, never the client.
+        using (var bitmap = new Bitmap(Bounds.Width * 2, Bounds.Height * 2))
+        {
+            using (var g = Graphics.FromImage(bitmap))
+            {
+                g.ScaleTransform(2, 2);
+                DrawLabel(g);
+            }
+            graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+            graphics.DrawImage(bitmap, Bounds);
+        }
+    }
+    void DrawLabel(Graphics graphics)
+    {
+        var back = palette.Background;
+        var front = palette.Foreground;
+        using (var fill = new SolidBrush(Color.FromArgb(back.R, back.G, back.B))) graphics.FillRectangle(fill, Bounds);
+        int height = Bounds.Height, pad = Math.Max(1, height / 6), side = height - 2 * pad;
+        int x = text.Length == 0 ? (Bounds.Width - side) / 2 : pad;
+        if (icon != null)
+        {
+            graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            graphics.DrawImage(icon, new Rectangle(x, pad, side, side));
+        }
+        else
+        {
+            var accent = palette.Accent;
+            using (var pen = new Pen(Color.FromArgb(accent.R, accent.G, accent.B), Math.Max(1, height / 20f)))
+            {
+                var box = new Rectangle(x + 1, pad + side / 6, side - 2, side * 2 / 3);
+                graphics.DrawRectangle(pen, box);
+            }
+        }
+        if (text.Length != 0 && Bounds.Width > height + pad)
+        {
+            var area = new RectangleF(height, 0, Bounds.Width - height - pad, height);
+            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            using (var labelBrush = new SolidBrush(Color.FromArgb(front.R, front.G, front.B)))
+            using (var format = StringFormat.GenericTypographic)
+            {
+                format.FormatFlags |= StringFormatFlags.NoWrap;
+                format.LineAlignment = StringAlignment.Center;
+                format.Trimming = StringTrimming.EllipsisCharacter;
+                graphics.DrawString(text, font, labelBrush, area, format);
+            }
+        }
+    }
     void Paint(Graphics graphics)
     {
+        if (text != null)
+        {
+            PaintLabel(graphics);
+            return;
+        }
         var fill = palette.Accent;
         var ink = palette.OnAccent;
         graphics.Clear(Color.FromArgb(fill.R, fill.G, fill.B));
@@ -52,7 +141,12 @@ sealed class SelectionGlyph : NativeWindow, IDisposable
         }
         base.WndProc(ref m);
     }
-    public void Dispose() { if (Handle != IntPtr.Zero) DestroyHandle(); }
+    public void Dispose()
+    {
+        if (Handle != IntPtr.Zero) DestroyHandle();
+        if (icon != null) icon.Dispose();
+        if (font != null) font.Dispose();
+    }
 }
 
 // Thumbnails and controls share the host's client coordinate space. The
@@ -60,11 +154,12 @@ sealed class SelectionGlyph : NativeWindow, IDisposable
 sealed class CanvasPlane : NativeWindow, IDisposable
 {
     public readonly Dictionary<string,CanvasMirror> Mirrors = new Dictionary<string,CanvasMirror>();
-    public IntPtr Owner { private get; set; }
-    SelectionGlyph glyph;
+    public IntPtr Owner { get; set; }
+    CanvasGlyph glyph;
     PickerTheme palette;
     public PickerTheme Theme
     {
+        get { return palette; }
         set
         {
             palette = value;
@@ -76,13 +171,22 @@ sealed class CanvasPlane : NativeWindow, IDisposable
         if (palette == null) return null;
         try
         {
-            if (glyph == null) glyph = new SelectionGlyph(Owner, palette);
+            if (glyph == null) glyph = new CanvasGlyph(Owner, palette, new Size(CanvasGlyph.Side, CanvasGlyph.Side), CanvasGlyph.Side / 2);
             return new CanvasMirror.Piece(Handle, glyph.Handle);
         }
         catch (System.ComponentModel.Win32Exception) { return null; }
         catch (InvalidOperationException) { return null; }
     }
     public Rectangle Bounds { get; set; }
+    public bool NeedsCutoutSwap(CanvasItem[] items)
+    {
+        foreach (var item in items)
+        {
+            CanvasMirror mirror;
+            if (Mirrors.TryGetValue(item.Id, out mirror) && mirror.NeedsCutoutSwap(item)) return true;
+        }
+        return false;
+    }
     Rectangle placed;
     bool visible;
     public bool Visible { get { return visible; } }
@@ -108,6 +212,22 @@ sealed class CanvasPlane : NativeWindow, IDisposable
     }
     [DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+    public bool PrepareFrame(Rectangle area)
+    {
+        Bounds = area;
+        try { Destination(); return true; }
+        catch (System.ComponentModel.Win32Exception) { return false; }
+        catch (InvalidOperationException) { return false; }
+    }
+    public void Replace(CanvasPlane previous, bool show, CanvasMoves moves)
+    {
+        moves.ReplacePlane(previous.Handle, show ? Handle : IntPtr.Zero, Bounds);
+        moves.Presented += () => {
+            previous.visible = false;
+            visible = show;
+            if (show) placed = Bounds;
+        };
+    }
     public void Present(bool show, CanvasMoves moves = null)
     {
         if (Handle == IntPtr.Zero || (show == visible && (!show || placed == Bounds))) return;
@@ -144,10 +264,14 @@ sealed class CanvasPlane : NativeWindow, IDisposable
         mirror.Dispose();
         Mirrors.Remove(id);
     }
-    public void Dispose()
+    public void Clear()
     {
         foreach (var mirror in Mirrors.Values) mirror.Dispose();
         Mirrors.Clear();
+    }
+    public void Dispose()
+    {
+        Clear();
         if (glyph != null) glyph.Dispose();
         if (Handle != IntPtr.Zero) DestroyHandle();
     }
@@ -238,15 +362,47 @@ sealed class CanvasMirror : IDisposable
 
     readonly List<Piece> pieces = new List<Piece>();
     readonly CanvasPlane plane;
-    Piece mark;
+    Piece mark, label;
+    CanvasGlyph waypoint;
     public bool HasMark { get { return mark != null; } }
+    public bool HasLabel { get { return label != null; } }
     void DropMark()
     {
         if (mark != null) mark.Dispose();
         mark = null;
     }
+    void DropLabel()
+    {
+        if (label != null) label.Dispose();
+        if (waypoint != null) waypoint.Dispose();
+        label = null;
+        waypoint = null;
+    }
+    bool PlaceLabel(Rectangle guide, int last, string png, CanvasItem item)
+    {
+        if (guide.IsEmpty) return true;
+        if (plane.Theme == null) return false;
+        try
+        {
+            int radius = item.HoleRadii[last];
+            if (waypoint != null && !waypoint.Fit(plane.Theme, guide.Size, radius, item.Waypoint)) DropLabel();
+            if (waypoint == null) waypoint = new CanvasGlyph(plane.Owner, plane.Theme, guide.Size, radius, item.Waypoint, png);
+            if (label == null) label = new Piece(plane.Handle, waypoint.Handle);
+            guide.Offset(-plane.Bounds.X, -plane.Bounds.Y);
+            label.Position(guide, waypoint.Bounds, true, 244);
+            return true;
+        }
+        catch (InvalidOperationException) { }
+        catch (ExternalException) { }
+        catch (ArgumentException) { }
+        return false;
+    }
     int visible, prepared;
     public bool Visible { get { return visible != 0; } }
+    public bool NeedsCutoutSwap(CanvasItem next)
+    {
+        return Visible && slot != null && slot.NeedsCutoutSwap(next, roundedSource);
+    }
     public CanvasMirror(CanvasPlane destination) { plane = destination; }
     public Size Client { get; private set; }
     public int CaptionHeight { get { return frame ? Math.Max(0, sourceArea.Height - Client.Height) : 0; } }
@@ -257,25 +413,6 @@ sealed class CanvasMirror : IDisposable
     Rectangle sourceArea;
     Rectangle sourceClient, sourceWindow;
     bool frame, roundedSource;
-    Size requested;
-    // A committed resize changes the logical viewport even in overview.
-    // Panning and camera zoom only change the thumbnail destination. Cache
-    // rejected sizes too, so a minimum-size app never fights the compositor.
-    public void ResizeClient(IntPtr source, Size content, bool caption)
-    {
-        if (content.IsEmpty || content == requested) return;
-        var bounds = Win.Bounds(source);
-        var client = Win.CanvasBounds(source, bounds, caption);
-        int dw = content.Width - client.Width, dh = content.Height - client.Height;
-        if ((Math.Abs(dw) > 1 || Math.Abs(dh) > 1) && !Win.IsZoomed(source) && !Win.FixedSize(bounds))
-        {
-            var window = bounds.Window.Rectangle;
-            if (!Win.SetWindowPos(source, IntPtr.Zero, 0, 0, window.Width + dw, window.Height + dh,
-                                  0x0216)) // NOMOVE | NOZORDER | NOACTIVATE | NOOWNERZORDER
-                return;
-        }
-        requested = content;
-    }
     static int MapEdge(int relative, int extent, int pixels)
     {
         return (int)Math.Round((double)relative * pixels / extent);
@@ -296,8 +433,18 @@ sealed class CanvasMirror : IDisposable
         if (clip.Bottom == surface.Bottom) clip.Height = dest.Bottom - clip.Top;
         return clip;
     }
+    bool RoundSource(Record record, Rectangle surface, bool useFrame, CanvasItem item)
+    {
+        if (record == null || sourceClient.IsEmpty) return false;
+        if (!useFrame) surface.Offset(sourceClient.Left - sourceWindow.Left, sourceClient.Top - sourceWindow.Top);
+        return CanvasWindow.RoundSource(record, surface, sourceWindow.Size, item);
+    }
+    public bool PrepareSource(Record record)
+    {
+        return slot != null && slot.Moving && RoundSource(record, sourceArea, frame, slot);
+    }
     public void Draw(IntPtr source, Rectangle dest, Rectangle clip, CanvasItem item, Point offset, bool navigating = false,
-                     bool defer = false, Record projection = null)
+                     bool defer = false, Record projection = null, string icon = null)
     {
         Rectangle area;
         var info = Win.Bounds(source);
@@ -321,7 +468,9 @@ sealed class CanvasMirror : IDisposable
         {
             Client = info.Client.Rectangle.Size;
             area = Win.CanvasBounds(source, info, item.Caption);
-            useFrame = area.Top < info.Client.Top;
+            // The thumbnail source rectangle is measured from the HWND, including
+            // invisible resize margins even when the app draws its own caption.
+            useFrame = area != info.Window.Rectangle;
             if (useFrame) area.Offset(-info.Window.Left, -info.Window.Top);
             else area.Location = Point.Empty;
             sourceClient = info.Client.Rectangle;
@@ -333,30 +482,34 @@ sealed class CanvasMirror : IDisposable
             check.Offset(offset);
             if (!clip.Contains(check)) check = Rectangle.Empty;
         }
+        int last = item.Holes.Length - (item.Selection.IsEmpty ? 1 : 2);
+        Rectangle guide = Rectangle.Empty;
+        if (item.Waypoint != null && check.IsEmpty == item.Selection.IsEmpty)
+        {
+            guide = item.Holes[last];
+            guide.Offset(offset);
+            if (!clip.Contains(guide)) guide = Rectangle.Empty;
+        }
         // Keep the source crop stable at the right and bottom viewport edges.
         if (item.Moving) clip = ProjectionClip(clip, plane.Bounds, dest);
         var origin = new Point(plane.Bounds.X - offset.X, plane.Bounds.Y - offset.Y);
         var localClip = new Rectangle(clip.X - plane.Bounds.X, clip.Y - plane.Bounds.Y, clip.Width, clip.Height);
-        bool rounded = false;
-        if (projection != null && !sourceClient.IsEmpty)
-        {
-            var surface = area;
-            if (!useFrame) surface.Offset(info.Client.Left - info.Window.Left, info.Client.Top - info.Window.Top);
-            rounded = CanvasWindow.RoundSource(projection, surface, info.Window.Rectangle.Size, item);
-        }
+        bool rounded = RoundSource(projection, area, useFrame, item);
         if (slot != null && item.Minimap == slot.Minimap && useFrame == frame && area == sourceArea && rounded == roundedSource)
         {
             int dx = item.Rect.X - slot.Rect.X, dy = item.Rect.Y - slot.Rect.Y;
             int px = dx + previousOrigin.X - origin.X, py = dy + previousOrigin.Y - origin.Y;
             var moved = previousClip;
             moved.Offset(px, py);
-            if (localClip == moved && HasMark == !check.IsEmpty && slot.SameShape(item, dx, dy, compareClip: false))
+            if (localClip == moved && HasMark == !check.IsEmpty && HasLabel == !guide.IsEmpty &&
+                slot.SameShape(item, dx, dy, compareClip: false))
             {
                 // A pan reuses the whole set of rounded bands and source crops.
                 if (px != 0 || py != 0)
                 {
                     for (int i = 0; i < visible; i++) pieces[i].Translate(px, py);
                     if (mark != null) mark.Translate(px, py);
+                    if (label != null) label.Translate(px, py);
                     prepared = Math.Max(prepared, visible);
                 }
                 var content = Content;
@@ -379,23 +532,29 @@ sealed class CanvasMirror : IDisposable
         if (clip.Width > 0 && clip.Height > 0)
         {
             // Let the map's moving viewport remain visible beneath real thumbnails.
-            byte opacity = item.Minimap ? (byte)193 : (byte)255;
-            var bands = CanvasWindow.Pieces(dest, clip, item, offset, roundedSource, !check.IsEmpty);
-            if (!check.IsEmpty && bands.Length != 0)
+            byte opacity = item.Dimmed ? (byte)115 : item.Minimap ? (byte)193 : (byte)255;
+            int overlays = (check.IsEmpty ? 0 : 1) + (guide.IsEmpty ? 0 : 1);
+            var bands = CanvasWindow.Pieces(dest, clip, item, offset, roundedSource, overlays);
+            if (overlays != 0 && bands.Length != 0)
             {
-                // DWM stacks thumbnails in registration order. Reserve all body
-                // pieces first so even a new corner band stays below the check.
+                // DWM stacks in registration order. Reserve body pieces first.
                 if (bands.Length > pieces.Count)
                 {
                     DropMark();
+                    DropLabel();
                     while (pieces.Count < bands.Length) pieces.Add(new Piece(plane.Destination(), source));
                 }
-                if (mark == null) mark = plane.CreateMark();
-                if (mark == null) bands = CanvasWindow.Pieces(dest, clip, item, offset, roundedSource);
-                else
+                if (!check.IsEmpty && mark == null) mark = plane.CreateMark();
+                if ((!check.IsEmpty && mark == null) || !PlaceLabel(guide, last, icon, item))
+                {
+                    DropLabel();
+                    DropMark();
+                    bands = CanvasWindow.Pieces(dest, clip, item, offset, roundedSource);
+                }
+                else if (!check.IsEmpty)
                 {
                     check.Offset(-plane.Bounds.X, -plane.Bounds.Y);
-                    mark.Position(check, SelectionGlyph.Bounds, true, 255);
+                    mark.Position(check, new Rectangle(0, 0, CanvasGlyph.Side, CanvasGlyph.Side), true, 255);
                 }
             }
             int body = BodyBand(bands);
@@ -404,6 +563,7 @@ sealed class CanvasMirror : IDisposable
                 if (i != body) Place(source, dest, bands[i], used++, opacity);
         }
         if (used == 0 || check.IsEmpty) DropMark();
+        if (used == 0 || guide.IsEmpty) DropLabel();
         for (int i = used; i < visible; i++) pieces[i].Hide();
         prepared = Math.Max(used, visible);
         visible = used;
@@ -441,8 +601,9 @@ sealed class CanvasMirror : IDisposable
     {
         if (prepared == 0) return;
         pieces[0].Commit();
-        if (mark != null) mark.Commit();
         if (bodyOnly) return;
+        if (mark != null) mark.Commit();
+        if (label != null) label.Commit();
         for (int i = 1; i < prepared; i++) pieces[i].Commit();
         prepared = 0;
         Trim(visible + 12);
@@ -450,6 +611,7 @@ sealed class CanvasMirror : IDisposable
     public void Suspend()
     {
         DropMark();
+        DropLabel();
         for (int i = 0; i < visible; i++) pieces[i].Hide();
         prepared = visible;
         visible = 0;
@@ -473,5 +635,5 @@ sealed class CanvasMirror : IDisposable
             pieces.RemoveAt(last);
         }
     }
-    public void Dispose() { DropMark(); Trim(0); }
+    public void Dispose() { DropLabel(); DropMark(); Trim(0); }
 }

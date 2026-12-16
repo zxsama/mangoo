@@ -1,5 +1,6 @@
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
 
 // A visible, interactive HWND is always kept in the normal show state, even
 // when its client fills the canvas. A maximize command from the application's
@@ -18,7 +19,7 @@ sealed class CanvasState
             // acknowledged the minimize request.
             if (!iconic)
             {
-                waitingForCollapse = collapsed = false;
+                RequestRestore();
                 return "locate";
             }
             if (!inLayout)
@@ -51,6 +52,10 @@ sealed class CanvasState
         collapsed = false;
         return false;
     }
+    public void RequestRestore()
+    {
+        waitingForCollapse = collapsed = false;
+    }
 }
 
 partial class Workspace
@@ -66,8 +71,8 @@ partial class Workspace
         // restored into a projection. In that interval a taskbar click sends
         // minimize, not activate. It still means "take me to this card".
         bool iconic = tray || Win.IsIconic(r.Handle);
-        bool projectedClick = !interactive && iconic && lastFocus == r.Handle && RecentTaskbarClick() &&
-                              CanvasWindow.Parked(r);
+        bool projectedClick = !interactive && iconic && RecentTaskbarClick() &&
+                              (lastFocus == r.Handle || taskbarOrigin == r.Handle) && CanvasWindow.Parked(r);
         // An application can minimize itself while its last frame is projected.
         // Do not confuse this with the first frame of a pending dock restore.
         if (iconic && r.RestoringSince == 0 && mirrors.ContainsKey(r.ObjectId)) interactive = true;
@@ -83,6 +88,7 @@ partial class Workspace
         // USER32 may deliver the corresponding foreground change a tick later.
         if (command == "locate")
         {
+            if (projectedClick) state.RequestRestore();
             BeginLocate(r);
             taskbarPress = -1;
             switchUntil = 0;
@@ -106,5 +112,33 @@ partial class Workspace
     {
         CanvasState state;
         return nativeStates.TryGetValue(r, out state) && state.HoldMinimized();
+    }
+    bool CanResumeForInput(Record r)
+    {
+        return canvasVisible && !Win.IsIconic(Host) && Win.IsWindowEnabled(Host) &&
+               canvasItems.Any(item => item.Id == r.ObjectId && !item.Mirror && !item.Moving);
+    }
+    // The renderer may coalesce a minimize and a user-requested return into
+    // one visible slot. A layout alone must never undo a minimize.
+    async Task<bool> ResumeForInput(Record r)
+    {
+        CanvasState state;
+        if (!nativeStates.TryGetValue(r, out state) || !state.AwaitingRestore || !CanResumeForInput(r))
+            throw new System.InvalidOperationException("window-outside-workspace");
+        state.RequestRestore();
+        var foreground = Win.GetForegroundWindow();
+        if (!ClientReady(r, false))
+        {
+            for (int i = 0; i < 30; i++)
+            {
+                await Task.Delay(16);
+                if (!Permitted() || !Identity(r) || !CanResumeForInput(r) || state.AwaitingRestore) return false;
+                var active = Win.GetForegroundWindow();
+                if (active != foreground && active != Host && active != r.Handle) return false;
+                if (!Win.IsIconic(r.Handle) && HasClient(r.Handle)) break;
+            }
+        }
+        ApplyCanvas(true);
+        return canvasShown.Contains(r.ObjectId);
     }
 }

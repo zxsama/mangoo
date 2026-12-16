@@ -7,7 +7,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { assertCoreTrust, assertSelectedInventory, currentPlatform, DEFAULT_PLUGIN_IDS, HOST_ENGINE_PLUGIN_IDS, INFINITE_DESKTOP_PLUGIN_ID, FAKE_PLUGIN_ID, IMAGE_VIEWER_PLUGIN_ID, PPM_PLUGIN_ID, INVENTORY_FILE, MAX_UI_DOCUMENT_BYTES, parsePluginArgs, readInventory, renderTrust, sha256, stageArtifacts, validateArtifact, validateSelection } from "./plugin-artifacts.mjs";
 
 import { runtimeReport, verifyWindowsRuntimes } from "./windows-release.mjs";
-import { helperDirectory, helperFilename, readDesktopHelper } from "./infinite-desktop-helper.mjs";
+import { dragFilename, helperDirectory, helperFilename, readDesktopHelper } from "./infinite-desktop-helper.mjs";
 
 const platform = currentPlatform();
 const entry = platform === "windowsX64" ? "bin/provider.exe" : "bin/provider";
@@ -93,11 +93,17 @@ test("desktop helper inventory rejects missing, changed and mismatched resources
   const file = path.join(directory, helperFilename);
   const manifestPath = path.join(directory, "inventory.json");
   const bytes = Buffer.from("desktop helper fixture");
-  const metadata = { protocolVersion: 1, platform: "windowsX64", sha256: sha256(bytes) };
+  const drag = path.join(directory, dragFilename);
+  const moduleBytes = Buffer.from("host drag fixture");
+  const metadata = { protocolVersion: 1, platform: "windowsX64", sha256: sha256(bytes), dragSha256: sha256(moduleBytes) };
   assert.throws(() => readDesktopHelper(profile));
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(file, bytes);
   fs.writeFileSync(manifestPath, JSON.stringify(metadata));
+  assert.throws(() => readDesktopHelper(profile));
+  fs.writeFileSync(drag, bytes);
+  assert.throws(() => readDesktopHelper(profile), /digest/);
+  fs.writeFileSync(drag, moduleBytes);
   assert.deepEqual(readDesktopHelper(profile), metadata);
   fs.writeFileSync(manifestPath, JSON.stringify({ ...metadata, protocolVersion: 2 }));
   assert.throws(() => readDesktopHelper(profile), /protocol/);

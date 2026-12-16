@@ -26,6 +26,12 @@ Assert-CanvasCommand $false $true  $true  $false $false ''
 if ($state.HoldMinimized()) { throw 'An explicit restore was ignored' }
 Assert-CanvasCommand $true  $true  $false $false $false ''
 
+# Explicit focus can beat the layout acknowledgement of a minimize.
+Assert-CanvasCommand $true  $true  $true  $false $false 'minimized'
+if (!$state.HoldMinimized()) { throw 'A layout is not a restore request' }
+$state.RequestRestore()
+if ($state.HoldMinimized()) { throw 'User entry waited for a coalesced layout' }
+
 # An external restore, before or after acknowledgement, locates just once.
 foreach ($acknowledged in @($false, $true)) {
     Assert-CanvasCommand $true  $true  $true  $false $true  'minimized'
@@ -70,16 +76,29 @@ $slot.Radius = 12
 $slot.Holes = [Drawing.Rectangle[]]@()
 $slot.HoleRadii = [int[]]@()
 $origin = [Drawing.Point]::Empty
-if ($pieces.Invoke($null, @($square,$square,$slot,$origin,$false,$false)).Length -le 1) { throw 'Lost fallback corners' }
-$whole = $pieces.Invoke($null, @($square,$square,$slot,$origin,$true,$false))
+if ($pieces.Invoke($null, @($square,$square,$slot,$origin,$false,0)).Length -le 1) { throw 'Lost fallback corners' }
+$whole = $pieces.Invoke($null, @($square,$square,$slot,$origin,$true,0))
 if ($whole.Length -ne 1 -or $whole[0] -ne $square) { throw 'Rounded source split across multiple thumbnails' }
+$slot.Rect = $slot.Clip = $square
+$projected = $slot.Projected($true)
+if (!$projected.NeedsCutoutSwap($slot, $true)) { throw 'Live takeover can expose unfinished corner bands' }
+if ($projected.NeedsCutoutSwap($slot, $false) -or $projected.NeedsCutoutSwap($projected, $true)) {
+    throw 'The unchanged surface should reuse its plane'
+}
 $slot.Holes = [Drawing.Rectangle[]]@([Drawing.Rectangle]::new(250, 300, 150, 100))
 $slot.HoleRadii = [int[]]@(8)
-$cut = $pieces.Invoke($null, @($square,$square,$slot,$origin,$true,$false))
+$cut = $pieces.Invoke($null, @($square,$square,$slot,$origin,$true,0))
 if (!$cut.Length -or ($cut | Where-Object { $_.Contains(280, 350) })) { throw 'Moving document covered the map' }
+if (!$projected.NeedsCutoutSwap($slot, $false)) { throw 'A new cutout must be prepared on the spare plane' }
+$slot.Holes += [Drawing.Rectangle]::new(210, 124, 168, 32)
+$slot.HoleRadii += 6
+$glass = $pieces.Invoke($null, @($square,$square,$slot,$origin,$true,0))
+if (!$glass.Length -or ($glass | Where-Object { $_.Contains(280, 140) -or $_.Contains(280, 350) })) {
+    throw 'Navigation and the minimap must stay above the application'
+}
 $slot.Holes += [Drawing.Rectangle]::new(12, 12, 20, 20)
 $slot.HoleRadii += 10
-$marked = $pieces.Invoke($null, @($square,$square,$slot,$origin,$true,$true))
+$marked = $pieces.Invoke($null, @($square,$square,$slot,$origin,$true,1))
 if (!($marked | Where-Object { $_.Contains(22, 22) }) -or ($marked | Where-Object { $_.Contains(280, 350) })) {
     throw 'Projecting a selection mark must preserve the map and remove only the mark cutout'
 }

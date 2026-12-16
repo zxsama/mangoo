@@ -11,6 +11,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shell;
 
 sealed class PickerTheme
@@ -65,8 +66,10 @@ sealed class PickerTheme
         theme.OverlayRadius = NumberToken(fields, "overlayRadius", 8, 32);
         theme.TightRadius = NumberToken(fields, "tightRadius", 4, 24);
         string fonts = fields.TryGetValue("fontFamily", out obj) ? obj as string : null;
-        theme.Font = fonts != null && System.Text.RegularExpressions.Regex.IsMatch(fonts, @"^[\p{L}\p{N} ,_-]{1,180}$")
-            ? new FontFamily(fonts) : SystemFonts.MessageFontFamily;
+        if (fonts == null || !System.Text.RegularExpressions.Regex.IsMatch(fonts, @"^[\p{L}\p{N} ,_-]{1,180}$"))
+            fonts = "Segoe UI Variable, Segoe UI";
+        // WPF does not resolve the browser's generic sans-serif family for Chinese text.
+        theme.Font = new FontFamily(fonts + ", Microsoft YaHei UI, Microsoft YaHei, Noto Sans CJK SC");
         theme.Solid = fields.TryGetValue("reducedTransparency", out obj) && Object.Equals(obj, true);
         if (SystemParameters.HighContrast)
         {
@@ -156,8 +159,9 @@ class PickerSurface : Window
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        Language = System.Windows.Markup.XmlLanguage.GetLanguage("zh-CN");
         FontFamily = theme.Font;
-        FontSize = 14;
+        FontSize = 13;
         UseLayoutRounding = true;
         SnapsToDevicePixels = true;
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
@@ -242,6 +246,7 @@ class PickerSurface : Window
     void StylePopup(object sender, RoutedEventArgs e)
     {
         var popup = (Control)sender;
+        popup.Language = Language;
         popup.FontFamily = FontFamily;
         popup.UseLayoutRounding = true;
         popup.SnapsToDevicePixels = true;
@@ -344,6 +349,16 @@ class PickerSurface : Window
             int x = work.Left + (work.Width - actual.Rectangle.Width) / 2;
             int y = work.Top + (work.Height - actual.Rectangle.Height) / 2;
             if (actual.Left != x || actual.Top != y) Win.SetWindowPos(h, IntPtr.Zero, x, y, 0, 0, 0x0215);
+            var body = Content as FrameworkElement;
+            if (body == null || !SystemParameters.ClientAreaAnimation || SystemParameters.HighContrast) return;
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var duration = new Duration(TimeSpan.FromMilliseconds(140));
+            var move = new TranslateTransform();
+            body.RenderTransform = move;
+            move.BeginAnimation(TranslateTransform.YProperty,
+                new DoubleAnimation(7, 0, duration) { EasingFunction = ease, FillBehavior = FillBehavior.Stop });
+            body.BeginAnimation(UIElement.OpacityProperty,
+                new DoubleAnimation(.58, 1, duration) { EasingFunction = ease, FillBehavior = FillBehavior.Stop });
         };
         new WindowInteropHelper(this).Owner = owner;
         // WPF's modal loop disables the owner, so ordinary click/blur events

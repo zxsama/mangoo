@@ -21,10 +21,12 @@ class Record
     public Box OriginalFrame, LastFrame, Target, OriginalWorkArea;
     public bool Changed, AllowPreview, HadPreview, Incomplete, DragBaseline, CanvasOnly;
     public CanvasOriginal Canvas;
-    [ScriptIgnore] public bool Automatic, Presented, HiddenToTray;
+    [ScriptIgnore] public bool Automatic, Presented, HiddenToTray, RecoveredPlacement;
     [ScriptIgnore] public long HiddenSince, CloseRequestedAt, RestoringSince;
     [ScriptIgnore] public GroupedExplorerView GroupedView;
+    [ScriptIgnore] public string CanvasIcon;
     [ScriptIgnore] public System.Drawing.Rectangle? BeforeMaximize;
+    [ScriptIgnore] public Size ProjectedClientRequest;
     [ScriptIgnore] public Rectangle AppliedClip, AppliedRegion, RoundedSource, QueuedMove;
     [ScriptIgnore] public bool FrameGuarded, ClientCaption, AllowSystemFrame, SlowPlacement;
     public ContentSize OriginalContentSize;
@@ -352,7 +354,7 @@ partial class Workspace : IDisposable
                      app = current.App,     sourceId = "window:" + r.Hwnd + ":0",
                      state = r.State,       canPreview = r.AllowPreview, contentSize = r.OriginalContentSize,
                      caption = canvas ? Win.Caption(r.Handle) : null,
-                     iconPng = canvas ? TargetIcon.Window(r.Handle) : null,
+                     iconPng = canvas ? (r.CanvasIcon = TargetIcon.Window(r.Handle)) : null,
                      reopenTarget = reopen ? ReopenTarget(current) : null };
     }
     void Intent(Record r, string op, Rectangle rect)
@@ -691,7 +693,9 @@ partial class Workspace : IDisposable
         }
         var key = r.GroupedView == null ? InstanceKey(r.Started, r.Pid, r.Hwnd) : r.GroupedView.Key;
         DropMiniature(r.ObjectId);
+        if (spareMap != null) spareMap.Drop(r.ObjectId);
         DropMirror(r.ObjectId);
+        if (sparePlane != null) sparePlane.Drop(r.ObjectId);
         DropCaption(r.ObjectId);
         if (r.GroupedView != null) r.GroupedView.Dispose();
         canvasFrames.Remove(r.ObjectId);
@@ -719,11 +723,11 @@ partial class Workspace : IDisposable
             StateChanged(r.ObjectId, state == "restored" ? "released" : state);
         return result;
     }
-    public ReleaseResult Release(Record r, bool minimize = false)
+    public ReleaseResult Release(Record r, bool minimize = false, bool preserveDrop = false)
     {
         if (r.GroupedView != null) return Finish(r, "restored");
         if (r.Canvas != null)
-            return Finish(r, RestoreCanvas(r, minimize));
+            return Finish(r, RestoreCanvas(r, minimize, preserveDrop));
         if (r.State == "paired" && DetachBusyPair())
             return finished.Last(w => w.objectId == r.ObjectId);
         return Finish(r, Restore(r));
@@ -736,6 +740,15 @@ partial class Workspace : IDisposable
     }
     public List<ReleaseResult> CloseAll(bool minimize = false)
     {
+        // OLE can own capture in a different thread from both participants.
+        // Keep the live surfaces under the pointer as we give control back.
+        bool preserveDrop = false;
+        if (canvasVisible && canvasShown.Count > 0 && (Win.GetAsyncKeyState(1) < 0 || Win.GetAsyncKeyState(2) < 0))
+        {
+            var at = Cursor.Position;
+            var target = Win.GetAncestor(Win.WindowFromPoint(new Pt { X = at.X, Y = at.Y }), 2);
+            preserveDrop = journal.Windows.Any(r => r.Handle == target && canvasShown.Contains(r.ObjectId));
+        }
         WatchCanvasClicks(false);
         foreach (var r in journal.Windows.ToArray())
         {
@@ -743,7 +756,7 @@ partial class Workspace : IDisposable
                 continue;
             try
             {
-                Release(r, minimize);
+                Release(r, minimize, preserveDrop);
             }
             catch (Exception)
             {
@@ -840,8 +853,11 @@ partial class Workspace : IDisposable
         SetFullscreen(false);
         if (taskbar != null) Marshal.ReleaseComObject(taskbar);
         foreach (var caption in CaptionWindows) caption.Close();
+        EndPan();
         plane.Dispose();
+        if (sparePlane != null) sparePlane.Dispose();
         mapPlane.Dispose();
+        if (spareMap != null) spareMap.Dispose();
         if (journal != null)
             foreach (var r in journal.Windows) if (r.GroupedView != null) r.GroupedView.Dispose();
         captions.Clear();

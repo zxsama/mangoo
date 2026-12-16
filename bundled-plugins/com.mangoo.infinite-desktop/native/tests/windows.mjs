@@ -131,6 +131,7 @@ async function verifyPickers(host, target, second, s) {
         ? {background:'#eeeeee',foreground:'#19222a',muted:'#45535d',accent:'#12658c',opacity:0.66,
            control:'#ffffff86',outline:'#16364835',focus:'#12658c',onAccent:'#ffffff',controlRadius:9,tightRadius:7}
         : {background:'#25292e',foreground:'#eff1f4',muted:'#adb3bb',accent:'#92cddb',opacity:0.80,
+           fontFamily:'Geist Sans, Aptos, Segoe UI Variable, Segoe UI',
            control:'#ffffff15',outline:'#ffffff25',focus:'#92cddb',onAccent:'#15262c',controlRadius:9,tightRadius:7};
     await host.command('expose-for-drag');
     await host.command('click');
@@ -408,6 +409,37 @@ async function exercise() {
     await writeFile(path.join(run,'results.json'),JSON.stringify(observations,null,2));
     return;
   }
+  if (process.argv.includes('--folder-windows')) {
+    assert.equal(process.env.USERNAME, 'WDAGUtilityAccount', 'Use the isolated Windows desktop');
+    const paths = ['material', 'lighting'].map(folder => path.join(run, folder, 'Reference'));
+    await Promise.all(paths.map(folder => mkdir(folder, {recursive:true})));
+    await host.command('expose-for-drag');
+    await host.command('click');
+    const launch = async folder => (await call('launch', {kind:'folder', path:folder, groupWindow:true})).window;
+    const started = await Promise.all(paths.map(launch));
+    started.push(await launch(paths[0]));
+    const expected = [...paths, paths[0]];
+    assert.ok(started.every(w => w?.objectId && w.instanceKey && w.sourceId), 'three independent Explorer views');
+    for (const key of ['objectId', 'instanceKey', 'sourceId'])
+      assert.equal(new Set(started.map(w=>w[key])).size, 3, key+' is unique');
+    const check = async index => {
+      const {target} = await call('windowTarget', {objectId:started[index].objectId});
+      assert.equal(target?.kind, 'folder', 'the view still has its own target: '+index);
+      assert.equal(path.resolve(target.path).toLowerCase(), expected[index].toLowerCase());
+    };
+    await Promise.all(started.map((_, i)=>check(i)));
+    await call('closeWindow', {objectId:started[0].objectId});
+    await until(()=>s.events.some(e=>e.objectId===started[0].objectId && e.state==='closed'), 'one view closed');
+    for (const i of [1,2]) {
+      await check(i);
+      await call('closeWindow', {objectId:started[i].objectId});
+    }
+    observations.push('Same-named directories and a second view of one directory restore and close independently');
+    await call('close');
+    await writeFile(path.join(run,'results.json'), JSON.stringify(observations, null, 2));
+    console.log(JSON.stringify({run, observations}, null, 2));
+    return;
+  }
   if (process.argv.includes('--targets')) {
     const folder = path.join(run,'Workspace');
     await mkdir(path.join(folder,'Workspace folder'),{recursive:true});
@@ -575,17 +607,49 @@ async function exercise() {
     assert.equal(process.env.USERNAME,'WDAGUtilityAccount','Use the isolated Windows desktop');
     const read = async (window,name) => (await readFile(path.join(window.dir,name),'utf8')).split(',').map(Number);
     const objectId = await pick();
+    const peer = await ui('selected-neighbor');
+    await peer.command('mark-document','right');
+    const neighbor = await pick(peer);
     await host.command('maximize');
     await host.command('expose-for-drag');
     await host.command('activation-background');
     const [x,y,w,h] = await read(host,'client-bounds');
     const rect = {x:x+28,y:y+85,width:460,height:360};
     const item = {objectId,rect,clip:rect,occlusions:[]};
-    await call('syncCanvas',{items:[item]});
+    const side = {x:x+556,y:rect.y,width:324,height:266};
+    const check = {x:side.x+6,y:side.y+6,width:20,height:20,radius:10};
+    const selected = {objectId:neighbor,rect:side,clip:side,mirror:true,selectionMark:true,occlusions:[check]};
+    await call('watchDrops',{enabled:true,theme:glassTheme});
+    const first = await call('syncCanvas',{items:[item,selected]});
+    assert.deepEqual(first.projectedMarks,[neighbor]);
     await delay(200);
-    await target.command('sample-switches',host.initial.pid,String(x+605),String(y+80));
+    await target.command('sample-switches',host.initial.pid,String(x+605),String(y+64),String(side.x+170));
     const switches = (await readFile(path.join(target.dir,'activation.csv'),'utf8')).trim().split(/\r?\n/)
       .map(row=>row.split(',').slice(1).map(Number));
+    const place = async (dx,moving) => {
+      const frame = {...rect,x:rect.x+dx};
+      const controls = {x:frame.x+frame.width-135,y:frame.y+1,width:135,height:28};
+      const reply = await call('syncCanvas',{items:[{...item,rect:frame,clip:frame,controls,caption:true,moving}]});
+      assert.deepEqual(reply.unavailable,[]);
+      assert.deepEqual(reply.mirrored,[]);
+    };
+    await place(0,false);
+    await delay(180);
+    await target.command('sample-landing',String(s.child.pid));
+    for (let i=0;i<8;i++) {
+      // Release with an additional delta after the last delivered move.
+      await place(12,true);
+      await delay(27);
+      await place(72,false);
+      await delay(31);
+    }
+    const landing = (await until(()=>readFile(path.join(target.dir,'landing.csv'),'utf8'),'caption drop frames'))
+      .trim().split(/\r?\n/).map(row=>row.split(',').map(Number));
+    assert.ok(new Set(landing.map(row=>row[10])).size>=3,'sampled the initial, drag and release positions');
+    assert.ok(landing.every(row=>row[9] && Math.abs(row[7]-landing[0][7])<=1),
+      'the backing never extends past the visible title controls while dropping the editor');
+    await call('syncCanvas',{items:[item]});
+    await call('watchDrops',{enabled:false});
     const top = 50;
     await call('watchZoom',{enabled:true,rect:{x:0,y:top,width:w,height:h-top}});
     await call('watchZoom',{enabled:false});
@@ -602,12 +666,14 @@ async function exercise() {
     const offset = [(l+r-w)/2-x,(t+b-h-top)/2-y];
     assert.deepEqual((await choosing).windows,[]);
     await call('close');
-    await writeFile(path.join(run,'results.json'), JSON.stringify({switches,layer,during,offset},null,2));
+    await writeFile(path.join(run,'results.json'), JSON.stringify({switches,layer,during,offset,landing},null,2));
     assert.deepEqual(during.mirrored, [],'Opening the collector leaves the editor live');
     assert.notEqual(layer[1],0,'The editor stays visible');
     assert.ok(offset.every(n=>Math.abs(n)<=1),'Native picker is centered in the canvas');
     assert.ok(switches.every(([total,hits,painted,black,activated])=>total && activated && !black && painted===total),
       'The desktop compositor keeps the window visible across focus changes');
+    assert.ok(switches.every(([total,,,,,visible])=>total===visible),
+      'Activating the editor never raises the host above the selected neighbor');
     return;
   }
   if (process.argv.includes('--navigation')) {
@@ -633,6 +699,8 @@ async function exercise() {
     assert.equal(wheel.deltaY,120);
     assert.equal(wheel.held,true);
     await until(()=>s.events.some(e=>e.event==='zoomWheel' && e.end),'native Win release');
+    await until(()=>s.events.some(e=>e.event==='navigation' && !e.modifier),'dismiss Win navigation');
+    assert.deepEqual(s.events.filter(e=>e.event==='navigation').map(e=>e.modifier),[true,false]);
     assert.ok(wheel.x>65 && wheel.x<150 && wheel.y>55 && wheel.y<155);
     await delay(420);
     await target.command('wheel-line');
@@ -660,6 +728,7 @@ async function exercise() {
       assert.deepEqual(entries.map(e=>e.objectId),drag ? [] : [objectId]);
       assert.equal((await surface.state()).focus,'foreground','Win release should not open Start');
       assert(!s.events.some(e=>e.event==='zoomWheel'), 'no wheel gesture or recenter on key-up');
+      assert.deepEqual(s.events.filter(e=>e.event==='navigation').map(e=>e.modifier),[true,false]);
     };
     await winClick(target,'left');
     await sync({mirror:true});
@@ -739,12 +808,29 @@ async function exercise() {
     await sync();
     await target.command('minimize');
     await command('minimized');
+    await sync();
+    assert.equal((await target.state()).show,'Minimized','a stale slot cannot reopen the editor');
+    await call('focusCanvas',{objectId});
+    await until(async()=>(await target.state()).show==='Normal','explicit entry resumes the editor before the dock acknowledgement');
+    s.events.length=0;
+    await target.command('minimize');
+    await command('minimized');
     await call('syncCanvas',{items:[]});
     await delay(250);
     assert.equal((await until(target.state, 'minimized fixture status')).show,'Minimized');
     await target.command('taskbar');
     await command('locate');
     await sync();
+    await host.command('expose-for-drag'); await host.command('click-caption');
+    await sync({mirror:true});
+    await delay(400);
+    await target.command('empty-restore');
+    await sync({mirror:true});
+    await until(async()=>(await target.state()).bounds[2] > 160, 'parked normal HWND recovered from minimized geometry');
+    assert.equal((await host.state()).focus, 'foreground', 'automatic repair keeps the canvas active');
+    await sync();
+    await target.command('quick-click');
+    await until(async()=>(await target.state()).focus==='foreground', 'recovered client accepts input');
     await host.command('expose-for-drag'); await host.command('click-caption');
     await sync({mirror:true});
     await delay(400);
@@ -1149,6 +1235,9 @@ async function exercise() {
     // A persistent floating editor notification must not behave like the
     // document-blocking dialog on the neighbouring window.
     await normal.command('notice');
+    await target.command('candidate-handles',helper,host.initial.pid,normal.initial.pid);
+    assert.deepEqual((await readFile(path.join(target.dir,'candidates'),'utf8')).trim().split(/\r?\n/),
+      [normal.initial.hwnd], 'picker lists the editor without its anonymous floating notification');
     await busy.command('dialog');
     await until(async () => (await busy.state()).modal === 'modal','busy dialog');
     const receipt = await call('close',{minimize:true});

@@ -23,7 +23,8 @@ partial class Workspace
     }
     // Before launch, include every registered shell view, including virtual
     // folders and views which have not yet loaded a filesystem document.
-    static Dictionary<long,string> ReadShellWindows(HashSet<IntPtr> registrations, bool includeVirtual = false)
+    static Dictionary<long,string> ReadShellWindows(HashSet<IntPtr> registrations, bool includeVirtual = false,
+                                                    long onlyHandle = 0)
     {
         var found = new Dictionary<long,string>();
         var seen = new HashSet<long>();
@@ -41,6 +42,7 @@ partial class Workspace
                 {
                     entry = windows.Item(i);
                     long handle = (long)entry.HWND;
+                    if (onlyHandle != 0 && handle != onlyHandle) continue;
                     if (registrations != null)
                     {
                         if (handle == 0) throw new InvalidOperationException("shell-entry-unavailable");
@@ -73,7 +75,7 @@ partial class Workspace
                 }
                 finally { foreach (object value in new object[] { item,itemFolder,doc,entry }) if(value != null && Marshal.IsComObject(value)) Marshal.ReleaseComObject(value); }
             }
-            if (registrations != null && count != (int)windows.Count)
+            if ((registrations != null || onlyHandle != 0) && count != (int)windows.Count)
                 throw new InvalidOperationException("shell-views-changed");
         }
         finally { if (windows != null) Marshal.ReleaseComObject(windows); Marshal.ReleaseComObject(shell); }
@@ -113,7 +115,9 @@ partial class Workspace
             if (String.Equals(c.App,"explorer",StringComparison.OrdinalIgnoreCase))
             {
                 string path;
-                return FolderWindows().TryGetValue(c.Handle.ToInt64(),out path) ? new LaunchSource { kind="folder", path=path } : null;
+                long handle = c.Handle.ToInt64();
+                return ReadShellWindows(null, false, handle).TryGetValue(handle, out path)
+                    ? new LaunchSource { kind="folder", path=path } : null;
             }
             string[] hosts = {"mmc","applicationframehost","rundll32","dllhost","svchost","msiexec","cmd","powershell","pwsh","conhost","windowsterminal","wscript","cscript","msedge","chrome","firefox","brave","msedgewebview2","java","javaw","python","pythonw","node","electron","dotnet"};
             if (hosts.Contains(c.App,StringComparer.OrdinalIgnoreCase) && !(independent && NewWindowArguments(c.App) != null)) return null;
@@ -156,6 +160,28 @@ partial class Workspace
         }
     }
     readonly HashSet<string> copying = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    async Task<LaunchSource> ResolveWindowTarget(Record r)
+    {
+        var source = new Candidate { App=r.App, Pid=r.Pid, Started=r.Started, Handle=r.Handle };
+        // Shell can replace its view collection while a sibling opens or
+        // closes. Retry the original HWND only, never a same-named folder.
+        bool folder = String.Equals(r.App, "explorer", StringComparison.OrdinalIgnoreCase);
+        for (int attempt = 0; ; attempt++)
+        {
+            var target = await Task.Run(() => ResolveTarget(source, true));
+            RequireLive(r);
+            if (target != null || !folder || attempt == 3) return target;
+            await Task.Delay(60 << attempt);
+            RequireLive(r);
+        }
+    }
+    public async Task<object> WindowTarget(Record r)
+    {
+        RequireLive(r);
+        if (r.Canvas == null) return null;
+        if (r.GroupedView != null) return new LaunchSource { kind="folder", path=r.GroupedView.Folder };
+        return await ResolveWindowTarget(r);
+    }
     public async Task<object> Duplicate(Record r)
     {
         RequireLive(r);
@@ -164,10 +190,8 @@ partial class Workspace
         try
         {
             if (r.GroupedView != null)
-                return OpenGroupFolder(null, r.GroupedView.Folder, independent: true);
-            var source = new Candidate { App=r.App, Pid=r.Pid, Started=r.Started, Handle=r.Handle };
-            var target = await Task.Run(() => ResolveTarget(source, true));
-            RequireLive(r);
+                return OpenGroupFolder(null, r.GroupedView.Folder);
+            var target = await ResolveWindowTarget(r);
             if (target == null) return null;
             return await Launch(target.kind, target.path, r);
         }
@@ -228,12 +252,14 @@ partial class Workspace
         return candidates.Count == 0 && existing.Count == 1 ? existing : candidates;
     }
 
-    public async Task<object> Launch(string kind, string target, Record copy = null)
+    public async Task<object> Launch(string kind, string target, Record copy = null, bool groupWindow = false)
     {
         if (!Permitted() || !Path.IsPathRooted(target)) throw new InvalidOperationException("lease-expired");
         // Shell links, remote folders and starting an executable can all block.
         // Only the journal and final attachment run on the window thread.
         var deadline = new StopwatchDeadline(15000);
+        var arguments = copy != null ? NewWindowArguments(copy.App) :
+            groupWindow && kind == "application" ? NewWindowArguments(Path.GetFileNameWithoutExtension(target)) : null;
         var source = await Task.Run(() => {
             string resolved = kind == "shortcut" ? ShortcutPath(target) : target;
             bool folder = kind == "folder" || (kind == "shortcut" && Directory.Exists(resolved));
@@ -245,7 +271,7 @@ partial class Workspace
             {
                 var start = new ProcessStartInfo(target) { UseShellExecute = true };
                 if (kind == "folder") start.Verb = "opennewwindow";
-                else if (copy != null) start.Arguments = NewWindowArguments(copy.App) ?? "";
+                else if (arguments != null) start.Arguments = arguments;
                 started = Process.Start(start);
             }
             return new { resolved, folder, grouped, before, started };
@@ -254,14 +280,14 @@ partial class Workspace
         {
             if (!Permitted()) throw new InvalidOperationException("lease-expired");
             if (deadline.Expired) return null;
-            if (source.grouped) return OpenGroupFolder(null, source.resolved, independent: copy != null);
+            if (source.grouped) return OpenGroupFolder(null, source.resolved);
             int pid = started == null ? 0 : started.Id;
             Func<Candidate, bool> reserved = c => source.folder
                 ? String.Equals(c.App, "explorer", StringComparison.OrdinalIgnoreCase)
                 : c.Pid == pid || SameImage(c, source.resolved);
             launching.Add(reserved);
-            bool newWindow = copy != null && !String.IsNullOrEmpty(NewWindowArguments(copy.App));
-            try { return await FindLaunchedWindow(source.before, source.folder, source.resolved, started, deadline, newWindow, copy == null); }
+            bool newWindow = !String.IsNullOrEmpty(arguments);
+            try { return await FindLaunchedWindow(source.before, source.folder, source.resolved, started, deadline, newWindow, copy == null && !newWindow); }
             finally { launching.Remove(reserved); }
         }
     }

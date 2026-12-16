@@ -25,7 +25,8 @@ export function pickerTheme() {
     scrollbar: color("--scrollbar-thumb"), overlayRadius: length("--radius-overlay"),
     pointer: color("--glass-pointer-color"), pointerRadius: length("--glass-pointer-glow-radius"),
     pointerOpacity: length("--glass-pointer-fill-opacity"), controlRadius: length("--radius-control"),
-    tightRadius: length("--radius-tight"), fontFamily: css.fontFamily.replace(/["']/g, ""),
+    tightRadius: length("--radius-tight"),
+    fontFamily: css.fontFamily.replace(/["']/g, "").replace(/,\s*(?:system-ui|sans-serif)\b/gi, ""),
     reducedTransparency: matchMedia("(prefers-reduced-transparency: reduce), (forced-colors: active)").matches
   };
 }

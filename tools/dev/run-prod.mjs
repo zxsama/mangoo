@@ -164,7 +164,7 @@ function missingOutputs() {
     const packagedCore = path.join(root, ".data", "desktop-release", "win-unpacked", "resources", "core");
     verifyWindowsRuntimes(path.join(packagedCore, "..", ".."));
     const helper = readDesktopHelper(releaseDir);
-    verifyDesktopHelper(path.join(packagedCore, "..", helperDirectory), helper.sha256);
+    verifyDesktopHelper(path.join(packagedCore, "..", helperDirectory), helper);
     const packaged = readInventory(path.join(packagedCore, "bundled-plugins"));
     assertCoreTrust(path.join(releaseDir, "mangoo-core.exe"), built);
     assertCoreTrust(path.join(packagedCore, "mangoo-core.exe"), packaged);

@@ -132,6 +132,27 @@ test("only the last acknowledged title movement can correct a single release ech
   assert.equal(finish.correction(() => b), undefined);
 });
 
+test("only the first placement after a title drag requests early native verification", () => {
+  const finish = workspaceDragEnd();
+  const a = { x: 10, y: 20, width: 1300, height: 800 };
+  const b = { ...a, y: 39 };
+  finish.release();
+  assert.equal(finish.takePlacement(), false);
+  const late = finish.begin(a);
+  assert.equal(finish.takePlacement(), false);
+  finish.release();
+  assert.equal(finish.takePlacement(), true);
+  late(b);
+  assert.equal(finish.takePlacement(), false);
+  finish.begin(b)(a);
+  finish.release();
+  finish.begin(a);
+  assert.equal(finish.takePlacement(), false);
+  finish.release();
+  finish.reset();
+  assert.equal(finish.takePlacement(), false);
+});
+
 test("fractional display scaling tolerates one rounded DIP only on the acknowledged move", () => {
   const a = { x: 105, y: 35, width: 1355, height: 754 };
   const b = { ...a, y: 61 };
@@ -223,7 +244,7 @@ test("the library's restore rectangle survives an in-session move and resize", (
   }
 });
 
-test("only a moved, normal library defers fractional-DPI restoration to the helper", () => {
+test("a moved, normal library defers fractional-DPI restoration to the helper", () => {
   for (const [maximized, fullscreen] of [[false, false], [true, false], [false, true]]) {
     const win = shell(maximized, fullscreen);
     const restore = enterWorkspaceWindow(win);
@@ -243,6 +264,17 @@ test("only a moved, normal library defers fractional-DPI restoration to the help
   const win = shell();
   assert.equal(enterWorkspaceWindow(win)(true), undefined);
   assert.deepEqual(win.calls, []);
+});
+
+test("a fullscreen round trip rechecks physical pixels even when normal bounds still match", () => {
+  for (const maximized of [false, true]) {
+    const win = shell(maximized);
+    const restore = enterWorkspaceWindow(win);
+    win.setFullScreen(true);
+    win.setFullScreen(false);
+    assert.deepEqual(restore(true, true), maximized ? undefined : win.initial);
+    assert.deepEqual(win.calls, ["enter", "exit"]);
+  }
 });
 
 test("an initially fullscreen library regains its previous state and teardown is safe", () => {

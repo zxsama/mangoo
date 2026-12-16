@@ -232,11 +232,14 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
     const l=Math.round(500+(x-500)*z), t=Math.round(320+(y-320)*z);
     const r=Math.round(500+(x+400-500)*z), b=Math.round(320+(y+230-320)*z);
     const rect={x:l,y:t,width:r-l,height:b-t};
-    const controls={x:r-Math.round(132*z),y:t+Math.round(2*z),width:Math.round(130*z),height:Math.round(28*z)};
-    return {objectId,rect,controls,clip:rect,content:{width:400,height:230},occlusions:[],
-      radius:Math.round(10*z),caption:true,mirror:z!==1 || objectId===right,moving:z!==1};
+    const controls={x:r-132,y:t+2,width:130,height:28};
+    const label = zoom && z < .94 && (objectId === left || objectId === right);
+    const width = Math.min(172, rect.width - 12);
+    const occlusions = label ? [{x:Math.round((l+r-width)/2),y:b-35,width,height:26,radius:7}] : [];
+    return {objectId,rect,controls,clip:rect,content:{width:400,height:230},occlusions,
+      waypoint:label ? '工作窗口 & Render' : undefined,
+      radius:Math.round(10*z),caption:true,mirror:z!==1 || (!fixed && objectId===right),moving:z!==1};
   };
-  const map={x:30,y:571,width:112,height:64};
   const sync = async z => {
     const items=[make(left,65,70,z),make(right,535,340,z)];
     if (fixed) {
@@ -246,16 +249,78 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
       const width=edge.rect.x+edge.rect.width;
       if (width>0) items.unshift({...edge,clip:{...edge.rect,x:0,width}});
     }
+    const travel=items.find(i=>i.objectId===left).rect.x-65;
+    const viewport={x:224,y:451,width:96+Math.floor(travel/4),height:56+Math.floor(travel/8)};
+    const map=zoom ? {x:viewport.x+viewport.width-68,y:462,width:60,height:34} : {x:30,y:571,width:112,height:64};
     const result=await call('syncCanvas',{clientRelative:true,items,
+      pan:zoom ? {dx:0,dy:0,markerOnly:true,stroke:2,viewport,blockers:[]} : undefined,
       thumbnails:[{objectId:right,rect:map,clip:map,mirror:true,minimap:true,occlusions:[]}]});
     assert.deepEqual(result.unavailable,[]);
     assert.deepEqual(result.placeholders,[]);
     assert.deepEqual(result.miniatures,[right]);
+    if (zoom) assert.equal(result.tracking,true);
+    assert.deepEqual(result.projectedLabels.slice().sort(), zoom && z < .94 ? [left,right].sort() : [],
+      'a roaming label is projected above each complete window');
     if (fixed) {
       assert.ok(!result.mirrored.includes(pinned));
       assert.equal(result.mirrored.includes(arriving),items.length===4);
     }
   };
+  if (zoom && !fixed) {
+    // Navigation labels can cut an oversized editor into dozens of DWM bands.
+    const cuts = Array.from({length:6},(_,i)=>({x:12,y:84+80*i,width:164,height:32,radius:8}));
+    const crowded = Array.from({length:24},(_,i)=>({x:12+Math.floor(i/12)*172,y:84+(i%12)*40,width:164,height:32,radius:8}));
+    const show = async (labels,mirror,holes=cuts) => {
+      const item = {objectId:left, rect:{x:-184,y:-132,width:1320,height:940},
+        content:{width:1320,height:940},clip:{x:0,y:58,width:980,height:578},
+        occlusions:labels ? holes : [], oversized:true, radius:10, caption:true,
+        mirror, moving:labels, zoomPreview:labels};
+      const result=await call('syncCanvas',{clientRelative:true,items:[item]});
+      assert.deepEqual(result.unavailable,[]);
+      assert.deepEqual(result.placeholders,[]);
+      assert.equal(result.mirrored.includes(left),mirror);
+      await delay(105);
+    };
+    await show(false,false);
+    await delay(220);
+    await host.command('sample-cutouts');
+    try {
+      for (let cycle=0;cycle<8;cycle++) {
+        await show(true,true);
+        await show(false,cycle%2===0);
+      }
+      await show(true,true,crowded);
+      await show(false,false);
+    } finally {
+      await host.command('end-cutouts');
+    }
+    const samples = (await until(()=>readFile(path.join(host.dir,'cutouts.csv'),'utf8'),'cutout samples'))
+      .trim().split(/\r?\n/).map(line=>line.split(',').map(Number));
+    assert.ok(samples.length>=12 && new Set(samples.map(r=>r[1])).size===2,'observed covered and uncovered areas');
+    assert.equal(samples.filter(r=>r[2]!==0).length,0,'showing edge labels never cuts across the middle of the editor');
+  }
+  if (zoom) {
+    const item = make(left,65,70,.8);
+    const check = {x:item.rect.x+5,y:item.rect.y+5,width:18,height:18,radius:9};
+    const covered = {...item.occlusions[0],width:16};
+    for (const blocker of [[], [covered], []]) {
+      const withCheck = {...item,selectionMark:true,occlusions:[...blocker,...item.occlusions,check]};
+      const result = await call('syncCanvas',{clientRelative:true,items:[withCheck]});
+      assert.deepEqual(result.projectedMarks,[left]);
+      assert.deepEqual(result.projectedLabels,blocker.length ? [] : [left],
+        'a higher surface must mask only the part it actually covers');
+    }
+    // A live resize and its Escape rollback can land on different projection planes.
+    for (const [width,moving] of [[400,false],[496,true],[400,false]]) {
+      const rect={...item.rect,width:Math.round(width*.8)};
+      const controls={...item.controls,x:item.controls.x+rect.width-item.rect.width};
+      const slot={...item,rect,clip:rect,controls,moving,content:{width,height:230}};
+      const result=await call('syncCanvas',{clientRelative:true,items:[slot]});
+      assert.deepEqual(result.mirrored,[left]);
+      await until(async()=>(await target.state()).bounds[2]===width,
+        'the projected client must follow resize and cancel at width '+width);
+    }
+  }
   await sync(1);
   await delay(510);
   if (fixed) atRest=(await fixed.state()).bounds;
@@ -263,8 +328,12 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
   await host.command('sample-'+name,String(child.pid));
   if (zoom) {
     await delay(125);
+    // A wheel burst can arrive without a stationary projection frame.
+    // Exercise a direct jump from two interactive clients to the overview.
+    const first = fixed ? .88 : 1;
+    if (fixed) await sync(first);
     for (const end of [.36,1]) {
-      const start=performance.now(), from=end===1 ? .36 : 1;
+      const start=performance.now(), from=end===1 ? .36 : first;
       const times=[];
       let ratio=0;
       while (ratio<1) {
@@ -297,7 +366,9 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
   const glyphError=Math.max(...rows.flatMap(row=>[9,10].map(i=>
     zoom ? row[i] : Math.abs(row[i]-row[1]-rows[0][i]+rows[0][1]))));
   const missingGlyphs=rows.filter(row=>row[9]<0 || row[10]<0).length;
-  const summary={sample:name,frames:rows.length,positions,bad,reversals,missingGlyphs,
+  const duplicateStrips=zoom ? rows.filter(row=>row[11]!==0).length : undefined;
+  const brokenMap=zoom ? rows.filter(row=>row[12]!==0).length : undefined;
+  const summary={sample:name,frames:rows.length,positions,bad,reversals,missingGlyphs,duplicateStrips,brokenMap,
     stripError:zoom ? undefined : stripError,glyphError,max:Math.max(...departures),
     wrong:departures.filter(d=>d>1).length,settled:departures.at(-1)};
   console.log(summary);
@@ -314,6 +385,8 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
   }
   else {
     assert.ok(glyphError<=3,'scaled glyphs follow the top right of each document');
+    assert.equal(duplicateStrips,0,'the previous caption has left its original position');
+    assert.equal(brokenMap,0,'the four viewport edges and moving miniature match the document on every frame');
     assert.ok(peak>301 && rows.at(-1)[1]===65,'zoom out and return to the original position');
     assert.equal(reversals,0,'all four edges move monotonically within each half of the zoom');
   }

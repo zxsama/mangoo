@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
@@ -68,6 +69,7 @@ sealed class WindowRow : INotifyPropertyChanged
         Description = Detail;
         SetFolder(candidate.GroupedPath);
         // The first frame only needs borrowed class icons.
+        if (candidate.Handle == IntPtr.Zero) return;
         var icon = GetClassIcon(candidate.Handle, -14);
         if (icon == IntPtr.Zero) icon = GetClassIcon(candidate.Handle, -34);
         if (icon == IntPtr.Zero) return;
@@ -111,9 +113,35 @@ sealed class WindowRow : INotifyPropertyChanged
 
 sealed class Picker : PickerSurface
 {
+    // Measure one row and its application filter on a background STA.
+    // No HWND, document title or folder is queried for this layout.
+    static bool primed;
+    public static void PrepareTemplates()
+    {
+        if (primed) return;
+        primed = true;
+        var preload = new Thread(delegate() {
+            try
+            {
+                var theme = PickerTheme.FromRequest(new Dictionary<string, object>());
+                var sample = new Candidate { App = "Mangoo", Title = "Mangoo" };
+                var view = new Picker(Task.FromResult<IEnumerable<Candidate>>(new[] { sample }), theme, false);
+                var body = (FrameworkElement)view.Content;
+                body.Measure(new Size(view.Width, view.Height));
+                body.Arrange(new Rect(0, 0, view.Width, view.Height));
+                view.Close();
+            }
+            catch (Exception ex) { System.Diagnostics.Trace.TraceWarning("Picker template: {0}", ex.GetType().Name); }
+            finally { Dispatcher.CurrentDispatcher.InvokeShutdown(); }
+        }) { IsBackground = true, Priority = ThreadPriority.BelowNormal };
+        preload.SetApartmentState(ApartmentState.STA);
+        preload.Start();
+    }
+
     public List<Candidate> Selected { get; private set; }
     public bool AllowPreview { get; private set; }
-    readonly List<WindowRow> rows;
+    readonly List<WindowRow> rows = new List<WindowRow>();
+    bool loading, failed;
     readonly HashSet<WindowRow> selected = new HashSet<WindowRow>();
     readonly ListBox list;
     readonly TextBox query;
@@ -130,7 +158,7 @@ sealed class Picker : PickerSurface
     readonly TextBlock empty;
     bool filtering;
 
-    public Picker(IEnumerable<Candidate> candidates, PickerTheme theme, bool confirmDrop)
+    public Picker(Task<IEnumerable<Candidate>> candidates, PickerTheme theme, bool confirmDrop)
         : base(theme, "选择要添加的窗口", confirmDrop ? 460 : 784, confirmDrop ? 148 : 568)
     {
         var root = (FrameworkElement)LoadEmbedded("Picker.xaml");
@@ -152,12 +180,6 @@ sealed class Picker : PickerSurface
         preview = (CheckBox)root.FindName("Preview");
         var cancel = (Button)root.FindName("Cancel");
         var cancelConfirmation = (Button)root.FindName("CancelConfirmation");
-        var all = candidates.OrderBy(c => c.App, StringComparer.CurrentCultureIgnoreCase)
-                            .ThenBy(c => c.Title, StringComparer.CurrentCultureIgnoreCase).ToList();
-        var duplicates = all.GroupBy(c => c.Title, StringComparer.CurrentCultureIgnoreCase)
-            .Where(g => g.Count() > 1).ToDictionary(g => g.Key, g => 0, StringComparer.CurrentCultureIgnoreCase);
-        var icons = new Dictionary<IntPtr, BitmapSource>();
-        rows = all.Select(c => new WindowRow(c, duplicates.ContainsKey(c.Title) ? ++duplicates[c.Title] : 0, icons)).ToList();
         scope = allWindows;
         scope.Tag = "active";
         AutomationProperties.SetItemStatus(scope, "当前筛选");
@@ -169,39 +191,11 @@ sealed class Picker : PickerSurface
         var sidebar = (DockPanel)root.FindName("Scopes");
         SizeChanged += (s, e) => sidebar.Width = Math.Min(174, Math.Max(104, ActualWidth * .24));
         var groups = (StackPanel)root.FindName("Applications");
-        if (!confirmDrop) Height = Math.Min(568, Math.Max(338, 136 + rows.Count * 56));
-        foreach (var group in rows.GroupBy(r => r.Candidate.App, StringComparer.CurrentCultureIgnoreCase))
+        loading = candidates.Status != TaskStatus.RanToCompletion;
+        if (!loading)
         {
-            var button = new Button { Style = (Style)FindResource("ScopeAction"), ToolTip = group.Key };
-            AutomationProperties.SetAutomationId(button, "Application." + group.Key);
-            var label = new DockPanel();
-            var count = new TextBlock { Text = group.Count().ToString(), FontSize = 12, Margin = new Thickness(6,0,0,0),
-                VerticalAlignment = VerticalAlignment.Center };
-            appButtons[group.Key] = button;
-            appCounts[group.Key] = count;
-            DockPanel.SetDock(count, Dock.Right);
-            label.Children.Add(count);
-            label.Children.Add(new ContentPresenter {
-                Content = group.FirstOrDefault(row => row.Icon != null) ?? group.First(),
-                ContentTemplate = (DataTemplate)root.FindResource("WindowIcon"),
-                Width = 16, Height = 16, Margin = new Thickness(0,0,8,0), VerticalAlignment = VerticalAlignment.Center
-            });
-            label.Children.Add(new TextBlock { Text = group.Key, TextTrimming = TextTrimming.CharacterEllipsis,
-                VerticalAlignment = VerticalAlignment.Center });
-            button.Content = label;
-            button.Click += (s, e) => SetScope(button, group.Key);
-            groups.Children.Add(button);
-        }
-        var layoutRows = rows.Where(r => r.Candidate.InSavedLayout).ToList();
-        if (layoutRows.Count > 0)
-        {
-            selectLayout.Content = "选中布局窗口 (" + layoutRows.Count + ")";
-            AutomationProperties.SetName(selectLayout, "选择布局中的窗口（" + layoutRows.Count + "）");
-            selectLayout.Visibility = Visibility.Visible;
-            selectLayout.Click += (s, e) => {
-                selected.UnionWith(layoutRows);
-                Filter();
-            };
+            Populate(root, groups, candidates.Result);
+            if (!confirmDrop) Height = Math.Min(568, Math.Max(338, 136 + rows.Count * 56));
         }
         var style = new Style(typeof(ListBoxItem), (Style)Resources[typeof(ListBoxItem)]);
         style.Setters.Add(new Setter(AutomationProperties.NameProperty, new Binding("Title")));
@@ -291,13 +285,67 @@ sealed class Picker : PickerSurface
             clearSelection.Visibility = Visibility.Collapsed;
             list.SelectedIndex = 0;
         }
-        ContentRendered += (s, e) => { if (confirmDrop) add.Focus(); else query.Focus(); };
-        Loaded += LoadWindowIcons;
-        if (!confirmDrop) Loaded += LoadFolders;
+        ContentRendered += async (s, e) => {
+            if (confirmDrop) add.Focus(); else query.Focus();
+            if (loading)
+            {
+                IEnumerable<Candidate> choices;
+                try { choices = await candidates; }
+                catch (OperationCanceledException) { return; }
+                catch (Exception) { failed = true; choices = new Candidate[0]; }
+                if (!IsVisible) return;
+                loading = false;
+                Populate(root, groups, choices);
+                Filter();
+            }
+            LoadWindowIcons();
+            if (!confirmDrop) LoadFolders();
+        };
     }
-    async void LoadFolders(object sender, RoutedEventArgs e)
+    void Populate(FrameworkElement root, StackPanel groups, IEnumerable<Candidate> candidates)
     {
-        Loaded -= LoadFolders;
+        var all = candidates.OrderBy(c => c.App, StringComparer.CurrentCultureIgnoreCase)
+                            .ThenBy(c => c.Title, StringComparer.CurrentCultureIgnoreCase).ToList();
+        var duplicates = all.GroupBy(c => c.Title, StringComparer.CurrentCultureIgnoreCase)
+            .Where(g => g.Count() > 1).ToDictionary(g => g.Key, g => 0, StringComparer.CurrentCultureIgnoreCase);
+        var icons = new Dictionary<IntPtr, BitmapSource>();
+        rows.AddRange(all.Select(c => new WindowRow(c, duplicates.ContainsKey(c.Title) ? ++duplicates[c.Title] : 0, icons)));
+        foreach (var group in rows.GroupBy(r => r.Candidate.App, StringComparer.CurrentCultureIgnoreCase))
+        {
+            var button = new Button { Style = (Style)FindResource("ScopeAction"), ToolTip = group.Key };
+            AutomationProperties.SetAutomationId(button, "Application." + group.Key);
+            var label = new DockPanel();
+            var count = new TextBlock { Text = group.Count().ToString(), FontSize = 12, Margin = new Thickness(6,0,0,0),
+                VerticalAlignment = VerticalAlignment.Center };
+            appButtons[group.Key] = button;
+            appCounts[group.Key] = count;
+            DockPanel.SetDock(count, Dock.Right);
+            label.Children.Add(count);
+            label.Children.Add(new ContentPresenter {
+                Content = group.FirstOrDefault(row => row.Icon != null) ?? group.First(),
+                ContentTemplate = (DataTemplate)root.FindResource("WindowIcon"),
+                Width = 16, Height = 16, Margin = new Thickness(0,0,8,0), VerticalAlignment = VerticalAlignment.Center
+            });
+            label.Children.Add(new TextBlock { Text = group.Key, TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center });
+            button.Content = label;
+            button.Click += (s, e) => SetScope(button, group.Key);
+            groups.Children.Add(button);
+        }
+        var layoutRows = rows.Where(r => r.Candidate.InSavedLayout).ToList();
+        if (layoutRows.Count > 0)
+        {
+            selectLayout.Content = "选中布局窗口 (" + layoutRows.Count + ")";
+            AutomationProperties.SetName(selectLayout, "选择布局中的窗口（" + layoutRows.Count + "）");
+            selectLayout.Visibility = Visibility.Visible;
+            selectLayout.Click += (s, e) => {
+                selected.UnionWith(layoutRows);
+                Filter();
+            };
+        }
+    }
+    async void LoadFolders()
+    {
         var explorers = rows.Where(r => !r.Candidate.GroupedExplorer &&
             String.Equals(r.Candidate.App, "explorer", StringComparison.OrdinalIgnoreCase)).ToList();
         if (explorers.Count == 0) return;
@@ -315,9 +363,8 @@ sealed class Picker : PickerSurface
         }
         if (!String.IsNullOrWhiteSpace(query.Text)) Filter();
     }
-    async void LoadWindowIcons(object sender, RoutedEventArgs e)
+    async void LoadWindowIcons()
     {
-        Loaded -= LoadWindowIcons;
         foreach (var row in rows.Where(item => item.Icon == null))
         {
             var c = row.Candidate;
@@ -382,7 +429,8 @@ sealed class Picker : PickerSurface
         }
         finally { filtering = false; }
         empty.Visibility = visible.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        empty.Text = term.Length != 0 ? "未找到匹配的窗口" :
+        empty.Text = loading ? "正在查找窗口…" : failed ? "无法读取窗口，请重新打开收纳窗口" :
+            term.Length != 0 ? "未找到匹配的窗口" :
             scope == selectedWindows ? "尚未选择窗口" : "没有可添加的窗口";
         resetFilter.Visibility = visible.Count == 0 && rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateAction();
