@@ -1607,6 +1607,63 @@ def verify_thumbnail_worker_queues(conn: sqlite3.Connection) -> None:
             fail(f"expected bounded ordered thumbnail queue lookup on {name}: {plan}")
 
 
+def verify_populated_catalog_v50_upgrade() -> None:
+    with tempfile.TemporaryDirectory(prefix="mangoo-catalog-upgrade-") as directory:
+        path = Path(directory) / "catalog.sqlite"
+        conn = sqlite3.connect(path)
+        tables = ("roots", "folders", "files", "media", "user_metadata", "tags", "file_tags",
+                  "thumbs", "thumb_blobs", "folder_file_counts")
+
+        def snapshot():
+            return {table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in tables}
+
+        try:
+            for migration in MIGRATIONS:
+                if migration.name.startswith("0051_"):
+                    break
+                apply_migration(conn, migration)
+            if conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone() != (50,):
+                fail("populated catalog fixture must begin at schema 50")
+            conn.executescript("""
+                PRAGMA foreign_keys = ON;
+                INSERT INTO roots(id,path,display_name,created_at) VALUES (1,'D:/fixture','Sample',1);
+                INSERT INTO folders(id,root_id,name,path_hash) VALUES (1,1,'','root');
+                INSERT INTO files(id,root_id,folder_id,name,ext,size,mtime,asset_uuid)
+                    VALUES (1,1,1,'cover.gif','.gif',128,9,randomblob(16));
+                INSERT INTO media(file_id,kind) VALUES (1,'image');
+                INSERT INTO user_metadata(file_id,rating,favorite,note,updated_at) VALUES (1,4,1,'样本',10);
+                INSERT INTO tags(id,name,color) VALUES (1,'reference','#abc');
+                INSERT INTO file_tags(file_id,tag_id) VALUES (1,1);
+                INSERT INTO thumbs(file_id,profile,updated_at) VALUES (1,'grid_320',10);
+                INSERT INTO thumb_blobs(file_id,data,width,height,byte_size,created_at,updated_at)
+                    VALUES (1,x'1234',320,240,2,10,10);
+            """)
+            before = snapshot()
+            for migration in MIGRATIONS:
+                if migration.name.startswith(("0051_", "0052_")):
+                    apply_migration(conn, migration)
+            if snapshot() != before or conn.execute("SELECT 1 FROM custom_thumbnails").fetchone():
+                fail("format and cover migrations changed an existing catalog row")
+            conn.execute("""INSERT INTO custom_thumbnails(file_id,version,width,height,byte_size,updated_at,data)
+                VALUES (1,?,16,16,3,11,x'010203')""", ("a" * 64,))
+            conn.commit()
+            conn.close()
+            conn = sqlite3.connect(path)
+            conn.execute("PRAGMA foreign_keys = ON")
+            if snapshot() != before or conn.execute("SELECT data FROM custom_thumbnails").fetchone() != (bytes([1, 2, 3]),):
+                fail("reopening the upgraded catalog lost metadata or covers")
+            conn.execute("DELETE FROM thumb_blobs")
+            if conn.execute("SELECT COUNT(*) FROM custom_thumbnails").fetchone() != (1,):
+                fail("clearing generated thumbnails removed an authored cover")
+            conn.execute("DELETE FROM files WHERE id=1")
+            if conn.execute("SELECT 1 FROM custom_thumbnails").fetchone():
+                fail("permanent file removal left a cover behind")
+            if conn.execute("PRAGMA foreign_key_check").fetchall() or conn.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                fail("upgraded catalog failed integrity checks")
+        finally:
+            conn.close()
+
+
 def verify_format_filter_index(conn: sqlite3.Connection) -> None:
     if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=51").fetchone():
         fail("format filter migration was not recorded")
@@ -1947,6 +2004,7 @@ def verify_plugin_contributions_upgrade():
 
 
 def main() -> None:
+    verify_populated_catalog_v50_upgrade()
     verify_folder_file_counts()
     verify_all_file_browsing_upgrade()
     verify_plugin_contributions_upgrade()

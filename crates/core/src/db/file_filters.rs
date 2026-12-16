@@ -36,6 +36,17 @@ fn matches_any(column: &str, values: &[impl AsRef<str>], parameters: &mut Vec<Va
 }
 
 impl FileFilters {
+    pub(super) fn matches_by_extension(&self) -> bool {
+        !self.extensions.is_empty()
+            || (!self.file_groups.is_empty()
+                && self.file_groups.iter().all(|group| {
+                    !matches!(
+                        group,
+                        FileGroup::Image | FileGroup::Video | FileGroup::Other
+                    )
+                }))
+    }
+
     pub(super) fn append_predicates(
         &self,
         predicates: &mut Vec<String>,
@@ -92,14 +103,30 @@ impl FileFilters {
             (Code, &f.code),
         ] {
             if matches(group) {
-                extensions.extend(list.iter());
+                extensions.extend(list.iter().map(String::as_str));
             }
         }
         if !extensions.is_empty() {
-            let mut predicate = matches_any(EXT, &extensions, parameters);
+            // Keep a single indexed extension lookup for named sources. Only
+            // their extra suffixes (including no suffix) need a name check.
+            let mut named = Vec::new();
             if matches(Code) {
+                for name in &f.names {
+                    let suffix = std::path::Path::new(name)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .unwrap_or("");
+                    if !extensions.contains(&suffix) {
+                        named.push(suffix);
+                        extensions.push(suffix);
+                    }
+                }
+            }
+            let mut predicate = matches_any(EXT, &extensions, parameters);
+            if !named.is_empty() {
+                let extra = matches_any(EXT, &named, parameters);
                 let names = matches_any("lower(files.name)", &f.names, parameters);
-                predicate = format!("({predicate} OR {names})");
+                predicate = format!("({predicate} AND (NOT ({extra}) OR {names}))");
             } else if matches(Document) {
                 // CMakeLists.txt is code even though ordinary .txt files are documents.
                 let names = matches_any("lower(files.name)", &f.names, parameters);

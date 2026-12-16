@@ -46,6 +46,7 @@ pub(crate) const WAL_TRUNCATE_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
 /// Derived scan and cache writes use NORMAL. User metadata, saved covers and sync records use FULL.
 const SQLITE_SYNCHRONOUS_NORMAL: i64 = 1;
 const SQLITE_SYNCHRONOUS_FULL: i64 = 2;
+const MAX_MEDIA_PAGE_SIZE: i64 = 500;
 /// Negative values are a size in KiB. -65536 → a 64 MiB page cache per
 /// connection so hot browse/scan joins stay resident instead of re-reading
 /// pages from disk on every grid page and thumbnail lookup.
@@ -4510,10 +4511,11 @@ impl Database {
         query: MediaPageQuery,
         search: bool,
     ) -> anyhow::Result<Page<MediaRecord>> {
-        let limit = query.limit.clamp(1, 500);
+        let limit = query.limit.clamp(1, MAX_MEDIA_PAGE_SIZE);
         let sort = normalize_media_sort(&query.sort);
         let offset = query.offset.map(|offset| offset.max(0));
-        let folder_id = self.media_folder_scope(&query)?;
+        let folder_id =
+            self.media_folder_scope(query.root_id, query.folder_id, query.include_descendants)?;
         let recursive = folder_id.is_some() && query.include_descendants;
         let by_name = matches!(sort, "name_asc" | "name_desc");
         let ascending = matches!(sort, "name_asc" | "mtime_asc");
@@ -4691,19 +4693,22 @@ impl Database {
         })
     }
 
-    fn media_folder_scope(&self, query: &MediaPageQuery) -> anyhow::Result<Option<i64>> {
+    fn media_folder_scope(
+        &self,
+        root_id: Option<i64>,
+        folder_id: Option<i64>,
+        include_descendants: bool,
+    ) -> anyhow::Result<Option<i64>> {
         // Browsing all descendants of the root can use its ordered files index directly.
-        if let (Some(folder), Some(root), true) =
-            (query.folder_id, query.root_id, query.include_descendants)
-        {
+        if let (Some(folder), Some(root), true) = (folder_id, root_id, include_descendants) {
             let is_root: bool = self.connection.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND root_id = ?2 AND parent_id IS NULL)"
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND root_id = ?2 AND parent_id IS NULL AND status='active')"
             )?.query_row((folder, root), |row| row.get(0))?;
             if is_root {
                 return Ok(None);
             }
         }
-        Ok(query.folder_id)
+        Ok(folder_id)
     }
 
     pub fn media_position(
@@ -4714,7 +4719,8 @@ impl Database {
         let Some(target) = self.get_media(file_id)? else {
             return Ok(None);
         };
-        let folder_id = self.media_folder_scope(query)?;
+        let folder_id =
+            self.media_folder_scope(query.root_id, query.folder_id, query.include_descendants)?;
         if query
             .root_id
             .is_some_and(|root_id| root_id != target.root_id)
@@ -8652,7 +8658,7 @@ impl Database {
     }
 
     pub fn search_media_page(&self, query: SearchQuery) -> anyhow::Result<Page<MediaRecord>> {
-        let limit = query.limit.clamp(1, 500);
+        let limit = query.limit.clamp(1, MAX_MEDIA_PAGE_SIZE);
         let sort = normalize_search_sort(&query.sort);
         let offset = query.offset.unwrap_or(0).max(0);
         let use_offset = query.offset.is_some();
@@ -8686,6 +8692,13 @@ impl Database {
             );
         }
 
+        let snapshot = if self.connection.is_autocommit() {
+            Some(self.connection.unchecked_transaction()?)
+        } else {
+            None
+        };
+        let folder_id =
+            self.media_folder_scope(query.root_id, query.folder_id, query.include_descendants)?;
         let mut predicates = vec!["files.status = 'active'".to_string()];
         let mut parameters: Vec<Value> = Vec::new();
 
@@ -8700,7 +8713,7 @@ impl Database {
             predicates.push("files.root_id = ?".to_string());
             parameters.push(Value::Integer(root_id));
         }
-        if let Some(folder_id) = query.folder_id {
+        if let Some(folder_id) = folder_id {
             if query.include_descendants {
                 predicates.push(
                     r#"files.folder_id IN (
@@ -8742,7 +8755,6 @@ impl Database {
             }
         }
 
-        let mut tag_filter_clause = String::new();
         if !query.tag_ids.is_empty() {
             let mut unique_tags: Vec<i64> = query.tag_ids.clone();
             unique_tags.sort_unstable();
@@ -8752,9 +8764,9 @@ impl Database {
                 .map(|_| "?")
                 .collect::<Vec<_>>()
                 .join(", ");
-            tag_filter_clause = format!(
-                " AND files.id IN (SELECT file_id FROM file_tags WHERE tag_id IN ({placeholders}) GROUP BY file_id HAVING COUNT(DISTINCT tag_id) = ?)"
-            );
+            predicates.push(format!(
+                "files.id IN (SELECT file_id FROM file_tags WHERE tag_id IN ({placeholders}) GROUP BY file_id HAVING COUNT(DISTINCT tag_id) = ?)"
+            ));
             for tag_id in &unique_tags {
                 parameters.push(Value::Integer(*tag_id));
             }
@@ -8777,35 +8789,26 @@ impl Database {
         } else {
             ""
         };
-        let count_predicates = predicates.clone();
-        let count_parameters = parameters.clone();
-        let total_count: i64 = {
-            let count_metadata_join = if query.min_rating.is_some()
-                || query.favorite.is_some()
-                || query.filters.unrated
-            {
-                " LEFT JOIN user_metadata ON user_metadata.file_id = files.id"
-            } else {
-                ""
-            };
-            let count_sql = format!(
-                r#"
-                SELECT COUNT(*)
-                FROM files{fts_join}
-                {count_metadata_join}
-                JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
-                WHERE {where_clause}{tag_filter_clause}
-                "#,
-                fts_join = fts_join,
-                count_metadata_join = count_metadata_join,
-                where_clause = count_predicates.join(" AND "),
-                tag_filter_clause = tag_filter_clause,
-            );
-            self.connection
-                .query_row(&count_sql, params_from_iter(count_parameters), |row| {
-                    row.get(0)
-                })?
-        };
+        let by_extension = query.root_id.is_some()
+            && folder_id.is_none()
+            && trimmed_query.is_none()
+            && query.tag_ids.is_empty()
+            && query.filters.matches_by_extension();
+        let extension_index = " INDEXED BY idx_files_root_extension_mtime";
+        let count_index = if by_extension { extension_index } else { "" };
+        let metadata_join = "LEFT JOIN user_metadata ON user_metadata.file_id = files.id";
+        let needs_metadata =
+            query.min_rating.is_some() || query.favorite.is_some() || query.filters.unrated;
+        let count_join = if needs_metadata { metadata_join } else { "" };
+        let roots = "JOIN roots ON roots.id = files.root_id AND roots.enabled = 1";
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM files{count_index}{fts_join} {count_join} {roots} WHERE {}",
+            predicates.join(" AND ")
+        );
+        let total_count: i64 = self
+            .connection
+            .prepare_cached(&count_sql)?
+            .query_row(params_from_iter(&parameters), |row| row.get(0))?;
         let cursor = if use_offset {
             None
         } else {
@@ -8864,32 +8867,55 @@ impl Database {
             predicates.push(predicate);
         }
 
+        if offset >= total_count {
+            if let Some(read) = snapshot {
+                read.commit()?;
+            }
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+                total_count: Some(total_count),
+            });
+        }
         parameters.push(Value::Integer(limit + 1));
         if use_offset {
             parameters.push(Value::Integer(offset));
         }
 
-        let sql = format!(
-            r#"
-            SELECT {MEDIA_WINDOW_FIELDS}, user_metadata.rating, user_metadata.favorite, user_metadata.note
-            FROM files{fts_join}
-            LEFT JOIN media ON media.file_id = files.id
-            LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'
-            LEFT JOIN user_metadata ON user_metadata.file_id = files.id
-            JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
-            WHERE {where_clause}{tag_filter_clause}
-            ORDER BY {sort_clause}
-            LIMIT ?
-            {offset_clause}
-            "#,
-            fts_join = fts_join,
-            where_clause = predicates.join(" AND "),
-            tag_filter_clause = tag_filter_clause,
-            sort_clause = sort_clause,
-            offset_clause = if use_offset { "OFFSET ?" } else { "" },
-        );
-
-        let mut statement = self.connection.prepare(&sql)?;
+        let offset_clause = if use_offset { "OFFSET ?" } else { "" };
+        let where_clause = predicates.join(" AND ");
+        let details = "LEFT JOIN media ON media.file_id = files.id
+            LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'";
+        let fields = format!("{MEDIA_WINDOW_FIELDS}, user_metadata.rating, user_metadata.favorite, user_metadata.note");
+        // Collect narrow matches from the format index. Broader groups can stream
+        // their ordered index. Late joins keep skipped thumbnails out of the sort.
+        let narrow = by_extension && total_count <= 2 * MAX_MEDIA_PAGE_SIZE;
+        let rating_sort = matches!(sort, "rating_asc" | "rating_desc");
+        let sql = if narrow
+            || offset >= 2 * limit
+            || rating_sort
+            || folder_id.is_some() && query.include_descendants
+        {
+            let page_index = if narrow { extension_index } else { "" };
+            let page_join = if needs_metadata || rating_sort {
+                metadata_join
+            } else {
+                ""
+            };
+            format!(
+                "SELECT {fields} FROM (
+                SELECT files.id FROM files{page_index}{fts_join} {page_join} {roots}
+                WHERE {where_clause} ORDER BY {sort_clause} LIMIT ? {offset_clause}
+            ) page CROSS JOIN files ON files.id = page.id
+            {details} {metadata_join} ORDER BY {sort_clause}"
+            )
+        } else {
+            format!(
+                "SELECT {fields} FROM files{fts_join} {details} {metadata_join} {roots}
+                WHERE {where_clause} ORDER BY {sort_clause} LIMIT ? {offset_clause}"
+            )
+        };
+        let mut statement = self.connection.prepare_cached(&sql)?;
         let rows = statement.query_map(params_from_iter(parameters), media_from_row)?;
         let mut items: Vec<MediaRecord> = Vec::new();
         for row in rows {
@@ -8899,6 +8925,10 @@ impl Database {
         }
 
         self.load_page_tags(&mut items)?;
+        drop(statement);
+        if let Some(read) = snapshot {
+            read.commit()?;
+        }
         let next_cursor = if items.len() > limit as usize {
             items.pop();
             items.last().map(|item| encode_search_cursor(sort, item))
@@ -23933,6 +23963,85 @@ mod tests {
         let mut expected_tags = vec![beach_tag.id, summer_tag.id];
         expected_tags.sort();
         assert_eq!(tag_ids, expected_tags);
+    }
+
+    #[test]
+    fn search_media_filter_cursors_match_offsets_across_tags_and_sort_orders() {
+        let db = migrated_database();
+        let (root, folder, files) = seed_search_fixture(&db);
+        let tag = db.create_tag("shared", None).unwrap().id;
+        for &id in &files {
+            db.set_file_tags(id, &[tag]).unwrap();
+        }
+        for &id in &files[..2] {
+            db.upsert_user_metadata_partial(
+                id,
+                UserMetadataPatch {
+                    rating: Some(Some(4)),
+                    favorite: None,
+                    note: None,
+                },
+            )
+            .unwrap();
+        }
+        for sort in [
+            "name_asc",
+            "name_desc",
+            "mtime_asc",
+            "mtime_desc",
+            "rating_asc",
+            "rating_desc",
+        ] {
+            for with_tag in [false, true] {
+                let mut query = SearchQuery {
+                    filters: FileFilters {
+                        extensions: vec!["jpg".into(), "mp4".into(), "txt".into()],
+                        ..Default::default()
+                    },
+                    root_id: Some(root),
+                    folder_id: Some(folder),
+                    include_descendants: true,
+                    q: with_tag.then(|| "shared".into()),
+                    kind: None,
+                    min_rating: None,
+                    favorite: None,
+                    tag_ids: if with_tag { vec![tag] } else { Vec::new() },
+                    sort: sort.into(),
+                    limit: 100,
+                    offset: None,
+                    cursor: None,
+                };
+                let full = db.search_media_page(query.clone()).unwrap();
+                assert_eq!(full.items.len(), files.len());
+                query.limit = 1;
+                for (i, item) in full.items.iter().enumerate() {
+                    let cursor = db.search_media_page(query.clone()).unwrap();
+                    let offset = db
+                        .search_media_page(SearchQuery {
+                            offset: Some(i as i64),
+                            cursor: None,
+                            ..query.clone()
+                        })
+                        .unwrap();
+                    for page in [&cursor, &offset] {
+                        assert_eq!(page.total_count, Some(files.len() as i64));
+                        assert_eq!(page.items.len(), 1, "{sort} row {i}, tags {with_tag}");
+                        assert_eq!(page.items[0].id, item.id);
+                        assert_eq!(page.items[0].tag_ids, vec![tag]);
+                        assert_eq!(page.next_cursor.is_some(), i + 1 < files.len());
+                    }
+                    query.cursor = cursor.next_cursor;
+                }
+                let empty = db
+                    .search_media_page(SearchQuery {
+                        offset: Some(100),
+                        ..query
+                    })
+                    .unwrap();
+                assert_eq!(empty.total_count, full.total_count);
+                assert!(empty.items.is_empty());
+            }
+        }
     }
 
     #[test]
