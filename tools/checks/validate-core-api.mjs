@@ -235,7 +235,7 @@ if (apiModRs.includes("AllowOrigin::any") || apiModRs.includes("Any")) {
   fail("Core API CORS must not use wildcard origins");
 }
 
-for (const value of ["mtime_desc", "mtime_asc", "name_asc", "name_desc", "rating_desc", "rating_asc"]) {
+for (const value of ["mtime_desc", "mtime_asc", "name_asc", "name_desc", "size_desc", "size_asc", "rating_desc", "rating_asc"]) {
   if (!openApi.includes(value) || !routesRs.includes(value)) {
     fail(`media sort value is not aligned: ${value}`);
   }
@@ -939,6 +939,8 @@ for (const value of [
 const searchOperation = operationBlock("/search", "get");
 for (const value of [
   "operationId: searchMedia",
+  "size_desc",
+  "size_asc",
   "rating_desc",
   "rating_asc",
   "mtime_desc",
@@ -984,7 +986,7 @@ for (const value of [
   }
 }
 
-for (const value of ["SEARCH_SORT_VALUES", "rating_desc", "rating_asc"]) {
+for (const value of ["SEARCH_SORT_VALUES", "size_desc", "size_asc", "rating_desc", "rating_asc"]) {
   if (!routesRs.includes(value)) {
     fail(`routes.rs must declare ${value}`);
   }

@@ -114,13 +114,11 @@ function libraryErrorCode(cause: unknown, fallbackCode: string): string {
   return fallbackCode;
 }
 
-export type LibrarySort =
-  | "mtime_desc"
-  | "mtime_asc"
-  | "name_asc"
-  | "name_desc"
-  | "rating_desc"
-  | "rating_asc";
+export type LibrarySort = NonNullable<SearchParams["sort"]>;
+
+function hasInventoryOrder(sort: LibrarySort): boolean {
+  return sort.startsWith("name_") || sort.startsWith("mtime_");
+}
 
 export type MinRatingFilter = 1 | 2 | 3 | 4 | 5;
 
@@ -2015,7 +2013,7 @@ export function useLibraryData(
             signal: scope.signal
           })
         : client.listMedia({
-            ...(scope.offset !== undefined && !sort.startsWith("rating") ? { preferInventory: true } : {}),
+            ...(scope.offset !== undefined && hasInventoryOrder(sort) ? { preferInventory: true } : {}),
             cursor: scope.cursor,
             folderId: scope.folderId,
             includeDescendants: scope.includeDescendants,
@@ -3172,7 +3170,7 @@ export function useLibraryData(
       // A completed inventory can satisfy a deep jump before the root scan
       // catches up. Retry just the missing viewport when a batch commits.
       if (!status.counting && status.fileCount === mediaTotalCountRef.current &&
-          !searchActiveRef.current && !searchStateRef.current.sort.startsWith("rating") && (status.orderedInventory ||
+          !searchActiveRef.current && hasInventoryOrder(searchStateRef.current.sort) && (status.orderedInventory ||
             (showChildFolderContentsRef.current && selectedRoot?.rootFolderId === selectedFolderIdRef.current))) {
         const { start, end } = requestedMediaWindowRef.current;
         requestMediaWindow(start, end);
@@ -3375,7 +3373,7 @@ export function useLibraryData(
     return () => window.clearInterval(timer);
   }, [loadTasksSafely, scanActive, taskPollFailures]);
 
-  const usesBrowseInventory = !searchActive && !searchState.sort.startsWith("rating");
+  const usesBrowseInventory = !searchActive && hasInventoryOrder(searchState.sort);
   const scanRefreshInterval = scanRefreshIntervalMs(
     browseStatus,
     usesBrowseInventory && (browseStatus?.orderedInventory === true ||

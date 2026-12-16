@@ -1,3 +1,4 @@
+import type { LibrarySort } from "../../core/useLibraryData";
 import { ArrowDownUp } from "../../design/icons";
 import { useRef } from "react";
 import {
@@ -8,13 +9,7 @@ import {
 import { LiquidGlassButton } from "../../design/liquid-glass";
 import { titlebarIcon } from "../../design/tokens";
 
-export type SortOption =
-  | "mtime_desc"
-  | "mtime_asc"
-  | "name_asc"
-  | "name_desc"
-  | "rating_desc"
-  | "rating_asc";
+export type SortOption = LibrarySort;
 
 interface SortMenuProps {
   iconOnly?: boolean;
@@ -29,6 +24,8 @@ const SORT_OPTIONS: Array<{ value: SortOption; label: string }> = [
   { value: "mtime_asc", label: "最早修改优先" },
   { value: "name_asc", label: "名称升序" },
   { value: "name_desc", label: "名称降序" },
+  { value: "size_desc", label: "大文件优先" },
+  { value: "size_asc", label: "小文件优先" },
   { value: "rating_desc", label: "评分从高到低" },
   { value: "rating_asc", label: "评分从低到高" }
 ];

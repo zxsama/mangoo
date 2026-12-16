@@ -85,6 +85,7 @@ MIGRATIONS = [
     ROOT / "crates" / "core" / "migrations" / "0051_format_filter.sql",
     ROOT / "crates" / "core" / "migrations" / "0052_custom_thumbnails.sql",
     ROOT / "crates" / "core" / "migrations" / "0053_remote_media_index.sql",
+    ROOT / "crates" / "core" / "migrations" / "0054_file_size_order.sql",
 ]
 
 TASK_PROGRESS_COLUMNS = {
@@ -224,6 +225,9 @@ REQUIRED_INDEXES = {
     "idx_thumb_blobs_metadata",
     "idx_custom_thumbnails_metadata",
     "idx_media_remote_index_pending",
+    "idx_files_global_size",
+    "idx_files_root_size",
+    "idx_files_folder_size",
     "idx_media_grid_small",
     "idx_files_root_extension_mtime",
     "idx_preview_blobs_updated_at",
@@ -1650,7 +1654,7 @@ def verify_populated_catalog_v50_upgrade() -> None:
                     VALUES (zeroblob(32),'manifest-pack',128,'remote',1,1);
             """)
             for migration in MIGRATIONS:
-                if migration.name.startswith(("0051_", "0052_", "0053_")):
+                if migration.name.startswith(("0051_", "0052_", "0053_", "0054_")):
                     apply_migration(conn, migration)
             pending = "SELECT byte_length FROM media_manifests WHERE remote_index_pending=1 ORDER BY updated_at, manifest_hash LIMIT 1"
             if conn.execute(pending).fetchall() != [(7,)]:
@@ -1676,6 +1680,19 @@ def verify_populated_catalog_v50_upgrade() -> None:
                 fail("upgraded catalog failed integrity checks")
         finally:
             conn.close()
+
+
+def verify_file_size_order(conn: sqlite3.Connection) -> None:
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=54").fetchone():
+        fail("file size ordering migration was not recorded")
+    for scope, condition, args in [("global", "", ()), ("root", "AND root_id=?", (1,)),
+                                   ("folder", "AND folder_id=?", (1,))]:
+        for order in ("ASC", "DESC"):
+            sql = f"""SELECT id FROM files WHERE status='active' {condition}
+                AND size >= 128 ORDER BY size {order}, id {order} LIMIT 100"""
+            assert_query_plan_uses(conn, sql, args, f"idx_files_{scope}_size")
+            if any("TEMP B-TREE" in row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, args)):
+                fail(f"file size order sorted {scope} rows in memory")
 
 
 def verify_format_filter_index(conn: sqlite3.Connection) -> None:
@@ -2265,6 +2282,7 @@ def main() -> None:
                 fail(f"missing indexes: {sorted(missing_indexes)}")
             verify_thumbnail_worker_queues(conn)
             verify_format_filter_index(conn)
+            verify_file_size_order(conn)
             verify_thumbnail_metadata_index(conn)
             verify_file_sort_indexes(conn, indexes)
             verify_sync_query_plans(conn)

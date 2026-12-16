@@ -266,6 +266,9 @@ try {
       document.querySelector('.media-tile')?.matches(${JSON.stringify(tile(expected.id))})`),
       label + " first file", 8000);
   };
+  await sortFiles("大文件优先", [...media].sort((a, b) => b.size - a.size || b.id - a.id)[0]);
+  await sortFiles("小文件优先", [...media].sort((a, b) => a.size - b.size || a.id - b.id)[0]);
+  report.unfilteredSizeOrder = true;
   await sortFiles("评分从高到低", code);
   await sortFiles("名称升序", media[0]);
   report.unfilteredRatingOrder = true;

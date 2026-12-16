@@ -1357,7 +1357,7 @@ paths:
           schema:
             type: string
             description: Rating order puts unrated files last in both directions and uses file ID to break ties.
-            enum: [mtime_desc, mtime_asc, name_asc, name_desc, rating_desc, rating_asc]
+            enum: [mtime_desc, mtime_asc, name_asc, name_desc, size_desc, size_asc, rating_desc, rating_asc]
             default: mtime_desc
         - name: kind
           in: query
@@ -1414,7 +1414,7 @@ paths:
           schema:
             type: string
             description: Rating order puts unrated files last in both directions and uses file ID to break ties.
-            enum: [mtime_desc, mtime_asc, name_asc, name_desc, rating_desc, rating_asc]
+            enum: [mtime_desc, mtime_asc, name_asc, name_desc, size_desc, size_asc, rating_desc, rating_asc]
       responses:
         "200":
           description: Zero-based position in the requested media scope.
@@ -2519,6 +2519,8 @@ paths:
                 mtime_asc,
                 name_asc,
                 name_desc,
+                size_desc,
+                size_asc,
                 rating_desc,
                 rating_asc
               ]

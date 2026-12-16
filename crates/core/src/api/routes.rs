@@ -53,6 +53,8 @@ pub const SEARCH_SORT_VALUES: &[&str] = &[
     "mtime_asc",
     "name_asc",
     "name_desc",
+    "size_desc",
+    "size_asc",
     "rating_desc",
     "rating_asc",
 ];

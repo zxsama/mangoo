@@ -8261,7 +8261,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(migration, 53);
+        assert_eq!(migration, 54);
         let required_tables: i64 = database
             .connection_for_fsops()
             .query_row(

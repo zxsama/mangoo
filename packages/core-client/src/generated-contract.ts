@@ -687,7 +687,7 @@ export interface ListMediaParams {
   limit?: number;
   offset?: number;
   cursor?: string;
-  sort?: "mtime_desc" | "mtime_asc" | "name_asc" | "name_desc" | "rating_desc" | "rating_asc";
+  sort?: "mtime_desc" | "mtime_asc" | "name_asc" | "name_desc" | "size_desc" | "size_asc" | "rating_desc" | "rating_asc";
   kind?: "image" | "video" | "other";
 }
 
@@ -712,6 +712,8 @@ export interface SearchParams {
     | "mtime_asc"
     | "name_asc"
     | "name_desc"
+    | "size_desc"
+    | "size_asc"
     | "rating_desc"
     | "rating_asc";
   limit?: number;

@@ -2089,6 +2089,10 @@ impl Database {
             self.connection
                 .execute_batch(migrations::REMOTE_MEDIA_INDEX_MIGRATION)?;
         }
+        if !self.migration_applied(54)? {
+            self.connection
+                .execute_batch(migrations::FILE_SIZE_ORDER_MIGRATION)?;
+        }
         self.backfill_media_fts_if_empty()?;
         self.checkpoint_wal_if_larger_than(WAL_TRUNCATE_THRESHOLD_BYTES)?;
         Ok(())
@@ -4538,18 +4542,24 @@ impl Database {
         let folder_id =
             self.media_folder_scope(query.root_id, query.folder_id, query.include_descendants)?;
         let recursive = folder_id.is_some() && query.include_descendants;
-        let by_name = matches!(sort, "name_asc" | "name_desc");
-        let ascending = matches!(sort, "name_asc" | "mtime_asc");
-        let key = if by_name { "files.name" } else { "files.mtime" };
+        let ascending = matches!(sort, "name_asc" | "mtime_asc" | "size_asc");
+        let key = match sort {
+            "name_asc" | "name_desc" => "files.name",
+            "size_asc" | "size_desc" => "files.size",
+            _ => "files.mtime",
+        };
         let direction = if ascending { "ASC" } else { "DESC" };
         let order = format!("{key} {direction}, files.id {direction}");
-        let index = match (folder_id, query.root_id, by_name) {
-            (Some(_), _, true) => "idx_files_folder_status_name_id",
-            (Some(_), _, false) => "idx_files_folder_status_mtime_id",
-            (None, Some(_), true) => "idx_files_root_status_name_id",
-            (None, Some(_), false) => "idx_files_root_status_mtime_id",
-            (None, None, true) => "idx_files_global_name_id",
-            (None, None, false) => "idx_files_global_mtime_id",
+        let index = match (folder_id, query.root_id, key) {
+            (Some(_), _, "files.name") => "idx_files_folder_status_name_id",
+            (Some(_), _, "files.size") => "idx_files_folder_size",
+            (Some(_), _, _) => "idx_files_folder_status_mtime_id",
+            (None, Some(_), "files.name") => "idx_files_root_status_name_id",
+            (None, Some(_), "files.size") => "idx_files_root_size",
+            (None, Some(_), _) => "idx_files_root_status_mtime_id",
+            (None, None, "files.name") => "idx_files_global_name_id",
+            (None, None, "files.size") => "idx_files_global_size",
+            (None, None, _) => "idx_files_global_mtime_id",
         };
         let index = file_browse_index(index, query.kind.as_deref());
         let mut parameters = Vec::new();
@@ -4631,7 +4641,7 @@ impl Database {
             predicates.push(format!("({key}, files.id) {comparison} (?, ?)"));
             parameters.push(match cursor.key {
                 MediaCursorKey::Name(name) => Value::Text(name),
-                MediaCursorKey::Mtime(mtime) => Value::Integer(mtime),
+                MediaCursorKey::Integer(value) => Value::Integer(value),
             });
             parameters.push(Value::Integer(cursor.id));
         }
@@ -4807,9 +4817,10 @@ impl Database {
         } else {
             let (key, value) = match sort {
                 "name_asc" | "name_desc" => ("files.name", Value::Text(target.name)),
+                "size_asc" | "size_desc" => ("files.size", Value::Integer(target.size)),
                 _ => ("files.mtime", Value::Integer(target.mtime)),
             };
-            let before = if matches!(sort, "name_asc" | "mtime_asc") {
+            let before = if matches!(sort, "name_asc" | "mtime_asc" | "size_asc") {
                 "<"
             } else {
                 ">"
@@ -8809,6 +8820,8 @@ impl Database {
             "mtime_asc" => "files.mtime ASC, files.id ASC",
             "name_asc" => "files.name ASC, files.id ASC",
             "name_desc" => "files.name DESC, files.id DESC",
+            "size_asc" => "files.size ASC, files.id ASC",
+            "size_desc" => "files.size DESC, files.id DESC",
             "rating_desc" => {
                 "user_metadata.rating IS NULL, user_metadata.rating DESC, files.id DESC"
             }
@@ -8869,6 +8882,11 @@ impl Database {
                     parameters.push(Value::Integer(*value));
                     parameters.push(Value::Integer(cursor.id));
                     "(files.mtime > ? OR (files.mtime = ? AND files.id > ?))".to_string()
+                }
+                ("size_asc" | "size_desc", SearchCursorKey::Size(value)) => {
+                    let comparison = if sort == "size_asc" { ">" } else { "<" };
+                    parameters.extend([Value::Integer(*value), Value::Integer(cursor.id)]);
+                    format!("(files.size, files.id) {comparison} (?, ?)")
                 }
                 ("rating_desc", SearchCursorKey::Rating(rating)) => {
                     let (clause, params_for_clause) =
@@ -11948,7 +11966,7 @@ struct MediaCursor {
 #[derive(Debug)]
 enum MediaCursorKey {
     Name(String),
-    Mtime(i64),
+    Integer(i64),
 }
 
 #[derive(Debug)]
@@ -11962,6 +11980,8 @@ fn normalize_media_sort(sort: &str) -> &'static str {
         "mtime_asc" => "mtime_asc",
         "name_asc" => "name_asc",
         "name_desc" => "name_desc",
+        "size_desc" => "size_desc",
+        "size_asc" => "size_asc",
         "rating_desc" => "rating_desc",
         "rating_asc" => "rating_asc",
         _ => "mtime_desc",
@@ -12050,6 +12070,7 @@ fn encode_media_cursor(sort: &str, item: &MediaRecord) -> String {
             )
         }
         "mtime_asc" | "mtime_desc" => format!("v1:media:{sort}:{}:{}", item.id, item.mtime),
+        "size_asc" | "size_desc" => format!("v1:media:{sort}:{}:{}", item.id, item.size),
         _ => format!("v1:media:mtime_desc:{}:{}", item.id, item.mtime),
     }
 }
@@ -12073,7 +12094,7 @@ fn decode_media_cursor(cursor: &str, expected_sort: &str) -> anyhow::Result<Medi
         "name_asc" | "name_desc" => MediaCursorKey::Name(
             hex_decode_to_string(key).map_err(|_| anyhow::anyhow!("invalid media cursor"))?,
         ),
-        "mtime_asc" | "mtime_desc" => MediaCursorKey::Mtime(
+        "mtime_asc" | "mtime_desc" | "size_asc" | "size_desc" => MediaCursorKey::Integer(
             key.parse::<i64>()
                 .map_err(|_| anyhow::anyhow!("invalid media cursor"))?,
         ),
@@ -12225,6 +12246,7 @@ struct SearchCursor {
 #[derive(Debug)]
 enum SearchCursorKey {
     Mtime(i64),
+    Size(i64),
     Name(String),
     Rating(Option<i64>),
 }
@@ -12236,6 +12258,7 @@ fn encode_search_cursor(sort: &str, item: &MediaRecord) -> String {
             item.id,
             hex_encode(item.name.as_bytes())
         ),
+        "size_asc" | "size_desc" => format!("v1:search:{sort}:{}:{}", item.id, item.size),
         "mtime_asc" | "mtime_desc" => {
             format!("v1:search:{sort}:{}:{}", item.id, item.mtime)
         }
@@ -12268,6 +12291,10 @@ fn decode_search_cursor(cursor: &str, expected_sort: &str) -> anyhow::Result<Sea
     let key = match expected_sort {
         "name_asc" | "name_desc" => SearchCursorKey::Name(
             hex_decode_to_string(key).map_err(|_| anyhow::anyhow!("invalid search cursor"))?,
+        ),
+        "size_asc" | "size_desc" => SearchCursorKey::Size(
+            key.parse::<i64>()
+                .map_err(|_| anyhow::anyhow!("invalid search cursor"))?,
         ),
         "mtime_asc" | "mtime_desc" => SearchCursorKey::Mtime(
             key.parse::<i64>()
@@ -15392,7 +15419,14 @@ mod tests {
              SELECT ?1,?2,'tie-'||i,'.png',1,i%3,CASE WHEN i=8 THEN 'missing' ELSE 'active' END FROM entries",
             (root,folder),
         ).unwrap();
-        for sort in ["name_asc", "name_desc", "mtime_asc", "mtime_desc"] {
+        for sort in [
+            "name_asc",
+            "name_desc",
+            "mtime_asc",
+            "mtime_desc",
+            "size_asc",
+            "size_desc",
+        ] {
             let query = MediaPageQuery {
                 root_id: Some(root),
                 folder_id: Some(folder),
@@ -15472,7 +15506,14 @@ mod tests {
                 }
             }
         }
-        for sort in ["mtime_asc", "mtime_desc", "name_asc", "name_desc"] {
+        for sort in [
+            "mtime_asc",
+            "mtime_desc",
+            "name_asc",
+            "name_desc",
+            "size_asc",
+            "size_desc",
+        ] {
             for (root_id, folder_id, descendants, kind, expected) in [
                 (Some(root), Some(top), true, None, 12),
                 (Some(root), Some(top), false, Some("image"), 4),
@@ -17512,7 +17553,7 @@ mod tests {
     }
 
     #[test]
-    fn rating_order_matches_cursor_offsets_and_positions_for_unfiltered_media() {
+    fn rating_and_size_order_match_cursor_offsets_and_positions_for_unfiltered_media() {
         let db = migrated_database();
         let (root_id, folder_id) = seed_media_page_fixture(&db);
         let base = MediaPageQuery {
@@ -17537,7 +17578,20 @@ mod tests {
             )
             .unwrap();
         }
-        for (sort, expected) in [("rating_desc", [1, 2, 0, 3]), ("rating_asc", [0, 2, 1, 3])] {
+        for (file, size) in files.iter().zip([256_i64, 8, 256, 4294967297]) {
+            db.connection_for_fsops()
+                .execute(
+                    "UPDATE files SET size=?1 WHERE id=?2",
+                    (size, file.id),
+                )
+                .unwrap();
+        }
+        for (sort, expected) in [
+            ("rating_desc", [1, 2, 0, 3]),
+            ("rating_asc", [0, 2, 1, 3]),
+            ("size_desc", [3, 2, 0, 1]),
+            ("size_asc", [1, 0, 2, 3]),
+        ] {
             let mut query = MediaPageQuery {
                 sort: sort.to_owned(),
                 limit: 1,
@@ -24067,6 +24121,8 @@ mod tests {
             "name_desc",
             "mtime_asc",
             "mtime_desc",
+            "size_asc",
+            "size_desc",
             "rating_asc",
             "rating_desc",
         ] {

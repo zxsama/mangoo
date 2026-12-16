@@ -812,6 +812,8 @@ async function runExhaustiveSweep(client) {
     "最早修改优先",
     "名称升序",
     "名称降序",
+    "大文件优先",
+    "小文件优先",
     "评分从高到低",
     "评分从低到高"
   ]) {
