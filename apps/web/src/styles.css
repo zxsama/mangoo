@@ -1231,6 +1231,10 @@ button:disabled {
   content: "";
 }
 
+.tree-item:not([aria-expanded]) > .tree-guides > .tree-guide[data-tree-guide-last="true"]::after {
+  width: calc(var(--tree-indent) + var(--tree-caret-width) / 2 - 3px);
+}
+
 .tree-page-row {
   position: relative;
   height: 32px;

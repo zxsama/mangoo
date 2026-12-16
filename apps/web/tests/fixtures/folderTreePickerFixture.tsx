@@ -101,6 +101,11 @@ function checkGuideGroups(scale: number) {
       check(Math.abs(bounds.width - scale) < 0.03, 'guide remains one logical pixel');
       if (terminal) {
         check(Math.abs(bounds.top + (parseFloat(bend.top) + parseFloat(bend.height) / 2) * scale - (ownerRow.top + ownerRow.height / 2)) < 0.03, 'terminal horizontal stroke centers at row midpoint');
+        const leaf = guide.closest<HTMLElement>('.tree-item')?.querySelector<HTMLElement>('.tree-disclosure--leaf + .tree-label');
+        if (leaf) {
+          const gap = (leaf.getBoundingClientRect().left - bounds.left) / scale - parseFloat(bend.width);
+          check(gap >= 3 && gap <= 4, `leaf connector stops just before the selectable label, gap ${gap}`);
+        }
       }
     }
   }
