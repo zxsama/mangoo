@@ -1880,13 +1880,11 @@ export function useLibraryData(
     replaceRoots(response.items);
     const requestedRootId =
       scope && "rootId" in scope ? scope.rootId ?? null : selectedRootIdRef.current;
-    const nextRootId = requestedRootId ?? response.items[0]?.id ?? null;
+    const nextRoot = response.items.find((root) => root.id === requestedRootId) ?? response.items[0];
+    const nextRootId = nextRoot?.id ?? null;
     selectRoot(nextRootId);
-    const nextRoot = response.items.find((root) => root.id === nextRootId) ?? response.items[0];
-    const nextFolderId =
-      scope && "folderId" in scope
-        ? scope.folderId ?? nextRoot?.rootFolderId ?? null
-        : selectedFolderIdRef.current ?? nextRoot?.rootFolderId ?? null;
+    const requestedFolderId = scope && "folderId" in scope ? scope.folderId : selectedFolderIdRef.current;
+    const nextFolderId = (requestedRootId === nextRootId ? requestedFolderId : null) ?? nextRoot?.rootFolderId ?? null;
     selectedRootIdRef.current = nextRootId;
     selectedFolderIdRef.current = nextFolderId;
     selectFolder(nextFolderId);
@@ -2546,7 +2544,7 @@ export function useLibraryData(
     setLoading(true);
     try {
       const result = await loadRoots(scope);
-      if (scope?.signal?.aborted) return;
+      if (scope?.signal?.aborted || requestGeneration !== mediaPageGeneration.current) return;
       const root =
         result.roots.find((item) => item.id === selectedRootIdRef.current) ?? result.selectedRoot;
       const folderId = result.selectedFolderId ?? root?.rootFolderId ?? null;
@@ -2561,7 +2559,7 @@ export function useLibraryData(
           force: Boolean(scope?.signal),
           signal: scope?.signal
         });
-        if (scope?.signal?.aborted) return;
+        if (scope?.signal?.aborted || requestGeneration !== mediaPageGeneration.current) return;
       } else {
         setFolderChildrenByParent({});
         setFolderDescendantsByParent({});
@@ -2796,8 +2794,9 @@ export function useLibraryData(
         thumbnailCacheStatsControllerRef.current = null;
         setThumbnailCacheStatsSnapshot(null);
         setThumbnailCacheStatsLoading(false);
+        // Admission loads the new catalog. Replaying the startup snapshot on a
+        // data callback change would overwrite a folder selected during launch.
         loadTasksRequestRef.current = null;
-        void loadLibrary({ rootId: null, folderId: null });
         return;
       }
       // "ready" or an error phase: the switch settled — clear the switch state so
@@ -2805,7 +2804,7 @@ export function useLibraryData(
       setSwitching(false);
     });
     return unsubscribe;
-  }, [abortAllMediaPageRequests, loadLibrary, replaceRoots]);
+  }, [abortAllMediaPageRequests, replaceRoots]);
 
   useEffect(() => {
     seenThumbnailPersistActiveRef.current = true;
