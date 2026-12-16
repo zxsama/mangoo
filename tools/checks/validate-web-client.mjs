@@ -1262,11 +1262,12 @@ if (
   !/if\s*\(\s*disabled\s*\)\s*\{[\s\S]*?abortAllControllers\(inFlightControllersByFolderId\.current\)/.test(
     read("apps/web/src/features/library/useFolderCovers.ts")
   ) ||
-  !/useFolderCovers\(folderCoverPriorityFolders,\s*\{\s*disabled:\s*library\.loading\s*\|\|\s*library\.countingFiles,\s*activeScan:\s*library\.scanActive,\s*revision:\s*library\.folderCoverRevision\s*\}\)/.test(
+  !/const foldersCollapsed = library\.searchActive \? !showSearchFolders : subfolderStripCollapsed;/.test(libraryView) ||
+  !/useFolderCovers\(folderCoverPriorityFolders,\s*\{\s*disabled:\s*foldersCollapsed\s*\|\|\s*library\.loading\s*\|\|\s*library\.countingFiles,\s*activeScan:\s*library\.scanActive,\s*revision:\s*library\.folderCoverRevision\s*\}\)/.test(
     libraryView
   )
 ) {
-  fail("Folder covers must wait for inventory and refresh on completed changes without pausing for pagination");
+  fail("Folder covers must pause for collapsed folders and pending inventory, keep loading during pagination and refresh on completed changes");
 }
 if (/disabled:\s*library\.loading\s*\|\|\s*library\.loadingMoreMedia/.test(libraryView)) {
   fail("Folder cover loading must continue while media load-more is running");
@@ -1479,16 +1480,17 @@ if (
     useLibraryData
   ) ||
   !/selectedMediaSnapshotRef/.test(useLibraryData) ||
-  !/const\s+mediaById\s*=\s*useMemo\(\(\)\s*=>\s*\{\s*const selectedSnapshot = selectedMediaSnapshotRef\.current;\s*if \(!selectedSnapshot \|\| loadedMediaById\.has\(selectedSnapshot\.id\)\) return loadedMediaById;\s*return new Map\(loadedMediaById\)\.set\(selectedSnapshot\.id,\s*selectedSnapshot\);\s*\},\s*\[loadedMediaById\]\)/.test(
+  !/const\s+mediaById\s*=\s*useMemo\(\(\)\s*=>\s*\{\s*const selectedSnapshot = selectedMediaSnapshotRef\.current;\s*if \(!selectedSnapshot \|\| selectedSnapshot\.id !== selectedMediaId \|\| loadedMediaById\.has\(selectedSnapshot\.id\)\) \{\s*return loadedMediaById;\s*\}\s*return new Map\(loadedMediaById\)\.set\(selectedSnapshot\.id,\s*selectedSnapshot\);\s*\},\s*\[loadedMediaById,\s*selectedMediaId\]\)/.test(
     useLibraryData
   ) ||
+  !/selectedMediaSnapshotRef\.current\?\.id !== selectedMediaId\s*\) \{\s*selectedMediaSnapshotRef\.current = null;/.test(useLibraryData) ||
   !/liveSelectedMedia/.test(useLibraryData) ||
   !/selectedMediaSnapshotRef\.current\?\.id\s*===\s*selectedMediaId/.test(useLibraryData) ||
   !/const\s+selectedMedia\s*=\s*selectedMediaId\s*===\s*null[\s\S]*?\?\s*null[\s\S]*?:\s*liveSelectedMedia\s*\?\?[\s\S]*?selectedMediaSnapshotRef\.current/.test(
     useLibraryData
   )
 ) {
-  fail("useLibraryData mediaById and selectedMedia must include virtual mediaSlots plus a selected snapshot so preview does not close during transient media window refreshes");
+  fail("useLibraryData must preserve the current preview across virtual window refreshes and discard snapshots after selection changes");
 }
 if (
   !/useEffect\(\(\)\s*=>\s*\{[\s\S]*?selectedFolderId[\s\S]*?enqueueInteractiveFolderScan\(\s*selectedFolderId,\s*\{\s*signal:\s*controller\.signal\s*\}/.test(
