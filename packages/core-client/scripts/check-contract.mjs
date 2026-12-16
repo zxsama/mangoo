@@ -490,6 +490,10 @@ assertOperationRequestSchema("updateRootAppearance", "UpdateFolderAppearanceRequ
 assertExactOperationParameters("updateRootAppearance", ["rootId", "contextRevision"]);
 assertInterfaceMatchesSchema("MediaRecord");
 assertInterfaceMatchesSchema("PlaybackSession");
+assertInterfaceMatchesSchema("PlaybackCompatibility");
+assertOperationRoute("getPlaybackCompatibility", "get", "/playback-sessions/{sessionId}/compatibility");
+assertOperationRoute("getPlaybackSegment", "get", "/playback-sessions/{sessionId}/segments/{index}");
+assertExactOperationParameters("getPlaybackSegment", ["sessionId", "index", "profile"]);
 assertInterfaceMatchesSchema("MediaPositionResponse");
 assertInterfaceMatchesSchema("ThumbnailFailureRecord");
 assertInterfaceMatchesSchema("ThumbnailAsset");

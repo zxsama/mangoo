@@ -184,6 +184,8 @@ pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/media/{fileId}/playback-sessions",
     "/api/playback-sessions/{sessionId}",
     "/api/playback-sessions/{sessionId}/renew",
+    "/api/playback-sessions/{sessionId}/compatibility",
+    "/api/playback-sessions/{sessionId}/segments/{index}",
     "/api/playback/{capability}",
     "/api/media/{fileId}/metadata",
     "/api/media/{fileId}/tags",

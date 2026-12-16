@@ -1,6 +1,12 @@
 // Generated-client boundary placeholder.
 // Keep this file mechanically aligned with contracts/core-api/openapi.yaml until generator output replaces it.
 
+export interface PlaybackCompatibility {
+  duration: number;
+  hasAudio: boolean;
+  segmentSeconds: number;
+}
+
 export interface PlaybackSession {
   id: string;
   src: string;

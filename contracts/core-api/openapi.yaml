@@ -1666,6 +1666,41 @@ paths:
           description: Library or source changed, or file is not an original video.
         "429":
           description: Live grant limit reached.
+  /playback-sessions/{sessionId}/compatibility:
+    get:
+      operationId: getPlaybackCompatibility
+      description: Inspect a video for on-demand compatible playback. Requires a live authenticated playback session.
+      parameters:
+        - { name: sessionId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Playback duration, audio availability and segment duration, in seconds.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PlaybackCompatibility" }
+        "401": { description: Session authentication required. }
+        "404": { description: Playback session unavailable. }
+        "409": { description: Source changed. }
+        "422": { description: Decoder or media unavailable. }
+  /playback-sessions/{sessionId}/segments/{index}:
+    get:
+      operationId: getPlaybackSegment
+      description: Read one bounded fragmented MP4 segment. Hover uses a small muted profile. Preview includes audio when available.
+      parameters:
+        - { name: sessionId, in: path, required: true, schema: { type: string } }
+        - { name: index, in: path, required: true, schema: { type: integer, minimum: 0 } }
+        - { name: profile, in: query, required: true, schema: { type: string, enum: [hover, preview] } }
+      responses:
+        "200":
+          description: Independently decodable segment with an initialization header.
+          content:
+            video/mp4:
+              schema: { type: string, format: binary }
+        "401": { description: Session authentication required. }
+        "404": { description: Playback session unavailable. }
+        "409": { description: Source changed. }
+        "416": { description: Segment outside this video. }
+        "422": { description: Decoder or media unavailable. }
   /playback-sessions/{sessionId}/renew:
     post:
       operationId: renewPlaybackSession
@@ -3729,6 +3764,14 @@ components:
         width: { type: integer, nullable: true }
         height: { type: integer, nullable: true }
         exif: { anyOf: [{ $ref: "#/components/schemas/ImageViewerExif" }, { type: "null" }], nullable: true }
+    PlaybackCompatibility:
+      type: object
+      additionalProperties: false
+      required: [duration, hasAudio, segmentSeconds]
+      properties:
+        duration: { type: number }
+        hasAudio: { type: boolean }
+        segmentSeconds: { type: integer }
     PlaybackSession:
       type: object
       required: [id, src, expiresAt, renewAfterMs]

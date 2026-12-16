@@ -11,6 +11,7 @@ export type {
 export type {
   WorkspaceLease, WorkspaceLeaseFence, WorkspaceLeaseOpen, WorkspaceLeaseRelease, WorkspaceWindowOutcome, WorkspaceReleaseStatus, WorkspaceReleaseReceipt,
   AcceptedRootResponse,
+  PlaybackCompatibility,
   PlaybackSession,
   ActiveLibraryResponse,
   AddFileTagRequest,

@@ -92,6 +92,8 @@ const expectedAxumRoutes = [
   "/api/media/:file_id/playback-sessions",
   "/api/playback-sessions/:session_id",
   "/api/playback-sessions/:session_id/renew",
+  "/api/playback-sessions/:session_id/compatibility",
+  "/api/playback-sessions/:session_id/segments/:index",
   "/api/playback/:capability",
   "/api/media/:file_id/metadata",
   "/api/media/:file_id/tags",

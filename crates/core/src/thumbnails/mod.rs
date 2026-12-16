@@ -465,6 +465,7 @@ fn write_video_frame(
         command.args(["-ss", "00:00:01.0"]);
     }
     let mut child = command
+        .args(crate::decode::video::INPUT_OPTIONS)
         .arg("-i")
         .arg(source_path)
         .args([

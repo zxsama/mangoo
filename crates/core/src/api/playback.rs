@@ -2,8 +2,9 @@
 //! accepted by the media route and no source bytes are cached in the renderer.
 use super::routes::{preview_content_type, run_read_database, CoreError};
 use super::AppState;
+use crate::decode::video::{self, Compatibility, Profile};
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -26,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_GRANTS: usize = 8;
 const STREAMS_PER_GRANT: usize = 2;
-const CHUNK_BYTES: usize = 64 * 1024;
+const CHUNK_BYTES: usize = 256 * 1024;
 const RENEW_TTL: Duration = Duration::from_secs(60);
 const ABSOLUTE_TTL: Duration = Duration::from_secs(600);
 
@@ -44,6 +45,7 @@ struct Grant {
     cancel: CancellationToken,
     runtime_cancel: CancellationToken,
     streams: Arc<Semaphore>,
+    compatibility: tokio::sync::OnceCell<Compatibility>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -149,6 +151,14 @@ fn conflict() -> CoreError {
 pub(super) fn authenticated_router(state: AppState) -> Router {
     Router::new()
         .route("/api/media/:file_id/playback-sessions", post(create))
+        .route(
+            "/api/playback-sessions/:session_id/compatibility",
+            get(compatibility),
+        )
+        .route(
+            "/api/playback-sessions/:session_id/segments/:index",
+            get(segment),
+        )
         .route("/api/playback-sessions/:session_id/renew", post(renew))
         .route("/api/playback-sessions/:session_id", delete(revoke))
         .with_state(state)
@@ -239,6 +249,7 @@ async fn create(
         cancel: CancellationToken::new(),
         runtime_cancel: runtime.cancellation_token(),
         streams: Arc::new(Semaphore::new(STREAMS_PER_GRANT)),
+        compatibility: tokio::sync::OnceCell::new(),
     });
     validate(&state, &grant).await?;
     let mut grants = state
@@ -306,6 +317,68 @@ async fn validate(state: &AppState, grant: &Grant) -> Result<(), CoreError> {
         return Err(conflict());
     }
     Ok(())
+}
+
+fn decode_error(_: anyhow::Error) -> CoreError {
+    CoreError::coded(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "video_decode_unavailable",
+        "Compatible video decoding unavailable. Check the source and FFmpeg installation.".into(),
+    )
+}
+
+async fn inspect(grant: &Grant) -> Result<Compatibility, CoreError> {
+    tokio::select! {
+        _ = grant.ended() => Err(conflict()),
+        result = grant.compatibility.get_or_try_init(|| video::inspect(&grant.source.catalog.path)) =>
+            result.copied().map_err(decode_error),
+    }
+}
+
+async fn compatibility(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, CoreError> {
+    let grant = state.playback_sessions.find(&id, false)?;
+    validate(&state, &grant).await?;
+    let info = inspect(&grant).await?;
+    validate(&state, &grant).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(info)))
+}
+
+#[derive(serde::Deserialize)]
+struct SegmentQuery {
+    profile: Profile,
+}
+
+async fn segment(
+    State(state): State<AppState>,
+    Path((id, index)): Path<(String, u32)>,
+    Query(query): Query<SegmentQuery>,
+) -> Result<impl IntoResponse, CoreError> {
+    let grant = state.playback_sessions.find(&id, false)?;
+    validate(&state, &grant).await?;
+    let info = inspect(&grant).await?;
+    if !info.contains(index) {
+        return Err(CoreError::coded(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "video_segment_range",
+            "Segment outside video duration".into(),
+        ));
+    }
+    let bytes = tokio::select! {
+        _ = grant.ended() => return Err(conflict()),
+        output = video::segment(&grant.source.catalog.path, info, index, query.profile) =>
+            output.map_err(decode_error)?,
+    };
+    validate(&state, &grant).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "video/mp4"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    ))
 }
 
 async fn renew(
