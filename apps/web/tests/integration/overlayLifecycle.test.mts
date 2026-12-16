@@ -349,7 +349,7 @@ describe("mounted overlay lifecycle", () => {
       searchValueAfterInput: "needle",
       sortCompositeRoles: 1,
       sortControls: "sort-root",
-      sortSelectedStates: ["true", "false", "false", "false", "false", "false"],
+      sortSelectedStates: ["true", "false", "false", "false", "false", "false", "false", "false"],
       sortSurfaceRole: "group"
     });
   });
