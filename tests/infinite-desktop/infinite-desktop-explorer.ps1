@@ -138,7 +138,8 @@ if ($Operation -eq 'size-review-folder') {
 if ($Operation -eq 'activate-workspace') {
   if ($env:USERNAME -ne 'WDAGUtilityAccount') { throw 'Workspace switching requires an isolated guest.' }
   $app=Get-Process -Id $SourceWindow
-  $devShell = $app.ProcessName -eq 'electron' -and $app.Path -eq 'C:\MangooQA\node_modules\electron\dist\electron.exe'
+  $devExecutable = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\node_modules\electron\dist\electron.exe'))
+  $devShell = $app.ProcessName -eq 'electron' -and $app.Path -eq $devExecutable
   if (($app.ProcessName -ne 'Mangoo' -and !$devShell) -or $app.MainWindowHandle -eq [IntPtr]::Zero) {throw 'Missing test workspace window.' }
   $hwnd=$app.MainWindowHandle
   if ([WorkspaceInput]::GetForegroundWindow() -eq $hwnd) {return}

@@ -90,9 +90,18 @@ const powershell = (command, customEnv) => execFileSync("powershell.exe", ["-NoP
 const explorers = [];
 const disposeApplications = [];
 const explorerWindows = "$shell=New-Object -ComObject Shell.Application; $shell.Windows() | Where-Object { $_.FullName -like '*\\explorer.exe' }";
+function folderViews(folder) {
+  const found = powershell(explorerWindows + " | Where-Object { $_.Document.Folder.Self.Path -eq $env:MANGOO_E2E_FOLDER } | Select-Object -ExpandProperty HWND", { MANGOO_E2E_FOLDER: folder });
+  return found ? found.split(/\s+/).map(Number) : [];
+}
 function ownedExplorer(folder) {
-  const found = powershell(explorerWindows + " | Where-Object { $_.Document.Folder.Self.Path -eq $env:MANGOO_E2E_FOLDER } | Select-Object -First 1 -ExpandProperty HWND", { MANGOO_E2E_FOLDER: folder });
-  return found && Number(found);
+  return folderViews(folder)[0];
+}
+function registerFolderCopy(original, hwnd) {
+  const views = folderViews(original.folder);
+  if (original.hwnd === hwnd || !views.includes(original.hwnd) || !views.includes(hwnd)) return false;
+  explorers.push({folder:original.folder,hwnd});
+  return true;
 }
 function explorerInput(operation, explorer, args = []) {
   return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
@@ -225,28 +234,38 @@ try {
     execFileSync(fixture, ["library-frame", String(app.pid), file, ...bounds.map(String)], { windowsHide:true, timeout:5000 });
     return fs.readFileSync(file,"utf8").split(",").map(Number);
   }
+  async function stableLibrarySize() {
+    let lastSize, stableSince;
+    return wait(async () => {
+      const {size, bounds} = await placement();
+      if (size[0] > bounds.width || size[1] > bounds.height) {
+        lastSize = undefined;
+        return false;
+      }
+      if (String(size) !== String(lastSize)) {
+        stableSince = Date.now();
+        lastSize = size;
+      }
+      return Date.now() - stableSince >= 400 && size;
+    }, "stable library size after acrylic initialization");
+  }
   if (scale) {
-    // Non-integral DIP edges exercise both rounding directions on a single 96 DPI display.
+    // Apply sub-DIP edges only once the shell has completed its startup resize.
+    await wait(async () => {
+      const {data} = await cdp.send("Page.captureScreenshot", {clip:{x:0,y:0,width:16,height:16,scale:1}});
+      return data;
+    }, "first composited library frame before testing physical pixels");
+    await stableLibrarySize();
     const raw = scale==="1.5" ? [105,10,1810,1091] : [122,44,1710,950];
     assert.deepEqual(libraryFrame(...raw), raw);
-    await delay(520);
-    observations.libraryPixels = libraryFrame();
+    observations.libraryPixels = raw;
+  }
+  const librarySize = observations.librarySize = await stableLibrarySize();
+  if (scale) {
+    assert.deepEqual(libraryFrame(), observations.libraryPixels, "stable physical fixture before entering");
     observations.simulatedScreen = await cdp.evalJson("({size:[innerWidth,innerHeight],ratio:devicePixelRatio,screen:[screen.width,screen.height],origin:[screenX,screenY]})");
     assert.equal(observations.simulatedScreen.ratio, Number(scale));
   }
-  let lastSize, stableSince;
-  const librarySize = observations.librarySize = await wait(async () => {
-    const {size, bounds} = await placement();
-    if (size[0] > bounds.width || size[1] > bounds.height) {
-      lastSize = undefined;
-      return false;
-    }
-    if (String(size) !== String(lastSize)) {
-      stableSince = Date.now();
-      lastSize = size;
-    }
-    return Date.now() - stableSince >= 400 && size;
-  }, "stable library size after acrylic initialization");
   const originalPlacement = observations.libraryPlacement = await placement();
   const libraryRestored = () => wait(async () => {
     const restored = await placement();
@@ -257,6 +276,7 @@ try {
   }, "original library position, window state and size after leaving the workspace");
   if (appearance) await appearance.watchOpening(cdp);
   await enter();
+  if (scale) assert.deepEqual(libraryFrame(), observations.libraryPixels, "exact library frame on entry");
   steps.push("Entered workspace without changing host window bounds or maximization");
   const automatic = ".infd-toolbar button[aria-label=自动收录]";
   await wait(() => cdp.evalJson("document.querySelector('" + automatic + "')?.getAttribute('aria-pressed')==='true'"),
@@ -364,43 +384,37 @@ try {
     };
     await wait(parked, "scaled source is transparent and passes input to the canvas");
     await cdp.screenshot(path.join(run, "after-drop.png"));
-    await click("button", "漫游画布");
-    await wait(() => cdp.evalJson("document.querySelector('.infd-canvas')?.dataset.roaming"), "roam mode");
-    await click('[data-card="' + card + '"]');
-    await wait(() => cdp.evalJson("!document.querySelector('[data-roaming]')"), "focus window from hand mode");
+    await click('[data-card="' + card + '"]', null, 4);
+    await wait(() => cdp.evalJson("!document.querySelector('[data-roaming]')"), "Win-click focuses without latching pan");
     await wait(() => cdp.evalJson("!!document.querySelector('.infd-canvas[data-zoom=\"1\"]:not([data-zooming])')"),"enter the original 1:1 client");
     await wait(async () => { await fixtureCommand("capture-hosted-editor", String(app.pid)); return true; }, "composited test editor");
-    await click("button", "上一视角");
-    await wait(() => layout().scene.view.zoom === scene.view.zoom, "saved previous view");
-    await wait(parked, "returning to the original zoom hides the source again");
-    await click(".shell-library-switcher-button");
-    await click(".library-switcher-main");
-    await wait(() => !helperPid(), "all windows returned");
-    await libraryRestored();
-    observations.restoredSize = observations.restoredPlacement.size;
-    await wait(() => state()[3] === "Minimized", "library switch minimizes the original editor");
-    await enter();
-    await wait(async () => await liveCard() === card,"original instance on original card");
-    assert.deepEqual(layout().scene, scene);
+    const reenterOverview = async () => {
+      await click("button", "上一视角");
+      await wait(() => layout().scene.view.zoom === scene.view.zoom, "saved previous view");
+      await wait(parked, "returning to the original zoom hides the source again");
+      await click(".shell-library-switcher-button");
+      await click(".library-switcher-main");
+      await wait(() => !helperPid(), "all windows returned");
+      await libraryRestored();
+      observations.restoredSize = observations.restoredPlacement.size;
+      await wait(() => state()[3] === "Minimized", "library switch minimizes the original editor");
+      await enter();
+      await wait(async () => await liveCard() === card,"original instance on original card");
+      assert.deepEqual(layout().scene, scene);
+    };
+    await reenterOverview();
     await cdp.screenshot(path.join(run, "restored.png"));
     if (process.env.USERNAME === "WDAGUtilityAccount") {
       const settled = compare => cdp.evalJson(`(() => {
         const el = document.querySelector('.infd-canvas');
         return !!el && !el.dataset.zooming && +el.dataset.zoom ${compare};
       })()`);
-      await wait(async () => state()[3] === "Normal" && await parked(), "parked after reconnect");
-      const recordFocus = async phase => {
+      const recordFocus = async (result, phase) => {
         await fixtureCommand("foreground-info");
         const editor = await wait(state, "editor state " + phase);
-        observations[phase] = {foreground:fs.readFileSync(path.join(control, "foreground"),"utf8"),
+        result[phase] = {foreground:fs.readFileSync(path.join(control, "foreground"),"utf8"),
           show:editor[3], focus:editor.at(-1), zoom:await cdp.evalJson("document.querySelector('.infd-canvas')?.dataset.zoom")};
       };
-      await recordFocus("beforeTaskbar");
-      await fixtureCommand("taskbar");
-      await delay(600);
-      await recordFocus("afterTaskbar");
-      await wait(() => settled("=== " + scene.view.zoom), "taskbar activation preserves the previous scale");
-      assert.deepEqual(layout().scene.cards, scene.cards, "the taskbar jump preserves the window size");
       const enterProjected = async key => {
         const cursor = await cdp.evalJson(`(() => {
           const body = document.querySelector('[data-hosted] .infd-card-body');
@@ -416,13 +430,54 @@ try {
         assert.ok(cursor,'visible part of the projected application');
         await fixtureCommand("win-click", ...cursor.map(String), key, "enter", String(app.pid));
       };
-      await click('[data-hosted] .infd-card-body');
-      await delay(300);
-      assert.equal(await settled("=== " + scene.view.zoom), true, "plain click selects without zooming");
-      await enterProjected("left");
-      await wait(() => settled("=== 1"), "Win + click enters the projected editor at full size");
-      await wait(async () => { await fixtureCommand("capture-hosted-editor", String(app.pid)); return true; },
-        "activated editor is on top of the canvas");
+      const enterFromTaskbar = async (result, pause, key) => {
+        await wait(async () => state()[3] === "Normal" && await parked(), "parked after reconnect");
+        await recordFocus(result, "beforeTaskbar");
+        await fixtureCommand("taskbar");
+        await delay(pause);
+        await recordFocus(result, "afterTaskbar");
+        await wait(() => settled("=== " + scene.view.zoom), "taskbar activation preserves the previous scale");
+        assert.deepEqual(layout().scene.cards, scene.cards, "the taskbar jump preserves the window size");
+        await click('[data-hosted] .infd-card-body');
+        await delay(300);
+        assert.equal(await settled("=== " + scene.view.zoom), true, "plain click selects without zooming");
+        await enterProjected(key);
+        await wait(() => settled("=== 1"), "Win + click enters the projected editor at full size");
+      };
+      await enterFromTaskbar(observations, 600, "left");
+      const hostedSlot = () => cdp.evalJson(`(() => {
+        const slot=document.querySelector("[data-hosted] [data-window-slot]").getBoundingClientRect();
+        const frame=(outerWidth-innerWidth)/2;
+        return [screenX+frame+slot.x,screenY+outerHeight-innerHeight-frame+slot.y,slot.width,slot.height]
+          .map(n=>String(Math.round(n*devicePixelRatio)));
+      })()`);
+      const captureControls = async (width, slot) => {
+        const expected = slot ?? await hostedSlot();
+        await wait(async () => {
+          await fixtureCommand("check-restored-editor", String(app.pid), String(Math.round(width * scale)), ...expected);
+          return true;
+        }, "visible editor edges and all three controls match the final canvas slot");
+        const contrast = fs.readFileSync(path.join(control, "control-contrast"),"utf8").split(",").map(Number);
+        assert.ok(contrast.length === 3 && contrast.every(delta => delta > 45),
+          "all three caption icons painted on return " + JSON.stringify(contrast));
+        return contrast;
+      };
+      const captionWidth = await cdp.evalJson("document.querySelector('[data-hosted] [data-caption-controls]').offsetWidth");
+      observations.initialContrast = await captureControls(captionWidth);
+      if (process.argv.includes("--repeat-taskbar")) {
+        observations.reconnectCycles = [];
+        for (const pause of [600, 180, 475, 800, 180, 475, 800, 600]) {
+          const cycle = { pause };
+          await reenterOverview();
+          await enterFromTaskbar(cycle, pause, observations.reconnectCycles.length % 2 ? "right" : "left");
+          cycle.contrast = await captureControls(captionWidth);
+          await fixtureCommand("quick-click");
+          await wait(() => state()[3] === "Normal" && state().at(-1) === "foreground", "input after taskbar activation");
+          assert.deepEqual(layout().scene.cards, scene.cards);
+          observations.reconnectCycles.push(cycle);
+        }
+        steps.push("Eight additional taskbar activations after reconnect restored the same interactive editor");
+      }
       await fixtureCommand("click");
       await wait(() => state().at(-1) === "foreground", "native focus before Win gestures");
       const beforeDetent = await wait(() => {
@@ -445,7 +500,8 @@ try {
         assert.equal(moved.current.view.zoom, 1);
         assert.deepEqual(moved.current.cards, beforeDetent.cards);
         assert.deepEqual(moved.frame.slice(2), startFrame.slice(2));
-      assert.equal((await wait(state, "editor after panning")).at(-1), "foreground", "Win release leaves keyboard focus in the document");
+        assert.equal(await cdp.evalJson("!!document.querySelector('[data-maximized],[data-gesture]')"), false);
+        assert.equal((await wait(state, "editor after panning")).at(-1), "foreground", "Win release leaves keyboard focus in the document");
         panSteps.push({view:moved.current.view, frame:moved.frame});
       }
       observations.middlePan = {startFrame, start:beforeDetent.view, panSteps};
@@ -479,23 +535,20 @@ try {
       assert(returning.length > 0, "release animates from the held value to 1:1");
       if (reduced) await cdp.send("Emulation.setEmulatedMedia", { features:[] });
       const [wheelX,wheelY] = fs.readFileSync(path.join(control,"wheel-point"),"utf8").split(",").map(Number);
-      const center = await cdp.evalJson(`(() => {
-        const r=document.querySelector('.infd-canvas').getBoundingClientRect();
-        return { x:screenX+(outerWidth-innerWidth)/2+r.x+r.width/2,
-          y:screenY+outerHeight-innerHeight-(outerWidth-innerWidth)/2+r.y+r.height/2 };
-      })()`);
+      const viewport = await cdp.evalJson("document.querySelector('.infd-canvas').getBoundingClientRect().toJSON()");
+      const under = beforeDetent.cards.find(item=>item.id===card);
+      const center = {x:under.x+under.width/2, y:under.y+under.height/2};
       const recentered = await wait(() => {
         const view=layout().scene.view;
-        return Math.abs(view.x-beforeDetent.view.x-wheelX/scale+center.x)<2 &&
-          Math.abs(view.y-beforeDetent.view.y-wheelY/scale+center.y)<2 && view;
-      },"release moves the world point under the cursor to the canvas center");
+        return Math.abs(view.x+viewport.width/2-center.x)<1 &&
+          Math.abs(view.y+viewport.height/2-center.y)<1 && view;
+      },"release centers the editor under the pointer at its original size");
       observations.recenter = {center, wheelX, wheelY, before:beforeDetent.view, recentered};
       assert.deepEqual(layout().scene.cards, beforeDetent.cards, "short Win gesture preserves viewport sizes and world coordinates");
       observations.wheelRelease = { lowest, holdMs: held.at(-1).time - held[0].time, returnFrames: returning.length,
         motionEnabledForTest: reduced, samples };
-      steps.push("Held Win+wheel at 79%, returned to 100% with the cursor location at the canvas center");
-      await wait(async () => { await fixtureCommand("capture-hosted-editor", String(app.pid)); return true; },
-        "native editor is available immediately after spring return");
+      steps.push("Held Win+wheel at 79%, returned to 100% with the pointed editor at the canvas center");
+      await captureControls(captionWidth);
       await wait(() => state().at(-1) === "foreground", "keyboard focus returns to the editor without an extra click", 2500);
       steps.push("Continued editing after 1:1 return with no refocus click");
       const slowPlacement = process.argv.includes("--slow-placement");
@@ -549,8 +602,7 @@ try {
       await fixtureCommand("taskbar");
       await wait(() => cdp.evalJson('!document.querySelector("[data-dock-id]")'),
         "taskbar restore expanded the card");
-      await wait(async () => { await fixtureCommand("capture-hosted-editor", String(app.pid)); return true; },
-        "restored editor is interactive");
+      await captureControls(captionWidth);
       await cdp.screenshot(path.join(run, "taskbar-return.png"));
       steps.push("Win + wheel in an active editor, taskbar return from overview and native minimize/restore");
       await click("button","缩小画布");
@@ -590,19 +642,9 @@ try {
       });
       await delay(300);
       await wait(() => settled("=== " + mapScale),"map jump maintains the selected scale");
-      const captureControls = async width => {
-        await wait(async () => {
-          await fixtureCommand("capture-hosted-editor", String(app.pid), String(Math.round(width * scale)));
-          return true;
-        }, "native caption glass is in the final position");
-        const contrast = fs.readFileSync(path.join(control, "control-contrast"),"utf8").split(",").map(Number);
-        assert.ok(contrast.length === 3 && contrast.every(delta => delta > 45),
-          "all three caption icons painted on return " + JSON.stringify(contrast));
-        return contrast;
-      };
-      const captionWidth = await cdp.evalJson("document.querySelector('[data-hosted] [data-caption-controls]').offsetWidth");
       if (slowPlacement) await fixtureCommand("slow-placement");
       await enterProjected("right");
+      await wait(() => settled("=== 1"), "map return reaches native scale before measuring the editor");
       const mapContrast = await captureControls(captionWidth);
       await wait(() => layout().scene.view.zoom === 1, "persisted the map destination");
       assert.deepEqual(layout().scene.cards, beforeResize, "canceling the resize and jumping from the map preserves the scene");
@@ -703,8 +745,10 @@ try {
       assert.ok(meter > 0);
       await delay(100);
       await fixtureCommand("sample-pan", motionHelper, String(meter));
-      await click("button", "漫游画布");
-      await wait(parked,"roaming projects the test editor");
+      await cdp.evalJson("document.querySelector('.infd-canvas').focus()");
+      const space = type => cdp.send("Input.dispatchKeyEvent", {type,key:" ",code:"Space",windowsVirtualKeyCode:32});
+      await space("keyDown");
+      await wait(parked,"holding space projects the test editor");
       const panPath = async (sign) => {
         for (let i = 0; i <= 11; i++) {
           await cdp.send("Input.dispatchMouseEvent", {
@@ -717,12 +761,13 @@ try {
       await panPath(1);
       await sampleMotion("pan", 1200);
       await panPath(-1);
-      await click("button","漫游画布");
+      await space("keyUp");
+      await wait(()=>cdp.evalJson("!document.querySelector('[data-roaming]')"), "release ends temporary panning");
       await cdp.evalJson("document.querySelector('#motion-marker').remove()");
       await wait(async () => !(await parked()), "return from hand panning to live editor");
       steps.push("Panned the library and native editor together with uninterrupted glass controls");
       await delay(300);
-      await fixtureCommand("capture-hosted-editor", String(app.pid));
+      await captureControls(overlay.width);
       await fixtureCommand("capture-workspace", String(app.pid), "workspace-moved");
       observations.caption = {overlay, menu, start, moved};
       steps.push("DWM editor caption, overlay controls and menu share the native frame, dragging moves the card");
@@ -868,7 +913,12 @@ try {
         return view.x > moved.x + moved.width && view;
       }, "the collapsed editor is now outside the viewport");
       const nativeSize = () => state()[2].split(",").slice(2).map(Number);
+      const clientSize = async () => {
+        await fixtureCommand("window-metadata");
+        return fs.readFileSync(path.join(control,"metadata"), "utf8").split(/\r?\n/).slice(3,5).map(Number);
+      };
       const beforeSwitch = await wait(nativeSize, "native dimensions before the switch");
+      const sizes = observations.switchSizes = { beforeSwitch, client:await clientSize() };
       await fixtureCommand("capture-workspace", String(app.pid), "switch-away");
       if (reduced) await cdp.send("Emulation.setEmulatedMedia", {
         features:[{ name:"prefers-reduced-motion", value:"no-preference" }]
@@ -891,14 +941,111 @@ try {
       assert.ok(frames.length && frames.every(([,zoom]) => zoom === away.zoom), "no scale changes in a switch");
       const returned = layout().scene.view;
       assert.ok(frames.some(([x])=>x < away.x - 1 && x > returned.x + 1), "the switch contains an intermediate camera position");
-      const afterSwitch = await wait(nativeSize, "native dimensions after the switch");
-      assert.deepEqual(afterSwitch,beforeSwitch,"Alt+Tab must preserve the live client size");
+      sizes.first = nativeSize();
+      await wait(async () => !await parked(), "direct application input after Alt+Tab");
+      sizes.returned = await clientSize();
+      assert.deepEqual(sizes.returned, sizes.client, "Alt+Tab must preserve the live client size");
+      const afterSwitch = sizes.afterSwitch = await wait(nativeSize, "native dimensions after the switch");
+      assert.deepEqual(afterSwitch,beforeSwitch,"Alt+Tab must preserve the visible frame");
       assert.deepEqual([pos().x,pos().y,pos().width,pos().height],[moved.x,moved.y,moved.width,moved.height]);
       const contrast = await captureControls(overlay.width);
       await fixtureCommand("capture-workspace", String(app.pid), "switch-return");
       observations.switcher = {away, returned, beforeSwitch, afterSwitch,
         frames:frames.length, positions:new Set(frames.map(([x])=>x)).size, contrast};
       steps.push("Alt+Tab returned to a folded offscreen editor without resizing the application or zooming the canvas");
+      const beforeMax = layout().scene;
+      const initialFrame = state()[2].split(",").map(Number);
+      await click("[data-hosted] button", "最大化窗口");
+      await wait(() => cdp.evalJson("!!document.querySelector('[data-hosted][data-maximized]')"), "maximize only the editor");
+      const maximumFrame = await wait(() => {
+        const frame = state()[2].split(",").map(Number);
+        return frame[2] > initialFrame[2] && frame[3] > initialFrame[3] && frame;
+      }, "the native client fills the workspace");
+      await wait(async () => { await fixtureCommand("quick-click"); return true; }, "maximized client accepts a real click");
+      await wait(() => state().at(-1) === "foreground", "focused maximized native client");
+      await fixtureCommand("win-pan", "12", "-6");
+      const restoredFrame = await wait(() => {
+        const view = layout().scene.view;
+        const frame = state()[2].split(",").map(Number);
+        return Math.abs((view.x-beforeMax.view.x)*scale+72)<=1 && Math.abs((view.y-beforeMax.view.y)*scale-36)<=1 &&
+          Math.abs(frame[0]-initialFrame[0]-72)<=1 && Math.abs(frame[1]-initialFrame[1]+36)<=1 && frame;
+      }, "a single drag both restores the original frame and pans the workspace");
+      assert.equal(await cdp.evalJson("!!document.querySelector('[data-maximized],[data-gesture]')"), false);
+      assert.deepEqual(restoredFrame.slice(2), initialFrame.slice(2));
+      assert.deepEqual(layout().scene.cards, beforeMax.cards);
+      assert.equal(state().at(-1), "foreground");
+      await fixtureCommand("capture-workspace", String(app.pid), "restored-by-pan");
+      await fixtureCommand("win-pan", "-12", "6");
+      await wait(() => state()[2] === initialFrame.join(","), "return to original editor frame");
+      await fixtureCommand("win-wheel", "1", "hold");
+      await wait(() => settled("=== 1"), "return to native scale following a maximize and pan");
+      await wait(async () => { await fixtureCommand("quick-click"); return state().at(-1) === "foreground"; },
+        "the restored editor receives a physical click after a second zoom");
+      assert.deepEqual(layout().scene.cards, beforeMax.cards);
+      const restoredSlot = await hostedSlot();
+      const restoredContrast = await captureControls(overlay.width, restoredSlot);
+      observations.maximizedPan = { initialFrame, maximumFrame, restoredFrame, restoredSlot, restoredContrast };
+      steps.push("One Win + middle drag restored the maximized editor, moved it by the pointer delta and left it interactive");
+      const [x,y,width,height] = restoredSlot.map(Number);
+      const zoom = () => cdp.evalJson("+document.querySelector('.infd-canvas').dataset.zoom");
+      const menuOpen = () => cdp.evalJson("!!document.querySelector('#infd-menu')?.checkVisibility({visibilityProperty:true})");
+      let menuZoom;
+      try {
+        await fixtureCommand("view-wheel",String(Math.round(x+width/2)),String(Math.round(y+height/2)),"360");
+        await wait(async () => await zoom() < .54, "physical Win+wheel opens the overview");
+        await wait(() => cdp.evalJson("document.querySelector('[data-hosted] .infd-waypoint')?.style.opacity==='0'"),
+          "the projected editor has one native label without a second DOM copy");
+        await delay(240);
+        await fixtureCommand("capture-workspace",String(app.pid),"roaming-label");
+        await fixtureCommand("view-context",String(app.pid));
+        await wait(menuOpen, "right click on the projected window with Win still down");
+        menuZoom = await zoom();
+        assert.ok(menuZoom < .54);
+        await delay(320);
+        assert.equal(await zoom(),menuZoom);
+      } finally {
+        await fixtureCommand("end-view-wheel");
+      }
+      await delay(445);
+      assert.ok(await menuOpen());
+      assert.equal(await zoom(),menuZoom, "releasing Win leaves the menu at the chosen scale");
+      await fixtureCommand("capture-workspace",String(app.pid),"overview-menu");
+      for (const type of ["keyDown","keyUp"])
+        await cdp.send("Input.dispatchKeyEvent",{type,key:"Escape",code:"Escape",windowsVirtualKeyCode:27});
+      await wait(async () => !await menuOpen() && await settled("=== 1"), "menu dismissal returns to native scale");
+      assert.deepEqual(layout().scene.cards,beforeMax.cards);
+      observations.winMenu = { held:menuZoom, returned:await zoom(), contrast:await captureControls(overlay.width) };
+      steps.push("Held Win+wheel and right click kept the overview until the window menu closed");
+      for (const type of ["mousePressed","mouseMoved","mouseReleased"]) {
+        const start = type === "mousePressed";
+        await cdp.send("Input.dispatchMouseEvent", {type, x:start ? pan.x : pan.to, y:pan.y+(start ? 0 : 175),
+          button:"middle",buttons:type==="mouseReleased"?0:4,clickCount:1});
+      }
+      await wait(() => layout().scene.view.x > pos().x + pos().width, "editor offscreen to the lower left");
+      try {
+        await fixtureCommand("view-wheel",String(Math.round(x+width/2)),String(Math.round(y+height/2)),"120");
+        await wait(async () => await zoom() < .8, "Win exposes navigation while zoomed out");
+        const label = JSON.stringify("前往 " + pos().name);
+        const bearing = await wait(() => cdp.evalJson(`(() => {
+          const target = [...document.querySelectorAll('.infd-bearing')].find(el => el.ariaLabel === ${label});
+          if (!target) return;
+          const r = target.getBoundingClientRect(), canvas = target.closest('.infd-canvas').getBoundingClientRect();
+          const x = r.x+r.width/2, y = r.y+r.height/2;
+          return target.contains(document.elementFromPoint(x,y)) && {
+            direction:[x-canvas.x-canvas.width/2,y-canvas.y-canvas.height/2],
+            point:[x,y].map(n => String(Math.round(n*devicePixelRatio))) };
+        })()`), "offscreen editor navigation is reachable");
+        assert.ok(bearing.direction[0]<0 && bearing.direction[1]>10, "diagonal target follows the editor");
+        await fixtureCommand("capture-workspace",String(app.pid),"roaming-direction");
+        await fixtureCommand("view-select",String(app.pid),...bearing.point);
+        await wait(() => settled("=== 1"), "physical click on the direction restores the native zoom");
+        observations.navigation=bearing;
+      } finally { await fixtureCommand("end-view-wheel"); }
+      await wait(() => cdp.evalJson("!document.querySelector('.infd-bearing')"), "navigation closes on release");
+      await wait(() => state()[2]===initialFrame.join(","), "directional navigation recenters the original editor");
+      assert.deepEqual(layout().scene.cards,beforeMax.cards);
+      await captureControls(overlay.width);
+      steps.push("Win navigation points diagonally toward an offscreen editor and accepts a real click");
     }
     await api(plugin + "/disable", "POST");
     await wait(() => !helperPid(), "reconnected window released");
@@ -960,7 +1107,7 @@ try {
     steps.push("Shared library loading, titlebar material, themed pickers and opening a new native Explorer directly from a folder tile");
   } else if (process.argv.includes("--roles")) {
     const { checkRoleWorkflow } = await import("./infinite-desktop-roles.mjs");
-    await checkRoleWorkflow({cdp, click, hover, wait, run, app, fixtureCommand, newExplorer, explorerInput, helperPid, helperBinary,
+    await checkRoleWorkflow({cdp, click, hover, wait, run, app, fixtureCommand, newExplorer, explorerInput, registerFolderCopy, helperPid, helperBinary,
       openPicker, enter, observations, steps});
   } else {
     const { checkCanvasApplications } = await import("./infinite-desktop-canvas-apps.mjs");

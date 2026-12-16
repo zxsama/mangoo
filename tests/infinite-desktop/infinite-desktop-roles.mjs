@@ -10,7 +10,7 @@ import {directView,prepareReviewFolder} from "./infinite-desktop-canvas-apps.mjs
 
 // Run only in the disposable desktop. All browser/editor profiles and documents
 // belong to this run. The UE PID names the guest's already-open scratch project.
-export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixtureCommand, newExplorer, explorerInput,
+export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixtureCommand, newExplorer, explorerInput, registerFolderCopy,
   helperPid, helperBinary, openPicker, enter, observations, steps}) {
   assert.equal(process.env.USERNAME,"WDAGUtilityAccount");
   const workspace = path.join(run,"Level review");
@@ -40,6 +40,7 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
       const border=(outerWidth-innerWidth)/2, clientX=screenX+border, clientY=screenY+outerHeight-innerHeight-border;
       return {world:[card.style.width,card.style.height],zoom:Number(canvas.dataset.zoom),dpr:d,
         card:card.dataset.card,mirrored:card.dataset.mirrored==='true',frame:[box.width*d,box.height*d],
+        radius:Math.round(parseFloat(getComputedStyle(card).borderBottomLeftRadius)*box.width/card.offsetWidth*d),
         left:(clientX+r.left)*d,bottom:(clientY+r.bottom)*d,origin:[r.left,r.top],
         width:Math.round(r.width*d),height:Math.round(r.height*d),x:Math.round((clientX+r.x+r.width/2)*d),y:Math.round((clientY+r.y+r.height/2)*d)};})()`);
   };
@@ -48,7 +49,9 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
       await fixtureCommand("root-at",String(p.x),String(p.y));
       return Number(fs.readFileSync(path.join(run,"fixture","root-at"),"utf8"))===hwnd && p;},"real window center for "+hwnd);
   }
+  const settled = () => cdp.evalJson("!!document.querySelector('.infd-canvas:not([data-navigating],[data-zooming])')");
   async function cardButton(record, button) {
+    await wait(settled, "camera settled before clicking "+button);
     console.log(button,record.Title);
     const card=await cdp.evalJson(`document.querySelector('[data-window-slot="'+${JSON.stringify(record.ObjectId)}+'"]').closest('[data-card]').dataset.card`);
     const selector='[data-card="'+card+'"] ';
@@ -86,7 +89,6 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
       const ordered=requested.map(c=>clients.find(r=>r.Hwnd===c.hwnd));
       assert.ok(ordered.every(Boolean));
       const group=observations.mixedClients={names,stages:[],focus:[]};
-      const settled=()=>cdp.evalJson("!!document.querySelector('.infd-canvas:not([data-navigating],[data-zooming])')");
       const views=()=>Promise.all(ordered.map(c=>geometry(c.Hwnd)));
       let saved;
       async function checkGroup(name) {
@@ -160,6 +162,60 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
       await wait(settled,"overview after working at 100%");
       await checkGroup("return");
       steps.push("One workspace kept every client at its original size during pan, title drag, individual focus and overview");
+      if (process.argv.includes("--follow-bearings")) {
+        const route=group.bearings=[];
+        let current=0;
+        const visited=new Set([current]);
+        const center=(i,k)=>base[i].origin[k]+base[i].frame[k]/(2*base[i].dpr);
+        const difference=(a,b)=>Math.abs(Math.atan2(Math.sin(a-b),Math.cos(a-b)));
+        await directView({cdp,click,wait},[ordered[current].ObjectId]);
+        for (let turn=0;turn<Math.min(4,ordered.length);turn++) {
+          const home=await hit(ordered[current].Hwnd);
+          assert.deepEqual(home.world,saved[current]);
+          try {
+            await fixtureCommand("view-wheel",String(home.x),String(home.y),"120");
+            await wait(()=>cdp.evalJson(`!!document.querySelector('.infd-canvas[data-win]:not([data-scaling]) .infd-bearing') &&
+              Number(document.querySelector('.infd-canvas').dataset.zoom)<.8`),"one Win wheel step with directions");
+            await fixtureCommand("root-at",String(home.x),String(home.y));
+            assert.notEqual(Number(fs.readFileSync(path.join(run,"fixture","root-at"),"utf8")),ordered[current].Hwnd,
+              "parked client must leave the Win-wheel interaction to the canvas");
+            const flags=await cdp.evalJson(`[...document.querySelectorAll('.infd-bearing')].map(b=>{
+              const r=b.getBoundingClientRect();
+              const x=r.x+r.width/2,y=r.y+r.height/2;
+              const a=new DOMMatrix(getComputedStyle(b.querySelector('svg:last-child')).transform);
+              return {id:b.dataset.destination,angle:Math.atan2(-a.b,-a.a),
+                target:Number(b.dataset.bearing),
+                point:[x,y].map(p=>String(Math.round(p*devicePixelRatio))),
+                clickable:b.contains(document.elementFromPoint(x,y))};
+            })`);
+            const targets=[];
+            for (const flag of flags) {
+              assert.ok(flag.clickable && difference(flag.target,flag.angle)<.004,"a displaced arrow keeps the destination angle");
+              const next=ordered.findIndex(c=>c.ObjectId===flag.id);
+              if (next<0) continue;
+              const angle=Math.atan2(center(next,1)-center(current,1),center(next,0)-center(current,0));
+              const error=difference(flag.angle,angle);
+              assert.ok(error<.012,"direction agrees with the actual client centers");
+              targets.push({next,error,point:flag.point});
+            }
+            const distance=i=>Math.hypot(center(i,0)-center(current,0),center(i,1)-center(current,1));
+            targets.sort((a,b)=>distance(b.next)-distance(a.next));
+            const target=targets.find(t=>!visited.has(t.next)) ?? targets[0];
+            if (!target && turn) break;
+            assert.ok(target,"start with a window that has a neighbour outside the viewport");
+            await fixtureCommand("capture-workspace",String(app.pid),"bearing-"+turn);
+            await fixtureCommand("view-select",String(app.pid),...target.point);
+            await wait(()=>cdp.evalJson(`+document.querySelector('.infd-canvas').dataset.zoom===1 &&
+              !document.querySelector('[data-navigating],[data-zooming]')`),"fly to the client at 100%");
+            route.push({from:names[current],to:names[target.next],targets});
+            visited.add(target.next);
+            current=target.next;
+          } finally { await fixtureCommand("end-view-wheel"); }
+          await wait(()=>cdp.evalJson("!document.querySelector('.infd-bearing')"),"release Win");
+          assert.deepEqual((await hit(ordered[current].Hwnd)).world,saved[current]);
+        }
+        steps.push("Followed edge directions with Win held and returned to original interactive clients");
+      }
       return;
     }
     if (process.argv.includes("--music-tile")) {
@@ -357,14 +413,17 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
     fs.writeFileSync(boardPath,`<!doctype html><meta charset=utf-8><title>${boardTitle}</title>
       <style>body{font:16px Segoe UI;margin:18px}textarea{width:85%;height:4em}p{padding:12px;background:#eef2f7}</style>
       <style>.corner{position:fixed;bottom:0;left:0;background:#e0008c;width:48px;height:48px;pointer-events:none}
-      .right{left:auto;right:0;background:#00ac66}.top{bottom:auto;top:0;background:#7022ff}</style>
+      .right{left:auto;right:0;background:#00ac66}.top{bottom:auto;top:0;height:88px;background:#7022ff}</style>
       <i class="corner"></i><i class="corner right"></i><i class="corner right top"></i>
       <h2>Level review</h2><label>Current notes<br><textarea aria-label="Current notes">Lighting review</textarea></label>
       <p>Drop a reference file to attach it to this issue.</p><output></output><script>
       window.attachments=[];document.addEventListener('dragover',e=>e.preventDefault());
       document.addEventListener('drop',async e=>{e.preventDefault();for(const file of e.dataTransfer.files) {
       attachments.push({name:file.name,contents:await file.text()});document.querySelector('output').textContent=file.name;}});</script>`);
-    const chrome = process.env.MANGOO_ROLE_BROWSER || "C:\\ChromeInstall\\chrome.exe";
+    const chrome = process.env.MANGOO_ROLE_BROWSER;
+    assert.ok(chrome, "Set MANGOO_ROLE_BROWSER to the browser executable.");
+    const ide = process.env.MANGOO_ROLE_IDE;
+    assert.ok(ide, "Set MANGOO_ROLE_IDE to the editor executable.");
     const port = await availableLoopbackPort(0);
     const browserProc = spawn(chrome,["--no-first-run","--no-default-browser-check","--disable-background-networking",
       "--force-renderer-accessibility","--user-data-dir="+path.join(run,"browser-profile"),"--remote-debugging-port="+port,boardUrl],{stdio:"ignore"});
@@ -393,7 +452,7 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
     fs.mkdirSync(path.join(codeProfile,"User"),{recursive:true});
     fs.writeFileSync(path.join(codeProfile,"User","settings.json"),JSON.stringify({"security.workspace.trust.enabled":false,"workbench.startupEditor":"none","workbench.tips.enabled":false,"update.mode":"none","telemetry.telemetryLevel":"off","editor.accessibilitySupport":"on","chat.disableAIFeatures":true,"workbench.secondarySideBar.defaultVisibility":"hidden","workbench.welcomePage.walkthroughs.openOnInstall":false}));
     const codePort=await availableLoopbackPort(0);
-    const code=spawn(process.env.MANGOO_ROLE_IDE || "C:\\CodeInstall\\Code.exe",["--new-window","--disable-extensions",
+    const code=spawn(ide,["--new-window","--disable-extensions",
       "--remote-debugging-port="+codePort,"--user-data-dir",codeProfile,"--extensions-dir",path.join(run,"extensions"),codePath],{stdio:"ignore"});
     ownedProcesses.push(code);
     const codePage=await wait(async()=>(await (await fetch("http://127.0.0.1:"+codePort+"/json")).json()).find(p=>p.type==="page" && /workbench/i.test(p.url)),"isolated code editor");
@@ -457,6 +516,7 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
       if(engine) observations.engine=selected.find(r=>r.Pid===enginePid);
       observations.editorDefault=await wait(()=>geometry(editor.Hwnd),"initial code card");
       await wake(); await click("button","查看全部");
+      await wait(settled,"camera settled before measuring the IDE overview");
       const beforeSize=await wait(()=>geometry(editor.Hwnd),"IDE overview");
       await cardButton(editor,"最大化窗口");
       const point=await wait(async()=>{const p=await hit(editor.Hwnd);return p.width>beforeSize.width && p;},"enlarged IDE content");
@@ -471,6 +531,7 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
       await wait(()=>fs.readFileSync(codePath,"utf8")==="Review approved27","saved real VS Code edit");
       await wake(); await cardButton(editor,"还原窗口大小");
       const restoredSize=await wait(async()=>{const p=await geometry(editor.Hwnd);return p && p.width===beforeSize.width && p.height===beforeSize.height && p;},"original working layout");
+      assert.deepEqual(restoredSize.world, beforeSize.world, "restored the IDE's unscaled dimensions");
       observations.editorSizing={beforeSize,point,restoredSize};
       if(engine) {
         const engineRecord=observations.engine;
@@ -511,10 +572,29 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
       const size=24*z*dpr;
       // Two bottom corners and the page's top-right corner. This verifies the
       // real composited pixels, including Chromium's tabs and address bar.
+      const controls=await cdp.evalJson(`(() => {
+        const r=document.querySelector('[data-card="${slot.card}"] [data-caption-controls]').getBoundingClientRect();
+        return (r.bottom-${slot.origin[1]})*devicePixelRatio;
+      })()`);
+      const pageProbe=Math.max(bottom-viewport[1]*z+size,bottom-height+controls+3*dpr);
       const probes=[[left+size,bottom-size],[left+width-size,bottom-size],
-        [left+width-size,bottom-viewport[1]*z+size],[left+width+5,bottom-size]];
-      if (!mirror) probes.push([left+width-20*dpr,bottom-height+14*dpr]);
-      const view=snapshot("role-browser-"+name,probes);
+        [left+width-size,pageProbe],[left+width+5,bottom-size],
+        [left+width-20*dpr,bottom-height+14*dpr],[left+2,bottom-size],[left+width-3,bottom-size],
+        [left-3,bottom-size],[left+width+2,bottom-size]];
+      const corners = [];
+      if (["direct","middle","win"].includes(name) && dpr===1) {
+        const radius = slot.radius;
+        assert.ok(radius>=4 && radius<=24, "the document has rounded corners");
+        for (let y=0; y<=radius; y++) {
+          const dy=Math.max(0,radius-y-.5);
+          const inset=Math.round(radius-Math.sqrt(radius*radius-dy*dy));
+          for (const x of [inset-1,inset]) {
+            corners.push([left+x,bottom-y-1],[left+width-1-x,bottom-y-1]);
+          }
+        }
+      }
+      const view=snapshot("role-browser-"+name,probes.concat(corners));
+      const edgeSamples=view.samples.splice(probes.length);
       const source=view.windows.find(w=>w.hwnd===board.Hwnd);
       const record=results[name]={slot,source,samples:view.samples,viewport:await pageSize()};
       const context=name+": "+JSON.stringify(record);
@@ -529,18 +609,35 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
       assert.deepEqual(source.client,[original.width,original.height],"unchanged native client "+context);
       const colors=[[224,0,140],[0,172,102],[112,34,255]];
       const matches=(sample,rgb)=>sample.rgb.every((c,i)=>Math.abs(c-rgb[i])<35);
+      assert.equal(edgeSamples.length,corners.length);
+      for (const [i,point] of edgeSamples.entries())
+        assert.equal(matches(point,colors[i%2]),i%4>=2,name+" follows both corner arcs at row "+Math.floor(i/4));
+      if (edgeSamples.length) record.cornerRows=edgeSamples.length/4;
+      if (name==="win" || name==="middle") {
+        const button=view.samples[4], initial=results.direct.samples[4];
+        assert.equal(button.root,initial.root,"same native controls through "+name);
+        assert.ok(button.rgb.every((v,i)=>Math.abs(v-initial.rgb[i])<=12),"the glass material stays stable through "+name);
+      }
       for (const [i,color] of colors.entries()) {
         assert.ok(matches(view.samples[i],color),"browser corner "+i+" follows card "+context);
         assert.equal(view.samples[i].root,mirror?view.hostHwnd:board.Hwnd,"input owner "+context);
       }
       const outside=view.samples[3];
+      assert.ok(matches(view.samples[5],colors[0]) && matches(view.samples[6],colors[1]),
+        "both sides of the client meet the visible frame "+context);
+      for (const point of view.samples.slice(7)) {
+        assert.notEqual(point.root,board.Hwnd, "resize margins do not take input");
+        assert.ok(!matches(point,colors[0]) && !matches(point,colors[1]),"the frame clips both client edges");
+      }
       assert.notEqual(outside.root,board.Hwnd,"no input outside Chrome");
       assert.ok(!matches(outside,colors[1]),"no browser pixels extending past the frame "+context);
       if (mirror) {
         assert.equal(source.alpha,0,"the real Chrome window must be hidden on every monitor "+context);
       } else {
         assert.equal(source.alpha,255,"browser visible at 1:1");
-        assert.equal(source.backdrop,observations.browserBefore.backdrop,"browser restored its own backdrop");
+        if (source.raw.Right-source.raw.Left>source.client[0] && observations.browserBefore.backdrop>=2)
+          assert.equal(source.backdrop,1,"the system material cannot draw outside a clipped frame");
+        else assert.equal(source.backdrop,observations.browserBefore.backdrop,"unclipped windows keep their backdrop");
         assert.equal(view.samples[4].owner, await helperPid(), "the floating window menu receives clicks above Chrome");
         assert.ok(Math.abs(source.region.Right-source.region.Left-width)<=1,"interactive region matches actual card");
         const inside=source.edge.find(p=>p.offset<0), outside=source.edge.filter(p=>p.offset>0);
@@ -555,6 +652,22 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
     const centre=await cdp.evalJson("(() => {const r=document.querySelector('.infd-canvas').getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)};})()");
     const pixels=await cdp.evalJson("(()=>{const b=(outerWidth-innerWidth)/2;return {x:screenX+b,y:screenY+outerHeight-innerHeight-b,d:devicePixelRatio}})()");
     const position=point=>[Math.round((pixels.x+point.x)*pixels.d),Math.round((pixels.y+point.y)*pixels.d)].map(String);
+    const controls = () => cdp.evalJson(`(() => {
+      const r = document.querySelector('[data-card="${original.card}"] [data-caption-controls]').getBoundingClientRect();
+      return [r.width,r.height].map(Math.round);
+    })()`);
+    const originalControls = await controls();
+    await mouse("mousePressed",{...centre,button:"middle",buttons:4,clickCount:1});
+    await delay(150);
+    await checkComposition("middle",false);
+    await mouse("mouseReleased",{...centre,button:"middle",buttons:0,clickCount:1});
+    assert.deepEqual(results.middle.slot.origin,original.origin);
+    await fixtureCommand("hold-view",...position(centre));
+    await wait(()=>cdp.evalJson("!!document.querySelector('.infd-canvas[data-win]')"),"Win shows directions");
+    await delay(230);
+    await checkComposition("win",(await geometry(board.Hwnd)).mirrored);
+    assert.deepEqual(results.win.slot.origin,original.origin);
+    assert.deepEqual(await controls(),originalControls,"holding Win leaves controls at the same screen size");
     for (const percent of [55,17,37]) {
       const target=percent/100;
       // Hold the modifier throughout navigation, including the edge pan.
@@ -569,6 +682,8 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
       assert.ok(Math.abs(await scale()-target)<=0.001,"reproduced "+percent+"% zoom");
       await delay(220);
       await checkComposition(String(percent),true);
+      if (results[percent].slot.width >= (originalControls[0]+4)*results[percent].slot.dpr)
+        assert.deepEqual(await controls(),originalControls, "controls keep their screen size at "+percent+"%");
       if (percent===55) {
         // Pan across the desktop edge and back without modifying the layout.
         // The remaining strip must be a crop, not a squeezed copy of Chrome.
@@ -621,13 +736,15 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
     await checkComposition("returned",true);
     const release={x:centre.x+49,y:centre.y-16};
     await mouse("mouseMoved",release);
-    const underPointer=results.returned.slot.origin.map((v,i)=>((i?release.y:release.x)-v)/results.returned.slot.zoom);
+    const point=[release.x,release.y];
+    assert.ok(results.returned.slot.origin.every((v,i)=>point[i]>=v && point[i]<v+results.returned.slot.frame[i]),
+      "the final pointer is inside the Chrome preview");
     await fixtureCommand("end-view-wheel",...position(release));
     await wait(async()=>await scale()===1, "Win release returns to native size after the edge pan and title drag");
     const restored=await hit(board.Hwnd);
-    const centred=restored.origin.map((v,i)=>v+underPointer[i]);
-    assert.ok(Math.abs(centred[0]-centre.x)<=1 && Math.abs(centred[1]-centre.y)<=1, "the final pointer target reaches canvas center");
-    observations.returnedFocus={release,underPointer,centred,centre};
+    const centred=restored.origin.map((v,i)=>v+restored.frame[i]/2);
+    assert.ok(Math.abs(centred[0]-centre.x)<=1 && Math.abs(centred[1]-centre.y)<=1, "the window under the pointer reaches canvas center");
+    observations.returnedFocus={release,centred,centre};
     await checkComposition("restored",false);
     assert.deepEqual(await browser.evalJson("resizes"),[],"even transient canvas gestures must not resize the Chrome document");
     steps.push("Verified Chrome 55%, 17%, 37%, title drag and return to 1:1 with live pixels, input ownership, native client dimensions and no page reflow");
@@ -664,6 +781,25 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
     steps.push("Opened a separate browser window and closed just that window without changing the editor, issue draft or original windows");
     await wake(); await click("button","查看全部");
     await wait(()=>cdp.evalJson("!document.querySelector('.infd-canvas[data-zooming]')"),"settled after closing the duplicate");
+    const explorer = records().find(r=>r.Hwnd===folder.hwnd);
+    const more = id => click('[data-card]:has([data-window-slot="'+id+'"]) button[aria-label^="更多操作"]');
+    await more(explorer.ObjectId);
+    await click("#infd-menu button","复制窗口");
+    const copy = await wait(()=>records().find(r=>r.App===explorer.App && !identities.includes(r.ObjectId)),
+      "second independent Explorer window");
+    assert.ok(!stock.some(r=>r.hwnd===copy.Hwnd), "a copy must not adopt a different open folder");
+    await wait(()=>registerFolderCopy(folder, copy.Hwnd), "both Shell views point to the same test directory");
+    await wake(); await click("button","查看全部");
+    await wait(async()=>await settled() && await geometry(copy.Hwnd) && await geometry(folder.hwnd),
+      "both folder views are on the canvas");
+    observations.folderPair=snapshot("role-folder-pair");
+    await more(copy.ObjectId);
+    await click("#infd-menu button","关闭窗口");
+    await wait(()=>!records().some(r=>r.Hwnd===copy.Hwnd), "closed the duplicate folder");
+    assert.deepEqual(records().map(r=>r.ObjectId).sort(),identities);
+    await wake(); await click("button","查看全部");
+    await wait(async()=>await settled() && await geometry(folder.hwnd), "the original folder remains available");
+    steps.push("Opened the same directory twice and closed the new view independently");
     const cards = () => cdp.evalJson(`[...document.querySelectorAll('.infd-card[data-kind=window]')].map(c=>({
       id:c.dataset.card,title:c.ariaLabel,position:[c.style.left,c.style.top],size:[c.style.width,c.style.height]})).sort((a,b)=>a.id.localeCompare(b.id))`);
     await cardButton(board,"更多操作 · "+board.Title);

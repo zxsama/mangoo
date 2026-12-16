@@ -17,7 +17,6 @@ async function checkSceneMotion({cdp, click, wait, run, app, pid, fixtureCommand
   if (!live) await click("button","查看全部");
   await wait(()=>cdp.evalJson(`!document.querySelector('[data-zooming]') &&
     document.querySelectorAll('[data-map-slot]').length===2 && document.querySelectorAll('[data-window-slot]').length===2`),"two live previews");
-  await click("button","漫游画布");
   await delay(320);
   // Keep the map and the tops of the applications within one short screen read.
   const at = await cdp.evalJson("document.querySelector('.infd-map').getBoundingClientRect().toJSON()");
@@ -30,14 +29,13 @@ async function checkSceneMotion({cdp, click, wait, run, app, pid, fixtureCommand
   }
   await wait(()=>cdp.evalJson("document.querySelector('.infd-minimap').dataset.corner==='top-left'"),"top left map");
   await delay(220);
-  if (live) {
-    await click("button","漫游画布");
-    await delay(420);
-  }
+  if (live) await delay(420);
   const { probes, ratio } = await cdp.evalJson(`(() => {
     const mark=document.createElement("span");
     mark.id="scene-marker";
-    mark.style.cssText="position:absolute;left:45%;top:80px;background:#165bff;width:18px;height:14px;z-index:80";
+    // Expose a stale top edge after a short downward pan. Leave room for
+    // the upward pass to clear the toolbar at the end of its travel.
+    mark.style.cssText="position:absolute;left:45%;top:${live || direction < 0 ? 80 : 8}px;background:#165bff;width:18px;height:14px;z-index:80";
     document.querySelector(${live ? "'.infd-canvas'" : "'[data-kind=library]'"}).append(mark);
     // Green marks the original, red the split. The two can also share a column.
     const cards=${JSON.stringify(documents)}.map(id=>document.querySelector('[data-card="'+CSS.escape(id)+'"]'));
@@ -53,12 +51,15 @@ async function checkSceneMotion({cdp, click, wait, run, app, pid, fixtureCommand
       view.left+22, view.top-14, b.top-12, c.top+c.height/2, d.top+d.height/2]
       .map(v=>Math.round(v*devicePixelRatio)), ratio: m.width/a.width };
   })()`);
+  // Wait for the reference pixel to be painted even when software
+  // compositing takes longer than the setup interval.
+  await cdp.evalJson("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))");
   await delay(120);
   if (direction < 0) for (const i of [1,3,11]) probes[i] -= 48;
   await fixtureCommand("sample-"+sample, String(app.pid), ...probes.map(String), String(pid));
   await delay(100);
   const point = (type,dy) => cdp.send("Input.dispatchMouseEvent", {
-    type, button:"left", buttons:type==="mouseReleased"?0:1, x:650, y:314+direction*dy, clickCount:1
+    type, button:"middle", buttons:type==="mouseReleased"?0:4, x:650, y:314+direction*dy, clickCount:1
   });
   if (hostDrag) {
     const targets = await cdp.evalJson(`(() => {
@@ -134,12 +135,15 @@ async function checkSceneMotion({cdp, click, wait, run, app, pid, fixtureCommand
   assert.ok(motion.positions>=8 && motion.placements>=8 &&
     maximum("clients")<=1 && maximum("captions")<=1 &&
     maximum("map")<=1 && maximum("strips")<=1, JSON.stringify({sample,...motion}));
-  if (!live) await click("button","漫游画布");
+  assert.ok(await cdp.evalJson("!document.querySelector('.infd-canvas[data-roaming]')"),"no lingering hand mode");
   steps.push(sample+": both applications, glass captions, workspace and map tracked the same movement");
 }
 
-async function checkDragOutcomes({cdp, wait, run, app, fixtureCommand, observations, steps}) {
-  const shell = () => cdp.evalJson("({x:screenX,y:screenY,w:outerWidth,h:outerHeight,work:[screen.availWidth,screen.availHeight]})");
+async function checkDragOutcomes({cdp, wait, run, app, fixtureCommand, libraryFrame, observations, steps}) {
+  const shell = async () => ({
+    ...await cdp.evalJson("({x:screenX,y:screenY,w:outerWidth,h:outerHeight,work:[screen.availWidth,screen.availHeight]})"),
+    physical:libraryFrame(),
+  });
   const frame = () => fs.readFileSync(path.join(run,"fixture","status"),"utf8").split("\n")[2].split(",").map(Number);
   async function drag(which) {
     const point = await cdp.evalJson(`(() => {
@@ -155,14 +159,14 @@ async function checkDragOutcomes({cdp, wait, run, app, fixtureCommand, observati
   assert.deepEqual(cancel,start,"Escape cancelled a real drag");
   await wait(()=>frame().every((n,i)=>n===editor[i]),"native window back after Escape");
   const busy=await drag("busy");
-  const dx=busy.x-start.x;
-  assert.ok(dx>=80 && dx<=100 && start.y===busy.y,"the shell moved while the two clients were busy");
+  const dx=busy.physical[0]-start.physical[0];
+  assert.ok(dx>=80 && dx<=100 && start.physical[1]===busy.physical[1],"the shell moved while the two clients were busy");
   const restored=await wait(()=>{
     const [x,y,w,h]=frame();
     return x===editor[0]+dx && y===editor[1] && w===editor[2] && h===editor[3] && [x,y,w,h];
   },"the busy client caught up at the original size");
   const recovered=await drag("recover");
-  assert.ok(recovered.x-busy.x>=80 && recovered.y===busy.y, "the stationary pointer held the drag until recovery");
+  assert.ok(recovered.physical[0]-busy.physical[0]>=80 && recovered.physical[1]===busy.physical[1], "the stationary pointer held the drag until recovery");
   const snap=await drag("snap");
   assert.ok(snap.w>=snap.work[0]-1 && snap.h>=snap.work[1]-1,"top edge maximized the workspace");
   observations.dragOutcomes={start,cancel,busy,editor,restored,recovered,snap};
@@ -175,7 +179,6 @@ async function checkSceneZoom({cdp,click,wait,run,app,fixtureCommand,observation
   await fixtureCommand("activate-host",String(app.pid));
   await click("button","查看全部");
   await wait(()=>cdp.evalJson("!document.querySelector('[data-zooming]') && document.querySelectorAll('[data-window-slot]').length===2"),"two visible applications");
-  await click("button","漫游画布");
   await delay(350);
   const view = () => cdp.evalJson(`(() => {
     const el=document.querySelector('.infd-canvas');
@@ -192,12 +195,15 @@ async function checkSceneZoom({cdp,click,wait,run,app,fixtureCommand,observation
     // Align the shared edge with the return anchor. Measure the whole trip,
     // including the change from native input to thumbnails and back.
     const pan=(type,x,y)=>cdp.send("Input.dispatchMouseEvent",{
-      type,button:"left",buttons:type==="mouseReleased"?0:1,clickCount:1,x,y
+      type,button:"middle",buttons:type==="mouseReleased"?0:4,clickCount:1,x,y
     });
     await pan("mousePressed",a.left,(a.bottom+b.top)/2);
     await pan("mouseMoved",cx,cy);
     await pan("mouseReleased",cx,cy);
-    await click("button","漫游画布");
+    if (process.argv.includes("--slow-placement")) {
+      await delay(220);
+      await fixtureCommand("slow-placement");
+    }
     await delay(400);
   }
   const before=await view();
@@ -208,19 +214,15 @@ async function checkSceneZoom({cdp,click,wait,run,app,fixtureCommand,observation
     assert.equal(before.zoom,1);
     assert.ok(Math.abs(a.left-before.center[0])<1 && Math.abs((a.bottom+b.top)/2-before.center[1])<1);
   }
-  const x=Math.round(a.left), y=Math.round((a.bottom+b.top)/2);
+  const x=a.left, y=(a.bottom+b.top)/2;
   const band=[x-10,y-62,Math.min(before.width-x+8,Math.max(a.width,b.width)+20),124]
     .map(v=>String(Math.round(v*before.ratio)));
   const reduced=await cdp.evalJson("matchMedia('(prefers-reduced-motion: reduce)').matches");
   if (reduced) await cdp.send("Emulation.setEmulatedMedia",{features:[{name:"prefers-reduced-motion",value:"no-preference"}]});
-  await fixtureCommand("sample-wheel",String(app.pid),...band,...(handoff?["handoff"]:[]));
+  await fixtureCommand("sample-wheel",String(app.pid),...band,
+    ...[x,y].map(v=>String(Math.round(v*before.ratio))),
+    ...(handoff?["handoff",process.argv.includes("--quick-wheel")?"immediate":"normal"]:[]));
   const file=path.join(run,"fixture",handoff?"handoff.csv":"wheel.csv");
-  const updates=[];
-  for(let n=0;n<18 && !fs.existsSync(file);n++) {
-    await delay(78);
-    updates.push(cdp.send("Input.dispatchMouseEvent",{type:"mouseWheel",deltaX:0,deltaY:19,x,y}));
-  }
-  await Promise.all(updates);
   const rows=await wait(()=>{
     const csv=fs.readFileSync(file,"utf8").trim();
     return csv && csv.split(/\r?\n/).map(line=>line.split(",").map(Number));
@@ -242,10 +244,168 @@ async function checkSceneZoom({cdp,click,wait,run,app,fixtureCommand,observation
   assert.ok(movement.positions>=10 && !movement.missing && !movement.reversals &&
     movement.drift<=1 && movement.widthError<=3,JSON.stringify(movement));
   await wait(()=>cdp.evalJson("!!document.querySelector('.infd-canvas[data-zoom=\"1\"]:not([data-zooming])')"),"wheel settles at native size");
-  assert.deepEqual((await view()).sizes,before.sizes,"zoom preserved both application viewports");
+  const after=await view();
+  assert.deepEqual(after.sizes,before.sizes,"zoom preserved both application viewports");
+  if (!handoff) assert.ok(after.slots.some(r=>Math.abs(r.left+r.width/2-after.center[0])<=1 &&
+    Math.abs(r.top+r.height/2-after.center[1])<=1),"release centers one of the two adjacent windows");
   if (reduced) await cdp.send("Emulation.setEmulatedMedia",{features:[]});
-  if (!handoff) await click("button","漫游画布");
-  steps.push((handoff?"Native handover: ":"")+"Wheel zoom kept the common edge fixed, scaled both application surfaces and restored their original sizes");
+  assert.ok(await cdp.evalJson("!document.querySelector('.infd-canvas[data-roaming]')"),"wheel returns to direct input");
+  if (!observations[handoff?"zoomRounds":"overviewRounds"]?.length)
+    steps.push((handoff?"Native handover: ":"")+"Wheel zoom kept the common edge fixed, scaled both application surfaces and restored their original sizes");
+}
+
+async function checkWidgetPan({app, cdp, click, wait, run, fixtureCommand, observations, steps}) {
+  await fixtureCommand("widget-colors");
+  await click("button","漫游画布");
+  const probes = await cdp.evalJson(`(() => {
+    const widgets = [document.querySelector('[data-kind=library]'),document.querySelector('[data-kind=launcher]'),
+      ...document.querySelectorAll('[data-kind=window]:not([data-hosted])')];
+    const markers = widgets.map(el => {
+      const mark = document.createElement("span");
+      mark.className = "widget-probe";
+      mark.style.cssText = "position:absolute;left:40%;top:62px;background:#165bff;width:18px;height:14px;z-index:80;pointer-events:none";
+      el.append(mark);
+      return mark;
+    });
+    return [document.querySelector('[data-window-slot]'),...markers].flatMap(el => {
+      const box = el.getBoundingClientRect();
+      return [box.x+box.width/2,box.y].map(point=>Math.round(point*devicePixelRatio));
+    });
+  })()`);
+  assert.equal(probes.length,10,"one editor, a library, a launcher and two waiting windows");
+  await delay(260);
+  await fixtureCommand("sample-widgets",String(app.pid),...probes.map(String));
+  await delay(130);
+  const point = (type,y) => cdp.send("Input.dispatchMouseEvent", {
+    type,button:"middle",buttons:type==="mouseReleased"?0:4,x:540,y:350+y,clickCount:1
+  });
+  await point("mousePressed",0);
+  for (const dy of [6,12,19,24,30,36,42,47,52,58,64,60,54,48,42,36,30,24,18,12,6,0]) {
+    await point("mouseMoved",dy);
+    await delay(25);
+  }
+  await point("mouseReleased",0);
+  await fixtureCommand("end-widgets");
+  const file = path.join(run,"fixture","widgets.csv");
+  const rows = await wait(() => {
+    if (!fs.existsSync(file)) return;
+    const data = fs.readFileSync(file,"utf8").trim();
+    if (data) return data.split(/\r?\n/).map(row=>row.split(",").map(Number));
+  },"widget motion frames");
+  await cdp.evalJson("document.querySelectorAll('.widget-probe').forEach(el=>el.remove())");
+  assert.ok(await cdp.evalJson("!document.querySelector('.infd-canvas[data-roaming]')"),"bearings leave direct input enabled");
+  await click("button","漫游画布");
+  assert.ok(rows.every(row=>row.length===5 && row.every(y=>y>0)),"all five surfaces stay visible");
+  const first=rows[0];
+  const errors=first.slice(1).map((start,i)=>Math.max(...rows.map(row=>Math.abs(row[i+1]-start-row[0]+first[0]))));
+  const motion=observations.widgetPan={frames:rows.length,positions:new Set(rows.map(r=>r[0])).size,
+    library:errors[0],launcher:errors[1],waiting:errors.slice(2)};
+  const tones=fs.readFileSync(path.join(run,"fixture","widget-tones.csv"),"utf8").trim().split(/\r?\n/).map(row=>row.split(",").map(Number));
+  assert.equal(tones.length,rows.length);
+  motion.brightnessChange=Math.max(...tones.flatMap(row=>row.map((value,i)=>Math.abs(value-tones[0][i]))));
+  assert.ok(motion.brightnessChange<10, "widget chrome stayed at its initial brightness: "+JSON.stringify(motion));
+  assert.ok(motion.positions>=8 && Math.max(...errors)<=1,JSON.stringify(motion));
+  assert.deepEqual(rows.at(-1),first,"all surfaces returned to their original positions");
+  steps.push("A library, launcher and both closed group members tracked the native editor through a pan and reversal");
+}
+
+async function checkWindowGroup({app, cdp, click, wait, run, cards, fixtureCommand, disposeApplications, observations, steps}) {
+  const exe=path.join(run,"workpad.exe");
+  fs.copyFileSync(path.join(run,"fixture.exe"),exe,fs.constants.COPYFILE_EXCL);
+  const members = () => cards().filter(c=>c.app?.toLowerCase()==="workpad");
+  const slots = () => members().map(({ id,bundle,bundleColor,x,y,width,height })=>({id,bundle,bundleColor,x,y,width,height}));
+  const settled = () => cdp.evalJson("!document.querySelector('[data-navigating],[data-zooming]')");
+  async function capture(name, prompt = false) {
+    await wait(settled, "settled group view");
+    await wait(async () => await cdp.evalJson("!!document.querySelector('#infd-close-group-title')") === prompt,
+      "group prompt visibility");
+    await cdp.send("Runtime.evaluate", { awaitPromise: true, expression: `(async () => {
+      const tick = () => new Promise(resolve => requestAnimationFrame(resolve));
+      await tick();
+      const opening = document.getAnimations().filter(a => a.effect?.getComputedTiming().endTime < 600);
+      await Promise.allSettled(opening.map(a => a.finished));
+      await tick();
+      await tick();
+    })()` });
+    await fixtureCommand("capture-workspace",String(app.pid),name);
+  }
+  for (let i=0;i<2;i++) {
+    const child = spawn(exe, [], {stdio:"ignore"});
+    disposeApplications.push(()=>{ if(child.exitCode===null) child.kill(); });
+    await wait(()=>members().length===i+1,"collect independent editors");
+  }
+  await fixtureCommand("activate-host",String(app.pid));
+  await click("button","查看全部");
+  await wait(settled,"overview after collection");
+  for (const [i,{id}] of members().entries()) await click('[data-card="'+id+'"] .infd-window-grip',null,i ? 2 : 0);
+  for(const type of ["keyDown","keyUp"]) await cdp.send("Input.dispatchKeyEvent",
+    {type,key:"G",code:"KeyG",windowsVirtualKeyCode:71,modifiers:8});
+  await wait(()=>members().length===2 && members().every(c=>c.bundle && c.target?.id),"group launch targets saved");
+  assert.ok(await cdp.evalJson(`!!document.querySelector('.infd-bundle[data-active=true]') &&
+    !document.querySelector('[data-bundle][data-selected=true]')`),"Shift+G selects the group frame only");
+  const menu = async label => {
+    await click(".infd-bundle-bar button");
+    await click("button",label);
+  };
+  await menu("组颜色");
+  await click("button","薄荷");
+  await wait(()=>members().every(c=>c.bundleColor==="#44b999"),"apply the group tint");
+  await menu("对齐组内窗口");
+  await click("button","横向排齐");
+  await wait(()=>members()[0].y===members()[1].y,"align the two applications");
+  await click("button","查看全部");
+  await wait(settled,"fit both group members");
+  const before=slots();
+  assert.equal(before[0].bundle,before[1].bundle);
+  const first=before.toSorted((a,b)=>a.x-b.x);
+  assert.ok(first[0].x+first[0].width<=first[1].x);
+  await capture("group-before");
+  const {start, end}=await cdp.evalJson(`(() => {
+    const target=document.querySelector('[data-bundle] [data-window-slot]').getBoundingClientRect();
+    const area=document.querySelector('.infd-canvas').getBoundingClientRect();
+    const end={x:target.left+target.width*.6,y:target.top+target.height*.6};
+    for(let y=area.top+16;y<area.bottom-12;y+=32) for(let x=area.left+16;x<area.right-12;x+=32) {
+      if(Math.abs(end.x-x)<160 || Math.abs(end.y-y)<100) continue;
+      const hit=document.elementFromPoint(x,y);
+      if(hit?.matches('.infd-canvas,.infd-world')) return {start:{x,y},end};
+    }
+  })()`);
+  const pointer = (type,p)=>cdp.send("Input.dispatchMouseEvent", {
+    type,button:"left",buttons:type==="mouseReleased"?0:1,clickCount:1,...p
+  });
+  await pointer("mousePressed",start);
+  for(let i=1;i<=8;i++) {
+    await pointer("mouseMoved",{x:start.x+(end.x-start.x)*i/8,y:start.y+(end.y-start.y)*i/8});
+    await delay(25);
+  }
+  await wait(()=>cdp.evalJson("!!document.querySelector('[data-native-marquee] .infd-selection-total')"),"marquee presented above clients");
+  await delay(120);
+  await fixtureCommand("capture-workspace",String(app.pid),"group-marquee");
+  await pointer("mouseReleased",end);
+  await wait(()=>cdp.evalJson("!document.querySelector('[data-native-marquee],.infd-box')"),"marquee released");
+  assert.deepEqual(slots(),before);
+  steps.push("Marquee moved over running windows on an independent outline and released without resizing a member");
+  const close = async () => {
+    await menu("关闭组内窗口…");
+    await capture("group-prompt",true);
+    await click("button","关闭窗口");
+    await wait(()=>cdp.evalJson("document.querySelectorAll('.infd-placeholder').length===2 && document.querySelectorAll('[data-window-slot]').length===1"),
+      "only the two disposable clients close");
+  };
+  await close();
+  assert.deepEqual(slots(),before);
+  await capture("group-waiting");
+  await checkWidgetPan({app,cdp,click,wait,run,fixtureCommand,observations,steps});
+  await menu("启动整组");
+  await wait(()=>cdp.evalJson("document.querySelectorAll('[data-window-slot]').length===3 && !document.querySelector('.infd-placeholder,[data-zooming]')"),
+    "both clients returned to their slots",20000);
+  await wait(()=>members().length===2 && cards().length===3,"no second automatic copy");
+  assert.ok(members().every(c=>c.sourceTitle && c.name===c.sourceTitle),"automatic titles follow each new window");
+  assert.deepEqual(slots(),before);
+  await capture("group-restored");
+  observations.group={before,after:slots()};
+  await close();
+  steps.push("A tinted group aligned, closed and reopened two separate windows of one application with the unrelated editor untouched");
 }
 
 async function checkFiles(cdp, click, wait, run, layout, steps) {
@@ -306,18 +466,69 @@ export async function checkArrivals({cdp, click, wait, run, app, fixtureCommand,
   const fullscreen = process.argv.includes("--fullscreen-motion");
   if (fullscreen) {
     await click("button","全屏画布");
-    await wait(()=>cdp.evalJson(`!!document.querySelector(".infd-toolbar[data-fullscreen]") &&
-      Math.abs(innerWidth-screen.width)<=1 && Math.abs(innerHeight-screen.height)<=1`),"fullscreen canvas");
+    await wait(()=>cdp.evalJson(`!!document.querySelector(".infd-toolbar[data-fullscreen]")`),"fullscreen canvas");
     await delay(500);
     observations.largeHost=await cdp.evalJson(`({size:[innerWidth,innerHeight],ratio:devicePixelRatio,
       screen:[screen.width,screen.height],origin:[screenX,screenY]})`);
+    // Read all three physical rectangles directly. Chromium rounds innerHeight
+    // to whole CSS pixels and can apply a forced scale twice to screen.width.
+    const host=observations.largeHost;
+    host.display=libraryFrame("display");
+    host.physical=libraryFrame();
+    host.client=libraryFrame("client");
+    assert.deepEqual(host.physical,host.display,"fullscreen host matches physical monitor");
+    assert.deepEqual(host.client,host.display,"fullscreen content covers physical monitor");
   }
-  const scene={cdp,click,wait,run,app,pid,fixtureCommand,observations,steps,documents:[owner.id,split.id]};
-  if (process.argv.includes("--scene-zoom")) await checkSceneZoom(scene);
-  const liveTitle=process.argv.includes("--live-title");
-  if (liveTitle || process.argv.includes("--live-zoom")) await checkSceneZoom(scene,true);
+  const scene={cdp,click,wait,run,app,pid,fixtureCommand,libraryFrame,observations,steps,documents:[owner.id,split.id]};
+  function passes(option) {
+    const arg=process.argv.find(value=>value.startsWith(option+"="));
+    if (!arg) return 0;
+    const count=Number(arg.slice(option.length+1));
+    assert.ok(Number.isInteger(count) && count>=1 && count<=20,option+" accepts 1 to 20 passes");
+    return count;
+  }
+  const titlePasses=passes("--live-title");
+  const liveTitle=titlePasses>0 || process.argv.includes("--live-title");
+  for (const flag of ["--scene-zoom","--live-zoom"]) {
+    const handoff=flag==="--live-zoom";
+    const rounds=passes(flag);
+    if (!rounds) {
+      if (process.argv.includes(flag) || (handoff && liveTitle)) await checkSceneZoom(scene,handoff);
+      continue;
+    }
+    const samples=observations[handoff?"zoomRounds":"overviewRounds"]=[];
+    const files=handoff ? /^handoff(?:-\d+\.png|\.csv)$/ : /^wheel(?:-\d+\.png|\.csv)$/;
+    const folder=path.join(run,"fixture");
+    for (let i=0;i<rounds;i++) {
+      await checkSceneZoom(scene,handoff);
+      const measurement=handoff ? observations.handoffMotion : observations.wheelMotion;
+      samples.push(measurement);
+      console.log((handoff?"cycle ":"overview ")+i+": "+JSON.stringify(measurement));
+      for (const file of fs.readdirSync(folder)) {
+        if (files.test(file))
+          fs.renameSync(path.join(folder,file),path.join(folder,"test-"+i+"-"+file));
+      }
+    }
+  }
   if (liveTitle) {
-    await checkSceneMotion(scene,"live");
+    const before=libraryFrame();
+    if (titlePasses) observations.titleRounds=[];
+    for (let i=0; i<(titlePasses || 1); i++) {
+      if (i) {
+        assert.deepEqual(libraryFrame(...before),before);
+        await delay(440);
+      }
+      await checkSceneMotion(scene,"live");
+      const after=libraryFrame();
+      assert.deepEqual(after.slice(2),before.slice(2),"live title drag kept the physical width and height");
+      assert.equal(after[1]-before[1],observations.liveMotion.distance,"physical and visible release positions match");
+      if (titlePasses) {
+        observations.titleRounds.push(observations.liveMotion);
+        const folder=path.join(run,"fixture");
+        fs.renameSync(path.join(folder,"live.csv"),path.join(folder,"run-"+i+"-live.csv"));
+        console.log("title "+i+": "+JSON.stringify(observations.liveMotion));
+      }
+    }
     await checkDragOutcomes(scene);
   }
   if (process.argv.includes("--title-motion")) {
@@ -333,8 +544,19 @@ export async function checkArrivals({cdp, click, wait, run, app, fixtureCommand,
     observations.dragPixels = {before, after};
     assert.deepEqual(after.slice(2), before.slice(2), "title drag kept the physical width and height");
   }
-  if (process.argv.includes("--scene-motion")) {
-    for (const sample of ["scene","rapid","upward","reversal"]) await checkSceneMotion(scene,sample);
+  const panPasses = passes("--scene-motion");
+  if (panPasses || process.argv.includes("--scene-motion")) {
+    const folder = path.join(run, "fixture");
+    if (panPasses) observations.panRounds = [];
+    for (let i = 0; i < (panPasses || 1); i++) {
+      for (const sample of ["scene","rapid","upward","reversal"]) {
+        await checkSceneMotion(scene, sample);
+        if (panPasses) {
+          observations.panRounds.push({ sample, ...observations[sample+"Motion"] });
+          fs.renameSync(path.join(folder, sample+".csv"), path.join(folder, "run-"+i+"-"+sample+".csv"));
+        }
+      }
+    }
   }
   if (fullscreen) {
     await click("button","退出全屏");
@@ -345,8 +567,12 @@ export async function checkArrivals({cdp, click, wait, run, app, fixtureCommand,
   await wait(()=>cards().length===1,"closed split removed");
   assert.deepEqual(cards()[0],owner);
   steps.push("Auto editor, floating native maximize and restore, modal input, independent split and cleanup");
+  if (process.argv.includes("--group-workflow"))
+    return checkWindowGroup({app,cdp,click,wait,run,cards,fixtureCommand,disposeApplications,observations,steps});
 
-  const chrome = process.env.MANGOO_ROLE_BROWSER || "C:\\ChromeInstall\\chrome.exe";
+  const chrome = process.env.MANGOO_ROLE_BROWSER;
+
+  assert.ok(chrome, "Set MANGOO_ROLE_BROWSER to the browser executable.");
   const port = await availableLoopbackPort(0);
   const pages = ["Materials board","Independent review"].map(title=>{
     const file = path.join(run,title+".html");

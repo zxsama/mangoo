@@ -169,6 +169,9 @@ export async function checkCanvasApplications({cdp,click,wait,run,control,state,
   if (revokeDuringDrag) {
     observations.releaseReceipt=await wait(async()=>{const l=await api("/host/workspace-leases/com.mangoo.infinite-desktop");return !l.pendingCount && l.lastRelease;},
       "drag-time revocation receipt");
+    const outcomes=observations.releaseReceipt.outcomes;
+    assert.equal(new Set(outcomes.map(o=>o.objectId)).size,3,"all three live windows were released");
+    assert.ok(outcomes.every(o=>o.status==="left-in-windows"),"no live window was repositioned under the held file");
     steps.push("Revoked the plugin while a real OLE text-file drop was held, then verified one delivery and matching content after mouse release");
     return;
   }
