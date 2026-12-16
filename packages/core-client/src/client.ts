@@ -70,6 +70,8 @@ import type {
   PluginHealthResponse,
   PluginVersionRequest,
   RenameRequest,
+  CreateWebLinkRequest,
+  WebLinkCreated,
   RootRecord,
   ScanTaskRequest,
   SearchParams,
@@ -949,6 +951,12 @@ export function createCoreClient(config: CoreClientConfig) {
       request<Page<MediaRecord>>(`/search${searchQuery(params)}`, {
         requestPriority: options.requestPriority ?? "navigation",
         signal: options.signal
+      }),
+    createWebLink: (folderId: number, body: CreateWebLinkRequest, options: CoreRequestOptions & { contextRevision: number }) =>
+      request<WebLinkCreated>(`/folders/${folderId}/web-links`, {
+        method: "POST", signal: options.signal, requestPriority: options.requestPriority ?? "interactive",
+        headers: { "x-mangoo-context-revision": String(options.contextRevision) },
+        body: JSON.stringify(body)
       }),
     renameFileOp: (body: RenameRequest) =>
       request<FileOperationRecord>("/file-ops/rename", {

@@ -16,6 +16,8 @@
 
 mod journal;
 mod platform;
+mod web_link;
+pub(crate) use web_link::{create_web_link, CreateWebLinkRequest, WebLinkCreated};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -986,6 +988,71 @@ mod tests {
                 .unwrap(),
             asset
         );
+    }
+
+    #[test]
+    fn web_link_creates_one_indexed_shortcut_and_preserves_existing_content() {
+        let env = TestEnv::new("web_link");
+        let folder = env.add_folder(env.root_folder_id, "links");
+        let database = env.database.lock().unwrap();
+        let save = |address: &str| {
+            create_web_link(
+                &database,
+                folder,
+                CreateWebLinkRequest {
+                    name: "资料 1".into(),
+                    address: address.into(),
+                },
+            )
+        };
+        let link = save("https://example.org/中文?x=1&y=2").unwrap();
+        assert_eq!(link.name, "资料 1.url");
+        let indexed = database.get_media(link.file_id.unwrap()).unwrap().unwrap();
+        assert_eq!(indexed.name, link.name);
+        assert_eq!(indexed.folder_id, folder);
+        let dir = env.root_path.join("links");
+        let conflict = save("https://example.net/").err().unwrap();
+        assert_eq!(conflict.code, FsOpsErrorCode::NameConflict);
+        assert_eq!(stdfs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(
+            stdfs::read_to_string(dir.join(link.name)).unwrap(),
+            "[InternetShortcut]\r\nURL=https://example.org/%E4%B8%AD%E6%96%87?x=1&y=2\r\n"
+        );
+    }
+
+    #[test]
+    fn web_link_rejects_invalid_names_and_addresses_before_creating_files() {
+        let env = TestEnv::new("web_link_invalid");
+        let database = env.database.lock().unwrap();
+        let save = |name: &str, address: &str| {
+            create_web_link(
+                &database,
+                env.root_folder_id,
+                CreateWebLinkRequest {
+                    name: name.into(),
+                    address: address.into(),
+                },
+            )
+        };
+        for name in ["", ".", "CON", "a>", "../bad", "bad\\name", "ending."] {
+            assert_eq!(
+                save(name, "https://example.org/").err().unwrap().code,
+                FsOpsErrorCode::InvalidName
+            );
+        }
+        for address in [
+            "",
+            "file:///invalid",
+            "https://user@example.org",
+            "https://example.org/\r\nA=B",
+            "https://example.org\\test",
+        ] {
+            assert_eq!(
+                save("ok", address).err().unwrap().code,
+                FsOpsErrorCode::InvalidRequest
+            );
+        }
+        assert_eq!(stdfs::read_dir(&env.root_path).unwrap().count(), 0);
     }
 
     #[test]

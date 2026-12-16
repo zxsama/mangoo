@@ -141,6 +141,8 @@ export type {
   PluginHealthResponse,
   PluginDiagnosticsResponse,
   RenameRequest,
+  CreateWebLinkRequest,
+  WebLinkCreated,
   RootRecord,
   ScanTaskRequest,
   ScanSummary,

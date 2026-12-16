@@ -83,6 +83,7 @@ const expectedAxumRoutes = [
   "/api/roots/:root_id",
   "/api/folders/:folder_id/children",
   "/api/folders/:folder_id/ancestors",
+  "/api/folders/:folder_id/web-links",
   "/api/media",
   "/api/media/:file_id",
   "/api/media/:file_id/position",
@@ -547,6 +548,10 @@ for (const value of [
   if (!thumbnailOperation.includes(value)) {
     fail(`OpenAPI GET /media/{fileId}/thumbnail missing ${value}`);
   }
+}
+const webLinkOperation = operationBlock("/folders/{folderId}/web-links", "post");
+for (const part of ["operationId: createWebLink", "contextRevision", "CreateWebLinkRequest", "WebLinkCreated", '"201"', '"409"']) {
+  if (!webLinkOperation.includes(part)) fail(`OpenAPI createWebLink missing ${part}`);
 }
 const folderChildrenOperation = operationBlock("/folders/{folderId}/children", "get");
 if (!folderChildrenOperation.includes('"400"') || !folderChildrenOperation.includes("ErrorResponse")) {

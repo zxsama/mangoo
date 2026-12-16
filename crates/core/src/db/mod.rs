@@ -43,12 +43,7 @@ const WAL_AUTOCHECKPOINT_PAGES: i64 = 0;
 const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 const BULK_CHECKPOINT_BYTES: u64 = WAL_JOURNAL_SIZE_LIMIT_BYTES as u64 + 32 * 1024 * 1024;
 pub(crate) const WAL_TRUNCATE_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
-/// `synchronous=NORMAL` (1) is the recommended setting under WAL: it never
-/// corrupts the database and only risks losing the last few *committed*
-/// transactions on OS crash / power loss. Every Mangoo table (thumbnail
-/// blobs, the file index, the task queue) is regenerable by rescanning, so
-/// this trade is safe — and it removes one fsync per commit, the dominant
-/// cost when the worker persists millions of thumbnails one row at a time.
+/// Derived scan and cache writes use NORMAL. User metadata, saved covers and sync records use FULL.
 const SQLITE_SYNCHRONOUS_NORMAL: i64 = 1;
 const SQLITE_SYNCHRONOUS_FULL: i64 = 2;
 /// Negative values are a size in KiB. -65536 → a 64 MiB page cache per
@@ -6896,7 +6891,6 @@ impl Database {
         Ok(self.connection.query_row("SELECT i.content_fingerprint FROM sync_local_file_identities i JOIN files f ON f.asset_uuid=i.asset_uuid WHERE i.last_path=?1 AND i.volume_identity=?2 AND i.file_identity=?3 AND i.source_stamp=?4 AND f.status='active' LIMIT 1", rusqlite::params![path.to_string_lossy(),volume,identity,stamp], |row| row.get(0)).optional()?.flatten())
     }
 
-    #[cfg(test)]
     pub(crate) fn upsert_external_media_file(
         &self,
         file: FileUpsert,

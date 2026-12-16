@@ -251,6 +251,17 @@ describe("createCoreClient", () => {
     assert.equal(recorded.at(-1)!.url, `${BASE_URL}/roots/9/appearance`);
     assert.equal(recorded.at(-1)!.headers["x-mangoo-context-revision"], "7");
   });
+  test("web shortcuts use a folder ID and the captured Library revision", async () => {
+    const saved = { fileId: 17, name: "参考资料.url" };
+    const body = { name: "参考资料", address: "https://example.org/path?q=2" };
+    mockFetch(saved, 201);
+    const result = await client().createWebLink(42, body, { contextRevision: 7 });
+    assert.deepEqual(result, saved);
+    assert.equal(recorded[0].url, `${BASE_URL}/folders/42/web-links`);
+    assert.equal(recorded[0].method, "POST");
+    assert.equal(recorded[0].headers["x-mangoo-context-revision"], "7");
+    assert.deepEqual(JSON.parse(recorded[0].body!), body);
+  });
   test("folder appearance sends a complete pair with the captured context revision", async () => {
     const saved = { id: 42, rootId: 1, parentId: 2, name: "Folder", status: "active", hasChildren: false, mediaCount: 0, fileCount: 0, icon: "future-icon", color: "#abc" };
     mockFetch(saved, 200, { "x-mangoo-context-revision": "99" });

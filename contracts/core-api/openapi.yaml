@@ -1237,6 +1237,29 @@ paths:
         "400": { description: Invalid appearance. }
         "404": { description: Ordinary active folder not found. }
         "409": { description: Active Library context revision changed. }
+  /folders/{folderId}/web-links:
+    post:
+      operationId: createWebLink
+      summary: Save an HTTP or HTTPS link as a new Windows Internet Shortcut in an indexed folder
+      description: Accepts an active folder ID, including the root folder. Does not fetch the page or replace existing files.
+      parameters:
+        - $ref: "#/components/parameters/folderId"
+        - $ref: "#/components/parameters/contextRevision"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateWebLinkRequest" }
+      responses:
+        "201":
+          description: Shortcut saved. A null fileId means the index needs to catch up.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebLinkCreated" }
+        "400": { description: Invalid address or Windows file name. }
+        "404": { description: Folder not found or unavailable. }
+        "409": { description: Duplicate name, unavailable root or stale Library context. }
+        "500": { description: Could not save the shortcut. }
   /folders/{folderId}/children:
     get:
       operationId: listFolderChildren
@@ -5925,6 +5948,27 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/FileOperationRecord"
+    CreateWebLinkRequest:
+      type: object
+      additionalProperties: false
+      required: [name, address]
+      properties:
+        name:
+          type: string
+          description: File name without the .url suffix.
+          minLength: 1
+          maxLength: 251
+        address:
+          type: string
+          format: uri
+          maxLength: 8192
+          description: Absolute HTTP or HTTPS address with no user credentials.
+    WebLinkCreated:
+      type: object
+      required: [name, fileId]
+      properties:
+        name: { type: string }
+        fileId: { type: integer, format: int64, nullable: true }
     RenameRequest:
       type: object
       required: [newName]

@@ -747,6 +747,16 @@ export interface FileOperationsResponse {
   operations: FileOperationRecord[];
 }
 
+export interface CreateWebLinkRequest {
+  name: string;
+  address: string;
+}
+
+export interface WebLinkCreated {
+  name: string;
+  fileId: number | null;
+}
+
 export interface RenameRequest {
   fileId?: number;
   folderId?: number;

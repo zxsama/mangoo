@@ -166,6 +166,7 @@ pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/folders/{folderId}/sort",
     "/api/roots/{rootId}",
     "/api/folders/{folderId}/appearance",
+    "/api/folders/{folderId}/web-links",
     "/api/folders/{folderId}/children",
     "/api/folders/{folderId}/ancestors",
     "/api/browse/status",
@@ -1034,6 +1035,7 @@ pub fn router(state: AppState) -> Router {
             "/api/folders/:folder_id/appearance",
             axum::routing::patch(update_folder_appearance),
         )
+        .route("/api/folders/:folder_id/web-links", post(create_web_link))
         .route(
             "/api/folders/:folder_id/children",
             get(list_folder_children),
@@ -8936,6 +8938,18 @@ async fn retry_task(
             scan: None,
         }),
     ))
+}
+
+async fn create_web_link(
+    State(state): State<AppState>,
+    Path(folder_id): Path<i64>,
+    Json(payload): Json<fsops::CreateWebLinkRequest>,
+) -> ApiResult<(StatusCode, Json<fsops::WebLinkCreated>)> {
+    let saved = run_authoritative_database(state, move |db| {
+        fsops::create_web_link(db, folder_id, payload).map_err(map_fsops_error)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(saved)))
 }
 
 async fn rename_file(
