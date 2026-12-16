@@ -1,4 +1,4 @@
-import type { PlaybackSession } from "@mangoo/core-client";
+import type { MediaRecord, PlaybackSession } from "@mangoo/core-client";
 import { createCoreClient } from "./client";
 
 export interface VideoPlaybackLease {
@@ -6,10 +6,30 @@ export interface VideoPlaybackLease {
   release(): void;
 }
 
+const opening = new Set<Promise<PlaybackSession>>();
+
+async function acquireSession(fileId: number, signal: AbortSignal) {
+  const client = createCoreClient();
+  // Keep obsolete crossings from filling the grant pool while allowing the
+  // active tile to start when both interactive request slots are occupied.
+  while (opening.size >= 3) {
+    await Promise.race(opening).catch(() => undefined);
+    signal.throwIfAborted();
+  }
+  const request = client.createPlaybackSession(fileId, {
+    requestPriority: opening.size < 2 ? "interactive" : "resource"
+  });
+  opening.add(request);
+  try { return await request; }
+  finally { opening.delete(request); }
+}
+
 /** An abortable session lease, deliberately separate from image/Blob caches. */
 export async function createVideoPlaybackLease(fileId: number, signal: AbortSignal, onFailure: () => void, onReplace: (src: string) => void): Promise<VideoPlaybackLease> {
   const client = createCoreClient();
-  let session = await client.createPlaybackSession(fileId, { signal });
+  signal.throwIfAborted();
+  // Collect even a late grant so a fast pointer crossing can revoke it.
+  let session = await acquireSession(fileId, signal);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let released = false;
   const revoke = (id: string) => { void client.revokePlaybackSession(id).catch(() => { /* Server TTL covers a disconnected client. */ }); };
@@ -29,7 +49,7 @@ export async function createVideoPlaybackLease(fileId: number, signal: AbortSign
         // Close to the absolute deadline, acquire a fresh authenticated grant
         // while retaining the same single renderer owner and playback position.
         if (next.renewAfterMs < 10_000) {
-          const replacement = await client.createPlaybackSession(fileId, { signal });
+          const replacement = await acquireSession(fileId, signal);
           if (released || signal.aborted) { revoke(replacement.id); return; }
           revoke(session.id);
           session = replacement;
@@ -43,5 +63,68 @@ export async function createVideoPlaybackLease(fileId: number, signal: AbortSign
     }, Math.max(1, session.renewAfterMs));
   };
   renew();
-  return { session, release };
+  return { get session() { return session; }, release };
+}
+
+export function openVideoSource(
+  item: Pick<MediaRecord, "id" | "ext">,
+  profile: "hover" | "preview",
+  signal: AbortSignal,
+  player: () => HTMLVideoElement | null,
+  setSource: (url: string) => void,
+  onFailure: () => void
+) {
+  let lease: VideoPlaybackLease | null = null;
+  let compatible = false;
+  let replacing = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const failed = () => {
+    clearTimeout(timer);
+    if (!signal.aborted) onFailure();
+  };
+  const convert = () => {
+    if (!lease || signal.aborted || compatible) return;
+    compatible = true;
+    replacing = true;
+    clearTimeout(timer);
+    const current = lease;
+    void import("./compatibleVideo").then(({ createCompatibleVideo }) =>
+      createCompatibleVideo(current, profile, signal, player, failed)
+    ).then(url => {
+      if (signal.aborted) return;
+      replacing = false;
+      setSource(url);
+    }).catch(failed);
+  };
+  const native = (src: string) => {
+    if (compatible || signal.aborted) return;
+    setSource(src);
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (player()?.readyState === 0) convert();
+    }, 5000);
+  };
+  signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  void createVideoPlaybackLease(item.id, signal, failed, native).then(next => {
+    if (signal.aborted) { next.release(); return; }
+    lease = next;
+    const ext = item.ext?.replace(/^\./, "").toLowerCase();
+    if (ext && !["mp4", "webm", "m4v", "mov", "mkv", "ogv", "3gp", "3gpp"].includes(ext)) convert();
+    else native(next.session.src);
+  }).catch(failed);
+  return {
+    metadata() {
+      clearTimeout(timer);
+      if (player()?.videoWidth === 0 && !compatible) {
+        convert();
+        return false;
+      }
+      return !replacing;
+    },
+    error() {
+      if (signal.aborted || replacing) return;
+      if (!compatible && player()?.error) convert();
+      else failed();
+    }
+  };
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { MediaRecord } from "@mangoo/core-client";
 import { mediaFileContentSignature, registerMediaCacheResetListener } from "../../core/mediaResources";
-import { createVideoPlaybackLease } from "../../core/videoPlaybackSession";
+import { openVideoSource } from "../../core/videoPlaybackSession";
 import { formatMediaTime, playbackProgress } from "../preview/videoPlayback";
 import { acquireVideoHover, horizontalHoverRatio, hoverSeekTime, VIDEO_HOVER_RESUME_MS } from "./videoHoverModel";
 
@@ -26,7 +26,8 @@ export function VideoThumbnailHover({ item }: { item: MediaRecord }) {
     let generation = 0;
     let controller: AbortController | null = null;
     let releaseOwner: (() => void) | undefined;
-    let lease: Awaited<ReturnType<typeof createVideoPlaybackLease>> | undefined;
+    let playback: ReturnType<typeof openVideoSource> | undefined;
+    let restartOnMove = false;
     let resume: ReturnType<typeof setTimeout> | undefined;
     let seekFrame = 0;
     let progressFrame = 0;
@@ -44,7 +45,7 @@ export function VideoThumbnailHover({ item }: { item: MediaRecord }) {
       cancelAnimationFrame(seekFrame); cancelAnimationFrame(progressFrame);
       seekFrame = 0; progressFrame = 0;
       controller?.abort(); controller = null;
-      lease?.release(); lease = undefined;
+      playback = undefined;
       releaseOwner?.(); releaseOwner = undefined;
       cleanupActive?.(); cleanupActive = undefined;
       const player = video.current;
@@ -76,7 +77,8 @@ export function VideoThumbnailHover({ item }: { item: MediaRecord }) {
       }).catch((error: unknown) => {
         if (generation !== currentGeneration || !alive()) return;
         if (error instanceof DOMException && error.name === "AbortError") return;
-        stop();
+        if (player.error) playback?.error();
+        else stop();
       });
     };
     const seek = () => {
@@ -112,26 +114,28 @@ export function VideoThumbnailHover({ item }: { item: MediaRecord }) {
     events.current = {
       metadata: () => {
         const player = video.current;
-        if (!alive() || !player) return;
+        if (!alive() || !player || !playback?.metadata()) return;
         player.muted = true; player.volume = 0; player.playbackRate = 1;
         if (ratio !== null) seek(); else play();
         time();
-      }, seeked, time, error: stop
+      }, seeked, time, error: () => playback?.error()
     };
     const isLocate = (target: EventTarget | null) => target instanceof Element && !!target.closest(".media-tile-locate-button");
     const begin = (event: PointerEvent) => {
       if (event.pointerType !== "mouse" || !window.matchMedia("(any-hover: hover) and (any-pointer: fine)").matches ||
           document.hidden || !document.hasFocus() || isLocate(event.target)) return;
       stop();
+      restartOnMove = false;
       releaseOwner = acquireVideoHover(stop);
       previousX = event.clientX; shouldPlay = true;
       controller = new AbortController();
       const pending = controller;
       const currentGeneration = generation;
-      const hide = () => { if (document.hidden) stop(); };
-      window.addEventListener("blur", stop);
-      window.addEventListener("scroll", stop, true);
-      window.addEventListener("resize", stop);
+      const interrupt = () => { stop(); restartOnMove = true; };
+      const hide = () => { if (document.hidden) interrupt(); };
+      window.addEventListener("blur", interrupt);
+      window.addEventListener("scroll", interrupt, true);
+      window.addEventListener("resize", interrupt);
       document.addEventListener("visibilitychange", hide);
       const observer = new IntersectionObserver((entries) => {
         if (entries.some((entry) => !entry.isIntersecting)) stop();
@@ -139,12 +143,12 @@ export function VideoThumbnailHover({ item }: { item: MediaRecord }) {
       observer.observe(shell);
       cleanupActive = () => {
         observer.disconnect();
-        window.removeEventListener("blur", stop);
-        window.removeEventListener("scroll", stop, true);
-        window.removeEventListener("resize", stop);
+        window.removeEventListener("blur", interrupt);
+        window.removeEventListener("scroll", interrupt, true);
+        window.removeEventListener("resize", interrupt);
         document.removeEventListener("visibilitychange", hide);
       };
-      void createVideoPlaybackLease(item.id, pending.signal, stop, (src) => {
+      playback = openVideoSource(item, "hover", pending.signal, () => video.current, (src) => {
         if (generation !== currentGeneration || pending.signal.aborted) return;
         const player = video.current;
         if (displayRatio !== null) ratio = displayRatio;
@@ -152,14 +156,11 @@ export function VideoThumbnailHover({ item }: { item: MediaRecord }) {
         seekingTarget = null;
         setVisible(false);
         setSource(src);
-      }).then((next) => {
-        if (generation !== currentGeneration || pending.signal.aborted) { next.release(); return; }
-        lease = next;
-        setSource(next.session.src);
-      }).catch(() => { if (generation === currentGeneration) stop(); });
+      }, stop);
     };
     const move = (event: PointerEvent) => {
-      if (isLocate(event.target)) { stop(); return; }
+      if (isLocate(event.target)) { stop(); restartOnMove = true; return; }
+      if (!alive() && restartOnMove) { begin(event); return; }
       if (!alive() || event.pointerType !== "mouse") return;
       const bounds = shell.getBoundingClientRect();
       const next = horizontalHoverRatio(previousX, event.clientX, bounds.left, bounds.width);
@@ -191,7 +192,7 @@ export function VideoThumbnailHover({ item }: { item: MediaRecord }) {
 
   return <div aria-hidden="true" className="video-hover" ref={host} data-playing={source !== null && visible ? "true" : undefined}>
     {source && <>
-      <video className="video-hover-player" ref={attachVideo} src={source} muted loop playsInline preload="metadata" tabIndex={-1}
+      <video className="video-hover-player" key={source} ref={attachVideo} src={source} muted loop playsInline preload="auto" tabIndex={-1}
         onLoadedMetadata={() => events.current.metadata()} onLoadedData={() => setVisible(true)}
         onSeeked={() => events.current.seeked()} onTimeUpdate={() => events.current.time()}
         onError={() => events.current.error()} />

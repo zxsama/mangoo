@@ -16,6 +16,19 @@ const short = path.join(mediaDir, "short.mp4");
 const generated = spawnSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-t", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", "-y", short]);
 assert.equal(generated.status, 0, generated.stderr?.toString() ?? generated.error?.message);
 
+const samples = [
+  ["legacy.avi", ["-c:v", "mpeg4", "-c:a", "mp3"]],
+  ["windows.wmv", ["-c:v", "wmv2", "-c:a", "wmav2"]],
+  ["container.mkv", ["-c:v", "mpeg4", "-c:a", "aac"]],
+  ["broadcast.ts", ["-c", "copy", "-f", "mpegts"]],
+  ["flash.flv", ["-c", "copy"]],
+  ["silent.mpg", ["-c:v", "mpeg2video", "-an", "-f", "mpeg"]]
+];
+for (const [name, args] of samples) {
+  const result = spawnSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-i", short, ...args, "-y", path.join(mediaDir, name)]);
+  assert.equal(result.status, 0, result.stderr?.toString() ?? result.error?.message);
+}
+
 // Insert a sparse ISO-BMFF free box before mdat and adjust stco offsets. This
 // stays a real decodable clip whose media payload is over 512 MiB from moov.
 const bytes = await readFile(short);
@@ -87,10 +100,11 @@ try {
   for (let attempt = 0; attempt < 100; attempt++) {
     const result = await fetch(`${baseUrl}/media`, { headers: { "x-mangoo-session": token } }).then((r) => r.json());
     media = result.items ?? [];
-    if (media.length >= 2) break;
+    if (media.length >= 2 + samples.length) break;
     await delay(100);
   }
-  assert.equal(media.length, 2);
+  assert.equal(media.length, 2 + samples.length);
+  assert.ok(media.every(row => row.kind === "video"), "container classification");
   if (process.platform === "win32") {
     memorySampler = spawn("powershell.exe", ["-NoProfile", "-Command", `$taskProcess = Get-Process -Id ${core.pid}; while (-not $taskProcess.HasExited) { $taskProcess.Refresh(); Write-Output ($taskProcess.WorkingSet64.ToString() + ',' + $taskProcess.PeakWorkingSet64.ToString()); Start-Sleep -Milliseconds 250 }`], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
     let pending = "";
@@ -194,6 +208,9 @@ try {
     assert.equal(JSON.parse(read.errorBody).code, "playback_source_changed");
   }
   assert.equal(report.fullPreviewRequests, 0);
+  assert.equal(report.compatible.length, samples.length);
+  assert.ok(apiPaths.some(url => url.includes("/segments/") && url.endsWith("profile=preview")));
+  assert.ok(apiPaths.some(url => url.includes("/segments/") && url.endsWith("profile=hover")));
   assert.equal(closedBodies, statuses.length, "all browser stream bodies closed");
   assert.ok(finishedBodies < closedBodies, "at least one browser response cancelled before EOF");
   assert.ok(afterSwitchStatuses.every((status) => status === 404), "old capabilities unavailable after actual activation");

@@ -229,6 +229,11 @@ async function run() {
         else window.dispatchEvent(new Event(reason));
       });
       await assertStopped(player, reason);
+      if (reason === "scroll") {
+        await act(async () => pointer(shells()[0], "pointermove"));
+        await waitFor(() => (shells()[0].querySelector("video")?.currentTime ?? 0) > 0, "stationary tile restarts on motion after scrolling");
+        await act(async () => pointer(shells()[0], "pointerleave"));
+      }
       await act(async () => { root.render(<Fixture key="list" mode="list" />); await delay(30); });
     }
     const first = await enter(shells()[0]);
@@ -280,6 +285,7 @@ async function run() {
     });
     ensure(reopened.currentTime < 1 && !reopened.paused && document.querySelectorAll("video").length === 1, "detached seek events cannot restore prior intent after re-entry");
     await act(async () => pointer(shells()[0], "pointerleave"));
+    await waitFor(() => revoked === requests, "all grants are revoked including fast crossings and late replies");
     ensure(context === 0, "no unintended context action");
     Reflect.set(window, "__overlayLifecycleResult", { ok: true, modes, requests, revoked, selected });
   } catch (error) { Reflect.set(window, "__overlayLifecycleResult", { ok: false, error: error instanceof Error ? error.stack : String(error) }); }

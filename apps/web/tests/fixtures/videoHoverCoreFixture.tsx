@@ -1,6 +1,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import type { MediaRecord } from "@mangoo/core-client";
+import { MediaPreview } from "../../src/features/preview/MediaPreview";
 import { MediaGrid } from "../../src/features/media-grid/MediaGrid";
 import { DEFAULT_LIBRARY_GRID_PREFERENCES } from "../../src/features/media-grid/gridPreferences";
 import type { LibraryLayoutMode } from "../../src/features/media-grid/layoutMode";
@@ -58,6 +59,30 @@ async function run() {
       await stopped(shortPlayback.player, "short clip leave");
       modes.push({ mode, firstFrameMs, seekTime, shortFirstFrameMs: shortPlayback.firstFrameMs });
     }
+    const compatible = [];
+    for (const item of data.media.filter(value => value !== large && value !== short)) {
+      await render("grid", true, item);
+      const target = shell();
+      const { player, firstFrameMs } = await enter(target, item.name);
+      ensure(player.duration > 11 && player.duration < 13 && player.videoWidth > 0, item.name + " duration and picture");
+      await act(async () => pointer(target, "pointermove", 0.82));
+      await waitFor(() => player.currentTime > 9.5 && !player.seeking && !player.paused, item.name + " jumps to a distant fragment");
+      await act(async () => pointer(target, "pointermove", 0.1));
+      await waitFor(() => player.currentTime < 2 && !player.seeking && !player.paused, item.name + " returns to the start");
+      compatible.push({ name: item.name, firstFrameMs });
+      await act(async () => pointer(target, "pointerleave"));
+      await stopped(player, item.name);
+    }
+    for (const item of [large, data.media.find(value => value.name === "legacy.avi")!]) {
+      await act(async () => root.render(<MediaPreview source="original" media={item} />));
+      const findPlayer = () => document.querySelector<HTMLVideoElement>(".preview-video");
+      await waitFor(() => (findPlayer()?.readyState ?? 0) >= 2, item.name + " central preview first frame");
+      const video = findPlayer()!;
+      ensure(video.videoWidth > 0 && video.duration > 11, "central preview dimensions and duration");
+      await act(async () => { video.muted = true; video.currentTime = 7.3; void video.play(); });
+      await waitFor(() => video.currentTime > 8.4 && !video.seeking, item.name + " central playback crosses a fragment");
+    }
+    await render("list");
     const exits = [];
     for (const reason of ["scroll", "blur", "hidden", "preview", "content", "offscreen", "context", "locate", "keyboard", "doubleclick", "error"] as const) {
       const { player } = await enter();
@@ -105,7 +130,7 @@ async function run() {
     await act(async () => resetMediaCachesForLibrarySwitch());
     await stopped(switching.player, "Library activation");
     await delay(250);
-    Reflect.set(window, "__videoHoverResult", { ok: true, modes, exits: [...exits, "crossing", "decode-failure", "missing-source", "library-activation"], opened, selected, located, menus, nativeDecodeErrors });
+    Reflect.set(window, "__videoHoverResult", { ok: true, modes, compatible, exits: [...exits, "crossing", "decode-failure", "missing-source", "library-activation"], opened, selected, located, menus, nativeDecodeErrors });
   } catch (error) { Reflect.set(window, "__videoHoverResult", { ok: false, error: error instanceof Error ? error.stack : String(error) }); }
   finally { await act(async () => root.unmount()); }
 }
@@ -120,10 +145,10 @@ function pointer(target: HTMLElement, type: string, ratio = 0.5, vertical = 0.5)
   const bounds = target.getBoundingClientRect();
   target.dispatchEvent(new PointerEvent(type, { pointerType: "mouse", clientX: bounds.left + bounds.width * ratio, clientY: bounds.top + bounds.height * vertical }));
 }
-async function enter(target = shell()) {
+async function enter(target = shell(), label = "native") {
   const started = performance.now();
   await act(async () => pointer(target, "pointerenter"));
-  await waitFor(() => { const video = target.querySelector("video"); return !!video && !video.paused && video.currentTime > 0.05; }, "Core native video starts");
+  await waitFor(() => { const video = target.querySelector("video"); return !!video && !video.paused && video.currentTime > 0.05; }, "Core video starts " + label);
   return { player: target.querySelector("video")!, firstFrameMs: performance.now() - started };
 }
 async function stopped(player: HTMLVideoElement, reason: string) {

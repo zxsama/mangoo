@@ -584,6 +584,7 @@ export function prefetchOriginalPreview(
   mediaRecord: MediaRecord,
   options: OriginalPreviewRequestOptions = {}
 ): void {
+  if (mediaPreviewKind(mediaRecord) !== "original-image") return;
   void requestOriginalPreviewBlob(mediaRecord, {
     ...options,
     requestPriority: options.requestPriority ?? "resource",

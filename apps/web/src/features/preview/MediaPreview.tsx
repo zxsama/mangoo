@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
-import type { CSSProperties, SyntheticEvent } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { CSSProperties } from "react";
+import { openVideoSource } from "../../core/videoPlaybackSession";
 import { flushSync } from "react-dom";
 import type { MediaRecord, ThumbnailResponse } from "@mangoo/core-client";
 import {
@@ -117,18 +118,22 @@ export function MediaPreview({
     );
   }
 
+  if (source === "original" && previewKind === "original-video") {
+    return <PreviewVideo key={originalVersionKey} media={media} poster={fallbackUrl} frameStyle={stableFrameStyle}
+      onLoadingChange={onLoadingChange} onMediaReady={onMediaReady} onNaturalSize={onNaturalSize}
+      onVideoElementChange={onVideoElementChange} />;
+  }
+
   if ((source === "original" && canUseOriginal) || shouldUseOriginalWhilePending) {
     return (
       <ReadyPreviewMedia
         alt={media.name}
         fallbackUrl={fallbackUrl}
         frameStyle={stableFrameStyle}
-        kind={previewKind === "original-video" ? "video" : "image"}
         media={media}
         onLoadingChange={onLoadingChange}
         onMediaReady={onMediaReady}
         onNaturalSize={onNaturalSize}
-        onVideoElementChange={onVideoElementChange}
         preserveNaturalFrame={shouldPreserveNaturalFrame}
         source="original"
         versionKey={originalVersionKey}
@@ -141,7 +146,6 @@ export function MediaPreview({
       <ReadyPreviewMedia
         alt={media.name}
         fallbackUrl={previewPlaceholderUrl}
-        kind={previewKind === "original-video" ? "video" : "image"}
         media={media}
         onLoadingChange={onLoadingChange}
         onMediaReady={onMediaReady}
@@ -239,16 +243,108 @@ function PreviewFallbackImage({
   );
 }
 
+function PreviewVideo({ media, poster, frameStyle, onLoadingChange, onMediaReady, onNaturalSize, onVideoElementChange }: {
+  media: MediaRecord;
+  poster: string | null;
+  frameStyle?: CSSProperties;
+  onLoadingChange?: (loading: boolean) => void;
+  onMediaReady?: () => void;
+  onNaturalSize?: (size: PreviewNaturalSize) => void;
+  onVideoElementChange?: (element: HTMLVideoElement | null) => void;
+}) {
+  const [src, setSrc] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  const [style, setStyle] = useState<CSSProperties>();
+  const video = useRef<HTMLVideoElement | null>(null);
+  const playback = useRef<ReturnType<typeof openVideoSource> | null>(null);
+  const resume = useRef<{ time: number; paused: boolean; muted: boolean; volume: number } | null>(null);
+  const callbacks = useRef({ onLoadingChange, onMediaReady });
+  callbacks.current = { onLoadingChange, onMediaReady };
+  const attach = useCallback((element: HTMLVideoElement | null) => {
+    const old = video.current;
+    if (old && old !== element) {
+      old.pause();
+      old.removeAttribute("src");
+      old.load();
+    }
+    video.current = element;
+    onVideoElementChange?.(element);
+  }, [onVideoElementChange]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    callbacks.current.onLoadingChange?.(true);
+    playback.current = openVideoSource({ id: media.id, ext: media.ext }, "preview", controller.signal,
+      () => video.current, url => {
+        const previous = video.current;
+        if (previous && !previous.error && previous.readyState > 0) {
+          resume.current = { time: previous.currentTime, muted: previous.muted, paused: previous.paused, volume: previous.volume };
+        }
+        setSrc(url);
+      }, () => {
+        controller.abort();
+        setFailed(true);
+        callbacks.current.onLoadingChange?.(false);
+        callbacks.current.onMediaReady?.();
+      });
+    return () => controller.abort();
+  }, [media.id, media.ext]);
+
+  if (failed) {
+    return <div className="preview-placeholder failed" role="status" style={frameStyle}>
+      <FileFormatArtwork file={media} />
+      <span>视频无法解码，请检查文件及 FFmpeg，或用系统应用打开。</span>
+    </div>;
+  }
+  if (!src) return poster
+    ? <PreviewFallbackImage alt={media.name} frameStyle={frameStyle} src={poster} state="pending" />
+    : <div className="preview-placeholder file-fallback" style={frameStyle}><FileFormatArtwork file={media} /></div>;
+  return (
+    <div className="preview-placeholder ready" data-preview-source="original" style={style ?? frameStyle}>
+      <video
+        aria-label={media.name}
+        className="preview-image preview-video"
+        data-preview-media-id={media.id}
+        key={src}
+        onError={() => playback.current?.error()}
+        onLoadedMetadata={event => {
+          if (!playback.current?.metadata()) return;
+          const element = event.currentTarget;
+          const restore = resume.current;
+          if (restore) {
+            resume.current = null;
+            element.currentTime = restore.time;
+            element.volume = restore.volume;
+            element.muted = restore.muted;
+            if (restore.paused) element.pause();
+          }
+          const size = resolveVideoPreviewNaturalSize(element, media.width && media.height
+            ? { naturalHeight: media.height, naturalWidth: media.width } : null);
+          if (size) {
+            onNaturalSize?.(size);
+            setStyle(naturalFrameStyleForSize(size));
+          }
+          onLoadingChange?.(false);
+          onMediaReady?.();
+        }}
+        playsInline
+        poster={poster ?? undefined}
+        preload="auto"
+        ref={attach}
+        src={src}
+      />
+    </div>
+  );
+}
+
 function ReadyPreviewMedia({
   alt,
   fallbackUrl,
   frameStyle,
-  kind,
   media,
   onLoadingChange,
   onMediaReady,
   onNaturalSize,
-  onVideoElementChange,
   preserveNaturalFrame,
   source,
   versionKey
@@ -256,12 +352,10 @@ function ReadyPreviewMedia({
   alt: string;
   fallbackUrl: string | null;
   frameStyle?: CSSProperties;
-  kind?: string | null;
   media: MediaRecord;
   onLoadingChange?: (loading: boolean) => void;
   onMediaReady?: () => void;
   onNaturalSize?: (size: { naturalHeight: number; naturalWidth: number }) => void;
-  onVideoElementChange?: (element: HTMLVideoElement | null) => void;
   preserveNaturalFrame: boolean;
   source: "thumbnail" | "original";
   versionKey?: number | string | null;
@@ -273,7 +367,7 @@ function ReadyPreviewMedia({
   const [naturalFrameStyle, setNaturalFrameStyle] = useState<CSSProperties | undefined>(undefined);
   const objectUrlRef = useRef<string | null>(null);
   const pendingObjectUrlRef = useRef<string | null>(null);
-  const shouldUseBufferedSwap = source === "original" && preserveNaturalFrame && kind !== "video";
+  const shouldUseBufferedSwap = source === "original" && preserveNaturalFrame;
 
   useEffect(() => {
     return () => {
@@ -321,7 +415,6 @@ function ReadyPreviewMedia({
     const initialNaturalSize =
       source === "original" &&
       preserveNaturalFrame &&
-      kind !== "video" &&
       media.width &&
       media.height &&
       media.width > 0 &&
@@ -374,20 +467,9 @@ function ReadyPreviewMedia({
         }
         const previousObjectUrl = objectUrlRef.current;
         objectUrlRef.current = nextObjectUrl;
-        if (source === "original" && kind === "video") {
-          setNaturalFrameStyle(undefined);
-          setContainedMediaStyle(undefined);
-        }
         setSrc(nextObjectUrl);
-        if (!(source === "original" && kind === "video")) {
-          onLoadingChange?.(false);
-        }
-        if (previousObjectUrl) {
-          schedulePreviewObjectUrlRevoke(previousObjectUrl);
-        }
-        if (source === "original" && kind === "video") {
-          return;
-        }
+        onLoadingChange?.(false);
+        if (previousObjectUrl) schedulePreviewObjectUrlRevoke(previousObjectUrl);
         void preloadImageObjectUrl(nextObjectUrl)
           .then((naturalSize) => {
             if (revoked || objectUrlRef.current !== nextObjectUrl) {
@@ -430,7 +512,6 @@ function ReadyPreviewMedia({
       }
     };
   }, [
-    kind,
     media.contentVersion,
     media.height,
     media.id,
@@ -446,10 +527,6 @@ function ReadyPreviewMedia({
   const effectiveFrameStyle = shouldUseBufferedSwap
     ? naturalFrameStyle ?? frameStyle
     : frameStyle ?? naturalFrameStyle;
-  const renderedFrameStyle =
-    source === "original" && kind === "video"
-      ? naturalFrameStyle ?? effectiveFrameStyle
-      : effectiveFrameStyle;
   const pendingImage = pendingPreview ? (
     <img
       alt=""
@@ -495,7 +572,7 @@ function ReadyPreviewMedia({
   if (error) {
     return (
       <>
-        <div className="preview-placeholder failed" style={renderedFrameStyle}>
+        <div className="preview-placeholder failed" style={effectiveFrameStyle}>
           <FileFormatArtwork file={media} />
         </div>
         {pendingImage}
@@ -507,54 +584,16 @@ function ReadyPreviewMedia({
     if (fallbackUrl) {
       return (
         <>
-          <PreviewFallbackImage alt={alt} frameStyle={renderedFrameStyle} src={fallbackUrl} state="pending" />
+          <PreviewFallbackImage alt={alt} frameStyle={effectiveFrameStyle} src={fallbackUrl} state="pending" />
           {pendingImage}
         </>
       );
     }
     return (
       <>
-        <div className="preview-placeholder file-fallback" style={renderedFrameStyle}><FileFormatArtwork file={media} /></div>
+        <div className="preview-placeholder file-fallback" style={effectiveFrameStyle}><FileFormatArtwork file={media} /></div>
         {pendingImage}
       </>
-    );
-  }
-
-  if (source === "original" && kind === "video") {
-    const handleVideoMetadata = (event: SyntheticEvent<HTMLVideoElement>) => {
-      const posterSize =
-        media.width && media.height && media.width > 0 && media.height > 0
-          ? { naturalHeight: media.height, naturalWidth: media.width }
-          : null;
-      const naturalSize = resolveVideoPreviewNaturalSize(event.currentTarget, posterSize);
-      if (naturalSize) {
-        onNaturalSize?.(naturalSize);
-        setContainedMediaStyle(undefined);
-        setNaturalFrameStyle(naturalFrameStyleForSize(naturalSize));
-      }
-      onLoadingChange?.(false);
-      onMediaReady?.();
-    };
-
-    return (
-      <div className="preview-placeholder ready" data-preview-source={source} style={renderedFrameStyle}>
-        <video
-          aria-label={alt}
-          className="preview-image preview-video"
-          data-preview-media-id={media.id}
-          key={src}
-          onError={() => {
-            setError(true);
-            onLoadingChange?.(false);
-            onMediaReady?.();
-          }}
-          onLoadedMetadata={handleVideoMetadata}
-          playsInline
-          preload="auto"
-          ref={onVideoElementChange}
-          src={src}
-        />
-      </div>
     );
   }
 
@@ -564,7 +603,7 @@ function ReadyPreviewMedia({
         className="preview-placeholder ready"
         data-preview-source={source}
         key={src}
-        style={renderedFrameStyle}
+        style={effectiveFrameStyle}
       >
         <img
           alt={alt}
