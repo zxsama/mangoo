@@ -86,15 +86,19 @@ pub fn media_kind_for_extension(ext: &str) -> Option<&'static str> {
     if IMAGE_EXTENSIONS.contains(&ext) {
         return Some("image");
     }
-    if VIDEO_EXTENSIONS.contains(&ext) {
+    if VIDEO_EXTENSIONS.contains(&ext) && !needs_stream_probe(ext) {
         return Some("video");
     }
     None
 }
 
 /// TypeScript sources and MPEG transport streams share the .ts and .mts suffixes.
+pub fn needs_stream_probe(ext: &str) -> bool {
+    matches!(ext, ".ts" | ".mts")
+}
+
 pub fn media_kind_for_entry(path: &Path, ext: &str) -> Option<&'static str> {
-    if !matches!(ext, ".ts" | ".mts") {
+    if !needs_stream_probe(ext) {
         return media_kind_for_extension(ext);
     }
     use std::io::Read;
@@ -119,7 +123,7 @@ pub fn media_kind_for_entry(path: &Path, ext: &str) -> Option<&'static str> {
 /// genuinely has only a path.
 #[cfg(test)]
 pub fn media_kind_for_path(path: &Path) -> Option<&'static str> {
-    media_kind_for_extension(lowercase_extension(path).as_str())
+    media_kind_for_entry(path, &lowercase_extension(path))
 }
 
 /// The preview source resolver (`api::routes::resolve_preview_plan`) decides

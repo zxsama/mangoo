@@ -3445,6 +3445,51 @@ mod tests {
     }
 
     #[test]
+    fn rename_probes_typescript_and_transport_streams() {
+        let env = TestEnv::new("rename_transport");
+        let mut stream = vec![0; 188 * 4];
+        for packet in stream.chunks_mut(188) {
+            packet[0] = 0x47;
+            packet[3] = 0x10;
+        }
+        for (from, to, bytes, expected) in [
+            (
+                "source.txt",
+                "code.MTS",
+                b"export const code = 1".as_slice(),
+                None,
+            ),
+            (
+                "recording.bin",
+                "video.TS",
+                stream.as_slice(),
+                Some("video"),
+            ),
+        ] {
+            let file_id = env.add_file(env.root_folder_id, from);
+            stdfs::write(env.root_path.join(from), bytes).unwrap();
+            let result = rename(
+                &env.database,
+                RenameRequest {
+                    file_id: Some(file_id),
+                    folder_id: None,
+                    new_name: to.into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(result.status, "succeeded");
+            let file = env
+                .database
+                .lock()
+                .unwrap()
+                .get_media(file_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(file.kind.as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn rename_to_mixed_case_extension_stores_lowercase_ext() {
         let env = TestEnv::new("rename_mixed_case_ext");
         let file_id = env.add_file(env.root_folder_id, "image.jpg");

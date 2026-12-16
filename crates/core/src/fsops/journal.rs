@@ -2065,16 +2065,16 @@ fn apply_success_to_index(
     match (intent.kind, entity_kind) {
         (FileOperationKind::Rename, EntityKind::File) => {
             let name = target_name(intent)?;
+            let ext = extension_from_name(&name);
+            let kind = intent
+                .target_path
+                .as_deref()
+                .and_then(|path| crate::decode::formats::media_kind_for_entry(path, &ext));
             transaction.execute(
                 "UPDATE files SET name = ?1, ext = ?2, status = 'active' WHERE id = ?3",
-                params![name, extension_from_name(&name), entity_id],
+                params![name, ext, entity_id],
             )?;
-            crate::db::set_media_presentation_in_transaction(
-                transaction,
-                entity_id,
-                crate::decode::formats::media_kind_for_extension(&extension_from_name(&name)),
-                false,
-            )?;
+            crate::db::set_media_presentation_in_transaction(transaction, entity_id, kind, false)?;
         }
         (FileOperationKind::Rename, EntityKind::Folder) => {
             let name = target_name(intent)?;

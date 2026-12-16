@@ -513,10 +513,7 @@ impl MediaRestoreWorker {
                         generation,
                         source_mtime_ms,
                         expected,
-                        identity.0,
-                        identity.1,
-                        identity.2,
-                        identity.3,
+                        identity,
                         content_hash,
                         unix_timestamp_millis(),
                     )
@@ -596,10 +593,7 @@ impl MediaRestoreWorker {
                         generation,
                         source_mtime_ms,
                         expected,
-                        identity.0,
-                        identity.1,
-                        identity.2,
-                        identity.3,
+                        identity,
                         super::parse_hash(&manifest.content_sha256)?,
                         unix_timestamp_millis(),
                     )
@@ -796,10 +790,7 @@ impl MediaRestoreWorker {
                             generation,
                             source_mtime_ms,
                             expected,
-                            identity.0,
-                            identity.1,
-                            identity.2,
-                            identity.3,
+                            identity,
                             content_hash,
                             unix_timestamp_millis(),
                         )
@@ -1473,7 +1464,7 @@ fn prepare_owned_staging(
 fn materialized_identity(
     managed_root: &Path,
     target: &Path,
-) -> (Vec<u8>, Vec<u8>, Option<String>, String) {
+) -> super::inventory::MaterializedIdentity {
     let volume_identity = crate::library_path::local_file_identity(managed_root)
         .unwrap_or_else(|_| managed_root.to_string_lossy().into_owned())
         .into_bytes();
@@ -1484,7 +1475,16 @@ fn materialized_identity(
         .unwrap_or(&local_path)
         .as_bytes()
         .to_vec();
-    (volume_identity, file_identity, file_key, local_path)
+    let ext = crate::decode::formats::lowercase_extension(target);
+    let transport_stream = crate::decode::formats::needs_stream_probe(&ext)
+        .then(|| crate::decode::formats::media_kind_for_entry(target, &ext) == Some("video"));
+    super::inventory::MaterializedIdentity {
+        volume_identity,
+        file_identity,
+        file_key,
+        local_path,
+        transport_stream,
+    }
 }
 
 #[cfg(test)]
@@ -2214,8 +2214,15 @@ mod tests {
         std::fs::create_dir_all(source.join(&long_folder)).unwrap();
         let long_path = format!("{long_folder}/{long_name}");
         let unicode_path = "nested/e\u{301}.txt";
+        let mut stream = vec![0_u8; 188 * 4];
+        for packet in stream.chunks_mut(188) {
+            packet[0] = 0x47;
+            packet[3] = 0x10;
+        }
         let corpus = [
             ("empty", Vec::new()),
+            ("nested/clip.ts", stream),
+            ("nested/source.mts", b"export const sample = 1".to_vec()),
             ("notes.bin", b"generic bytes".to_vec()),
             (
                 "repeated.bin",
@@ -2327,7 +2334,7 @@ mod tests {
                 .iter()
                 .filter(|f| f.media_kind.is_some())
                 .count(),
-            1
+            2
         );
         let receiver_directory = temp.join("receiver");
         std::fs::create_dir_all(receiver_directory.join("sync-spool/indexes")).unwrap();
@@ -2417,6 +2424,14 @@ mod tests {
                 .unwrap_or_else(|error| panic!("restore corpus {name}: {error}"));
             assert!(actual == *bytes, "restored bytes differ for {name}");
         }
+        let classified = receiver_writer.write(|db| {
+            Ok(db.connection_for_fsops().query_row(
+                "SELECT COUNT(*) FROM files f LEFT JOIN media m ON m.file_id=f.id
+                 WHERE (f.name='clip.ts' AND m.kind='video') OR (f.name='source.mts' AND m.kind IS NULL)",
+                [], |row| row.get::<_,i64>(0)
+            )?)
+        }).await.unwrap();
+        assert_eq!(classified, 2);
         // Queue paths are derived from the current Catalog projection each turn.
         // Exercise an unsupported remote destination through that projection,
         // so the normal enqueue step cannot erase the intended fault fixture.
@@ -2505,7 +2520,7 @@ mod tests {
         let total = corpus.len() as i64 + 1;
         assert_eq!(counts, (0, total, total));
         let presentation:(i64,i64,i64)=receiver_db.connection_for_fsops().query_row("SELECT (SELECT COUNT(*) FROM media),(SELECT COUNT(*) FROM media_fts),(SELECT COUNT(*) FROM files WHERE browse_visible=0)",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
-        assert_eq!(presentation,(1,total,total - 1),"all restored files must remain searchable while only recognized media carries media presentation");
+        assert_eq!(presentation,(2,total,total - 2),"all restored files must remain searchable while only recognized media carries media presentation");
         assert!(std::fs::read_dir(&target).unwrap().all(|entry| !entry
             .unwrap()
             .file_name()

@@ -696,35 +696,32 @@ fn rematerialize_location_projection(
             if local_only && preserve_local_only_roots {
                 continue;
             }
-            if let Some(file_id) = transaction
+            if let Some((file_id, previous_ext)) = transaction
                 .query_row(
-                    "SELECT id FROM files WHERE asset_uuid=?1",
+                    "SELECT id,ext FROM files WHERE asset_uuid=?1",
                     [entity],
-                    |row| row.get::<_, i64>(0),
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
                 )
                 .optional()?
             {
-                transaction.execute(
-                    "UPDATE files SET root_id=?1,folder_id=?2,name=?3,ext=?5 WHERE id=?4",
-                    params![
-                        root_id,
-                        parent_id,
-                        location.display_name,
-                        file_id,
-                        crate::decode::formats::lowercase_extension(std::path::Path::new(
-                            &location.display_name
-                        ))
-                    ],
-                )?;
                 let ext = crate::decode::formats::lowercase_extension(std::path::Path::new(
                     &location.display_name,
                 ));
-                crate::db::set_media_presentation_in_transaction(
-                    transaction,
-                    file_id,
-                    crate::decode::formats::media_kind_for_extension(&ext),
-                    false,
+                let moved = transaction.execute(
+                    "UPDATE files SET root_id=?1,folder_id=?2,name=?3,ext=?5 WHERE id=?4
+                     AND (root_id<>?1 OR folder_id<>?2 OR name<>?3 OR ext<>?5)",
+                    params![root_id, parent_id, location.display_name, file_id, ext],
                 )?;
+                if previous_ext != ext {
+                    crate::db::set_media_presentation_in_transaction(
+                        transaction,
+                        file_id,
+                        crate::decode::formats::media_kind_for_extension(&ext),
+                        false,
+                    )?;
+                } else if moved > 0 {
+                    crate::db::sync_media_fts_for_file_in_transaction_pub(transaction, file_id)?;
+                }
                 continue;
             }
             let entity_kind: Option<Vec<u8>> = transaction
