@@ -42,6 +42,7 @@ import { ClipboardIcon as ClipboardGlyph } from "@phosphor-icons/react/dist/csr/
 import { ClockCounterClockwiseIcon as ClockCounterClockwiseGlyph } from "@phosphor-icons/react/dist/csr/ClockCounterClockwise";
 import { CloudIcon as CloudGlyph } from "@phosphor-icons/react/dist/csr/Cloud";
 import { ColumnsIcon as ColumnsGlyph } from "@phosphor-icons/react/dist/csr/Columns";
+import { CompassIcon as CompassGlyph } from "@phosphor-icons/react/dist/csr/Compass";
 import { CopyIcon as CopyGlyph } from "@phosphor-icons/react/dist/csr/Copy";
 import { CrosshairIcon as CrosshairGlyph } from "@phosphor-icons/react/dist/csr/Crosshair";
 import { CubeIcon as CubeGlyph } from "@phosphor-icons/react/dist/csr/Cube";
@@ -182,6 +183,7 @@ export const ChevronsUpDown = /* @__PURE__ */ appIcon(CaretUpDownGlyph, "Chevron
 export const CircleDashed = /* @__PURE__ */ appIcon(CircleDashedGlyph, "CircleDashed");
 export const Clipboard = /* @__PURE__ */ appIcon(ClipboardGlyph, "Clipboard");
 export const Cloud = /* @__PURE__ */ appIcon(CloudGlyph, "Cloud");
+export const Compass = /* @__PURE__ */ appIcon(CompassGlyph, "Compass");
 export const Copy = /* @__PURE__ */ appIcon(CopyGlyph, "Copy");
 export const Database = /* @__PURE__ */ appIcon(DatabaseGlyph, "Database");
 export const Download = /* @__PURE__ */ appIcon(DownloadSimpleGlyph, "Download");

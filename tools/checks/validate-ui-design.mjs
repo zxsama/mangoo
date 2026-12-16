@@ -4485,8 +4485,9 @@ if (glassPointerActiveBlocks.some((block) => /--glass-border-current/.test(block
     !read(workspace + "Canvas.tsx").includes("droppedMedia(e.dataTransfer)")) {
     fail("canvas media must support direct drops and shared video controls without a second picker");
   }
-  if (!read("apps/web/src/design/buttonIconArtwork.css").includes('[data-button-icon="HandPalm"]')) {
-    fail("generate button icon artwork for the canvas hand tool");
+  for (const icon of ["HandPalm", "Compass"]) {
+    if (!read("apps/web/src/design/buttonIconArtwork.css").includes(`[data-button-icon="${icon}"]`))
+      fail("generate button icon artwork for " + icon);
   }
   const spatialCard = cssBlocksForExactSelector(css, ".infd-card.liquid-glass").join("\n");
   if (!/transition:\s*none\s*;/.test(spatialCard) ||
@@ -4509,9 +4510,18 @@ if (glassPointerActiveBlocks.some((block) => /--glass-border-current/.test(block
   if (!/app-region:\s*no-drag/.test(innerTitle)) {
     fail("the library window inside the canvas must not drag the OS shell");
   }
-  if (!cssBlocksForExactSelector(css, ".infd-canvas .infd-bearing").some(rule =>
-    rule.includes("var(--glass-side-fill)") && rule.includes("var(--glass-control-blur)"))) {
-    fail("offscreen window buttons must follow the glass theme");
+  for (const selector of [".infd-canvas .infd-bearing-panel", ".infd-waypoint"]) {
+    if (!cssBlocksForExactSelector(css, selector).some(rule =>
+      rule.includes("var(--glass-center-fill)") && rule.includes("var(--glass-control-blur)") &&
+      rule.includes("backdrop-filter: blur(") && rule.includes("var(--glass-center-saturation)"))) {
+      fail(selector + " must share the window fill and frosted backdrop");
+    }
+  }
+  const bearing = cssBlocksForExactSelector(css, ".infd-canvas .infd-bearing").join("\n");
+  if (!bearing.includes("background: transparent") || bearing.includes("backdrop-filter:") ||
+      !cssBlocksForExactSelector(css, ".infd-directions").some(rule => rule.includes("pointer-events: none")) ||
+      !bearing.includes("pointer-events: auto")) {
+    fail("direction buttons must share the panel's single backdrop and leave gaps available to the canvas");
   }
   const native = "bundled-plugins/com.mangoo.infinite-desktop/native/";
   const picker = read(native + "PickerSurface.cs");

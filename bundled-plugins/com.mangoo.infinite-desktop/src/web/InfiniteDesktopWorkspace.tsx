@@ -10,7 +10,7 @@ import {
 } from "@mangoo/web/plugin-host";
 import { Canvas, TileIcon } from "./Canvas.tsx";
 import { WorkspaceTitlebar } from "./WorkspaceTitlebar.tsx";
-import { withLibrary, arrangeVisible, canArrangeVisible, directionalTarget } from "./spatial.ts";
+import { withLibrary, arrangeVisible, canArrangeVisible, directionalTarget, nativeView } from "./spatial.ts";
 import { useWorkspaceWindow } from "./useWorkspaceWindow.ts";
 import { useWorkspaceStatus } from "./useWorkspaceStatus.ts";
 import type { MediaItem } from "./media.ts";
@@ -24,8 +24,11 @@ import {
   placeWindows,
   revealWindows,
   fit,
+  overviewView,
   focusView,
+  groupLocked,
   groupSelection,
+  joinGroup,
   ungroupSelection,
   heads,
   labelOf,
@@ -46,11 +49,11 @@ import {
 } from "./layout.ts";
 import type { DesktopStore } from "./store.ts";
 import { DesktopMenu, type DesktopAction, type Menu } from "./DesktopMenu.tsx";
-import { DeleteLayoutDialog, MissingWindowsDialog, NameDialog, ShortcutsDialog, type TextDialog } from "./WorkspaceDialogs.tsx";
-import { layoutActions, cardActions, tileActions } from "./workspaceActions.ts";
+import { CloseGroupDialog, DeleteLayoutDialog, MissingWindowsDialog, NameDialog, ShortcutsDialog, type TextDialog } from "./WorkspaceDialogs.tsx";
+import { bundleActions, layoutActions, cardActions, tileActions } from "./workspaceActions.ts";
 import { arrangementActions, selectionState } from "./arrangement.ts";
 import { objectResults } from "./objectSearch.ts";
-import { automaticWindow, reconnectSlots, savedWindowMatches, temporaryWindow } from "./reconnect.ts";
+import { automaticWindow, launchKey, reconnectSlots, savedWindowMatches, temporaryWindow, WindowLaunchQueue } from "./reconnect.ts";
 import { describeNativeFailure, focusFrame, pairFrames, windowFrame } from "./presentation.ts";
 import "./workspace.css";
 
@@ -78,6 +81,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     [dialog, setDialog] = useState<TextDialog | null>(null);
   const [appearance, setAppearance] = useState<Menu | null>(null);
   const [deleteLayout, setDeleteLayout] = useState<Snapshot | null>(null);
+  const [closingGroup, setClosingGroup] = useState<{ bundle: string; sources: Map<string, string> } | null>(null);
   const [working, setWorking] = useState<string | null>(null),
     [nativeBusy, setNativeBusy] = useState(false);
   const [trail, setTrail] = useState<View[]>([]),
@@ -87,19 +91,25 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
   const [starting, setStarting] = useState<ReadonlyMap<string, string>>(new Map());
   const status = useWorkspaceStatus(store, starting);
   const { setNotice } = status;
-  const [hand, setHand] = useState(false);
+  const [directions, setDirections] = useState(false);
   const mapOpen = store.document.mapOpen !== false;
-  const blocked = nativeBusy || !!menu || !!dialog || !!appearance || !!missing || !!deleteLayout || shortcuts;
+  const blocked = nativeBusy || !!menu || !!dialog || !!appearance || !!missing || !!deleteLayout || shortcuts || !!closingGroup;
   const { fullscreen, toggleFullscreen } = useWorkspaceWindow(store, blocked || !!working, setNotice);
   const [bindings, setBindings] = useState(new Map<string, WindowChoice>());
+  const closingItems = closingGroup ? cards.filter(c => c.bundle === closingGroup.bundle &&
+    closingGroup.sources.has(c.id) && bindings.get(c.id)?.id === closingGroup.sources.get(c.id)) : [];
+  useEffect(() => {
+    if (closingGroup && !closingItems.length) setClosingGroup(null);
+  }, [closingGroup, closingItems.length]);
   const restorable = useMemo(() => cards.filter(c => c.kind === "window" && c.target &&
-    !bindings.has(c.id) && !starting.has(c.target.id)), [cards, bindings, starting]);
+    !bindings.has(c.id) && !starting.has(launchKey(c.target.id, c.id))), [cards, bindings, starting]);
   const [focusRequest, requestFocus] = useState<{ id: string; preserveSize?: boolean } | null>(null);
   const [maximized, setMaximized] = useState<{ card: string; window: string; view: View } | null>(null);
   const bindingsRef = useRef(bindings),
     live = useRef(false),
     busy = useRef(false),
     pendingLaunch = useRef(new Map<string, string>()),
+    launches = useRef(new WindowLaunchQueue()),
     closeRequests = useRef(new Map<string, number>()),
     launchContext = useRef(0), interaction = useRef(0),
     workingRef = useRef<string | null>(null),
@@ -358,8 +368,8 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     select(ids.filter((id) => store.document.scene.cards.some((c) => c.id === id)));
   }
   const center = () => world(store.document.scene.view, { x: size.width / 2, y: size.height / 2 });
-  function locate(c: Card, keepVisibleView = false, native?: WindowChoice, switching = false) {
-    setHand(false);
+  function locate(c: Card, keepVisibleView = false, native?: WindowChoice, switching = false, centerAtNative = false) {
+    setDirections(false);
     const fixed = !switching && native?.caption?.fixedSize;
     const restoreSize = fixed && (Math.abs(c.width - fixed.width) > 1 || Math.abs(c.height - fixed.height) > 1);
     if (restoreSize) c = { ...c, ...fixed };
@@ -379,6 +389,10 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     const view = store.document.scene.view;
     const top = screen(view, c);
     if (c.screenFixed) {
+      requestFocus(native ? { id: native.id, preserveSize: true } : null);
+    } else if (centerAtNative) {
+      setPrevious(view);
+      moveCamera(nativeView(c, size));
       requestFocus(native ? { id: native.id, preserveSize: true } : null);
     } else if (switching) {
       const full = maximizedId === c.id;
@@ -421,6 +435,9 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     if (source) locate(c, true, source, true);
     else locate(c);
   }
+  function zoomToCard(c: Card) {
+    locate(c, false, bindingsRef.current.get(c.id), false, true);
+  }
   // Resolve the live binding at delivery time. Repeated shell notifications
   // must set a state rather than toggle whichever card is currently selected.
   nativeAction.current = (kind, id) => {
@@ -442,7 +459,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
       return;
     }
     if (card.collapsed) edit(scene.cards.map(c => c === card ? { ...card, collapsed: false } : c));
-    setHand(false);
+    setDirections(false);
     select([card.id]);
     setMaximized({ card: card.id, window: id, view: scene.view });
     requestFocus({ id });
@@ -450,15 +467,17 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
   // Raising a partially covered card changes paint order. Keep cycling in spatial order.
   const navigable = useMemo(() => heads(cards).filter(c => isApplication(c) || c.kind === "media")
     .sort((a, b) => a.y - b.y || a.x - b.x || a.id.localeCompare(b.id)), [cards]);
-  function cycle(step: number) {
+  function cycle(step: number, center = false) {
     if (!navigable.length) return;
     const index = navigable.findIndex(c => c.id === ids.at(-1));
     const offset = index < 0 && step < 0 ? 0 : index;
-    focusCard(navigable[(offset + step + navigable.length) % navigable.length]);
+    const next = navigable[(offset + step + navigable.length) % navigable.length];
+    if (center) zoomToCard(next);
+    else focusCard(next);
   }
-  function toggleHand() {
+  function toggleDirections() {
     requestFocus(null);
-    setHand(value => !value);
+    setDirections(value => !value);
     canvas.current?.focus({ preventScroll: true });
   }
   function toggleNode(card: Card) {
@@ -491,8 +510,36 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     const next = ungroup ? ungroupSelection(cards, ids) : groupSelection(cards, ids);
     if (next === cards) return;
     edit(next);
-    select(selection.cells.map(c => c.id));
+    const bundle = next.find(c => c.id === ids[0])?.bundle;
+    select(bundle ? next.filter(c => c.bundle === bundle).map(c => c.id) : selection.cells.map(c => c.id));
+    if (!ungroup) rememberGroup(bundle);
     canvas.current?.focus({ preventScroll: true });
+  }
+  function rememberGroup(bundle?: string) {
+    if (!bundle || !bridge.windowTarget) return;
+    const resolve = bridge.windowTarget;
+    const context = launchContext.current;
+    const pending = store.document.scene.cards.filter(c => c.bundle === bundle && !c.target && bindingsRef.current.has(c.id));
+    const targets = new Map<string, { source: WindowChoice; target: LaunchTarget }>();
+    const worker = async () => {
+      while (live.current && context === launchContext.current && pending.length) {
+        const card = pending.shift()!;
+        const source = bindingsRef.current.get(card.id);
+        if (!source || !store.document.scene.cards.some(c => c.id === card.id && c.bundle === bundle)) continue;
+        const target = await resolve(source.id).catch(() => null);
+        if (target) targets.set(card.id, { source, target });
+      }
+    };
+    if (pending.length) void Promise.all([worker(), worker()]).then(() => {
+      if (!live.current || context !== launchContext.current || !targets.size) return;
+      const scene = store.document.scene;
+      const next = scene.cards.map(c => {
+        const found = targets.get(c.id);
+        return found && c.bundle === bundle && !c.target && bindingsRef.current.get(c.id) === found.source
+          ? { ...c, target: found.target } : c;
+      });
+      if (next.some((c, i) => c !== scene.cards[i])) store.applyScene({ ...scene, cards: next }, true);
+    }).catch(report);
   }
   function tileVisibleWindows() {
     const original = store.document.scene;
@@ -541,7 +588,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
       if (![...bindingsRef.current.values()].some(link => link.id === choice.id)) void bridge.releaseWindow(choice.id).catch(report);
       return;
     }
-    setHand(false);
+    setDirections(false);
     void pick(center(), false, undefined, true, choice);
   };
   async function pick(at: Point, receive = false, replace?: string, autoPlace = false, droppedChoice?: WindowChoice) {
@@ -703,10 +750,10 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
       setNotice(result === "已进入窗口" ? "" : result);
     });
   }
-  async function launch(source: LaunchTarget | { copy: WindowChoice }, cardId?: string, at?: Point, newWindow = false) {
+  async function launch(source: LaunchTarget | { copy: WindowChoice }, cardId?: string, at?: Point, newWindow = false, batch = false) {
     const copy = "copy" in source ? source.copy : undefined;
     const target = "copy" in source ? undefined : source;
-    const key = "copy" in source ? "copy:" + source.copy.id : source.id;
+    const key = "copy" in source ? "copy:" + source.copy.id : launchKey(source.id, cardId);
     const label = "copy" in source ? source.copy.app : source.label;
     if (!live.current || !store.ready || pendingLaunch.current.has(key)) return;
     if (target && !cardId && !newWindow && bridge.syncWindows) {
@@ -722,16 +769,25 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     pendingLaunch.current.set(key, label);
     setStarting(new Map(pendingLaunch.current));
     try {
-      await releases.current;
-      if (!live.current || launchContext.current !== context) return;
-      const choice = copy ? await bridge.duplicateWindow?.(copy.id) : await bridge.launchTarget(target!.id);
+      const result = await launches.current.run(target?.id ?? key, async () => {
+        await releases.current;
+        if (!live.current || launchContext.current !== context) return;
+        const scene = store.document.scene;
+        if (cardId && (bindingsRef.current.has(cardId) || !scene.cards.some(c =>
+          c.id === cardId && c.kind === "window" && c.target?.id === target?.id))) return;
+        const independent = batch || newWindow || (!!cardId && (target?.kind === "folder" ||
+          scene.cards.some(c => c.id !== cardId && c.kind === "window" && c.target?.id === target?.id)));
+        return { choice: copy ? await bridge.duplicateWindow?.(copy.id) : await bridge.launchTarget(target!.id, independent) };
+      });
+      if (!result) return;
+      const { choice } = result;
       if (!live.current || !bridge.syncWindows) return;
       // A pointer drag owns a draft of the scene until it commits or cancels.
       while (live.current && canvas.current?.dataset.gesture === "true")
         await new Promise(resolve => setTimeout(resolve, 32));
       if (!live.current) return;
       const currentCards = store.document.scene.cards;
-      const foreground = interaction.current === intent && view === store.document.scene.view &&
+      const foreground = !batch && interaction.current === intent && view === store.document.scene.view &&
         !canvas.current?.dataset.zooming && !busy.current;
       const existing = choice && [...bindingsRef.current].find(([, win]) => win.id === choice.id);
       if (copy && (!choice || choice.id === copy.id || existing ||
@@ -741,7 +797,9 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
       }
       if (existing) {
         const card = currentCards.find(c => c.id === existing[0]);
-        if (foreground && card && launchContext.current === context) locate(card, true, choice, true);
+        if (launchContext.current !== context) return;
+        if ((cardId && cardId !== existing[0]) || newWindow) setNotice(label + " 使用了已有窗口，原窗口位置已保留。");
+        else if (foreground && card) locate(card, true, choice, true);
         return;
       }
       const slot = currentCards.find(c => c.id === cardId && c.kind === "window" &&
@@ -764,7 +822,8 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
         }
       }
       const identity = choice ? { instanceKey: choice.instanceKey, sourceTitle: labelOf(choice.title, choice.app), autoReconnect: undefined } : {};
-      const card: Card = slot ? { ...slot, ...identity, app: choice?.app ?? slot.app, target } :
+      const card: Card = slot ? { ...slot, ...identity, app: choice?.app ?? slot.app, target,
+        name: identity.sourceTitle && slot.name === slot.sourceTitle ? identity.sourceTitle : slot.name } :
         placeWindows([{
           ...makeCard("window", choice?.title || label, origin),
           ...initialWindowSize(size, choice?.contentSize, true, choice?.caption?.inset),
@@ -791,10 +850,11 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
       if (live.current) setStarting(new Map(pendingLaunch.current));
     }
   }
-  async function closeWindow(card: Card) {
+  async function closeWindow(card: Card, preserveSlot = false) {
     const source = bindingsRef.current.get(card.id);
     if (!source || !bridge.closeWindow) return;
-    closeRequests.current.set(source.id, performance.now() + 60000);
+    if (preserveSlot) closeRequests.current.delete(source.id);
+    else closeRequests.current.set(source.id, performance.now() + 60000);
     try {
       await bridge.closeWindow(source.id);
     } catch (error) {
@@ -802,6 +862,47 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
       if (live.current && bindingsRef.current.get(card.id) === source)
         setNotice("无法关闭窗口。" + describeNativeFailure(error));
     }
+  }
+  function launchMissing(targets: Card[], bundle?: string) {
+    const context = launchContext.current;
+    const groups = new Map<string, Card[]>();
+    for (const item of targets) {
+      if (!item.target || item.kind !== "window" || bindingsRef.current.has(item.id)) continue;
+      const group = groups.get(item.target.id);
+      if (group) group.push(item);
+      else groups.set(item.target.id, [item]);
+    }
+    // A single executable can claim only one new window in each discovery interval.
+    const queue = [...groups.values()];
+    const next = async () => {
+      while (live.current && context === launchContext.current && queue.length) {
+        for (const item of queue.shift()!) {
+          if (!live.current || context !== launchContext.current) return;
+          if (item.target && !bindingsRef.current.has(item.id) && store.document.scene.cards.some(c =>
+            c.id === item.id && (!bundle || c.bundle === bundle) && c.target?.id === item.target?.id))
+            await launch(item.target, item.id, undefined, false, !!bundle);
+        }
+      }
+    };
+    for (let i = 0; i < 3; i++) void next();
+  }
+  function groupMenu(card: Card) {
+    return bundleActions(cards, card, {
+      connected: id => bindings.has(id), starting: card => !!card.target && starting.has(launchKey(card.target.id, card.id)), edit,
+      focus: selectItems,
+      open: group => {
+        const next = cards.map(c => c.bundle === card.bundle && isApplication(c) && c.collapsed ? { ...c, collapsed: false } : c);
+        edit(next);
+        selectItems(next.filter(c => c.bundle === card.bundle));
+        launchMissing(group, card.bundle);
+      },
+      rename: () => nameDialog("组名称", card.bundleName ?? "", bundleName => {
+        edit(store.document.scene.cards.map(c => c.bundle === card.bundle ? { ...c, bundleName } : c));
+      }),
+      close: bridge.closeWindow && card.bundle ? items => setClosingGroup({
+        bundle: card.bundle!, sources: new Map(items.map(c => [c.id, bindings.get(c.id)!.id]))
+      }) : undefined
+    });
   }
   function activate(c: Card) {
     if (isApplication(c) && c.collapsed) toggleNode(c);
@@ -873,7 +974,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
   };
   function collectWindows() {
     requestFocus(null);
-    setHand(false);
+    setDirections(false);
     const at = center();
     onCanvas(() => void pick({ x: at.x - 180, y: at.y - 106 }, false, undefined, true));
   }
@@ -881,7 +982,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     if (!live.current || !store.ready) return;
     if (!items.length) { setNotice("请拖入可用的图片或视频。"); return; }
     requestFocus(null);
-    setHand(false);
+    setDirections(false);
     setMaximized(null);
     const { view, cards } = store.document.scene;
     const added = createMediaCards(items, { x: 0, y: 0 }, size);
@@ -1037,9 +1138,10 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     requestFocus(null);
     setMaximized(null);
     setPrevious(store.document.scene.view);
-    moveCamera(fit(visible.map(rectOf), size.width, size.height, visible.length === 1 && visible[0].kind === "media" ? 2.5 : 1));
+    moveCamera(overviewView(visible, size, visible.length === 1 && visible[0].kind === "media" ? 2.5 : 1));
   }
   function selectItems(items: Card[]) {
+    setDirections(false);
     select(items.map(c => c.id));
     fitCards(items);
     canvas.current?.focus({ preventScroll: true });
@@ -1117,6 +1219,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     });
     actions.push(nodeAction);
     actions.push({ label: c.screenFixed ? "取消屏幕固定" : "固定在屏幕上", icon: c.screenFixed ? icons.PinOff : icons.Pin,
+      disabled: groupLocked(cards, c),
       run: () => {
         setMaximized(null);
         const { cards, view } = store.document.scene;
@@ -1143,6 +1246,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     switch (m.type) {
       case "add": return addActions(m);
       case "arrange": return arrangeMenu();
+      case "bundle": return current?.bundle ? groupMenu(current) : [];
       case "layouts": return layoutActions(store, {
         save: saveAs, update: updateLayout, shortcuts: () => setShortcuts(true), restore, collectMissing, remove: setDeleteLayout,
         missingCount: restorable.length,
@@ -1170,9 +1274,14 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
           primary: primaryActions(current, m.unavailable), arrange: arrangeMenu(), tiles: addTiles(m),
           close: bindings.has(current.id) && bridge.closeWindow ? () => closeWindow(current) : undefined,
           pinTile: id => pinToLauncher(current, id), edit, remove, rename: () => renameCard(current),
-          renameGroup: () => nameDialog("组名称", current.bundleName ?? "", bundleName => {
-            edit(store.document.scene.cards.map(c => c.bundle === current.bundle ? { ...c, bundleName } : c));
-          }),
+          group: current.bundle ? groupMenu(current) : [],
+          join: bundle => {
+            const next = joinGroup(cards, selection.targets.map(c => c.id), bundle);
+            if (next === cards) return;
+            edit(next);
+            rememberGroup(bundle);
+            canvas.current?.focus({ preventScroll: true });
+          },
           connected: connected.length
         });
       }
@@ -1203,6 +1312,12 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     if (!store.ready || blocked || working ||
         e.nativeEvent.isComposing || e.defaultPrevented) return;
     const control = e.ctrlKey || e.metaKey;
+    if (!e.altKey && !maximizedId && (control || e.shiftKey) && (e.code === "KeyG" || e.key.toLowerCase() === "g") &&
+        !(e.target as Element).closest("input,textarea,select,[contenteditable],.infd-library-body,[data-media-control]")) {
+      e.preventDefault();
+      if (!e.repeat) changeGroup(control && e.shiftKey);
+      return;
+    }
     if (!control && e.shiftKey && !e.altKey && e.key.toLowerCase() === "m" &&
         (e.target === canvas.current || (e.target as Element).closest(".infd-minimap"))) {
       e.preventDefault();
@@ -1220,22 +1335,21 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     } else if (!control && current && !e.repeat && e.key.toLowerCase() === "m") {
       if (canMinimize) minimizeSelection();
       else toggleNode(current);
-    } else if (control && e.key.toLowerCase() === "g") changeGroup(e.shiftKey);
-    else if (control && e.key.toLowerCase() === "s") {
+    } else if (control && e.key.toLowerCase() === "s") {
       menuOpener.current = canvas.current;
       if (e.shiftKey || !store.activeSnapshot) saveAs();
       else updateLayout();
     } else if (!control && (e.key === "?" || e.key === "？" || (e.shiftKey && e.code === "Slash"))) {
       menuOpener.current = canvas.current;
       setShortcuts(true);
-    } else if (!control && e.key === "Escape" && hand) toggleHand();
+    } else if (!control && e.key === "Escape" && directions) toggleDirections();
     else if (!control && e.key === "Escape" && multi) clearSelection();
     else if (!control && e.key === "Escape" && fullscreen) toggleFullscreen?.();
     else if (!control && !e.shiftKey && e.key === "1") fitCards(cards);
     else if (!control && !e.shiftKey && e.key === "2") fitSelection();
     else if (!control && !e.shiftKey && e.key === "0") zoom("reset");
     else if (!control && e.key === "Backspace") previousView();
-    else if (!control && !maximizedId && e.key.toLowerCase() === "h") toggleHand();
+    else if (!control && !maximizedId && e.key.toLowerCase() === "h") toggleDirections();
     else if (!control && (e.key === "[" || e.key === "]")) cycle(e.key === "[" ? -1 : 1);
     else if (!control && !maximizedId && ["+", "=", "-"].includes(e.key)) zoom(e.key === "-" ? 1 / 1.2 : 1.2);
     else return;
@@ -1268,8 +1382,8 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
         toggleAutoCollect={() => store.preference("autoCollect", store.document.autoCollect === false)}
         fullscreen={fullscreen}
         toggleFullscreen={toggleFullscreen}
-        hand={hand}
-        toggleHand={toggleHand}
+        directions={directions}
+        toggleDirections={toggleDirections}
         cycle={cycle}
         canCycle={navigable.length > 1}
         ready={store.ready}
@@ -1300,7 +1414,11 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
         collectWindows={collectWindows}
         addMedia={addMedia}
         focusCard={focusCard}
-        hand={hand}
+        zoomToCard={zoomToCard}
+        focusGroup={selectItems}
+        cycle={step => cycle(step, true)}
+        menuOpen={!!menu}
+        directions={directions}
         findObject={findObject}
         focusRequest={focusRequest}
         showDots={store.document.showDots !== false}
@@ -1359,31 +1477,16 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
         native={!!bridge.syncWindows} fullscreen={!!toggleFullscreen} />
       <DeleteLayoutDialog snapshot={deleteLayout} opener={menuOpener}
         remove={id => store.deleteSnapshot(id)} close={() => setDeleteLayout(null)} />
+      <CloseGroupDialog items={closingItems} opener={menuOpener} close={() => setClosingGroup(null)}
+        confirm={() => {
+          setClosingGroup(null);
+          for (const item of closingItems) {
+            if (bindingsRef.current.get(item.id)?.id === closingGroup?.sources.get(item.id)) void closeWindow(item, true);
+          }
+        }} />
       <MissingWindowsDialog cards={missing ? restorable.filter(c => missing.has(c.id)) : null}
         searchable={!!missing && missing.size > 6} bridge={bridge} opener={menuOpener} close={() => setMissing(null)}
-        launch={targets => {
-          const context = launchContext.current;
-          // Two saved cards can refer to the same executable. Give each launch
-          // a distinct discovery interval without delaying unrelated programs.
-          const groups = new Map<string, Card[]>();
-          for (const item of targets) {
-            if (!item.target) continue;
-            const group = groups.get(item.target.id);
-            if (group) group.push(item);
-            else groups.set(item.target.id, [item]);
-          }
-          const queue = [...groups.values()];
-          const next = async () => {
-            while (live.current && context === launchContext.current && queue.length) {
-              for (const item of queue.shift()!) {
-                if (!live.current || context !== launchContext.current) return;
-                if (item.target && !bindingsRef.current.has(item.id) && store.document.scene.cards.some(c =>
-                  c.id === item.id && c.target?.id === item.target?.id)) await launch(item.target, item.id);
-              }
-            }
-          };
-          for (let i = 0; i < 3; i++) void next();
-        }} />
+        launch={launchMissing} />
       {appearance && editedTile && editedLauncher && (
         <IdentityAppearanceEditor
           id="infd-appearance"

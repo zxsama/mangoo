@@ -2,7 +2,33 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { emptyDocument, fit, initialWindowSize, intersects, makeCard, parseDocument, placeWindows, rectOf, type Scene, type Card } from "../src/web/layout.ts";
 import { automaticWindow } from "../src/web/reconnect.ts";
-import { arrangeVisible, canArrangeVisible, directionalTarget, withLibrary } from "../src/web/spatial.ts";
+import { arrangeVisible, bearingPanels, canArrangeVisible, directionalTarget, groupHeaderSlot, nearestCard, nativeView, offscreenTargets, waypointLayout, withLibrary } from "../src/web/spatial.ts";
+import { intersection, uncovered } from "../src/web/panSurfaces.ts";
+
+test("the group menu moves into a free gap above its members even with overlapping applications", () => {
+  const band = { x:100, y:363, width:940, height:60 };
+  const editor = { x:114, y:102, width:420, height:307 };
+  const log = { ...editor, x:913 };
+  assert.deepEqual(groupHeaderSlot(band, [log, editor], .7), { offset:434, width:379 });
+  assert.deepEqual(groupHeaderSlot(band, [log, {...editor, y:423}], .7), { offset:0, width:813 });
+  assert.deepEqual(groupHeaderSlot(band, [band], .7), { offset:0, width:940 });
+});
+
+test("the widget handoff never transfers the toolbar, viewport overlays or already covered pixels", () => {
+  const card = { x:-24, y:12, width:144, height:140 };
+  const visible = intersection(card, { x:0, y:52, width:180, height:150 })!;
+  assert.deepEqual(visible, { x:0, y:52, width:120, height:100 });
+  const masks = [{ x:12, y:68, width:50, height:60 }, { x:30, y:88, width:60, height:44 }];
+  const parts = uncovered(visible, masks);
+  assert.equal(parts.reduce((total, r) => total + r.width*r.height, 0), 12000 - 3000 - 2640 + 32*40);
+  for (const r of parts) {
+    assert.deepEqual(intersection(r, visible), r);
+    assert.equal(masks.some(m => intersection(m, r)), false);
+    assert.equal(parts.some(o => r !== o && intersection(o, r)), false);
+  }
+  assert.deepEqual(uncovered(visible, [card]), []);
+  assert.deepEqual(uncovered(visible, [{ ...card, x:120 }]), [visible]);
+});
 
 const size = { width: 1500, height: 900 };
 const view = { x: 0, y: 0, zoom: 1 };
@@ -10,6 +36,92 @@ const card = (name: string, x: number, y: number, extra: Partial<Card> = {}): Ca
   ...makeCard("window", name, { x, y }), width: 520, height: 420, ...extra
 });
 const scene = (...cards: Card[]): Scene => ({ cards, view });
+
+test("zoom return uses the foremost visible card or the nearest edge and preserves original geometry", () => {
+  const ide = card("IDE", -380, 100, { width: 2000 });
+  const dialog = card("Options", 40, 180, { width: 270 });
+  const docs = card("Docs", 1700, 40);
+  assert.equal(nearestCard([ide, dialog, docs], { x: 100, y: 215 }), dialog);
+  assert.equal(nearestCard([ide, dialog, docs], { x: 1640, y: 220 }), ide);
+  assert.equal(nearestCard([ide, dialog, docs], { x: 1680, y: 220 }), docs);
+  assert.deepEqual(nativeView(ide, size), { x: -130, y: -140, zoom: 1 });
+  assert.equal(nearestCard([], { x: 0, y: 0 }), undefined);
+});
+
+test("navigation rays follow diagonals, skip the map and leave room between targets", () => {
+  const right = card("Tools", 2400, -40);
+  const corner = card("Corner", 2600, 1630);
+  const left = card("Notes", -910, 720);
+  const behind = card("Distant", 3500, 2250);
+  const clip = { x:0, y:0, width:2000, height:1200 };
+  const markers = offscreenTargets([behind, left, corner, right, card("Visible",100,100)], clip, size, "bottom-right", true);
+  assert.equal(markers.length, 4);
+  for (const marker of markers) {
+    const { card: target, x, y, width, height, angle } = marker;
+    const direction = Math.atan2(target.y + target.height / 2 - 600, target.x + target.width / 2 - 1000);
+    assert.ok(Math.abs(angle-direction)<1e-9);
+    if (target !== behind) assert.ok(Math.abs(Math.atan2(y + height / 2 - 450, x + width / 2 - 750) - direction)<1e-9);
+    assert.ok(x >= 11 && y >= 11 && y + height <= 821 && x + width <= 1489);
+    assert.ok(!intersects(marker, { x:1272, y:766, width:216, height:122 }));
+    assert.ok(markers.every(other => other === marker || !intersects(marker, other)));
+  }
+});
+
+test("a crowded edge shows every window and the group with its own direction", () => {
+  const clip = { ...view, ...size };
+  const east = Array.from({length:38}, (_,i) => card("项目 " + i, 1800+i*260, 240, i<6
+    ? { bundle:"test", bundleName:"构建" } : {}));
+  for (const screen of [size, {width:720, height:510}, {width:430, height:300}]) {
+    const labels = offscreenTargets(east, clip, screen, "bottom-right", true);
+    assert.equal(new Set(labels.map(m => m.label)).size, 39);
+    assert.deepEqual(labels.find(m => m.label === "构建")!.group, east.slice(0,6));
+    const panels = bearingPanels(labels);
+    assert.ok(panels.length < 10, "a crowded edge needs only a few native cutouts");
+    assert.deepEqual(new Set(panels.flatMap(p => p.labels)), new Set(labels));
+    for (const p of panels) {
+      assert.ok(panels.every(other => other === p || !intersects(p, other)));
+      assert.ok(p.labels.every(m => p.x <= m.x && p.y <= m.y &&
+        p.x + p.width >= m.x + m.width && p.y + p.height >= m.y + m.height));
+    }
+    for (const label of labels) {
+      assert.equal(label.angle, 0);
+      assert.ok(label.x >= 11 && label.x + label.width <= screen.width - 11 && label.y >= 11 &&
+        label.y + label.height <= screen.height - 79);
+      assert.ok(labels.every(m => m === label || !intersects(label,m)));
+      assert.equal(intersects(label,{x:screen.width-172,y:screen.height-100,width:158,height:88}),false);
+    }
+  }
+});
+
+test("a neighbouring destination entering the view doesn't move an existing navigation target", () => {
+  const items = Array.from({ length: 24 }, (_,i) => card("工具 " + i, 1800 + i * 280, 240,
+    i >= 18 ? { bundle: "tools", bundleName: "工具组" } : {}));
+  const clip = { ...view, ...size };
+  const before = offscreenTargets(items, clip, size, "bottom-right");
+  const next = offscreenTargets(items, { ...clip, x: 580 }, size, "bottom-right", false, undefined, before);
+  assert.equal(next.length, before.length - 1);
+  assert.deepEqual(next.map(({ label, x, y }) => [label, x, y]), before.slice(1).map(({ label, x, y }) => [label, x, y]));
+  const moved = offscreenTargets(items, clip, size, "top-right", false, undefined, next);
+  const map = { x: size.width - 230, y: 12, width: 216, height: 122 };
+  assert.equal(moved.length, before.length);
+  assert.ok(moved.every(a => !intersects(map, a) && moved.every(b => b === a || !intersects(a, b))));
+  const left = offscreenTargets(items, { ...clip, x: 9800 }, size, "bottom-right", false, undefined, moved);
+  assert.equal(left.length, before.length);
+  assert.ok(left.every(b => b.x < size.width / 2 && Math.cos(b.angle) < -.99));
+});
+
+test("Win labels clear the arrows, minimap and dock in the visible part of each window", () => {
+  const view = { x: -600, y: 40, width: 2880, height: 1700, zoom: .5 };
+  const slot = waypointLayout(view, [{ x: 100, y: 806, width: 168, height: 32 }], "bottom-right");
+  const left = { x: -1000, y: 40, width: 980, height: 2100 };
+  const right = { ...left, x: 1960 };
+  assert.deepEqual(slot(left), { left: 690, top: (806 - 19) * 2, width: 208 });
+  assert.deepEqual(slot(right), { left: 160, top: (850 - 12 - 122 - 19) * 2, width: 148 });
+  assert.equal(slot({ ...right, y: 1500 }), undefined);
+  const dock = waypointLayout(view, [], undefined, true);
+  assert.equal(dock(left)?.top, (850 - 68 - 19) * 2);
+  assert.equal(dock({ ...left, width: 500 })?.width, 38);
+});
 
 test("the library is a single local card with no native identity or launch target", () => {
   const previous = scene(card("IDE", 10, 96));

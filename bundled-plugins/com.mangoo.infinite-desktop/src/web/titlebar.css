@@ -70,7 +70,19 @@
   font-variant-numeric: tabular-nums;
 }
 
-@container (max-width: 1160px) {
+@container (max-width: 1080px) {
+  .infd-selection-label { display: none; }
+  .shell-titlebar-center .infd-toolbar .infd-selection-tools .infd-titlebar-label {
+    width: var(--titlebar-control-size);
+    padding-inline: 0;
+  }
+}
+
+@container (max-width: 885px) {
+  .infd-selection-tools button[aria-keyshortcuts="M"] { display: none; }
+}
+
+@container (max-width: 810px) {
   .infd-selection-tools { display: none; }
 }
 

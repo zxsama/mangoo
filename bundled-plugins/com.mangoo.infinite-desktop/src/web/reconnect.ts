@@ -27,6 +27,24 @@ export function temporaryWindow(c: Card, cards: Card[]) {
 
 const application = (name?: string) => name?.trim().toLowerCase().replace(/\.exe$/, "");
 
+export function launchKey(targetId: string, slot?: string) {
+  return slot ? "slot:" + slot : targetId;
+}
+
+/** Discover one new instance per target at a time. Other targets remain independent. */
+export class WindowLaunchQueue {
+  private tails = new Map<string, Promise<void>>();
+
+  async run<T>(target: string, start: () => Promise<T>): Promise<T> {
+    const previous = this.tails.get(target) ?? Promise.resolve();
+    const request = previous.then(start);
+    const tail = request.then(() => {}, () => {});
+    this.tails.set(target, tail);
+    try { return await request; }
+    finally { if (this.tails.get(target) === tail) this.tails.delete(target); }
+  }
+}
+
 /** Only an unambiguous, previously collected instance can be reattached without a picker. */
 export function reconnectSlots(cards: Card[], bindings: ReadonlyMap<string, WindowChoice>) {
   const slots = new Map<string, Card>();

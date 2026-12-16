@@ -1,5 +1,5 @@
 import type { DesktopRect, WindowChoice } from "./bridge.ts";
-import { heads, intersects, minimized, screen, type Card, type View } from "./layout.ts";
+import { heads, intersects, minimized, screen, WINDOW_TITLE_HEIGHT, type Card, type View } from "./layout.ts";
 
 export function dockNumbers(cards: Card[], bindings: ReadonlyMap<string, WindowChoice>) {
   const byApp = new Map<string, string[]>();
@@ -38,6 +38,30 @@ export function windowFrame(c: Card, view: View, viewport: DesktopRect): Desktop
   };
 }
 export const STACK_TAB_HEIGHT = 36;
+
+export function captionPlacement(caption: NonNullable<WindowChoice["caption"]>, card: DesktopRect, viewport: DesktopRect, zoom: number, stacked: boolean) {
+  const width = Math.max(1, caption.width - 4), height = Math.max(1, caption.height - 4);
+  const y = card.y + (stacked ? WINDOW_TITLE_HEIGHT : 0);
+  const x = card.x + card.width;
+  const inset = 2 / zoom;
+  let right = (caption.right ?? 0) + inset, marginTop = (caption.top ?? 0) + inset;
+  let room = card.width - right - inset, depth = card.y + card.height - y - marginTop - inset;
+  if (zoom > 1) {
+    const top = Math.max(marginTop, viewport.y - y + inset);
+    const edge = Math.max(right, x - viewport.x - viewport.width + inset);
+    const w = x - edge - Math.max(card.x, viewport.x) - inset;
+    const h = Math.min(card.y + card.height, viewport.y + viewport.height) - y - top - inset;
+    if (w * zoom >= 68 && h * zoom >= 22) {
+      right = edge;
+      marginTop = top;
+      room = w;
+      depth = h;
+    }
+  }
+  // Reserve a constant physical control strip until the card itself is narrower.
+  const scale = Math.max(0, Math.min(1 / zoom, room / width, depth / height));
+  return { width: width * scale, height: height * scale, right, marginTop };
+}
 export function focusFrame(viewport: DesktopRect): DesktopRect {
   return { x: viewport.x + 12, y: viewport.y + 12, width: viewport.width - 24, height: viewport.height - 52 };
 }

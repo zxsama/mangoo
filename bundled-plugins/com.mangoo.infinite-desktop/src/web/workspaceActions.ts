@@ -1,6 +1,6 @@
 import { icons } from "@mangoo/web/plugin-host";
-import { detach, heads, removeFromGroup, type Card, type Snapshot, type Tile } from "./layout.ts";
-import type { selectionState } from "./arrangement.ts";
+import { detach, groupLocked, heads, isApplication, removeFromGroup, ungroupSelection, type Card, type Snapshot, type Tile } from "./layout.ts";
+import { alignmentMenu, type selectionState } from "./arrangement.ts";
 import type { DesktopAction } from "./DesktopMenu.tsx";
 import type { DesktopStore } from "./store.ts";
 
@@ -43,6 +43,66 @@ export function layoutActions(store: DesktopStore, actions: {
   return [saved, save, view];
 }
 
+const colors = [
+  ["跟随主题", undefined], ["湖蓝", "#589ce8"], ["薄荷", "#44b999"], ["青柠", "#9aba53"],
+  ["琥珀", "#e4a344"], ["珊瑚", "#e8776e"], ["玫瑰", "#da71aa"], ["紫罗兰", "#9c81e6"]
+] as const;
+
+export function bundleActions(cards: Card[], current: Card, actions: {
+  connected(id: string): boolean;
+  starting(card: Card): boolean;
+  edit(cards: Card[]): void;
+  focus(items: Card[]): void;
+  open(items: Card[]): void;
+  rename(): void;
+  close?: (items: Card[]) => void;
+}): DesktopAction[][] {
+  const bundle = current.bundle;
+  if (!bundle) return [];
+  const group = cards.filter(c => c.bundle === bundle);
+  const locked = group.some(c => c.pinned);
+  const apps = group.filter(isApplication);
+  const live = apps.filter(c => actions.connected(c.id));
+  const pending = apps.some(c => actions.starting(c));
+  const waiting = apps.filter(c => c.target && !actions.connected(c.id));
+  const minimized = apps.filter(c => c.collapsed);
+  const update = (patch: Partial<Card>) => cards.map(c => c.bundle === bundle ? { ...c, ...patch } : c);
+  const operations: DesktopAction[] = [];
+  if (waiting.length || pending) operations.push({
+    label: pending ? "正在启动…" : "启动整组", icon: icons.Play, shortcut: String(waiting.length),
+    run: () => actions.open(group), disabled: pending
+  });
+  else if (minimized.length) operations.push({
+    label: "还原整组", icon: icons.ExternalLink, shortcut: String(minimized.length), run: () => actions.open(group)
+  });
+  if (group.some(c => !c.collapsed)) operations.push({
+    label: "查看整组", icon: icons.LocateFixed, run: () => actions.focus(group)
+  });
+  if (apps.length > minimized.length) operations.push({
+    label: "最小化整组", icon: icons.Minus, run: () => actions.edit(cards.map(c =>
+      c.bundle === bundle && isApplication(c) ? { ...c, collapsed: true } : c))
+  });
+  const appearance: DesktopAction[] = [
+    { label: "重命名组…", icon: icons.Pencil, run: actions.rename },
+    { label: "组颜色", icon: icons.Palette, children: [colors.map(([label, bundleColor]) => ({
+      label, swatch: bundleColor ?? "var(--accent)", selected: current.bundleColor === bundleColor,
+      preview: () => update({ bundleColor }), run: () => actions.edit(update({ bundleColor }))
+    }))] },
+    ...alignmentMenu(cards, group, actions.edit, bundle),
+    { label: locked ? "解锁整组" : "锁定整组", icon: locked ? icons.PinOff : icons.Pin,
+      run: () => actions.edit(update({ pinned: !locked })) }
+  ];
+  const end: DesktopAction[] = [
+    { label: "取消编组", icon: icons.Layers, shortcut: "Ctrl+Shift+G", disabled: locked,
+      run: () => actions.edit(ungroupSelection(cards, [current.id])) }
+  ];
+  if (live.length && actions.close) end.push({
+    label: "关闭组内窗口…", icon: icons.X, danger: true, shortcut: String(live.length),
+    run: () => actions.close?.(live)
+  });
+  return [operations, appearance, end];
+}
+
 interface CardControls {
   primary: DesktopAction[];
   arrange: DesktopAction[][];
@@ -50,7 +110,8 @@ interface CardControls {
   pinTile(launcherId?: string): void;
   edit(cards: Card[]): void;
   rename(): void;
-  renameGroup(): void;
+  group: DesktopAction[][];
+  join(bundle: string): void;
   remove(): void;
   close?(): Promise<void>;
   connected: number;
@@ -59,7 +120,8 @@ interface CardControls {
 export function cardActions(cards: Card[], state: ReturnType<typeof selectionState>, current: Card, actions: CardControls): DesktopAction[][] {
   const { chosen, targets } = state;
   const multi = targets.length > 1;
-  const locked = chosen.some(c => c.pinned);
+  const bundled = chosen.some(c => c.bundle);
+  const locked = chosen.some(c => c.pinned || groupLocked(cards, c));
   const launchers = cards.filter(c => c.kind === "launcher");
   const personal: DesktopAction[] = [];
   if (current.kind === "launcher") {
@@ -77,9 +139,20 @@ export function cardActions(cards: Card[], state: ReturnType<typeof selectionSta
   if (current.stack) personal.push({ label: "从标签堆移出", icon: icons.Layers, disabled: current.pinned,
     run: () => actions.edit(detach(cards, current.id, { x: current.x + 40, y: current.y + 56 })) });
   if (current.bundle) {
-    personal.push({ label: "重命名组…", icon: icons.Pencil, run: actions.renameGroup });
+    personal.push({ label: "组操作", icon: icons.Layers3, children: actions.group });
     personal.push({ label: "从组中移出", icon: icons.Layers, disabled: locked,
       run: () => actions.edit(removeFromGroup(cards, current.id)) });
+  }
+  if (!locked && !targets.some(c => c.screenFixed)) {
+    const groups = new Map<string, Card>();
+    const unavailable = new Set(cards.filter(c => c.pinned).map(c => c.bundle));
+    for (const c of cards) if (c.bundle && !unavailable.has(c.bundle)) groups.set(c.bundle, c);
+    const destinations: DesktopAction[] = [];
+    for (const [id, c] of groups) if (targets.some(t => t.bundle !== id)) {
+      destinations.push({ label: c.bundleName || c.name, swatch: c.bundleColor ?? "var(--accent)",
+        run: () => actions.join(id) });
+    }
+    if (destinations.length) personal.push({ label: "加入组", icon: icons.Layers3, children: [destinations] });
   }
   const scope = multi ? targets.length + " 项" : undefined;
   const lock = { label: locked ? "解锁位置" : current.kind === "window" || current.kind === "library" ? "锁定布局" : "固定位置",
@@ -88,7 +161,7 @@ export function cardActions(cards: Card[], state: ReturnType<typeof selectionSta
   const quick = actions.arrange.flat().filter(item => item.actionId);
   const selection: DesktopAction[] = [
     ...quick,
-    ...(actions.close ? [] : [lock]),
+    ...(actions.close || bundled ? [] : [lock]),
     { label: "排列与层级…", icon: icons.Layers3, shortcut: scope,
       children: actions.arrange.map(section => section.filter(a => !quick.includes(a))).filter(section => section.length) }
   ];
@@ -98,10 +171,10 @@ export function cardActions(cards: Card[], state: ReturnType<typeof selectionSta
     shortcut: scope ?? "Del", run: actions.remove };
   if (actions.close) {
     const close = { label: "关闭窗口", icon: icons.X, danger: true, run: actions.close };
-    if (current.collapsed) return [actions.primary, [remove, close]];
+    if (current.collapsed) return [actions.primary, ...current.bundle ? [[{ label: "组操作", icon: icons.Layers3, children: actions.group }]] : [], [remove, close]];
     const primary = actions.primary.filter(a => a.actionId !== "configure");
     const options = actions.primary.filter(a => a.actionId === "configure");
-    selection.push({ label: "窗口设置", icon: icons.Settings2, children: [[rename, lock], options] });
+    selection.push({ label: "窗口设置", icon: icons.Settings2, children: [bundled ? [rename] : [rename, lock], options] });
     return [primary, personal, selection, [remove, close]];
   }
   return [actions.primary, personal, selection, [remove]];

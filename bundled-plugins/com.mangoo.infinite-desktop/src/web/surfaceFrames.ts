@@ -7,12 +7,47 @@ type Track = "camera" | "drag" | "map" | "pan";
 export class SurfaceFrames {
   private pending = new Map<Track, FrameRequestCallback>();
   private raf = 0;
+  private delayed = 0;
   private until = 0;
   private sequence = 0;
+  private timer = 0;
+  private direct = false;
+  private lastDrag = 0;
+  private armedAt = 0;
 
   request(track: Track, draw: FrameRequestCallback) {
     this.pending.set(track, draw);
-    if (!this.raf) this.raf = requestAnimationFrame(this.tick);
+    this.schedule();
+  }
+
+  // Once the moving surfaces share a native plane, a compositor acknowledgement
+  // can advance the drag without waiting for another renderer paint.
+  nativeDrag(active: boolean, software = false) {
+    if (active === this.direct) return;
+    this.direct = active;
+    this.armedAt = software ? performance.now() : -Infinity;
+    this.schedule(true);
+  }
+
+  // A software paint can span many input events. Ease through the queued
+  // distance during handoff, then track the pointer one-to-one.
+  get panProgress() {
+    if (!this.direct) return 1;
+    const t = Math.min(1, (performance.now() - this.armedAt) / 120);
+    return t * (2 - t);
+  }
+
+  private schedule(resume = false) {
+    if (resume) {
+      cancelAnimationFrame(this.raf);
+      clearTimeout(this.timer);
+      this.raf = this.timer = 0;
+    }
+    if (!this.pending.size || this.raf || this.timer) return;
+    if (this.direct && this.pending.has("drag")) {
+      const delay = Math.max(this.lastDrag + 1000 / 90, this.until) - performance.now();
+      this.timer = window.setTimeout(() => this.tick(performance.now()), Math.max(0, Math.ceil(delay)));
+    } else this.raf = requestAnimationFrame(this.tick);
   }
 
   cancel(track: Track) {
@@ -22,22 +57,37 @@ export class SurfaceFrames {
 
   stop() {
     if (this.raf) cancelAnimationFrame(this.raf);
-    this.raf = 0;
+    clearTimeout(this.timer);
+    this.raf = this.timer = this.delayed = 0;
     this.pending.clear();
   }
 
-  presenting() {
+  presenting(budget = 64) {
     const frame = ++this.sequence;
-    this.until = performance.now() + 64;
-    return () => { if (this.sequence === frame) this.until = 0; };
+    this.delayed = 0;
+    this.until = performance.now() + budget;
+    return () => {
+      if (this.sequence !== frame) return;
+      this.until = 0;
+      if (this.direct) this.schedule(true);
+      else if (this.delayed && this.raf && this.pending.has("camera")) {
+        // The compositor finished just after the animation callback. Use
+        // that tick now rather than discarding a refresh on every zoom step.
+        cancelAnimationFrame(this.raf);
+        this.tick(this.delayed);
+      }
+    };
   }
 
   private tick = (time: number) => {
+    this.raf = this.timer = 0;
     if (performance.now() < this.until) {
-      this.raf = requestAnimationFrame(this.tick);
+      this.delayed = time;
+      this.schedule();
       return;
     }
-    this.raf = 0;
+    this.delayed = 0;
+    if (this.direct) this.lastDrag = time;
     const batch = Array.from(this.pending.values());
     this.pending.clear();
     // React's normal event queue can commit after the current paint. Native

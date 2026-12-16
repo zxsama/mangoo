@@ -1,7 +1,55 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { world, zoomAt, ZOOM_MAX, ZOOM_MIN } from "../src/web/layout.ts";
-import { cameraFrame, displayView, dotLayers, jumpDuration, releasedView, wheelTarget } from "../src/web/zoomMotion.ts";
+import { SurfaceFrames } from "../src/web/surfaceFrames.ts";
+import { cameraFrame, displayView, dotLayers, jumpDuration, releasedView, wheelNavigation, wheelTarget } from "../src/web/zoomMotion.ts";
+
+test("a delayed compositor acknowledgement resumes only the most recent camera tick", t => {
+  let sequence = 0;
+  const pending = new Map<number, (time: number) => void>();
+  const fake = {
+    requestAnimationFrame(callback: (time: number) => void) { pending.set(++sequence, callback); return sequence; },
+    cancelAnimationFrame(id: number) { pending.delete(id); }
+  };
+  for (const [key, value] of Object.entries(fake)) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+    t.after(() => {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    });
+  }
+  const paint = (time: number) => {
+    const tasks = [...pending.values()];
+    pending.clear();
+    for (const step of tasks) step(time);
+  };
+  const frames = new SurfaceFrames();
+  const ticks: number[] = [];
+  const superseded = frames.presenting(1000);
+  const ready = frames.presenting(1000);
+  frames.request("camera", time => ticks.push(time));
+  paint(10);
+  paint(20);
+  superseded();
+  assert.deepEqual(ticks, []);
+  ready();
+  assert.deepEqual(ticks, [20]);
+  assert.equal(pending.size, 0);
+  const late = frames.presenting(1000);
+  frames.request("camera", time => ticks.push(time));
+  paint(30);
+  frames.cancel("camera");
+  late();
+  assert.deepEqual(ticks, [20]);
+});
+
+test("wheel navigation preserves detents and accumulates fine trackpad motion without skipping windows", () => {
+  const step = wheelNavigation();
+  assert.deepEqual([step(100, 0), step(100, 10), step(-120, 11)], [1, 1, -1]);
+  assert.deepEqual([step(17, 250), step(15, 260), step(15, 270), step(25, 290)], [0, 0, 1, 0]);
+  assert.deepEqual([step(-15, 445), step(-20, 690), step(-25, 704)], [0, 0, -1]);
+});
 
 const size = { width: 1501, height: 903 };
 

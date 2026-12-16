@@ -70,7 +70,7 @@
   will-change: transform;
   background-image: radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--text-primary) 22%, transparent) 0.75px, transparent 1.2px);
 }
-.infd-canvas:focus-visible:not(:has(.infd-card[data-current="true"])) {
+.infd-canvas:focus-visible:not(:has(.infd-card[data-current="true"], .infd-bundle[data-active="true"])) {
   outline: 1px solid var(--interactive-focus);
   outline-offset: -1px;
 }
@@ -83,11 +83,12 @@
   border-radius: calc(var(--radius-panel) * var(--infd-ui-scale));
   transition: none;
 }
-.infd-card[data-kind="window"] {
+.infd-card:is([data-kind="library"],[data-kind="window"]) {
   background: var(--glass-center-fill);
 }
 .infd-card:is([data-kind="library"],[data-kind="window"]) > .infd-card-content > header {
   background: var(--glass-side-fill);
+  border-radius: var(--radius-panel) var(--radius-panel) 0 0;
   backdrop-filter: blur(var(--glass-control-blur)) saturate(var(--glass-center-saturation));
 }
 .infd-card[data-kind="media"] {
@@ -113,29 +114,79 @@
 .infd-canvas[data-roaming] .infd-card-content {
   pointer-events: none;
 }
+.infd-canvas[data-win] .infd-card {
+  cursor: zoom-in;
+}
+.infd-canvas[data-win] .infd-card-content,
+.infd-canvas[data-win] .infd-card-content * {
+  pointer-events: none;
+}
+.infd-canvas[data-win] .infd-card-content > header[data-drag-title] {
+  pointer-events: auto;
+  cursor: zoom-in;
+}
+.infd-canvas[data-win][data-dragging="true"] :is(.infd-world, .infd-card) {
+  cursor: grabbing;
+}
+.infd-card.liquid-glass[data-selected="true"]:not([data-maximized]) {
+  --glass-border-current: var(--accent);
+  box-shadow: 0 0 calc(var(--infd-halo) * 5) calc(var(--infd-halo) * 1.7) rgb(var(--accent-rgb) / .82);
+}
 .infd-bundle {
   position: absolute;
-  background: var(--glass-control);
-  border-radius: calc(var(--radius-panel) + 5px);
+  background: color-mix(in srgb, var(--infd-bundle-color) 12%, var(--glass-control));
+  border-radius: calc((var(--radius-panel) + 6px) * var(--infd-bundle-scale));
   pointer-events: none;
 }
 .infd-bundle[data-active="true"] {
-  background: rgb(var(--accent-rgb) / 0.11);
+  background: color-mix(in srgb, var(--infd-bundle-color) 28%, var(--glass-control));
 }
-.infd-bundle > span {
-  position: absolute;
-  bottom: 100%;
-  left: 6px;
-  max-width: calc(100% - 12px);
+.infd-bundle[data-active="true"] .infd-bundle-dot {
+  background: var(--text-primary);
+}
+.infd-bundle-bar {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  gap: 7px;
+  padding: 0 9px 0 15px;
+  transform-origin: top left;
+  pointer-events: auto;
+  color: var(--text-primary);
+  cursor: default;
+}
+.infd-bundle-bar[data-compact] {
+  justify-content: center;
+  padding: 0;
+}
+.infd-bundle-bar .infd-button {
+  height: 26px;
+  width: 28px;
+  padding: 0;
+}
+.infd-bundle-bar strong {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
-  font-size: 12px;
-  line-height: 22px;
-  color: var(--text-soft);
 }
-.infd-bundle[data-active="true"] > span {
-  color: var(--accent);
+.infd-bundle-bar small {
+  color: var(--text-soft);
+  font-size: 12px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.infd-bundle-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--infd-bundle-color);
+}
+.infd-canvas[data-roaming] .infd-bundle-bar {
+  pointer-events: none;
 }
 .infd-card-content {
   container-type: size;
@@ -152,7 +203,7 @@
   flex: 0 0 42px;
   gap: 3px;
   padding: 4px 6px 0 var(--infd-selection-gap, 12px);
-  cursor: grab;
+  cursor: default;
   color: var(--text-soft);
 }
 .infd-card-content > header > strong {
@@ -329,7 +380,6 @@
 }
 .infd-dock-image:has(.infd-library-body) { position: relative; }
 .infd-workspace:has(.infd-dock) .infd-status { bottom: 78px; }
-.infd-canvas:has(.infd-dock) .infd-bearing[data-side="bottom"] { bottom: 80px; }
 @media (prefers-reduced-motion: no-preference) {
   .infd-dock-list button > :is(img, svg) { animation: infd-minimize 160ms ease-out; }
 }
@@ -337,28 +387,70 @@
   from { opacity: .4; transform: translateY(-7px) scale(1.12); }
   to { opacity: 1; transform: none; }
 }
-.infd-canvas .infd-bearing {
+.infd-canvas .infd-bearing-panel,
+.infd-canvas .infd-bearing,
+.infd-waypoint {
   position: absolute;
   z-index: 4;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  max-width: min(200px, 30%);
   padding: 6px 10px;
   font-size: 12px;
+  font-weight: 550;
+  line-height: 16px;
+  border-radius: var(--radius-control);
   color: var(--text-primary);
-  background: var(--glass-side-fill);
-  backdrop-filter: blur(var(--glass-control-blur)) saturate(var(--glass-center-saturation));
 }
-.infd-bearing [data-button-content] { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.infd-bearing > svg { flex: none; color: var(--accent); }
-.infd-bearing[data-side="left"] { top: 50%; left: 12px; transform: translateY(-50%); }
-.infd-bearing[data-side="right"] { top: 50%; right: 12px; transform: translateY(-50%); flex-direction: row-reverse; }
-.infd-bearing[data-side="top"] { top: 12px; left: 50%; transform: translateX(-50%); }
-.infd-bearing[data-side="bottom"] { bottom: 12px; left: 50%; transform: translateX(-50%); }
-.infd-bearing[data-side="right"] > svg { rotate: 180deg; }
-.infd-bearing[data-side="top"] > svg { rotate: 90deg; }
-.infd-bearing[data-side="bottom"] > svg { rotate: -90deg; }
+.infd-canvas .infd-bearing-panel,
+.infd-waypoint {
+  background: var(--glass-center-fill);
+  backdrop-filter: blur(var(--glass-center-blur, var(--glass-control-blur))) saturate(var(--glass-center-saturation));
+}
+.infd-canvas .infd-bearing-panel {
+  padding: 0;
+}
+.infd-directions {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  contain: strict;
+  will-change: transform;
+}
+.infd-canvas .infd-bearing {
+  pointer-events: auto;
+  background: transparent;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  overflow: clip;
+}
+.infd-canvas .infd-bearing[data-compact] {
+  padding: 0 4px;
+  gap: 3px;
+  font-size: 11px;
+}
+.infd-canvas .infd-bearing[data-compact] > :is(svg, img) {
+  width: min(14px, 20%);
+  height: min(14px, 85%);
+}
+.infd-waypoint {
+  width: max-content;
+  box-sizing: border-box;
+  padding: 4px 6px;
+  pointer-events: none;
+}
+.infd-waypoint:not(:has(> span)) { padding: 3px; }
+.infd-bearing [data-button-content], .infd-waypoint > span {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+:is(.infd-bearing,.infd-waypoint) > :is(img,svg) { flex: none; }
+.infd-bearing > svg:last-child { color: var(--accent); }
 .infd-canvas:focus-visible .infd-card[data-hosted]:not([data-native-caption])[data-current="true"] header {
   color: var(--accent);
   background: var(--interactive-active);
@@ -369,8 +461,7 @@
 .infd-card[data-selected="true"] .infd-card-content > header strong {
   color: var(--accent);
 }
-.infd-card-content > header:active,
-.infd-card-body:active {
+.infd-canvas[data-dragging="true"] :is(.infd-card-content > header,.infd-card-body,.infd-bundle-bar):active {
   cursor: grabbing;
 }
 .infd-card .infd-button,
@@ -423,8 +514,7 @@
 }
 /* The native strip travels with the document. Keep its DOM hit targets
    measurable without painting a second set of glyphs during motion. */
-.infd-canvas[data-navigating] [data-caption-controls="native"],
-.infd-card[data-moving] [data-caption-controls="native"] {
+.infd-card [data-caption-controls="native"] {
   opacity: 0;
 }
 .infd-card [data-caption-controls] .infd-button {
@@ -450,7 +540,7 @@
   min-height: 0;
   place-items: center;
   overflow: clip;
-  cursor: grab;
+  cursor: default;
 }
 .infd-placeholder {
   display: flex;
@@ -847,6 +937,8 @@
   border: 2px solid var(--accent);
   background: color-mix(in srgb, var(--accent-muted) 45%, transparent);
 }
+.infd-canvas[data-native-viewport] .infd-map b { border-color: transparent; }
+.infd-canvas[data-native-viewport] .infd-map:not(:focus-visible) b { background: transparent; }
 :is(.infd-toolbar, .infd-workspace, .infd-menu, [id^="infd-"].overlay-surface)
   :is(button, input, select, textarea):is(:disabled, [aria-disabled="true"]) {
   cursor: default;
@@ -898,6 +990,7 @@
   pointer-events: none;
   z-index: 4;
 }
+.infd-canvas[data-native-marquee] .infd-box { border-color: transparent; }
 .infd-selection-mark,
 .infd-selection-total {
   display: grid;

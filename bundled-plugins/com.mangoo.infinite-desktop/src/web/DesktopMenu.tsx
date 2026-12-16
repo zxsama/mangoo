@@ -20,6 +20,7 @@ interface ActionInfo {
   actionId?: "group" | "ungroup" | "configure" | "minimize";
   label: string;
   icon?: AppIcon;
+  swatch?: string;
   shortcut?: string;
   secondary?: string;
   disabled?: boolean;
@@ -144,7 +145,8 @@ export function DesktopMenu({ menu, sections, canvas, bridge, close, preview, re
       aria-expanded={a.children ? path[depth]?.label === a.label : undefined}
       aria-controls={a.children && path[depth]?.label === a.label ? idFor(depth + 1) : undefined}
       shortcut={group === "minimized" ? a.search?.badge : group === "waiting" && a.shortcut === "待关联" ? undefined : a.shortcut}
-      icon={a.search ? <SearchIcon action={a} bridge={bridge} /> : a.icon && <a.icon size={titlebar ? 16 : 14} />}
+      icon={a.search ? <SearchIcon action={a} bridge={bridge} /> : a.swatch ?
+        <span className="infd-bundle-dot" style={{ background: a.swatch }} /> : a.icon && <a.icon size={titlebar ? 16 : 14} />}
       onPointerEnter={event => {
         cancelHover();
         if (event.pointerType === "touch" || a.disabled) return;

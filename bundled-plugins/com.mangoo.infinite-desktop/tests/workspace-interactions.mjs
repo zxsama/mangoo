@@ -341,11 +341,11 @@ async function inspect() {
     assert.equal((await saved()).scene.view.zoom,1);
     assert.equal(await run("fixture.surfaces.at(-1)[0].mirror"),true);
     await screenshot("review-zoom-held");
-    const underCursor = await worldPoint(anchor);
+    const editorCenter = { x: 470, y: 340 };
     await run("fixture.zoomWheel("+q({...anchor,end:true})+")");
     await until("!document.querySelector('[data-zooming]') && fixture.surfaces.at(-1)[0]?.mirror===false","1:1 after key up");
     assert.equal(await run(scale),1);
-    await centered(underCursor);
+    await centered(editorCenter);
     assert.deepEqual((await saved()).scene.cards, initial.scene.cards);
     await screenshot("review-zoom-settled");
     await run("fixture.zoomWheel({x:440,y:410,deltaY:475,held:true})");
@@ -354,12 +354,11 @@ async function inspect() {
     await drag(anchor, {x:anchor.x+28,y:anchor.y+31}, {button:"middle"});
     assert.equal((await saved()).scene.view.zoom,1,"panning inside a held wheel gesture saves no fractional scale");
     assert(await run(scale) < .39, "pan retains the held view");
-    const releaseAt = { x: 680, y: 360 };
-    const newFocus = await worldPoint(releaseAt);
-    await run("fixture.zoomWheel({end:true,x:680,y:360})");
+    const releaseAt = await point(el("[data-card=Library]"), .25, .55);
+    await run("fixture.zoomWheel(" + q({ end:true, ...releaseAt }) + ")");
     await until(scale+" === 1 && !document.querySelector('[data-zooming]')","release after panning");
     const afterPan=(await saved()).scene;
-    await centered(newFocus);
+    await centered({ x: 1440, y: 390 });
     assert.deepEqual(afterPan.cards, initial.scene.cards);
     await run("fixture.zoomWheel({x:440, y:410, deltaY:120, held:true})");
     await pause(240);
@@ -380,6 +379,446 @@ async function inspect() {
     } finally {
       await cmd("Emulation.setEmulatedMedia", {features:[]});
     }
+  });
+  await scenario("reduced-motion-keeps-builtins-and-native-handoffs-together", async () => {
+    const scene = doc([
+      base("window", "Editor", 44, 50, { width:660, height:540, instanceKey:"a".repeat(64) }),
+      base("library", "Library", 736, 50, { width:960, height:680 })
+    ]);
+    await reset(scene, "composite");
+    await until("!!fixture.zoomWheel && fixture.surfaces.at(-1)?.[0]?.mirror===false", "live editor");
+    await run("fixture.software=true; fixture.zoomWheel({modifier:true})");
+    await until("fixture.surfaces.at(-1)?.[0]?.zoomPreview", "project with Win held");
+    await run("fixture.zoomWheel({modifier:false})");
+    await until("fixture.surfaces.at(-1)?.[0]?.mirror===false", "return to live input");
+    await cmd("Emulation.setEmulatedMedia", {features:[{name:"prefers-reduced-motion",value:"reduce"}]});
+    try {
+      const frames = await run(`(async () => {
+        const library = document.querySelector('[data-card="Library"]');
+        const canvas = library.closest('.infd-canvas');
+        const start = library.getBoundingClientRect().width;
+        const scale = () => library.getBoundingClientRect().width / start;
+        const next = () => new Promise(resolve => requestAnimationFrame(resolve));
+        const width = fixture.surfaces.at(-1)[0].rect.width;
+        const poses = [];
+        fixture.present = async ([editor]) => {
+          if (!editor || (!poses.length && !editor.mirror)) return;
+          const pose = { native: editor.rect.width / width, library: scale(), mirror: editor.mirror };
+          poses.push(pose);
+          if (poses.length === 1) {
+            await next();
+            pose.pending = scale();
+          }
+        };
+        const box = canvas.getBoundingClientRect();
+        fixture.zoomWheel({x:box.x+275, y:box.y+220, deltaY:360, held:true});
+        for (let i=0; i<45 && !poses.some(p => p.native < .5); i++) await next();
+        fixture.zoomWheel({end:true});
+        for (let i=0; i<45 && (canvas.dataset.zooming || poses.at(-1)?.mirror); i++) await next();
+        return poses;
+      })()`);
+      const first = frames.find(frame => frame.mirror);
+      assert.equal(first?.native, 1, "start the handoff at the visible geometry");
+      assert.equal(first.pending, 1, "the library waits for the stationary editor");
+      assert.ok(frames.some(frame => frame.native < .5));
+      for (const frame of frames) {
+        assert.ok(Math.abs(frame.library - frame.native) < .002);
+        assert.ok(frame.native === 1 || Math.abs(frame.native - Math.exp(-.72)) < .002);
+      }
+      assert.ok(frames.at(-2).mirror && frames.at(-2).native === 1, "present the exact return pose before restoring input");
+      assert.equal(frames.at(-1).mirror, false);
+      assert.equal(frames.at(-1).native, 1);
+    } finally {
+      await cmd("Emulation.setEmulatedMedia", {features:[]});
+    }
+  });
+
+  for (const mode of ["reduce", "no-preference"]) await scenario("preserve-selection-during-zoom-" + mode, async () => {
+    const editor = base("window","Editor",44,50,{width:660,height:540,instanceKey:"a".repeat(64)});
+    await reset(doc([editor]),"composite");
+    await until("fixture.surfaces.at(-1)?.[0]?.mirror===false", "live editor");
+    await at("[data-card=Editor] .infd-window-grip");
+    await run("fixture.zoomWheel({modifier:true})");
+    await until("fixture.surfaces.at(-1)?.[0]?.zoomPreview", "stationary Win preview");
+    await cmd("Emulation.setEmulatedMedia", {features:[{name:"prefers-reduced-motion",value:mode}]});
+    try {
+      const samples = await run(`(async () => {
+        const card = document.querySelector('[data-card=Editor][data-selected=true]');
+        const canvas = card.closest('.infd-canvas');
+        const sample = () => ({zoom:+canvas.dataset.zoom, glow:getComputedStyle(card).boxShadow!=="none"});
+        const next = () => new Promise(resolve=>requestAnimationFrame(resolve));
+        await next();
+        const frames = [sample()];
+        const box = canvas.getBoundingClientRect();
+        fixture.zoomWheel({x:box.x+275,y:box.y+220,deltaY:120,held:true});
+        for (let i=0; i<30 && frames.at(-1).zoom===1; i++) {
+          await next();
+          frames.push(sample());
+        }
+        return frames;
+      })()`);
+      assert.ok(samples[0].glow, "the selected window starts highlighted");
+      assert.ok(samples.every(p => p.glow), "the selected window never loses its highlight during projection");
+      if (mode==="reduce") assert.ok(Math.abs(samples.at(-1).zoom-Math.exp(-.24))<.002, "skip intermediate scales");
+      else assert.ok(samples.at(-1).zoom<1 && samples.at(-1).zoom>Math.exp(-.24), "show the first interpolated step");
+    } finally {
+      await run("fixture.zoomWheel({end:true})");
+      await cmd("Emulation.setEmulatedMedia", {features:[]});
+    }
+  });
+  await scenario("win-then-wheel-waits-for-a-delayed-first-frame", async () => {
+    const scene = doc([
+      base("window", "Editor", 60, 60, { width:620, height:495, instanceKey:"a".repeat(64) }),
+      base("library", "Library", 730, 60, { width:610, height:470 })
+    ]);
+    await reset(scene, "composite");
+    await until("!!fixture.zoomWheel && fixture.surfaces.at(-1)?.[0]?.mirror===false", "live editor");
+    await run(`fixture.panSupported=true;
+      fixture.present = async ([editor]) => {
+        if (!editor?.zoomPreview || fixture.sent) return;
+        fixture.sent=true;
+        const canvas=document.querySelector('.infd-canvas');
+        await new Promise(resolve=>setTimeout(resolve,2));
+        fixture.zoomWheel({x:310,y:240,deltaY:360,held:true});
+        await new Promise(resolve=>setTimeout(resolve,124));
+        fixture.pendingScale=Number(canvas.dataset.zoom);
+      };
+      fixture.zoomWheel({modifier:true})`);
+    await until("fixture.pendingScale && +document.querySelector('.infd-canvas').dataset.zoom<.52", "zoom after native acknowledgement");
+    assert.equal(await run("fixture.pendingScale"),1,"the widget cannot lead the native Win handoff");
+    await run("fixture.zoomWheel({end:true}); fixture.zoomWheel({modifier:false})");
+    await until("!document.querySelector('[data-zooming],[data-win]') && fixture.surfaces.at(-1)?.[0]?.mirror===false", "restore original input");
+  });
+  await scenario("win-navigation-covers-builtins-without-starting-or-selecting-extra-windows", async () => {
+    const items = [
+      base("library", "Library", 40, 65, { width:750, height:520 }),
+      base("launcher", "Tools", 820, 65, { tiles:[], width:320, height:210 }),
+      base("window", "Waiting", 820, 305, { width:480, height:330, target:{ id:"tool", kind:"application", label:"Tool" } }),
+      base("window", "Build", 3120, -460, { width:840, height:560 })
+    ];
+    for (const item of items.slice(0, 3)) {
+      await reset(doc(items, { x:0, y:0, zoom:.58 }), "composite");
+      await run("fixture.zoomWheel({modifier:true})");
+      await until("!!document.querySelector('.infd-canvas[data-win]') && document.querySelectorAll('.infd-waypoint').length===3",
+        "Win shows destinations over live and pending cards");
+      const target = "[data-card=" + item.id + "]";
+      const labels = await run(`[...document.querySelectorAll('.infd-waypoint')].map(guide => {
+        const a = guide.getBoundingClientRect(), b = guide.closest('[data-card]').getBoundingClientRect();
+        return { height:a.height, left:a.left-b.left, right:b.right-a.right, top:a.top-b.top, bottom:b.bottom-a.bottom };
+      })`);
+      assert.ok(labels.every(r => r.height >= 20 && r.left >= 0 && r.right >= 0 && r.top >= 0 && r.bottom >= 0 &&
+        r.bottom < 20), JSON.stringify(labels));
+      assert.equal(await run("getComputedStyle(" + el(target) + ").cursor"), "zoom-in");
+      assert.equal(await run("document.querySelector('.infd-bearing')?.ariaLabel"), "前往 Build");
+      if (item.kind === "library") await screenshot("review-win-navigation");
+      await at(target, "left", .43, .6, 4);
+      await run("fixture.zoomWheel({modifier:false})");
+      await until("!document.querySelector('[data-zooming],[data-win]')", "navigation completed");
+      await centered({ x:item.x+item.width/2, y:item.y+item.height/2 });
+      assert.equal((await saved()).scene.view.zoom, 1);
+      assert.deepEqual(await selected(), [item.id]);
+      assert.deepEqual(await cards(), items);
+      assert.deepEqual(await run("fixture.calls"), []);
+    }
+  });
+  await scenario("win-directions-follow-the-rays-and-leave-the-map-accessible", async () => {
+    const nearby = base("library","资料库",600,300,{width:900,height:600});
+    const remote = [
+      ["材质编辑器",-3,-2], ["构建日志",-.2,-3], ["运行时分析",4,-2], ["资源管理器",-3,.3],
+      ["场景预览",3,-.1], ["光照调试",-3,2], ["关卡脚本",0,3], ["项目文档",3,2]
+    ].map(([id,x,y]) => base("window",id,870+x*1080,518+y*1050,{ target:{ id,kind:"application",label:id } }));
+    const bottom = base("window", "性能监视器", 810, 960, { width:460, height:530 });
+    const corner = base("window", "材质预览", 1790, 800, { width:500, height:600 });
+    await reset(doc([nearby,bottom,corner,...remote], {x:0,y:0,zoom:.64}), "composite");
+    await run("fixture.zoomWheel({modifier:true})");
+    await until("document.querySelectorAll('.infd-bearing').length===8", "all eight compass destinations");
+    const rays = await run(`(() => {
+      const view = document.querySelector('.infd-canvas').getBoundingClientRect();
+      const map = document.querySelector('.infd-map').getBoundingClientRect();
+      return [...document.querySelectorAll('.infd-bearing')].map(b => {
+        const r = b.getBoundingClientRect(), arrow = b.querySelector('svg:last-child');
+        const m = new DOMMatrixReadOnly(getComputedStyle(arrow).transform);
+        const x = r.x+r.width/2-view.x-view.width/2, y = r.y+r.height/2-view.y-view.height/2;
+        return {id:b.title, dx:x, dy:y, facing:-(m.a*x+m.b*y)/Math.hypot(x,y),
+          clear:r.right<=map.x || r.bottom<=map.y || r.left>=map.right || r.top>=map.bottom};
+      });
+    })()`);
+    assert.ok(rays.every(r=>r.clear && r.facing>.999), JSON.stringify(rays));
+    const names = await run(`(() => {
+      const overlays = [...document.querySelectorAll('.infd-bearing,.infd-map')].map(b=>b.getBoundingClientRect());
+      return [...document.querySelectorAll('.infd-waypoint')].map(label=>{
+        const r=label.getBoundingClientRect();
+        return overlays.every(o=>r.right<=o.left || r.bottom<=o.top || r.left>=o.right || r.top>=o.bottom);
+      });
+    })()`);
+    assert.deepEqual(names, [true,true,true], "clipped windows keep their names clear of the arrows and map");
+    await screenshot("review-compass");
+    await click("前往 项目文档");
+    await run("fixture.zoomWheel({modifier:false})");
+    await until("!document.querySelector('[data-zooming],.infd-bearing')", "complete the jump and hide navigation");
+    const destination = remote.at(-1);
+    await centered({x:destination.x+destination.width/2, y:destination.y+destination.height/2});
+    assert.deepEqual(await selected(), [destination.id]);
+    assert.deepEqual(await run("fixture.calls"), []);
+  });
+  await scenario("crowded-win-directions-include-the-group-and-each-window", async () => {
+    const apps = Array.from({length:16}, (_,i) => base("window", "面板"+i, 2500+i*320,330,
+      i<3 ? {bundle:"game", bundleName:"游戏场景",bundleColor:"#44b999"} : {}));
+    await reset(doc([base("library","资源",250,150),...apps]), "composite");
+    await run("fixture.zoomWheel({modifier:true})");
+    await until("document.querySelectorAll('.infd-bearing').length === 17","all destinations fit on the same edge");
+    const markers = await run(`Array.from(document.querySelectorAll('.infd-bearing'), b=>{
+      const r = b.getBoundingClientRect(), panel = [...document.querySelectorAll('[data-bearing-surface]')].find(p => {
+        const s = p.getBoundingClientRect();
+        return s.left <= r.left && s.right >= r.right && s.top <= r.top && s.bottom >= r.bottom;
+      });
+      const style = getComputedStyle(panel);
+      const click = document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+      return { ...r.toJSON(), name:b.title, blur:style.backdropFilter, facing:+b.dataset.bearing,
+        fill:style.backgroundColor, visible:b.offsetWidth>0 && b.offsetHeight>0 && b.contains(click) };
+    })`);
+    const background = await run("getComputedStyle(document.querySelector('[data-card=资源]')).backgroundColor");
+    assert.equal(new Set(markers.map(m=>m.name)).size,17);
+    assert.ok(await run("document.querySelectorAll('[data-bearing-surface]').length <= 4"));
+    for (const m of markers) {
+      assert.ok(m.visible && m.blur.includes("blur(") && m.fill===background && Math.abs(m.facing)<.1,JSON.stringify(m));
+      assert.ok(markers.every(n=>n===m || n.x>=m.right || n.right<=m.x || n.y>=m.bottom || n.bottom<=m.y));
+    }
+    await screenshot("review-direction-groups");
+    await click("前往 游戏场景");
+    await run("fixture.zoomWheel({modifier:false})");
+    await until("!!document.querySelector('.infd-bundle[data-active=true]') && !document.querySelector('[data-zooming]')", "navigate to group");
+    assert.deepEqual(await selected(), []);
+  });
+  await scenario("crowded-directions-share-glass-above-a-native-window", async () => {
+    const labels = Array.from({length:24}, (_,i) => base("window","Tool "+i,3000+i*400,250));
+    await reset(doc([base("window","Editor",0,0,{width:1800,height:1050,instanceKey:"a".repeat(64)}), ...labels]), "caption");
+    await until("fixture.surfaces.at(-1)?.[0]?.mirror===false", "live editor");
+    await run("fixture.zoomWheel({modifier:true})");
+    await until("fixture.surfaces.at(-1)?.[0]?.mirror && document.querySelectorAll('.infd-bearing').length===24", "all directions");
+    const result = await run(`(() => {
+      const cuts = fixture.surfaces.at(-1)[0].occlusions;
+      const clear = [...document.querySelectorAll('.infd-bearing')].every(b => {
+        const r=b.getBoundingClientRect();
+        return b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)) &&
+          cuts.some(c=>c.x<=r.left && c.y<=r.top && c.x+c.width>=r.right && c.y+c.height>=r.bottom);
+      });
+      return { clear, count:cuts.length };
+    })()`);
+    assert.ok(result.clear && result.count <= 8, JSON.stringify(result));
+    await run("fixture.zoomWheel({modifier:false})");
+    await until("!document.querySelector('[data-bearing-surface]') && fixture.surfaces.at(-1)[0].mirror===false", "interactive editor");
+  });
+  await scenario("win-release-keeps-the-label-until-the-window-fills-its-cutout", async () => {
+    await reset(doc([
+      base("window","Editor",0,0,{width:1800,height:1050,instanceKey:"a".repeat(64)}),
+      base("window","Profiler",3000,190,{width:800,height:480})
+    ]), "caption");
+    await until("fixture.surfaces.at(-1)?.[0]?.mirror===false", "live editor");
+    await run("fixture.zoomWheel({modifier:true})");
+    await until(`fixture.surfaces.at(-1)?.[0]?.mirror && document.querySelector('.infd-bearing')?.title==="Profiler"`,
+      "show a bearing above the editor");
+    const cuts = await run("fixture.surfaces.at(-1)[0].occlusions.length");
+    const arrow = await run(`(() => {
+      const button = document.querySelector('.infd-bearing'), rect = button.getBoundingClientRect();
+      const cut = fixture.surfaces.at(-1)[0].occlusions.find(r=>['x','y','width','height'].every(k=>Math.abs(rect[k]-r[k])<1));
+      const panel = document.querySelector('[data-bearing-surface]'), glass = panel.getBoundingClientRect();
+      return { cut:!!cut, label:button.title, angle:+button.dataset.bearing, filter:getComputedStyle(panel).backdropFilter,
+        fit:['x','y','width','height'].every(k=>Math.abs(rect[k]-glass[k])<.1), fill:getComputedStyle(button).backgroundColor };
+    })()`);
+    assert.equal(arrow.label, "Profiler");
+    assert.ok(arrow.cut && arrow.fit && arrow.filter.includes("blur("), "the same frosted control stays above a native editor");
+    assert.equal(arrow.fill, "rgba(0, 0, 0, 0)", "the button never paints another background over the shared glass");
+    assert(Math.abs(arrow.angle) < .25, "the arrow still points east");
+    await run(`fixture.present = async ([editor]) => {
+      if (editor && !editor.mirror) await new Promise(resolve=>{fixture.fillCutout = resolve});
+    }; fixture.zoomWheel({modifier:false})`);
+    await until("!!fixture.fillCutout", "native client is being restored");
+    assert.equal(await run("fixture.surfaces.at(-1)[0].occlusions.length"), cuts - 1);
+    assert.equal(await run(`!!document.querySelector('.infd-bearing:disabled[aria-hidden="true"]') &&
+      getComputedStyle(document.querySelector('.infd-bearing')).pointerEvents==="none"`), true);
+    await run("fixture.present = null; fixture.fillCutout()");
+    await until("!document.querySelector('.infd-bearing')", "remove the label on presentation");
+  });
+  await scenario("win-overview-title-drag-moves-without-entering", async () => {
+    const editor = base("window","Editor",90,80,{width:810,height:540,instanceKey:"a".repeat(64)});
+    await reset(doc([editor],{x:0,y:0,zoom:.5}), "caption");
+    await run("fixture.zoomWheel({modifier:true})");
+    await until("!!document.querySelector('.infd-canvas[data-win]')", "overview ready");
+    const title = "[data-card=Editor] .infd-window-grip";
+    const start = await point(el(title));
+    await drag(start,{x:start.x+57,y:start.y+42},{modifiers:4});
+    const [moved] = await cards();
+    assert.equal(moved.x,editor.x+114);
+    assert.equal(moved.y,editor.y+84);
+    assert.equal((await saved()).scene.view.zoom,.5);
+    assert.deepEqual(await run("fixture.calls"),[]);
+    await at(title,"left",.5,.5,4);
+    await run("fixture.zoomWheel({modifier:false})");
+    await until("!document.querySelector('[data-zooming],[data-win]')", "title click enters the editor");
+    await centered({x:moved.x+moved.width/2,y:moved.y+moved.height/2});
+    assert.equal((await saved()).scene.view.zoom,1);
+  });
+  await scenario("win-context-menu-holds-the-composed-overview-until-dismissal", async () => {
+    const items = [base("window","Editor",40,50,{width:810,height:540,instanceKey:"a".repeat(64)}),
+      base("window","Logs",890,40,{width:560,height:400,instanceKey:"b".repeat(64)})];
+    await reset(doc(items), "caption");
+    const scale = "+document.querySelector('.infd-canvas').dataset.zoom";
+    await run("fixture.zoomWheel({x:500,y:319,deltaY:460,held:true})");
+    await until(scale+" < .41", "temporary overview");
+    await pause(180);
+    await at("[data-card=Editor]", "right", .45, .6, 4);
+    await until("!!document.querySelector('#infd-menu') && !fixture.zoomWheel", "window menu owns input");
+    const held = await run(scale);
+    await pause(400);
+    assert.ok(held < .41 && held === await run(scale));
+    assert.equal((await saved()).scene.view.zoom, 1);
+    await screenshot("review-win-menu");
+    await key("Escape");
+    await until("!!fixture.zoomWheel && !document.querySelector('[data-zooming]') && "+scale+" === 1", "return after dismiss");
+    await centered({ x:445, y:320 });
+    assert.deepEqual(await cards(), items);
+  });
+  await scenario("win-middle-drag-restores-zoomed-card-and-releases-pointer", async () => {
+    const items = [base("window","Editor",40,50,{width:810,height:540,instanceKey:"a".repeat(64)}),
+      base("library","Library",870,40,{width:450,height:400})];
+    const pan = (phase,x,y) => run("fixture.zoomWheel("+q({pan:phase,x,y})+")");
+    for (const item of items) {
+      await reset(doc(items), "caption");
+      await at("[data-card=" + item.id + "] [aria-label=最大化窗口]");
+      await until("!!fixture.zoomWheel && !!document.querySelector('[data-maximized]')", "Win+middle remains active");
+      await pan("start",420,200);
+      await pan("end",420,200);
+      assert.ok(await run("!!document.querySelector('[data-maximized]')"));
+      await pan("start",420,200);
+      await pan("move",492,258);
+      await until("!document.querySelector('[data-maximized]') && !!document.querySelector('[data-dragging=true]')", "restore on motion");
+      await pan("end",528,267);
+      await until("fixture.saved.scene.view.x===-108 && fixture.saved.scene.view.y===-67", "complete drag displacement");
+      await pan("start",620,500);
+      await pan("move",597,476);
+      await pan("cancel",0,0);
+      await until("!document.querySelector('[data-gesture],[data-dragging=true]')","no lingering capture");
+      await at("[data-card=Editor] .infd-window-grip");
+      assert.deepEqual(await selected(),["Editor"]);
+      assert.deepEqual(await cards(), items);
+    }
+  });
+  await scenario("pan-to-wheel-handoff-never-samples-a-masked-library", async () => {
+    await reset(doc([
+      base("window", "Editor", 60, 60, { width:620, height:495, instanceKey:"a".repeat(64) }),
+      base("library", "Library", 730, 60, { width:610, height:470 })
+    ]), "composite");
+    await until("!!fixture.zoomWheel && fixture.surfaces.at(-1)?.length===1", "ready for consecutive gestures");
+    await run(`fixture.panSupported = fixture.software = true;
+      fixture.zoomWheel({pan:"start", x:670, y:230});
+      fixture.zoomWheel({pan:"move", x:658, y:230})`);
+    await until("!!document.querySelector('[data-card=Library]').style.mask && fixture.pan?.dx===-12", "native widget in motion");
+    await run(`(() => {
+      const card = document.querySelector('[data-card=Library]');
+      let painted = false;
+      const observer = new MutationObserver(() => {
+        if (!card.style.mask) requestAnimationFrame(() => { if (!card.style.mask) painted = true; });
+      });
+      observer.observe(card, {attributes:true, attributeFilter:["style"]});
+      fixture.present = () => {
+        if (!fixture.pan?.scale || !fixture.pan.areas) return;
+        fixture.recaptured = painted && !card.style.mask;
+        observer.disconnect();
+      };
+      fixture.zoomWheel({pan:"cancel", x:658, y:230});
+      fixture.zoomWheel({x:600, y:210, deltaY:240, held:true});
+    })()`);
+    await until("fixture.recaptured!==undefined", "switched to the zoom projection");
+    assert.equal(await run("fixture.recaptured"), true);
+    await run("fixture.zoomWheel({end:true})");
+    await until("!document.querySelector('[data-zooming]') && !document.querySelector('[data-card=Library]').style.mask",
+      "handed the library back after releasing Win");
+  });
+  await scenario("pan-handoff-clips-only-moving-widgets-and-recovers-on-cancel", async () => {
+    const items = [
+      base("library", "Library", 30, 40, { width:455, height:340 }),
+      base("launcher", "Tools", 515, 40, { tiles:[], width:305, height:195 }),
+      base("window", "Waiting", 30, 420, { width:360, height:240, target:{id:"tool",kind:"application",label:"Tool"} }),
+      base("media", "Reference", 516, 244, {width:128, height:61, media:{kind:"image",libraryUuid:"studio",id:1}}),
+      base("media", "Playback", 670, 244, {width:128, height:61, media:{kind:"video",libraryUuid:"studio",id:2}}),
+      base("window", "Editor", 430, 310, { width:640, height:340, instanceKey:"a".repeat(64) }),
+      base("window", "Fixed", 860, 30, { width:270, height:170, screenFixed:true })
+    ];
+    const pan = (phase,x,y) => run("fixture.zoomWheel("+q({pan:phase,x,y})+")");
+    const masked = "[...document.querySelectorAll('[data-card]')].filter(e=>e.style.mask).map(e=>e.dataset.card).sort()";
+    await reset(doc(items), "caption");
+    await until("!!fixture.zoomWheel && fixture.surfaces.at(-1)?.length===1", "ready to pan");
+    await run("fixture.panSupported = fixture.software = true");
+    await pan("start",370,290);
+    await pause(80);
+    assert.deepEqual(await run(masked), []);
+    await pan("end",370,290);
+    assert.equal(await run("!!document.querySelector('[data-gesture],[data-panning],[data-navigating]')"), false);
+    await pan("start",370,290);
+    await pan("move",374,290);
+    await until("fixture.pan?.areas?.length && ("+masked+").length===4", "take over visible workspace fragments");
+    assert.deepEqual(await run(masked), ["Library","Reference","Tools","Waiting"], "video playback and fixed cards stay live");
+    assert.equal(await run(`fixture.pan.areas.some(a => {
+      const r = fixture.surfaces.at(-1)[0].rect;
+      return a.x < r.x+r.width && a.x+a.width > r.x && a.y < r.y+r.height && a.y+a.height > r.y;
+    })`), false);
+    await pan("move",448,228);
+    await until("fixture.pan?.dx===78 && fixture.pan?.dy===-62", "translate all widgets in the same pose");
+    assert.ok(await run("!fixture.pan.areas && !!document.querySelector('[data-native-viewport]')"));
+    assert.ok(await run(`fixture.pan.blockers.some(r=>{
+      const map=document.querySelector('.infd-map');
+      return r.width===map.offsetWidth && r.height===map.offsetHeight &&
+        r.radius>0 && r.radius===parseFloat(getComputedStyle(map).borderTopLeftRadius);
+    })`), "moving widgets cut around the same rounded minimap as the live windows");
+    assert.equal(await run("getComputedStyle(document.querySelector('.infd-map b')).backgroundColor"),
+      "rgba(0, 0, 0, 0)", "the renderer leaves no second viewport behind the native marker");
+    await pan("cancel",448,228);
+    await until("!("+masked+").length && (!fixture.pan || fixture.pan.markerOnly)", "restore DOM after interruption");
+    await run("fixture.panSupported=false");
+    await pan("start",370,290);
+    await pan("move",389,308);
+    await until("document.querySelector('.infd-canvas').dataset.panX==='-19'", "software fallback remains interactive");
+    assert.deepEqual(await run(masked), []);
+    await pan("end",389,308);
+    await until("fixture.saved.scene.view.y===-18 && !document.querySelector('[data-native-viewport]')", "commit final pose");
+    assert.notEqual(await run("getComputedStyle(document.querySelector('.infd-map b')).backgroundColor"), "rgba(0, 0, 0, 0)");
+    assert.deepEqual(await cards(), items);
+  });
+  await scenario("zoom-moves-the-library-and-editor-together-and-hands-back-the-final-pose", async () => {
+    const items = [
+      base("library","Library",65,125,{width:434,height:340}),
+      base("window","Editor",540,120,{width:486,height:326,instanceKey:"a".repeat(64)})
+    ];
+    await reset(doc(items, {x:-18, y:-45, zoom:.89}), "caption");
+    await until("!!fixture.zoomWheel && fixture.surfaces.at(-1)?.length===1", "connected editor");
+    await run(`fixture.panSupported=true;
+      fixture.moves=[];
+      fixture.present=items=>{
+        const p=fixture.pan;
+        if (!p?.scale) return;
+        const library=document.querySelector('[data-card=Library]');
+        const r=library.getBoundingClientRect();
+        if (p.areas) fixture.begin={library:r,editor:items[0].rect};
+        const error=(start,now)=>Math.max(Math.abs(start.x*p.scale+p.dx-now.x),
+          Math.abs(start.y*p.scale+p.dy-now.y), Math.abs(start.width*p.scale-now.width));
+        const hit = document.elementFromPoint(r.left + r.width/2, r.top + r.height/2);
+        fixture.moves.push({scale:p.scale,masked:!!library.style.mask,
+          hit:library.contains(hit),
+          library:error(fixture.begin.library,r),editor:error(fixture.begin.editor,items[0].rect)});
+      };
+      fixture.zoomWheel({modifier:true});
+      fixture.zoomWheel({x:710,y:248,deltaY:290,held:true});`);
+    const released = "!document.querySelector('[data-scaling]') && (!fixture.pan || fixture.pan.markerOnly) && " +
+      "!document.querySelector('[data-card=Library]').style.mask";
+    await until("fixture.moves.some(m=>m.scale<.65) && " + released, "reveal library at the overview scale");
+    await run("fixture.zoomWheel({end:true})");
+    await until("fixture.moves.some(m=>m.scale>1.7) && " + released, "reveal library at native size");
+    const moves=await run("fixture.moves");
+    assert.ok(moves.some(m=>m.masked), "a projected widget cannot leave a second copy in the renderer");
+    assert.ok(moves.every(m=>m.hit), "Win + click stays available while the library is scaling");
+    assert.ok(moves.every(m=>m.library < 1 && m.editor < 1), JSON.stringify(moves));
+    assert.deepEqual(await cards(),items);
   });
   await scenario("collect-new-windows-including-their-settings", async () => {
     await reset(doc([], {x:0,y:0,zoom:.72}),"composite");
@@ -454,7 +893,7 @@ async function inspect() {
     await until("fixture.saved.scene.cards[0].x === 94","original edit was redone");
     assert.deepEqual((await cards()).map(c=>c.name),["Library"]);
   });
-  await scenario("fullscreen-reconnect-direct-drop-and-hand-tool", async () => {
+  await scenario("fullscreen-reconnect-direct-drop-and-directions", async () => {
     const a = "a".repeat(64), b = "b".repeat(64);
     const savedSlots = doc([
       base("window", "素材评审", 60, 45, { app: "viewer", width: 900, height: 610, instanceKey: a }),
@@ -467,20 +906,22 @@ async function inspect() {
     assert.equal(await run("fixture.calls.length"), 0, "no launch or focus during restoration");
     await screenshot("review-maximized-host");
     await click("漫游画布");
-    await until("fixture.surfaces.at(-1)?.length===1 && fixture.surfaces.at(-1)[0].mirror", "hand tool keeps the live image and frees the whole canvas");
+    await until("fixture.surfaces.at(-1)?.length===1 && fixture.surfaces.at(-1)[0].mirror", "the scaled window remains a projection");
     const hit = await point(el("[data-card=素材评审]"), 0.42, 0.42);
     const start = {x:Math.round(hit.x),y:Math.round(hit.y)};
     const before = (await saved()).scene.view;
-    const handFocus = await worldPoint(start);
-    await mouse("mouseWheel", start, { deltaX: 0, deltaY: -95 });
-    await until("!document.querySelector('[data-zooming]') && fixture.saved.scene.view.zoom === 1", "hand zoom returns on idle");
+    await run("fixture.zoomWheel(" + q({ ...start, deltaY: -95, held:true }) + ")");
+    await until("+document.querySelector('.infd-canvas').dataset.zoom > .75","hand tool zooms with Win");
+    await run("fixture.zoomWheel(" + q({ ...start, end:true }) + ")");
+    await until("!document.querySelector('[data-zooming]') && fixture.saved.scene.view.zoom === 1", "hand zoom returns on release");
     const zoomed = (await saved()).scene.view;
     assert(zoomed.zoom > before.zoom);
-    await centered(handFocus);
-    await drag(start, { x: start.x + 72, y: start.y + 35 });
+    await centered({ x:510, y:350 });
+    await drag(start, { x: start.x + 72, y: start.y + 35 }, {button:"middle"});
     assert((await saved()).scene.view.x < zoomed.x);
     assert.deepEqual(await cards(), savedSlots.scene.cards);
     await at("[data-card=素材评审]");
+    await key("Enter");
     await until("fixture.surfaces.at(-1)?.some(s=>s.id==='resumed'&&!s.mirror) && fixture.calls.some(c=>c[0]==='focus'&&c[1]==='resumed')", "click to work");
     assert.equal((await saved()).scene.view.zoom, 1);
     await click("下一个窗口");
@@ -559,19 +1000,22 @@ async function inspect() {
     workspace.snapshots = [{ id: "day", name: "UE5 · 场景灯光对比与性能验证", scene: workspace.scene }];
     await reset(workspace, "restore");
     await add(windows.slice(0, 2));
-    for (const width of [1220, 1161, 1160, 1081, 1080, 941, 940, 786, 785, 676, 675, 549, 548, 496, 495, 411, 410, 361, 360, 320]) {
+    await key("A",["control"]);
+    for (const width of [1220, 1161, 1160, 1081, 1080, 941, 940, 886, 885, 811, 810, 786, 785, 676, 675, 549, 548, 496, 495, 411, 410, 361, 360, 320]) {
       const slot = await run(`(() => {
         const root = document.querySelector('.infd-toolbar');
         root.style.cssText = 'width: ${width}px; flex:none';
         const buttons = [...root.querySelectorAll('button')].filter(e => e.offsetWidth);
         return {
           drag: root.querySelector('.infd-titlebar-drag').getBoundingClientRect().width,
+          group: buttons.some(e => e.ariaLabel === "编组"),
           overflow: buttons.at(-1).getBoundingClientRect().right - root.getBoundingClientRect().right,
           cropped: [...root.querySelectorAll('.infd-compact-caption')].some(e => e.clientWidth && e.scrollWidth > e.clientWidth),
           smallIcon: buttons.some(e => e.querySelector('svg')?.getBoundingClientRect().width < 12)
         };
       })()`);
       assert.ok(slot.drag >= 24 && slot.overflow < 1 && !slot.cropped && !slot.smallIcon, width + " " + JSON.stringify(slot));
+      if (width >= 900) assert.ok(slot.group, "group shortcut at " + width);
       if (width === 785) await screenshot("review-compact-toolbar");
     }
   });
@@ -618,6 +1062,51 @@ async function inspect() {
     await click("聚焦所选");
     assert.deepEqual((await cards()).filter(c => c.collapsed).map(c => c.id), ["后台"]);
   });
+  await scenario("group-handle-tint-align-close-and-start-preserve-membership", async () => {
+    const apps = [
+      base("window","Editor",65,120,{width:536,height:350,sourceTitle:"Editor",instanceKey:"1".repeat(64)}),
+      base("window","Profiler",672,180,{width:412,height:280,sourceTitle:"Original title",instanceKey:"2".repeat(64)})
+    ];
+    await reset(doc(apps), "caption");
+    await run("fixture.groupTargets=true");
+    await key("A", ["control"]);
+    await key("G", ["shift"]);
+    await until("fixture.saved.scene.cards.every(c=>c.target?.id && c.bundle)", "group has reusable launch slots");
+    const group = "组操作 · 编组 1";
+    await menu(group, "组颜色");
+    await click("薄荷");
+    assert.ok((await cards()).every(c=>c.bundleColor==="#44b999"));
+    const start = await point(el(".infd-bundle-bar strong"));
+    await drag(start, { x:start.x+48, y:start.y+12 }, { modifiers:1 });
+    assert.ok((await cards()).every((c,i)=>c.x===apps[i].x+48 && c.y===apps[i].y+12));
+    await menu(group, "对齐组内窗口");
+    await click("横向排齐");
+    const aligned = await cards();
+    assert.equal(aligned[0].y,aligned[1].y);
+    assert.ok(aligned[1].x>=aligned[0].x+aligned[0].width);
+    assert.ok(aligned.every((c,i)=>c.width===apps[i].width && c.height===apps[i].height));
+    await menu(group, "关闭组内窗口…");
+    await until("fixture.surfaces.at(-1)?.length===2 && fixture.surfaces.at(-1).every(s=>s.mirror && s.dimmed && !s.controls) && !fixture.thumbnails.length",
+      "dialog dims both applications without floating native controls or map previews");
+    await screenshot("review-group-close");
+    await key("Escape");
+    await until("fixture.surfaces.at(-1)?.every(s=>!s.dimmed && s.controls)", "restore each original control strip");
+    assert.deepEqual(await run("fixture.calls"), []);
+    await menu(group, "关闭组内窗口…");
+    await click("关闭窗口");
+    assert.deepEqual(await run("fixture.calls"), [["close","app0"],["close","app1"]]);
+    await run("for (const id of ['app0','app1']) fixture.event({kind:'released',id,closed:true})");
+    await until("document.querySelectorAll('.infd-placeholder').length===2", "closed applications keep their places");
+    assert.equal(await run("[...document.querySelectorAll('.infd-placeholder button')].every(b=>b.textContent.trim()==='启动窗口')"),true);
+    assert.deepEqual(await cards(),aligned);
+    await menu(group, "启动整组");
+    await until("fixture.surfaces.at(-1)?.filter(s=>s.id.startsWith('new-')).length===2 && !document.querySelector('[data-zooming]')",
+      "both windows opened in their own slots");
+    assert.deepEqual((await cards()).map(c => c.name), ["app0", "Profiler"], "only unedited titles follow reopened windows");
+    assert.ok((await cards()).every((c,i)=>c.bundle===aligned[i].bundle && c.bundleColor===aligned[i].bundleColor &&
+      c.x===aligned[i].x && c.y===aligned[i].y));
+    await screenshot("review-group-running");
+  });
   await scenario("free-group-name-move-focus-restore-and-undo", async () => {
     await reset(doc([base("window", "故事板", 92, 122), base("window", "分镜", 446, 225), base("window", "素材", 836, 82)]));
     await at(".infd-canvas", "left", 0.6, 0.9);
@@ -625,15 +1114,20 @@ async function inspect() {
     await key("G", ["control"]);
     let list = await cards();
     assert(list[0].bundle && list.every(c => c.bundle === list[0].bundle));
-    await more("分镜", "重命名组…");
+    await menu("组操作 · 编组 1", "重命名组…");
     await name("剪辑工作台");
     list = await cards();
     assert(list.every(c => c.bundleName === "剪辑工作台"));
     await at(".infd-canvas", "left", 0.6, 0.9);
     const pointA = await point(el("[data-card=故事板] .infd-card-body"));
     await drag(pointA, { x: pointA.x + 68, y: pointA.y + 87 }, { modifiers: 1 });
-    assert((await cards()).every((c, i) => c.x === list[i].x + 68 && c.y === list[i].y + 87));
-    assert.equal((await selected()).length, 3);
+    assert((await cards()).every((c, i) => c.x === list[i].x + (i?0:68) && c.y === list[i].y + (i?0:87)));
+    assert.deepEqual(await selected(), ["故事板"]);
+    assert.ok(await run("Math.abs(parseFloat(document.querySelector('.infd-bundle').style.left)-148)<.1"));
+    await at(".infd-bundle-bar strong");
+    await at(".infd-canvas","middle",.6,.9);
+    assert.ok(await run("!!document.querySelector('.infd-bundle[data-active=true]')"));
+    assert.deepEqual(await selected(), []);
     await screenshot("review-group");
     await key("2");
     await reset(await saved());
@@ -641,9 +1135,19 @@ async function inspect() {
     await text("剪辑工作台");
     await screenshot("review-group-find");
     await key("Enter");
-    assert.equal((await selected()).length, 3);
+    assert.ok(await run("!!document.querySelector('.infd-bundle[data-active=true]')"));
+    assert.deepEqual(await selected(), []);
     await more("故事板", "从组中移出");
     assert(!(await cards())[0].bundle && (await cards())[1].bundle);
+    await more("故事板","加入组");
+    await click("剪辑工作台");
+    assert.ok((await cards()).every(c=>c.bundleName==="剪辑工作台"));
+    await menu("组操作 · 剪辑工作台", "锁定整组");
+    const locked = await cards();
+    const here = await point(el("[data-card=故事板] .infd-card-body"));
+    await drag(here,{x:here.x+56,y:here.y+46});
+    assert.deepEqual(await cards(),locked);
+    await menu("组操作 · 剪辑工作台", "解锁整组");
     await at("[data-card=分镜] .infd-card-body");
     await key("G", ["control", "shift"]);
     assert((await cards()).every(c => !c.bundle && !c.bundleName));
@@ -870,9 +1374,10 @@ async function inspect() {
     const send = (phase,id,ctrl=false) => run("fixture.event(" + q({kind:"caption",
       caption:{phase, id, x:180, y:120, ctrl}}) + ")");
     await send("select", "app0");
-    await until("document.querySelectorAll('[data-card][data-selected=true]').length===2", "group selected");
+    await until("document.querySelectorAll('[data-card][data-selected=true]').length===1", "one grouped application selected");
     await send("select", "app1", true);
-    await until("!document.querySelector('[data-card][data-selected=true]')", "Ctrl click deselects a group from either caption");
+    await until("!document.querySelector('[data-card][data-selected=true]') && !!document.querySelector('.infd-bundle[data-active=true]')",
+      "selecting the entire group highlights its frame");
     await send("collapse", "app0");
     await until("!!document.querySelector('[data-dock-id=Editor]')", "one window in dock");
     await key("G", ["control","shift"]);
@@ -1050,7 +1555,7 @@ async function inspect() {
     }
     await reset(doc(original), "composite");
     await click("漫游画布");
-    assert((await latest()).every(s=>s.mirror));
+    assert((await latest()).every(s=>!s.mirror), "directions never take input from live windows");
     await click("漫游画布");
     await run("fixture.forceMirror = 'app0'");
     await at("[data-card=test0] .infd-window-grip");
@@ -1087,8 +1592,20 @@ async function inspect() {
       assert(Math.abs(rect.y-client.rect.y)<.01 && Math.abs(rect.height-client.rect.height)<.01);
       assert.equal(await run("document.querySelector('[data-card=Editor] header strong').textContent"),"");
       const controls = await run("document.querySelector('[data-card=Editor] [data-caption-controls]').getBoundingClientRect().toJSON()");
-      assert(Math.abs(controls.right-rect.right+2*zoom)<.01 && Math.abs(controls.top-rect.top-2*zoom)<.01);
-      assert(client.radius > 0 && Math.abs(client.controls.x-controls.x)<.01 && Math.abs(client.controls.width-134*zoom)<.1);
+      assert(Math.abs(controls.right-rect.right+2)<.04 && Math.abs(controls.top-rect.top-2)<.04);
+      assert(client.radius > 0 && Math.abs(client.controls.x-controls.x)<.01 &&
+        Math.abs(client.controls.width-Math.min(134,rect.width-4))<.1);
+    }
+    for (const zoom of [2.75,4]) {
+      await reset(doc(original,{x:62,y:102,zoom}),"caption");
+      await until("fixture.surfaces.at(-1)?.some(s=>s.id==='app0' && s.controls)", "zoomed proxy placement");
+      const { controls, clip } = await run("fixture.surfaces.at(-1).find(s=>s.id==='app0')");
+      assert(controls.x >= clip.x && controls.y >= clip.y && controls.x + controls.width <= clip.x + clip.width &&
+        controls.y + controls.height <= clip.y + clip.height, "all caption actions stay inside the zoomed client");
+      const buttons = await run(`Array.from(document.querySelectorAll('[data-card=Editor] [data-caption-controls] button'),
+        el=>el.getBoundingClientRect().toJSON())`);
+      assert.equal(buttons.length,3);
+      assert(buttons.every(b=>Math.abs(b.width*3-controls.width)<1 && Math.abs(b.height-controls.height)<1));
     }
     await send("enter");
     await until("fixture.calls.some(c=>c[0]==='focus'&&c[1]==='app0')","native Win+click enters the requested surface");
@@ -1111,13 +1628,13 @@ async function inspect() {
     await until("fixture.surfaces.at(-1)?.length===2","two active clients");
     await send("start");
     await send("move",254,195);
-    await until("fixture.surfaces.at(-1).every(s=>!s.mirror && !s.contentSize)", "native drag keeps both clients live");
+    await until("fixture.surfaces.at(-1).every(s=>!s.mirror && (s.id==='app0' ? !s.contentSize : !!s.contentSize))", "native drag keeps both clients live");
     assert.equal(await captionOpacity("Editor"),"0","the strip travels with the dragged window");
-    assert(await run("fixture.surfaces.at(-1).every(s => s.moving && s.controls && Math.abs(s.rect.y + 2 - s.controls.y)<.01 && Math.abs(s.rect.x + s.rect.width - 2 - s.controls.x - s.controls.width)<.01)"),
+    assert(await run("fixture.surfaces.at(-1).every(s => !!s.moving===(s.id==='app0') && s.controls && Math.abs(s.rect.y + 2 - s.controls.y)<.01 && Math.abs(s.rect.x + s.rect.width - 2 - s.controls.x - s.controls.width)<.01)"),
       "both native caption actions move in the same geometry update as the documents");
     await send("end",254,195);
     await until("fixture.surfaces.at(-1).every(s=>!s.mirror)", "group settles");
-    assert.deepEqual((await cards()).slice(0,2).map(c=>[c.x,c.y]),[[104,130],[674,130]]);
+    assert.deepEqual((await cards()).slice(0,2).map(c=>[c.x,c.y]),[[104,130],[620,60]]);
     await send("toggle");
     await until("!!document.querySelector('[data-card=Editor][data-maximized]')","double-click on caption maximizes");
     await send("toggle");
@@ -1154,21 +1671,21 @@ async function inspect() {
             const box = item.rect;
             const at = new DOMPoint(+canvas.dataset.viewX+(box.x-r.x)/scale,
               +canvas.dataset.viewY+(box.y-r.y)/scale).matrixTransform(matrix);
-            return Math.max(Math.abs(box.y+2*scale-item.controls.y),
-              Math.abs(box.x+box.width-2*scale-item.controls.x-item.controls.width),
+            return Math.max(Math.abs(box.y+2-item.controls.y),
+              Math.abs(box.x+box.width-2-item.controls.x-item.controls.width),
               Math.abs(at.x-mini.rect.x), Math.abs(at.y-mini.rect.y),
               Math.abs(matrix.a*box.width/scale-mini.rect.width));
           });
-          fixture.frames.push({roam:!!canvas.dataset.roaming,scale,errors,
+          fixture.frames.push({roam:!!canvas.dataset.panning,scale,errors,
             distance:Math.abs(items[0].rect.x-items[1].rect.x)/scale});
         }
         await new Promise(resolve=>setTimeout(resolve, 33));
       };
     })()`);
-    const grab = await point(el("[data-card=Editor] .infd-window-grip"));
+    const grab = await point(el(".infd-bundle-bar strong"));
     await drag(grab,{x:grab.x+86,y:grab.y+29},{modifiers:1});
     await click("漫游画布");
-    await drag({x:380,y:612},{x:430,y:636});
+    await drag({x:380,y:612},{x:430,y:636},{button:"middle"});
     await run("fixture.zoomWheel({x:490,y:310,deltaY:290,held:true})");
     await until("+document.querySelector('.infd-canvas').dataset.zoom < .6", "mid-zoom controls visible");
     await run("fixture.zoomWheel({end:true})");
@@ -1206,12 +1723,12 @@ async function inspect() {
     await click("漫游画布");
     const start = await point(el("[data-card=Editor]"));
     const initial = await run("fixture.surfaces.at(-1)[0].rect.y");
-    await mouse("mousePressed", start, {button:"left",buttons:1,clickCount:1});
+    await mouse("mousePressed", start, {button:"middle",buttons:4,clickCount:1});
     for (const dy of [28, 62, -34, 18]) {
-      await mouse("mouseMoved", {...start,y:start.y+dy},{button:"left",buttons:1});
+      await mouse("mouseMoved", {...start,y:start.y+dy},{button:"middle",buttons:4});
       await until("Number(document.querySelector('.infd-canvas').dataset.viewY) === " + -dy, "visible camera pose");
     }
-    await mouse("mouseReleased",{...start,y:start.y+18},{button:"left",clickCount:1});
+    await mouse("mouseReleased",{...start,y:start.y+18},{button:"middle",clickCount:1});
     await until("fixture.surfaces.at(-1)[0]?.rect.y === " + (initial+18) + " && !fixture.surfaces.at(-1)[0].moving", "final placement");
     assert.ok(await run("fixture.surfaces.some(items=>items[0]?.moving)"));
     await click("漫游画布");
@@ -1230,18 +1747,18 @@ async function inspect() {
     const cardPosition = 'document.querySelector("[data-card=Editor]").style.cssText';
     const initial = await run(cardPosition);
     await mouse("mouseMoved", start);
-    await mouse("mousePressed", start, {button:"left",buttons:1,clickCount:1});
+    await mouse("mousePressed", start, {button:"middle",buttons:4,clickCount:1});
     for (const dy of [48, 1, 0, -19, 0]) {
-      await mouse("mouseMoved",{...start, y:start.y+dy},{button:"left",buttons:1});
+      await mouse("mouseMoved",{...start, y:start.y+dy},{button:"middle",buttons:4});
       await until(`document.querySelector('.infd-canvas[data-navigating]')?.dataset.viewY == ${-dy}`,
         "crossing the click threshold keeps the exact camera position");
       assert.equal(await run(cardPosition),initial,"the card keeps its local position while the world crosses zero");
     }
-    await mouse("mouseReleased",start,{button:"left",clickCount:1});
+    await mouse("mouseReleased",start,{button:"middle",clickCount:1});
     await until("!document.querySelector('.infd-canvas[data-navigating]')","finish the reversal");
-    assert(await run("!!document.querySelector('.infd-canvas[data-roaming]')"),"returning to the starting point was still a drag");
+    assert.equal(await run("!!document.querySelector('[data-roaming],[data-gesture]')"),false,"the drag cannot lock future clicks into pan mode");
     await clickPoint(start);
-    await until("!document.querySelector('.infd-canvas[data-roaming]')","a subsequent click still enters the editor");
+    await until("!!document.querySelector('[data-card=Editor][data-selected=true]')","a subsequent click selects the editor");
   });
   await scenario("native-resize-and-blank-click-dismissal", async () => {
     const initial = [
@@ -1803,6 +2320,29 @@ async function inspect() {
     await mouse("mouseReleased", end, { button, clickCount: 1, modifiers });
     await pause(175);
   }
+  await scenario("marquee-moves-over-two-clients-without-reclipping-them", async () => {
+    await reset(doc([
+      base("window", "Studio", 100, 90, { width:460, height:450, instanceKey:"a".repeat(64) }),
+      base("window", "Preview", 580, 90, { width:480, height:450, instanceKey:"b".repeat(64) })
+    ]), "caption");
+    await until("fixture.surfaces.at(-1)?.length===2", "both native clients present");
+    await run("fixture.panSupported=true; fixture.surfaces.length=0");
+    const blank = await point(el(".infd-canvas"), .015, .02);
+    await drag(blank, {x:850,y:340}, {during:async () => {
+      await until("!!document.querySelector('[data-native-marquee]') && !!fixture.pan?.marquee", "shared native outline");
+      assert.ok(await run(`fixture.pan.markerOnly && fixture.pan.marquee.width>700 &&
+        fixture.surfaces.length>=3 && fixture.surfaces.every(frame=>frame.length===2 &&
+          frame.every(item=>!item.mirror && item.occlusions.every(c=>c.width>2 && c.height>2)))`));
+      assert.equal(await run("document.querySelectorAll('.infd-selection-mark').length"),2);
+    }});
+    await until("!fixture.pan?.marquee && !document.querySelector('[data-native-marquee],.infd-box')", "removed outline");
+    const count=await run("fixture.surfaces.length");
+    await at(".infd-canvas","middle",.015,.02);
+    assert.equal(await run("fixture.surfaces.length"),count,"a stationary middle click submits no projection");
+    assert.equal((await selected()).length,2);
+    await key("G",["shift"]);
+    assert.ok(await run("!!document.querySelector('.infd-bundle[data-active=true]') && !document.querySelector('.infd-selection-mark')"));
+  });
   await scenario("dot-grid-pan-resize-box-drag-align", async () => {
     await reset(doc([base("window", "A", 100, 100), base("window", "B", 515, 240)]));
     const grid = () => run("getComputedStyle(document.querySelector('.infd-dot-grid')).backgroundImage");
@@ -1842,7 +2382,7 @@ async function inspect() {
       assert.ok(await run(`[...document.querySelectorAll(".infd-selection-mark")].every(mark => {
         const badge = mark.getBoundingClientRect(), card = mark.closest('[data-card]').getBoundingClientRect();
         const title = mark.closest('[data-card]').querySelector('header strong').getBoundingClientRect();
-        return badge.width === 20 && badge.right < title.left && badge.left > card.left && badge.right < card.right &&
+        return badge.width === 18 && badge.right < title.left && badge.left > card.left && badge.right < card.right &&
           badge.top > card.top && badge.bottom < card.top + 32;
       })`));
       await screenshot("review-marquee");
@@ -1855,15 +2395,15 @@ async function inspect() {
     const step = await point(el(".infd-canvas"), 0.6, 0.6);
     actions.push("Wheel, then Ctrl+wheel");
     await mouse("mouseWheel", step, { deltaX: 0, deltaY: 70 });
-    await until("+document.querySelector('.infd-canvas').dataset.zoom < .96", "the ordinary wheel zooms without a toggle");
-    await until("!document.querySelector('[data-zooming]') && +document.querySelector('.infd-canvas').dataset.zoom === 1", "wheel returns to native size");
+    await until("!!document.querySelector('[data-card=A][data-current=true]') && !document.querySelector('[data-zooming]')", "scroll through windows");
+    assert.equal(await run("+document.querySelector('.infd-canvas').dataset.zoom"), 1);
     await mouse("mouseWheel", step, { deltaX: 0, deltaY: -240, modifiers: 2 });
     await pause(100);
     assert.equal(await run("+document.querySelector('.infd-canvas').dataset.zoom"),1);
     await key("H");
     await mouse("mouseWheel", step, { deltaX: 0, deltaY: -240 });
-    await until("+document.querySelector('.infd-canvas').dataset.zoom > 1.5", "scale during wheel");
-    await until("!document.querySelector('[data-zooming]') && +document.querySelector('.infd-canvas').dataset.zoom === 1", "final scale after the wheel rests");
+    await until("!!document.querySelector('[data-card=B][data-current=true]') && !document.querySelector('[data-zooming]')", "reverse wheel in hand mode");
+    assert.equal(await run("+document.querySelector('.infd-canvas').dataset.zoom"), 1);
     assert.equal((await saved()).scene.view.zoom,1);
   });
   async function htmlDrag(from, to) {
@@ -2026,6 +2566,30 @@ async function inspect() {
       assert.equal(await run("document.querySelector('[data-window-slot=music]').closest('[data-card]').dataset.card==='常听'"), same);
     }
   });
+  await scenario("independent-folder-views-have-their-own-launch-and-navigation-state", async () => {
+    const views = ["左侧", "右侧", "参考"].map((name,i) => base("window",name,40+i*440,148,{
+      width:385,height:270,sourceTitle:"同名项目",bundle:"files",bundleName:"文件夹",
+      target:{kind:"folder",id:i<2?"shared":"another",label:"同名项目"}
+    }));
+    await reset(doc(views), "caption");
+    await run("fixture.folderLaunches=[]");
+    const start = name => at('[data-card="'+name+'"] .infd-link-window');
+    await start("左侧");
+    await until("!!fixture.finishLaunch", "first shell launch is pending");
+    assert.ok(await run("!!document.querySelector('[data-card=右侧] .infd-link-window:enabled')"));
+    await start("右侧");
+    await start("参考");
+    await until("!!document.querySelector('[data-card=参考] [data-window-slot=shell2]')", "different path completes independently");
+    assert.deepEqual(await run("fixture.folderLaunches"), [["shared",true],["another",true]]);
+    await run("fixture.finishLaunch()");
+    await until("document.querySelectorAll('[data-window-slot]').length===3", "three distinct window bindings");
+    assert.deepEqual(await run("[...document.querySelectorAll('[data-window-slot]')].map(e=>e.dataset.windowSlot)"),
+      ["shell1","shell3","shell2"]);
+    const live = await cards();
+    assert.equal(new Set(live.map(c=>c.instanceKey)).size,3);
+    assert.ok(live.every((c,i)=>c.name===views[i].name && c.x===views[i].x && c.y===views[i].y));
+    await screenshot("review-independent-folders");
+  });
   await scenario("pending-launch-keeps-sibling-windows-visible", async () => {
     await reset(undefined, "surfaces");
     await add(windows.slice(0, 2));
@@ -2156,6 +2720,11 @@ async function inspect() {
     await drag(start, { x: start.x + 62, y: start.y + 30 });
     wc.sendInputEvent({ type: "keyUp", keyCode: "Space" });
     assert(Math.abs((await saved()).scene.view.x + 62) < 0.05);
+    wc.sendInputEvent({ type: "keyDown", keyCode: "Space" });
+    await until("!!document.querySelector('[data-roaming]')", "temporary pan while Space is down");
+    await run("document.querySelector('.infd-toolbar button:not(:disabled)').focus()");
+    await until("!document.querySelector('[data-roaming]')", "return control on internal focus change even before key up");
+    wc.sendInputEvent({ type: "keyUp", keyCode: "Space" });
   });
   await scenario("launch-missing-window-pick-in-place", async () => {
     await reset(undefined, "surfaces");

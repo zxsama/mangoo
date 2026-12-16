@@ -7,7 +7,9 @@ import {
   fit,
   fixedPosition,
   focusView,
+  overviewView,
   groupSelection,
+  joinGroup,
   heads,
   indexCards,
   initialWindowSize,
@@ -30,8 +32,18 @@ import {
   type Card
 } from "../src/web/layout.ts";
 import { DesktopStore } from "../src/web/store.ts";
+import { alignSelection, packBundle } from "../src/web/align.ts";
 import { pairFrames, windowFrame } from "../src/web/presentation.ts";
 import type { InfiniteDesktopBridge } from "../src/web/bridge.ts";
+
+test("fitting a tall group keeps the entire menu above its topmost member inside the canvas", () => {
+  const group = [0, 1].map(i => ({ ...makeCard("window", "Editor", { x: 40, y: i * 1060 }), bundle: "tools", height: 1010 }));
+  const size = { width:1180, height:540 };
+  for (const view of [overviewView(group, size), focusView(group, size)]) {
+    assert.ok((group[0].y - view.y) * view.zoom >= 46);
+    assert.ok((group[1].y + group[1].height - view.y) * view.zoom < size.height);
+  }
+});
 
 test("the native window occupies its entire card, with one tab strip reserved for stacks", () => {
   const card = makeCard("window", "窗口", { x: 64, y: 48 });
@@ -320,11 +332,28 @@ test("free groups preserve geometry, carry whole stacks and tilings, and ungroup
   assert.ok(grouped[0].bundle && grouped.every(c => c.bundle === grouped[0].bundle));
   assert.deepEqual(grouped.map(rect), tiles.map(rect));
   assert.deepEqual(members(grouped, [all[3].id]), grouped);
+  const movedTab = translate(grouped, [all[0].id], 68, -40);
+  assert.deepEqual(rect(movedTab[0]), rect(movedTab[1]));
+  assert.equal(movedTab[0].x, grouped[0].x + 68);
+  assert.deepEqual(rect(movedTab[2]), rect(grouped[2]));
+  assert.equal(archive(movedTab).scene.cards[2].group, undefined);
+  const movedCell = resize(grouped, all[2].id, "se", 70, 50, false);
+  assert.deepEqual(rect(movedCell[0]), rect(grouped[0]));
+  assert.equal(movedCell[2].width, grouped[2].width + 70);
+  const parted = removeFromGroup(grouped, all[2].id);
+  assert.ok(!parted[2].bundle && parted[0].bundle && archive(parted));
+  const aligned = arrange(grouped, [all[1].id, all[2].id], "column", "arranged");
+  assert.deepEqual(aligned[3],grouped[3]);
+  assert.equal(translate(aligned,[all[2].id],50,50)[0],aligned[0]);
   assert.equal(groupSelection(grouped, [all[1].id]), grouped);
   const moved = translate(grouped, [all[3].id], 15, -25);
-  assert.ok(moved.every((c, i) => c.x === tiles[i].x + 15 && c.y === tiles[i].y - 25));
+  assert.deepEqual(moved.slice(0, 3), grouped.slice(0, 3));
+  assert.ok(moved[3].x === tiles[3].x + 15 && moved[3].y === tiles[3].y - 25);
+  const together = translate(grouped, ids(grouped), 15, -25);
+  assert.ok(together.every((c, i) => c.x === tiles[i].x + 15 && c.y === tiles[i].y - 25));
   const resized = resize(moved, moved[3].id, "se", 240, 120, true);
-  assert.ok(resized.every((c, i) => c.width > moved[i].width && c.height > moved[i].height));
+  assert.deepEqual(resized.slice(0, 3), moved.slice(0, 3));
+  assert.ok(resized[3].width > moved[3].width && resized[3].height > moved[3].height);
   assert.deepEqual(rect(resized[0]), rect(resized[1]));
   const ungrouped = ungroupSelection(archive(resized).scene.cards, [all[2].id]);
   assert.ok(ungrouped.every(c => !c.bundle && !c.bundleName));
@@ -349,6 +378,66 @@ test("merging and removing members keeps group names consistent and dissolves si
   assert.ok(archive(stacked).scene.cards.every(c => c.stack === "s" && !c.bundle && !c.bundleName));
 });
 
+test("join transfers only the requested member, inherits its destination and tidies the old group", () => {
+  const all = windows();
+  const first = groupSelection(all, ids(all.slice(0, 2)));
+  const both = groupSelection(first, ids(first.slice(2))).map((c,i) => i<2 ? c :
+    { ...c, bundleName:"调试器", bundleColor:"#589ce8" });
+  const target = both[2].bundle!;
+  const moved = archive(joinGroup(both, [both[1].id], target)).scene.cards;
+  assert.deepEqual(moved.map(rect), all.map(rect));
+  assert.equal(moved[0].bundle, undefined);
+  assert.ok(moved.slice(1).every(c => c.bundle === target && c.bundleName === "调试器" && c.bundleColor === "#589ce8"));
+  const locked = both.map(c => c.bundle === target ? { ...c, pinned:true } : c);
+  assert.equal(joinGroup(locked, [both[0].id], target), locked);
+  assert.equal(translate(locked, [both[3].id], 40, 0), locked);
+});
+
+test("group tint round-trips, follows merges and is removed on every exit", () => {
+  const all = windows();
+  const colored = groupSelection(all, ids(all.slice(0, 2))).map(c => c.bundle ? { ...c, bundleColor: "#589ce8" } : c);
+  const merged = groupSelection(colored, [all[0].id, all[2].id]);
+  assert.ok(archive(merged).scene.cards.slice(0, 3).every(c => c.bundleColor === "#589ce8"));
+  assert.throws(() => archive([{ ...merged[0], bundleColor:"#ffffff" }, ...merged.slice(1)]));
+  assert.throws(() => archive(merged.map(c => ({ ...c, bundleColor:"url(example)" }))));
+  assert.throws(() => archive(all.map(c => ({ ...c, bundleColor:"#589ce8" }))));
+  for (const next of [ungroupSelection(merged, [all[0].id]), removeFromGroup(merged, all[0].id),
+    arrange(merged, [all[0].id], "stack", "s"), toggleScreenFixed(merged, merged[0], { x:0, y:0, zoom:1 }, { width:1200, height:700 })]) {
+    assert.ok(archive(next).scene.cards.every(c => !!c.bundle === !!c.bundleColor));
+  }
+});
+
+test("internal alignment preserves original sizes, locked layouts, unrelated windows and tabs", () => {
+  const all = windows();
+  const tabs = arrange(all, [all[0].id, all[1].id], "stack", "s");
+  const grouped = groupSelection(tabs, [tabs[1].id, tabs[2].id]).map((c,i) => i === 2 ? { ...c, y:-32, height:490 } : c);
+  const bundle = grouped[0].bundle!;
+  const aligned = alignSelection(grouped, [], "top", bundle);
+  assert.ok(aligned.slice(0, 3).every(c => c.y === -32));
+  assert.equal(aligned[3], grouped[3]);
+  for (const mode of ["row", "column", "grid"] as const) {
+    const placed = archive(packBundle(grouped, bundle, mode)).scene.cards;
+    assert.deepEqual(placed.map(c => rect(c).slice(2)), grouped.map(c => rect(c).slice(2)));
+    assert.deepEqual(rect(placed[0]), rect(placed[1]));
+    assert.deepEqual(placed[3], grouped[3]);
+  }
+  const pinned = grouped.map((c,i) => i === 0 ? { ...c, pinned:true } : c);
+  assert.equal(packBundle(pinned, bundle, "grid"), pinned);
+});
+
+test("alignment moves only selected group members, keeping a fully selected group together", () => {
+  const all = windows().map((c, i) => ({ ...c, y: (3 - i) * 100 }));
+  const grouped = groupSelection(all, ids(all.slice(0, 3)));
+  const pair = ids(grouped.slice(0, 2));
+  const aligned = alignSelection(grouped, pair, "top");
+  assert.deepEqual(aligned.slice(0, 2).map(c => c.y), [200, 200]);
+  assert.deepEqual(aligned.slice(2), grouped.slice(2));
+  const mixed = alignSelection(grouped, ids(grouped.slice(0, 4)), "top");
+  assert.deepEqual(mixed.slice(0, 4).map(c => c.y), [200, 100, 0, 0]);
+  const locked = grouped.map((c, i) => i === 2 ? { ...c, pinned: true } : c);
+  assert.throws(() => alignSelection(locked, pair, "top"), /固定对象/);
+});
+
 test("pinned members block group changes and resizing without preventing independent movement", () => {
   const all = windows();
   const grouped = groupSelection(all, ids(all.slice(0, 3)));
@@ -359,6 +448,7 @@ test("pinned members block group changes and resizing without preventing indepen
   assert.equal(groupSelection(pinned, ids(pinned)), pinned);
   assert.equal(ungroupSelection(pinned, [pinned[2].id]), pinned);
   assert.equal(removeFromGroup(pinned, pinned[0].id), pinned);
+  assert.equal(toggleScreenFixed(pinned, pinned[0], { x:0, y:0, zoom:1 }, { width:1280, height:720 }), pinned);
   assert.equal(resize(pinned, pinned[0].id, "e", 40, 0, false), pinned);
   assert.equal(resize(pinned, pinned[0].id, "se", 40, 0, false), pinned);
 });

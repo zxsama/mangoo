@@ -1,24 +1,12 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
-import type { DesktopRect, InfiniteDesktopBridge, WindowSurface } from "./bridge.ts";
+import type { DesktopRect, InfiniteDesktopBridge, PanSurface, WindowSurface } from "./bridge.ts";
+import { cuts, intersection, rectangle, WidgetPan } from "./panSurfaces.ts";
 import { describeNativeFailure } from "./presentation.ts";
 import type { SurfaceFrames } from "./surfaceFrames.ts";
-
-const rectangle = ({ x, y, width, height }: DesktopRect): DesktopRect => ({ x, y, width, height });
-export function intersection(a: DesktopRect, b: DesktopRect): DesktopRect | null {
-  const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y);
-  const width = Math.min(a.x + a.width, b.x + b.width) - x;
-  const height = Math.min(a.y + a.height, b.y + b.height) - y;
-  return width > 0 && height > 0 ? { x, y, width, height } : null;
-}
 
 function popupSurfaces() {
   return Array.from(document.body.querySelectorAll<HTMLElement>(
     "[data-overlay-layer-kind]:not(.overlay-modal-backdrop)"));
-}
-
-function perimeter({ x, y, width, height, right, bottom }: DOMRect, line: number): DesktopRect[] {
-  return [{ x, y, width, height: line }, { x, y: bottom - line, width, height: line },
-    { x, y, width: line, height }, { x: right - line, y, width: line, height }];
 }
 
 function rounded(element: Element): DesktopRect {
@@ -27,13 +15,6 @@ function rounded(element: Element): DesktopRect {
   const width = element instanceof HTMLElement && radius ? element.offsetWidth : 0;
   const scale = width ? rect.width / width : 1;
   return { ...rectangle(rect), radius: Math.min(48, radius * scale) };
-}
-
-function cuts(above: DesktopRect[], clip: DesktopRect) {
-  // Preserve original corners without allocating an intersection per pair.
-  const right = clip.x + clip.width, bottom = clip.y + clip.height;
-  return above.filter(r => r.width > 0 && r.height > 0 && r.x < right && r.y < bottom &&
-    r.x + r.width > clip.x && r.y + r.height > clip.y);
 }
 
 function covers(rect: DesktopRect, clip: DesktopRect) {
@@ -71,29 +52,43 @@ function miniatures(map: HTMLElement, overlays: DesktopRect[]): WindowSurface[] 
 }
 
 /** Chromium surfaces and native application windows share the same clipping and stacking order. */
-function measure(canvas: HTMLElement, mirror: boolean, modal: boolean, panels: HTMLElement[]) {
+function measure(canvas: HTMLElement, mirror: boolean, modal: boolean, panels: HTMLElement[], prepare?: WidgetPan) {
   const viewport = canvas.getBoundingClientRect();
   // Snapping guides run through gaps. Cutting a one-pixel hole into a native
   // document for them would reset its acrylic material on every snap.
-  const above: DesktopRect[] = Array.from(canvas.parentElement!.querySelectorAll(
-    ".infd-status,.infd-bearing,.infd-drop > span,.infd-dock,.infd-selection-total"), rounded);
+  type Cutout = NonNullable<WindowSurface["occlusions"]>[number];
+  const bearings: Cutout[] = [];
+  let bearingMask = false;
+  const above: Cutout[] = Array.from(canvas.parentElement!.querySelectorAll<HTMLElement>(
+    ".infd-status,[data-bearing-surface],.infd-drop > span,.infd-dock,.infd-selection-total"), element => {
+      const bounds: Cutout = rounded(element);
+      if (element.hasAttribute("data-bearing-surface")) bearings.push(bounds);
+      return bounds;
+    });
   // A backdrop spans the entire work area. Only the dialog or menu itself
   // covers the view. Leave the rest visible, routed to the overlay for input.
   for (const panel of panels) if (panel.style.visibility !== "hidden") above.push(rounded(panel));
   const preview = canvas.querySelector<HTMLElement>(".infd-dock-preview");
-  const thumbnails = preview ? miniatures(preview, above) : [];
+  const thumbnails = preview && !modal ? miniatures(preview, above) : [];
   if (preview) above.push(rounded(preview));
   const map = canvas.querySelector<HTMLElement>(".infd-map");
-  if (map) thumbnails.push(...miniatures(map, above).slice(0, 32 - thumbnails.length));
+  if (map && !modal) thumbnails.push(...miniatures(map, above).slice(0, 32 - thumbnails.length));
   if (map) above.push(rounded(map));
-  const marquee = canvas.querySelector(".infd-box")?.getBoundingClientRect();
-  if (marquee) above.push(...perimeter(marquee, 1));
+  const box = !panels.length && canvas.querySelector(".infd-box")?.getBoundingClientRect();
+  const marquee = box && box.width && box.height ? intersection(box, viewport) : undefined;
   const items: WindowSurface[] = [];
+  const fixedLayers = above.slice();
   const cards = canvas.querySelectorAll<HTMLElement>(":scope > :is(.infd-world,.infd-fixed) > [data-card]");
   for (let index = cards.length - 1; index >= 0; index--) {
     const card = cards[index];
     const bounds = rounded(card);
-    const mark = card.querySelector<HTMLElement>(".infd-selection-mark");
+    if (card.dataset.screenFixed) fixedLayers.push(bounds);
+    else if (prepare && !card.dataset.hosted && card.dataset.mediaKind !== "video")
+      prepare.include(card, bounds, viewport, above);
+    const guide = card.querySelector(".infd-waypoint");
+    const label = guide && rounded(guide);
+    if (label) above.push(label);
+    const mark = modal ? null : card.querySelector<HTMLElement>(".infd-selection-mark");
     let selection: DesktopRect | undefined;
     if (mark) {
       const full = mark.getBoundingClientRect();
@@ -110,35 +105,50 @@ function measure(canvas: HTMLElement, mirror: boolean, modal: boolean, panels: H
       const clip = intersection(rect, viewport);
       if (clip) {
         const fixed = !!card.dataset.screenFixed;
-        const controls = card.querySelector<HTMLElement>("[data-caption-controls]")?.getBoundingClientRect();
+        const controls = modal ? undefined : card.querySelector<HTMLElement>("[data-caption-controls]")?.getBoundingClientRect();
         const occlusions = cuts(above, clip);
+        if (!bearingMask && bearings.length) bearingMask = occlusions.some(r => bearings.includes(r));
+        const selectionMark = selection && occlusions.at(-1) === selection && covers(clip, selection) &&
+          (!controls || !intersection(controls, selection)) || undefined;
         const radius = bounds.radius;
         if (!occlusions.some(r => covers(r, clip))) items.push({ id: slot.dataset.windowSlot, rect, clip, occlusions, radius,
-          selectionMark: selection && occlusions.at(-1) === selection && covers(clip, selection) &&
-            (!controls || !intersection(controls, selection)) || undefined,
+          selectionMark,
+          waypoint: label && occlusions.at(selectionMark ? -2 : -1) === label ? guide.querySelector("span")?.textContent ?? "" : undefined,
           controls: controls?.width && controls.height ? rectangle(controls) : undefined,
-          moving: (!fixed && !!canvas.dataset.navigating) || !!card.dataset.moving,
+          moving: (!fixed && (!!canvas.dataset.navigating || !!canvas.dataset.win)) || !!card.dataset.moving,
           oversized: rect.width > viewport.width + .5 || rect.height > viewport.height + .5 || undefined,
           caption: !!card.dataset.nativeCaption || undefined,
           contentSize: (card.dataset.moving && !card.dataset.resizing) || card.dataset.maximized ? undefined :
             { width: slot.offsetWidth, height: slot.offsetHeight },
           mirror: modal || (!fixed && mirror) || card.dataset.projectMove === "true",
+          dimmed: modal || undefined,
           zoomPreview: (!fixed && mirror && canvas.dataset.zoomPreview === "true" && panels.length === 0) || undefined,
           maximized: card.dataset.maximized === "true" || undefined });
       }
     }
     above.push(bounds);
   }
-  return { items, thumbnails };
+  if (prepare) {
+    for (const frame of Array.from(canvas.querySelectorAll<HTMLElement>("[data-bundle-id]")).reverse()) {
+      const bounds = rounded(frame);
+      prepare.include(frame, bounds, viewport, above);
+      above.push(bounds);
+    }
+  }
+  const indicator = !panels.length && map?.querySelector("b")?.getBoundingClientRect();
+  const marker = indicator && indicator.width && indicator.height && map?.getBoundingClientRect();
+  const viewportMarker = marker && covers(marker, indicator) ? rectangle(indicator) : undefined;
+  return { items, thumbnails, fixedLayers, viewportMarker, bearingMask, marquee };
 }
 
 export function useWindowSurfaces(bridge: InfiniteDesktopBridge, canvas: RefObject<HTMLElement>, frames: SurfaceFrames,
   enabled: boolean, hasWindows: boolean, mirror: boolean, focus: { id: string; preserveSize?: boolean } | null, report: (message: string) => void) {
   const [surfaces, setSurfaces] = useState(() => ({
     unavailable: [] as string[], mirrored: [] as string[], placeholders: [] as string[], miniatures: [] as string[],
-    projectedMarks: [] as string[]
+    projectedMarks: [] as string[], projectedLabels: [] as string[]
   }));
   const refresh = useRef<(() => void) | undefined>();
+  const [retainBearings, setRetainBearings] = useState(false);
   const active = useRef(enabled);
   const projecting = useRef(mirror);
   const error = useRef(report);
@@ -155,8 +165,32 @@ export function useWindowSurfaces(bridge: InfiniteDesktopBridge, canvas: RefObje
     let pending: string[] = [];
     let inMotion = false;
     let lastX: string | undefined, lastY: string | undefined;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
     let software = false;
+    let widgets: WidgetPan | undefined;
+    let attempted = false;
+    let finishPan = 0;
     let releasePaint: (() => void) | undefined;
+    let panelCount = 0;
+    let dismissing = false;
+    // A software frame can still be waiting for the Windows compositor
+    // on the second callback. Use the same fence in both directions.
+    const transferPaints = () => software ? 3 : 2;
+    const afterPaint = (count: number) => new Promise<void>(resolve => {
+      function resume() {
+        releasePaint = undefined;
+        clearTimeout(timeout);
+        cancelAnimationFrame(next);
+        resolve();
+      }
+      function painted() {
+        if (--count) next = requestAnimationFrame(painted);
+        else resume();
+      }
+      releasePaint = resume;
+      let next = requestAnimationFrame(painted);
+      const timeout = setTimeout(resume, Math.max(120, count * 60));
+    });
     let retry: ReturnType<typeof setTimeout> | undefined;
     const readyForInput = () => !el.dataset.navigating && !el.dataset.roaming;
     const focusClient = async (request: NonNullable<typeof focus>) => {
@@ -172,19 +206,89 @@ export function useWindowSurfaces(bridge: InfiniteDesktopBridge, canvas: RefObje
       if (disposed || busy) return;
       dirty = false;
       const panels = popupSurfaces();
+      const removed = panels.length < panelCount;
+      panelCount = panels.length;
+      if (removed && !document.hidden && !el.dataset.navigating) {
+        // Keep the cutout through Chromium's last popup frame. Read the new
+        // layout after the paint, since the action may have moved a window.
+        busy = dismissing = true;
+        await afterPaint(2);
+        busy = dismissing = false;
+        if (!disposed) flush();
+        return;
+      }
       // Native visibility follows the host HWND. An inactive or temporarily
       // occluded renderer and a pending launch still have a valid layout.
       // Clip only pixels underneath a popup. Parking every interactive HWND
       // for a context menu tears down hardware surfaces and flashes black.
       const modal = panels.some(panel => panel.dataset.overlayLayerKind === "modal");
-      const { items, thumbnails } = measure(el, projecting.current, modal, panels);
-      const key = window.devicePixelRatio + ":" + JSON.stringify([items, thumbnails]);
+      const scaling = !!el.dataset.scaling;
+      const tracking = (!!el.dataset.panning || scaling) && !panels.length && !document.hidden;
+      if (tracking && widgets && scaling !== widgets.scaling) {
+        // Pan and zoom use different native planes. Leave the old copy on top
+        // until Chromium has painted the unmasked widgets for the new one.
+        cancelAnimationFrame(finishPan);
+        finishPan = 0;
+        widgets.show(false);
+        widgets = undefined;
+        attempted = false;
+        frames.nativeDrag(false);
+        const resume = frames.presenting(160);
+        busy = true;
+        await afterPaint(transferPaints());
+        busy = false;
+        if (!disposed) flush();
+        resume();
+        return;
+      }
+      // A new wheel tick can arrive before the previous handoff finishes.
+      // Reuse the same source pixels rather than capturing a masked client.
+      if (!tracking) attempted = false;
+      else if (widgets) attempted = true;
+      const prepare = tracking && !attempted ? new WidgetPan(el, scaling) : undefined;
+      if (prepare) {
+        attempted = true;
+        widgets = prepare;
+      }
+      const { items, thumbnails, fixedLayers, viewportMarker, bearingMask, marquee } = measure(el, projecting.current, modal, panels, prepare);
+      const handoff = !tracking && !!widgets && !panels.length && !document.hidden && (!el.dataset.navigating || widgets.scaling);
+      const pan = (handoff || tracking && (!prepare || items.some(item => item.moving)))
+        ? widgets?.frame(fixedLayers, !!prepare) : undefined;
+      const handBack = () => {
+        if (!handoff || !pan || finishPan || !widgets) return;
+        // Keep the native layer at the exact release pose until the renderer
+        // has repainted the uncovered cards underneath it.
+        widgets.show(false);
+        const retiring = widgets;
+        let paints = transferPaints();
+        finishPan = requestAnimationFrame(function painted() {
+          if (--paints) { finishPan = requestAnimationFrame(painted); return; }
+          finishPan = 0;
+          if (widgets === retiring) { widgets = undefined; flush(); }
+        });
+      };
+      if (!widgets?.scaling) handBack();
+      if (!handoff) { cancelAnimationFrame(finishPan); finishPan = 0; }
+      if (!pan || handoff) frames.nativeDrag(false);
+      if (!pan) { widgets?.show(false); widgets = undefined; }
+      const projection: PanSurface | undefined = pan ?? (viewportMarker || marquee
+        ? { dx: 0, dy: 0, blockers: [], markerOnly: true } : undefined);
+      if (projection) {
+        projection.viewport = viewportMarker;
+        projection.marquee = marquee ?? undefined;
+      }
+      const key = window.devicePixelRatio + ":" + JSON.stringify([items, thumbnails,
+        projection?.areas ? { ...projection, areas: undefined } : projection]);
       const { navigating, gesture, viewX, viewY } = el.dataset;
       if (!navigating) inMotion = false;
       const request = wanted.current;
       const shouldFocus = active.current && !document.hidden && !!request && readyForInput() && request !== handled.current &&
         items.some(i => i.id === request.id && !i.mirror);
-      if (key === previous && (!shouldFocus || pending.includes(request.id))) return;
+      if (!pan?.areas && key === previous && (!shouldFocus || pending.includes(request.id))) {
+        setRetainBearings(bearingMask);
+        handBack();
+        return;
+      }
       busy = true;
       const entering = !inMotion && !!navigating && (!gesture || (viewX === lastX && viewY === lastY));
       lastX = viewX;
@@ -192,29 +296,42 @@ export function useWindowSurfaces(bridge: InfiniteDesktopBridge, canvas: RefObje
       inMotion = !!navigating;
       // Software compositing submits the browser layer one paint later. Allow
       // the next camera pose to be drawn while this one waits for that paint.
-      const deferred = software && !document.hidden && !!navigating && items.some(item => item.moving);
-      const presented = deferred ? undefined : frames.presenting();
+      const deferred = !pan && software && !document.hidden && !!navigating &&
+        !entering && !reduced.matches && items.some(item => item.moving);
+      // Win can start the native handoff just before the wheel arrives. Keep
+      // that first pose stationary until the compositor acknowledges it.
+      const arming = pan?.areas || (!navigating && el.dataset.win);
+      const presented = deferred ? undefined : frames.presenting(arming ? 300 : 64);
       try {
         if (deferred) {
-          await new Promise<void>(resolve => {
-            function resume() {
-              releasePaint = undefined;
-              clearTimeout(timeout);
-              cancelAnimationFrame(next);
-              resolve();
-            }
-            releasePaint = resume;
-            const next = requestAnimationFrame(resume);
-            const timeout = setTimeout(resume, 120);
-          });
+          await afterPaint(1);
           if (dirty && (!el.dataset.navigating || document.hidden)) return;
-        } else if (entering) {
+        } else if (entering && !pan) {
           // Let the stationary handoff paint. Submit a changed pointer position immediately.
           await scheduler?.yield?.();
         }
         if (disposed) return;
-        const result = await bridge.syncWindows!(items, thumbnails);
+        // Keep the last labels over their cutouts until the compositor has
+        // presented a frame with the underlying clients filled in.
+        if (bearingMask) setRetainBearings(true);
+        const result = await bridge.syncWindows!(items, thumbnails, projection);
+        if (!disposed && !bearingMask) setRetainBearings(false);
+        if (!disposed) el.toggleAttribute("data-native-viewport", !!result.tracking);
+        if (!disposed) el.toggleAttribute("data-native-marquee", !!result.marquee);
         software = !!result.softwareCompositing;
+        if (pan && widgets && !disposed) {
+          const moving = widgets.scaling ? el.dataset.scaling : el.dataset.panning;
+          const covered = !!result.panning && tracking && !!moving;
+          widgets.show(covered);
+          if (covered && pan.areas) {
+            // Paint the mask while the native copy is still stationary.
+            await afterPaint(transferPaints());
+            if (disposed) return;
+          }
+          frames.nativeDrag(!!result.panning && !!el.dataset.panning && !widgets.scaling, software);
+          if (!result.panning) widgets = undefined;
+          else handBack();
+        }
         previous = key;
         pending = result.pending ?? [];
         if (!disposed) {
@@ -225,11 +342,11 @@ export function useWindowSurfaces(bridge: InfiniteDesktopBridge, canvas: RefObje
             previous = undefined;
             schedule();
           }, 32);
-          const { unavailable, mirrored = [], placeholders = [], miniatures = [], projectedMarks = [] } = result;
+          const { unavailable, mirrored = [], placeholders = [], miniatures = [], projectedMarks = [], projectedLabels = [] } = result;
           setSurfaces(current => sameIds(current.unavailable, unavailable) && sameIds(current.mirrored, mirrored) &&
             sameIds(current.placeholders, placeholders) && sameIds(current.miniatures, miniatures) &&
-            sameIds(current.projectedMarks, projectedMarks)
-            ? current : { unavailable, mirrored, placeholders, miniatures, projectedMarks });
+            sameIds(current.projectedMarks, projectedMarks) && sameIds(current.projectedLabels, projectedLabels)
+            ? current : { unavailable, mirrored, placeholders, miniatures, projectedMarks, projectedLabels });
         }
         if (!disposed && !dirty && shouldFocus && !result.pending?.includes(request.id) &&
           readyForInput() && wanted.current === request && active.current && !document.hidden &&
@@ -243,17 +360,25 @@ export function useWindowSurfaces(bridge: InfiniteDesktopBridge, canvas: RefObje
         }
       } catch (cause) {
         if (!disposed) {
+          setRetainBearings(false);
+          widgets?.show(false);
+          widgets = undefined;
+          frames.nativeDrag(false);
+          el.removeAttribute("data-native-viewport");
+          el.removeAttribute("data-native-marquee");
           error.current(describeNativeFailure(cause));
           clearTimeout(retry);
           retry = setTimeout(schedule, 1000);
         }
       } finally {
-        // On pointer-down hand off the stationary windows before committing
-        // a translated pose. Keep only the newest pointer position while arming.
-        if (presented && gesture && entering && !disposed) requestAnimationFrame(presented);
-        else presented?.();
+        // Present any newly queued pose before releasing the camera clock. A Win press
+        // and its first wheel event can arrive in the same display frame.
         busy = false;
         if (dirty && !disposed) flush();
+        // On pointer-down hand off the stationary windows before committing
+        // a translated pose. Keep only the newest pointer position while arming.
+        if (presented && gesture && entering && !pan?.areas && !disposed) requestAnimationFrame(presented);
+        else presented?.();
       }
     };
     function schedule() {
@@ -263,7 +388,7 @@ export function useWindowSurfaces(bridge: InfiniteDesktopBridge, canvas: RefObje
     // Coalesce intermediate poses while a native update is still in flight.
     function flush() {
       dirty = true;
-      if (releasePaint && !el.dataset.navigating) releasePaint();
+      if (releasePaint && (dismissing ? el.dataset.navigating || document.hidden : !el.dataset.navigating)) releasePaint();
       if (busy || disposed) return;
       if (frame) cancelAnimationFrame(frame);
       void sync();
@@ -302,6 +427,11 @@ export function useWindowSurfaces(bridge: InfiniteDesktopBridge, canvas: RefObje
     schedule();
     return () => {
       disposed = true;
+      frames.nativeDrag(false);
+      el.removeAttribute("data-native-viewport");
+      el.removeAttribute("data-native-marquee");
+      widgets?.show(false);
+      cancelAnimationFrame(finishPan);
       refresh.current = undefined;
       releasePaint?.();
       cancelAnimationFrame(frame);
@@ -318,7 +448,7 @@ export function useWindowSurfaces(bridge: InfiniteDesktopBridge, canvas: RefObje
     };
   }, [bridge, canvas, hasWindows, frames]);
   useLayoutEffect(() => { refresh.current?.(); });
-  return { ...surfaces, refresh };
+  return { ...surfaces, refresh, retainBearings: hasWindows && retainBearings };
 }
 
 function sameIds(a: string[], b: string[]) {

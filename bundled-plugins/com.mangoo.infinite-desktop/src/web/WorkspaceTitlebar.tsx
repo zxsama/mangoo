@@ -23,8 +23,8 @@ interface Props {
   toggleAutoCollect(): void;
   fullscreen: boolean;
   toggleFullscreen?: () => void;
-  hand: boolean;
-  toggleHand(): void;
+  directions: boolean;
+  toggleDirections(): void;
   cycle(step: number): void;
   canCycle: boolean;
   ready: boolean;
@@ -129,12 +129,12 @@ export function WorkspaceTitlebar(p: Props) {
         {p.selectionTools && (p.selectionTools.group || p.selectionTools.ungroup || p.selectionTools.minimize) &&
           <div className="infd-selection-tools" role="group" aria-label={`已选择 ${p.selection} 项`}>
             <span className="shell-titlebar-utility-separator" aria-hidden="true" />
-            {p.selectionTools.group ? <Tool label="编组" hint="编组 (Ctrl+G)" shortcut="Control+G"
-              icon={icons.Layers3} disabled={disabled} onClick={p.selectionTools.group}>编组</Tool>
+            {p.selectionTools.group ? <Tool label="编组" hint="编组 (Shift+G 或 Ctrl+G)" shortcut="Shift+G Control+G"
+              icon={icons.Layers3} disabled={disabled} onClick={p.selectionTools.group}><span className="infd-selection-label">编组</span></Tool>
               : p.selectionTools.ungroup && <Tool label="取消编组" hint="取消编组 (Ctrl+Shift+G)" shortcut="Control+Shift+G"
-                icon={icons.Layers} disabled={disabled} onClick={p.selectionTools.ungroup}>取消编组</Tool>}
+                icon={icons.Layers} disabled={disabled} onClick={p.selectionTools.ungroup}><span className="infd-selection-label">取消编组</span></Tool>}
             {p.selectionTools.minimize && <Tool label="最小化所选窗口" hint="最小化所选窗口 (M)" shortcut="M"
-              icon={icons.Minus} disabled={disabled} onClick={p.selectionTools.minimize}>最小化</Tool>}
+              icon={icons.Minus} disabled={disabled} onClick={p.selectionTools.minimize}><span className="infd-selection-label">最小化</span></Tool>}
           </div>}
       </div>
       <div className="infd-titlebar-drag" aria-hidden="true" />
@@ -150,8 +150,8 @@ export function WorkspaceTitlebar(p: Props) {
             <Tool label="下一个窗口" hint="下一个窗口 (])" shortcut="]" icon={icons.ChevronRight} onClick={() => p.cycle(1)} disabled={disabled || !p.canCycle} />
           </div>
           <span className="shell-titlebar-utility-separator" aria-hidden="true" />
-          <Tool label="漫游画布" hint="漫游画布 (H) · 滚轮缩放，Win + 中键平移，Win + 左键进入窗口" shortcut="H"
-            icon={icons.HandPalm} onClick={p.toggleHand} active={p.hand} pressed={p.hand} disabled={disabled} />
+          <Tool label="漫游画布" hint="显示方向标签 (H) · Win + 滚轮缩放，中键拖动画布" shortcut="H"
+            icon={icons.Compass} onClick={p.toggleDirections} active={p.directions} pressed={p.directions} disabled={disabled} />
           <ZoomControls showScale={p.showScale} scale={p.scale} zoom={p.zoom} disabled={disabled} />
           <Tool label="查看全部" hint="缩放画布以查看全部 (1)" shortcut="1" icon={icons.Maximize2} onClick={p.fitAll} disabled={disabled || !p.canFit} />
           <Tool label="聚焦所选" hint="将所选对象移至视野中央 (2)" shortcut="2" icon={icons.LocateFixed} onClick={p.fitSelection} disabled={disabled || !p.canFocus} />

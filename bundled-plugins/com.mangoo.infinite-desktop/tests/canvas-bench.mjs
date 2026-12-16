@@ -151,10 +151,15 @@ async function rendererRun() {
         minScale = Math.min(minScale, v.zoom);
         maxNodes = Math.max(maxNodes, canvas.querySelectorAll('[data-card]').length);
         if (samples.length === 360) {
+          const directions = Array.from(canvas.querySelectorAll('[data-bearing]'), b => b.title);
+          const panels = canvas.querySelectorAll('[data-bearing-surface]').length;
+          const visible = Array.from(canvas.querySelectorAll('[data-card]'), c => c.getAttribute('aria-label'));
+          const reachable = new Set([...visible, ...directions]).size;
           window.dispatchEvent(new KeyboardEvent('keyup',{key:'Meta',code:'MetaLeft'}));
           samples.sort((a,b) => a-b);
           const pct = q => +samples[Math.ceil(samples.length*q)-1].toFixed(2);
-          resolve({frames:samples.length,frameMs:{median:pct(.5),p95:pct(.95),p99:pct(.99),max:pct(1)},
+          resolve({directions:directions.length, distinct:new Set(directions).size, reachable, panels,
+            frames:samples.length,frameMs:{median:pct(.5),p95:pct(.95),p99:pct(.99),max:pct(1)},
             above20ms:samples.filter(v=>v>20).length,maxDrift,minScale,maxNodes,lastFrame:v.zoom});
           return;
         }
@@ -170,6 +175,9 @@ async function rendererRun() {
     zoom.finalScale = settled.view.zoom;
     zoom.mapMarkers = settled.markers;
     zoom.writes = (await evaluate("window.bench.writes")) - final.writes;
+    if (zoom.reachable !== 1000 || zoom.distinct !== zoom.directions || !zoom.panels) {
+      throw Error("Missing offscreen destinations during zoom: " + JSON.stringify(zoom));
+    }
     if (settled.active || zoom.mapMarkers !== 1000 || zoom.minScale > 0.56 || Math.abs(zoom.finalScale - 1) > 1e-6 || zoom.maxDrift > 0.01) {
       throw Error("Repeated wheel zoom lost the point under the cursor: " + JSON.stringify(zoom));
     }

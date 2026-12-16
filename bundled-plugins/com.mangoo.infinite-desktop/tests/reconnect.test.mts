@@ -1,13 +1,32 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { makeCard } from "../src/web/layout.ts";
-import { reconnectSlots, savedWindowMatches } from "../src/web/reconnect.ts";
+import { launchKey, reconnectSlots, savedWindowMatches, WindowLaunchQueue } from "../src/web/reconnect.ts";
 import type { WindowChoice } from "../src/web/bridge.ts";
 
 const card = (id: string, name: string, instanceKey?: string) => ({
   ...makeCard("window", name, { x: 1040, y: 180 }), id, app: "msedge", instanceKey
 });
 const choice = (id: string, title: string, instanceKey?: string): WindowChoice => ({ id, app: "msedge.exe", title, instanceKey });
+
+test("separate slots queue for the same target and an unrelated launch can finish first", async () => {
+  const queue = new WindowLaunchQueue();
+  assert.notEqual(launchKey("engine", "left"), launchKey("engine", "right"));
+  const order: string[] = [];
+  let finish!: () => void;
+  const first = queue.run("engine", async () => {
+    order.push("first");
+    await new Promise<void>(resolve => { finish = resolve; });
+    throw new Error("first unavailable");
+  });
+  const second = queue.run("engine", async () => { order.push("second"); return "new instance"; });
+  await queue.run("docs", async () => { order.push("docs"); });
+  assert.deepEqual(order, ["first", "docs"]);
+  finish();
+  await assert.rejects(first, /first unavailable/);
+  assert.equal(await second, "new instance");
+  assert.deepEqual(order, ["first", "docs", "second"]);
+});
 
 test("only unique, idle, previously collected windows rejoin automatically", () => {
   const key = "a".repeat(64);

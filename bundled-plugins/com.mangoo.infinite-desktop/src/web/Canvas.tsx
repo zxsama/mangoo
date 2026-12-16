@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -9,19 +10,21 @@ import {
   type KeyboardEvent,
   type PointerEvent
 } from "react";
+import { flushSync } from "react-dom";
 import { IdentityArtwork, LiquidGlassButton, LiquidGlassSurface, QuietButton, icons, type AppIcon } from "@mangoo/web/plugin-host";
 import { Minimap } from "./Minimap.tsx";
 import { WindowDock } from "./WindowDock.tsx";
-import { offscreenTargets } from "./spatial.ts";
+import { bearingPanels, groupHeaderSlot, offscreenTargets, waypointLayout } from "./spatial.ts";
 import { MediaContent, useMediaDrop } from "./mediaView.tsx";
 import { libraryTransfer } from "./mediaDrop.ts";
 import type { MediaItem } from "./media.ts";
 import { moveTile } from "./tileOrder.ts";
-import { STACK_TAB_HEIGHT } from "./presentation.ts";
+import { captionPlacement, STACK_TAB_HEIGHT } from "./presentation.ts";
 import { useWindowSurfaces } from "./useWindowSurfaces.ts";
 import { SurfaceFrames } from "./surfaceFrames.ts";
+import { launchKey } from "./reconnect.ts";
 import { useCameraMotion, type CameraControls } from "./useCameraMotion.ts";
-import { displayView, dotLayers } from "./zoomMotion.ts";
+import { displayView, dotLayers, wheelNavigation } from "./zoomMotion.ts";
 import type { CaptionInput, DesktopRect, InfiniteDesktopBridge, WindowChoice } from "./bridge.ts";
 import {
   arrange,
@@ -58,7 +61,7 @@ import {
 } from "./layout.ts";
 
 export interface CanvasMenu {
-  type: "add" | "card" | "tile";
+  type: "add" | "card" | "tile" | "bundle";
   point: Point;
   world: Point;
   trigger?: HTMLElement;
@@ -75,7 +78,11 @@ interface CanvasProps extends CameraControls {
   collectWindows(): void;
   addMedia(items: MediaItem[], at: Point): void;
   focusCard(card: Card): void;
-  hand: boolean;
+  zoomToCard(card: Card): void;
+  focusGroup(items: Card[]): void;
+  cycle(step: number): void;
+  menuOpen: boolean;
+  directions: boolean;
   findObject(minimizedFrom?: HTMLButtonElement): void;
   showDots: boolean;
   focusRequest: { id: string } | null;
@@ -122,6 +129,7 @@ interface Gesture {
   id?: string;
   singleOnClick?: string;
   enterOnClick?: boolean;
+  restoreOnDrag?: Card;
   edge?: Edge;
   guides: Guide[];
   shift: boolean;
@@ -130,6 +138,9 @@ interface Gesture {
   fixed?: Card;
   bounds: DesktopRect;
   lastPoint?: Pick<PointerEvent, "clientX" | "clientY" | "altKey" | "shiftKey">;
+  panPeak?: Gesture["lastPoint"];
+  panTurn?: Gesture["lastPoint"];
+  panOrigin?: Point;
   capture: Element;
 }
 interface Draft {
@@ -318,15 +329,35 @@ function WindowPreview({
 const typeIcon = (c: Card) =>
   c.kind === "folder" ? icons.Folder : c.kind === "launcher" ? icons.LayoutGrid : icons.LayoutPanelTop;
 
-function FoldedIcon({ card, choice, bridge }: { card: Card; choice?: WindowChoice; bridge: InfiniteDesktopBridge }) {
+function FoldedIcon({ card, choice, bridge, size = 26 }: { card: Card; choice?: WindowChoice; bridge: InfiniteDesktopBridge; size?: number }) {
   const [missing, setMissing] = useState<string>();
   if (choice?.icon && choice.icon !== missing)
-    return <img src={choice.icon} alt="" width={26} height={26} draggable={false} onError={() => setMissing(choice.icon)} />;
+    return <img src={choice.icon} alt="" width={size} height={size} draggable={false} onError={() => setMissing(choice.icon)} />;
   if (card.target)
-    return <TileIcon tile={{ target: card.target, icon: null, color: null }} bridge={bridge} size={26} />;
-  const Icon = card.kind === "library" ? icons.Images : icons.LayoutPanelTop;
-  return <Icon size={23} aria-hidden="true" />;
+    return <TileIcon tile={{ target: card.target, icon: null, color: null }} bridge={bridge} size={size} />;
+  const Icon = card.kind === "library" || card.kind === "media" ? icons.Images : typeIcon(card);
+  return <Icon size={Math.round(size * .9)} aria-hidden="true" />;
 }
+
+const BearingButton = memo(function BearingButton({
+  card, group, label, choice, bridge, left, top, width, height, angle, shown, disabled, visit
+}: {
+  card: Card; group?: Card[]; label: string; choice?: WindowChoice; bridge: InfiniteDesktopBridge;
+  left: number; top: number; width: number; height: number; angle: number;
+  shown: boolean; disabled: boolean; visit(card: Card, group?: Card[]): void;
+}) {
+  return <QuietButton className="infd-bearing" disabled={disabled || !shown}
+    data-bearing={angle} data-destination={group ? "group" : choice?.id ?? card.kind}
+    aria-hidden={!shown || undefined} aria-label={"前往 " + label} title={label}
+    data-compact={width < 112 || height < 28 || undefined}
+    style={{ left, top, width, height, pointerEvents: shown ? undefined : "none" }}
+    onClick={() => visit(card, group)}>
+    {group ? <icons.Layers3 size={16} color={card.bundleColor ?? "var(--accent)"} aria-hidden="true" />
+      : <FoldedIcon card={card} choice={choice} bridge={bridge} size={16} />}
+    <span data-button-content>{label}</span>
+    <icons.ArrowLeft size={15} style={{ transform: `rotate(${angle + Math.PI}rad)` }} aria-hidden="true" />
+  </QuietButton>;
+});
 
 function revealActiveTab(list: HTMLDivElement | null) {
   list?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -362,9 +393,15 @@ export function Canvas(p: CanvasProps) {
   const [draft, setDraft] = useState<Draft>({}),
     [dragging, setDragging] = useState(false),
     [spaceDown, setSpaceDown] = useState(false),
+    [winDown, setWinDown] = useState(false),
     [zooming, setZooming] = useState(false);
   const tabDrag = useRef<string | null>(null),
     tileDrag = useRef<{ card: string; tile: string; marker?: HTMLElement } | null>(null);
+  const releaseSpace = useCallback(() => {
+    if (!space.current) return;
+    space.current = false;
+    setSpaceDown(false);
+  }, []);
   function markTileDrop(marker?: HTMLElement) {
     const drag = tileDrag.current;
     if (!drag || marker === drag.marker) return;
@@ -395,15 +432,16 @@ export function Canvas(p: CanvasProps) {
   const selected = draft.selection ?? p.selected;
   const boxed = useRef<string[]>();
   const showSelection = !!draft.rect || selected.length > 1 || selected === boxed.current;
-  const roaming = (p.hand || spaceDown) && !p.maximizedId;
+  const roaming = spaceDown && !p.maximizedId;
+  const navigatingWithWin = winDown && !p.maximizedId && !p.disabled && !p.working;
   // Drag and resize preserve order and identity for untouched cards. Keep
   // those HWNDs interactive instead of hiding every client on each move.
   const moving = useMemo(() => draft.cards && new Set(cards.filter((c, i) => c !== scene.cards[i])),
     [cards, draft.cards, scene.cards]);
-  const mirror = !p.maximizedId && (motion.scaling || Math.abs(view.zoom - 1) > 1e-6 || roaming);
+  const mirror = !p.maximizedId && (motion.scaling || Math.abs(view.zoom - 1) > 1e-6 || roaming || navigatingWithWin);
   const nativeSurfaces = !!p.bridge.syncWindows && p.bindings.size > 0;
-  const { unavailable, mirrored, placeholders, miniatures, projectedMarks, refresh } = useWindowSurfaces(p.bridge, canvasRef, frames,
-    !p.disabled && !p.working, nativeSurfaces, mirror, p.focusRequest, p.error);
+  const { unavailable, mirrored, placeholders, miniatures, projectedMarks, projectedLabels, refresh, retainBearings } =
+    useWindowSurfaces(p.bridge, canvasRef, frames, !p.disabled && !p.working, nativeSurfaces, mirror, p.focusRequest, p.error);
   const all = useMemo(() => heads(cards.filter(onCanvas)), [cards]);
   const fixedCards = useMemo(() => cards.filter(c => c.screenFixed && !c.collapsed), [cards]);
   const folded = useMemo(() => cards.filter(minimized), [cards]);
@@ -416,20 +454,27 @@ export function Canvas(p: CanvasProps) {
     }
     return groups;
   }, [all]);
-  const { selectedSet, pickedGroups } = useMemo(() => {
+  const memberCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of cards) if (c.bundle) counts.set(c.bundle, (counts.get(c.bundle) ?? 0) + 1);
+    return counts;
+  }, [cards]);
+  const { selectedSet, pickedGroups, indicators } = useMemo(() => {
     const selectedSet = new Set(selected);
     const pickedGroups = new Set<string>();
-    for (const [id, group] of bundles) if (group.some(c => selectedSet.has(c.id))) {
-      pickedGroups.add(id);
-      for (const c of group) selectedSet.add(c.id);
+    const indicators = new Set(selected);
+    if (selectedSet.size > 1 && bundles.size) {
+      for (const [id, group] of bundles) if (group.every(c => selectedSet.has(c.id)) &&
+          (group.length > 1 || cards.every(c => c.bundle !== id || selectedSet.has(c.id)))) pickedGroups.add(id);
+      if (pickedGroups.size) for (const c of cards) if (c.bundle && pickedGroups.has(c.bundle)) indicators.delete(c.id);
     }
-    return { selectedSet, pickedGroups };
-  }, [selected, bundles]);
+    return { selectedSet, pickedGroups, indicators };
+  }, [selected, bundles, cards]);
   function toggleSelection(id: string) {
-    if (!selectedSet.has(id)) return [...p.selected, id];
-    const group = cards.find(c => c.id === id)?.bundle;
-    const unit = group && bundles.get(group);
-    return p.selected.filter(i => i !== id && (!unit || !unit.some(c => c.id === i)));
+    return selectedSet.has(id) ? p.selected.filter(i => i !== id) : [...p.selected, id];
+  }
+  function groupIds(bundle: string) {
+    return cards.filter(c => c.bundle === bundle).map(c => c.id);
   }
   const locked = useMemo(() => {
     const stacks = new Set<string>(), groups = new Set<string>();
@@ -468,6 +513,12 @@ export function Canvas(p: CanvasProps) {
     .slice(0, 4);
   const latest = useRef(p);
   latest.current = p;
+  const visitBearing = useCallback((card: Card, group?: Card[]) => {
+    const actions = latest.current;
+    if (group) actions.focusGroup(group);
+    else if (navigatingWithWin) actions.zoomToCard(card);
+    else actions.focusCard(card);
+  }, [navigatingWithWin]);
   const renderDockIcon = useCallback((card: Card) => (
     <FoldedIcon card={card} choice={p.bindings.get(card.id)} bridge={p.bridge} />
   ), [p.bindings, p.bridge]);
@@ -479,6 +530,10 @@ export function Canvas(p: CanvasProps) {
   camera.current = view;
   const middlePan = useRef<(phase: string, x: number, y: number) => void>();
   middlePan.current = (phase, clientX, clientY) => {
+    if (phase === "cancel") {
+      if (gesture.current?.pointer === nativePointer && gesture.current.mode === "pan") cancel();
+      return;
+    }
     const target = canvasRef.current;
     if (!target || mapDrag.current || document.hidden) return;
     const sample = { pointerId: nativePointer, button: 1, clientX, clientY,
@@ -496,39 +551,56 @@ export function Canvas(p: CanvasProps) {
   const cancel = (position?: View) => {
     const g = gesture.current;
     gesture.current = null;
-    if (g) motion.endDrag(position);
+    if (g && (g.mode !== "pan" || g.travelled)) motion.endDrag(position);
     if (canvasRef.current) delete canvasRef.current.dataset.gesture;
     if (g && g.pointer !== nativePointer && g.capture.hasPointerCapture(g.pointer)) g.capture.releasePointerCapture(g.pointer);
-    frames.cancel("drag");
-    setDraft({});
-    setDragging(false);
+    if (g?.travelled) {
+      frames.cancel("drag");
+      setDraft({});
+      setDragging(false);
+    }
   };
   useLayoutEffect(() => {
-    if ((p.disabled || p.working) && gesture.current) cancel();
+    if (p.disabled || p.working) {
+      if (gesture.current) cancel();
+      setWinDown(false);
+      releaseSpace();
+    }
   }, [p.disabled, p.working]);
   useEffect(() => {
+    const keyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Meta" && !e.repeat && !latest.current.disabled) setWinDown(true);
+    };
     const keyUp = (e: globalThis.KeyboardEvent) => {
-      if (e.code === "Space") { space.current = false; setSpaceDown(false); }
+      if (e.code === "Space") releaseSpace();
+      if (e.key === "Meta") setWinDown(false);
     };
     const blur = () => {
-      space.current = false;
-      setSpaceDown(false);
-      cancel();
+      releaseSpace();
+      if (!latest.current.bridge.onZoomWheel || document.hidden) setWinDown(false);
+      if (gesture.current && (gesture.current.pointer !== nativePointer || document.hidden)) cancel();
     };
-    window.addEventListener("keyup", keyUp);
+    const visibility = () => { if (document.hidden) blur(); };
+    window.addEventListener("keydown", keyDown);
+    window.addEventListener("keyup", keyUp, true);
     window.addEventListener("blur", blur);
+    document.addEventListener("visibilitychange", visibility);
     return () => {
       frames.stop();
-      window.removeEventListener("keyup", keyUp);
+      window.removeEventListener("keydown", keyDown);
+      window.removeEventListener("keyup", keyUp, true);
       window.removeEventListener("blur", blur);
+      document.removeEventListener("visibilitychange", visibility);
     };
   }, []);
   useLayoutEffect(() => {
     const el = canvasRef.current;
     if (!el) return;
-    const off = !p.disabled && !p.working && !p.maximizedId && p.bridge.onZoomWheel?.(event => {
+    const off = !p.disabled && !p.working && p.bridge.onZoomWheel?.(event => {
       if ("pan" in event) return middlePan.current?.(event.pan, event.x, event.y);
+      if ("modifier" in event) return setWinDown(event.modifier);
       if ("end" in event) {
+        setWinDown(false);
         const { x, y } = event, rect = el.getBoundingClientRect();
         const inside = x !== undefined && y !== undefined && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
         motion.release("Win", inside && !document.elementFromPoint(x, y)?.closest(".infd-minimap")
@@ -536,19 +608,21 @@ export function Canvas(p: CanvasProps) {
         return;
       }
       const { x, y, deltaY, held } = event;
-      if (gesture.current || mapDrag.current || document.hidden) return;
+      if (gesture.current || mapDrag.current || document.hidden || latest.current.maximizedId) return;
       const rect = el.getBoundingClientRect();
       if (x < rect.left || y < rect.top || x >= rect.right || y >= rect.bottom) return;
       const overMap = document.elementFromPoint(x, y)?.closest(".infd-minimap");
+      if (held) setWinDown(true);
       motion.wheel(overMap ? { x: rect.width / 2, y: rect.height / 2 } :
         { x: x - rect.left, y: y - rect.top }, deltaY, held ? "Win" : undefined);
     });
     return () => { if (off) off(); };
-  }, [canvasRef, p.bridge, p.disabled, p.working, p.maximizedId]);
+  }, [canvasRef, p.bridge, p.disabled, p.working]);
   useLayoutEffect(() => {
     const el = canvasRef.current;
     if (!el) return;
     let settled = 0;
+    const wheelStep = wheelNavigation();
     const wheel = (e: WheelEvent) => {
       if (latest.current.maximizedId) return;
       const dock = (e.target as Element).closest<HTMLElement>(".infd-dock, .infd-dock-preview");
@@ -573,7 +647,7 @@ export function Canvas(p: CanvasProps) {
         e.preventDefault();
         return;
       }
-      const hand = latest.current.hand || space.current;
+      const hand = space.current;
       if (!hand && !e.metaKey && (e.target as Element).closest(".infd-library-body")) return;
       if (!hand && !e.metaKey) {
         if (tiles && tiles.scrollHeight > tiles.clientHeight) return;
@@ -587,10 +661,14 @@ export function Canvas(p: CanvasProps) {
       e.preventDefault();
       const amount = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientHeight : 1;
       const overMap = (e.target as Element).closest(".infd-minimap");
-      const scale = overMap || e.metaKey || (!e.shiftKey && !e.deltaX);
-      if (scale) {
+      if (overMap || e.metaKey) {
         motion.wheel(overMap ? { x: el.clientWidth / 2, y: el.clientHeight / 2 } :
           local(e.clientX, e.clientY), e.deltaY * amount, e.metaKey ? "Meta" : undefined);
+        return;
+      }
+      if (!e.shiftKey && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+        const step = wheelStep(e.deltaY * amount, e.timeStamp);
+        if (step) latest.current.cycle(step);
         return;
       }
       if (latest.current.bindings.size && !hand) {
@@ -629,9 +707,9 @@ export function Canvas(p: CanvasProps) {
     const card = scene.cards.find(c => p.bindings.get(c.id)?.id === event.id);
     if (!card || p.disabled || p.working) return;
     if (event.phase === "enter") {
-      if (!gesture.current && !mapDrag.current && !document.hidden) p.activate(card);
+      if (!gesture.current && !mapDrag.current && !document.hidden) p.zoomToCard(card);
     } else if (event.phase === "menu") {
-      if (!selectedSet.has(card.id)) p.select([card.id]);
+      if (!indicators.has(card.id)) p.select([card.id]);
       p.menu({ type: "card", id: card.id, point: { x: event.x, y: event.y }, world: card });
     } else if (event.phase === "toggle") p.toggleWindowSize(card);
     else if (event.phase === "collapse") p.toggleNode(card);
@@ -644,55 +722,58 @@ export function Canvas(p: CanvasProps) {
   };
   function down(e: PointerSample & Pick<PointerEvent, "target" | "preventDefault">) {
     if (p.disabled || gesture.current || (e.button !== 0 && e.button !== 1)) return;
-    if (maximized) return;
+    if (maximized && !(e.button === 1 && (e.metaKey || winDown))) return;
     if (p.working) {
       if (!(e.target as Element).closest("button")) p.park();
       return;
     }
     const target = e.target as HTMLElement,
-      el = target.closest<HTMLElement>("[data-card]"),
-      id = el?.dataset.card;
+      el = target.closest<HTMLElement>("[data-card],[data-bundle-handle]"),
+      id = el?.dataset.card ?? el?.dataset.bundleHandle;
     const edge = target.closest<HTMLElement>("[data-edge]")?.dataset.edge as Edge | undefined;
-    const pan = e.button === 1 || space.current || p.hand;
-    if (target.closest(".infd-bearing")) return;
-    if (!pan && target.closest(".infd-library-body")) {
-      if (id && !selectedSet.has(id)) p.select([id]);
+    const enterOnClick = e.button === 0 && (e.metaKey || navigatingWithWin) && !e.ctrlKey &&
+      !e.shiftKey && !e.altKey && !!id;
+    const pan = e.button === 1 || (!enterOnClick && space.current);
+    if (target.closest(".infd-bearing,.infd-bearing-panel")) return;
+    if (!pan && !enterOnClick && target.closest(".infd-library-body")) {
+      if (id && !indicators.has(id)) p.select([id]);
       return;
     }
-    if (!pan && target.closest("button,input,[draggable=true],[data-media-control]")) return;
-    const enterOnClick = !pan && e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && !edge &&
-      el?.dataset.mirrored === "true" && !!target.closest(".infd-card-body");
+    if (!pan && !enterOnClick && target.closest("button,input,[draggable=true],[data-media-control]")) return;
     e.preventDefault();
-    canvasRef.current?.focus({ preventScroll: true });
+    if (!pan) canvasRef.current?.focus({ preventScroll: true });
     let ids = p.selected;
     let singleOnClick: string | undefined;
     if (!pan && id) {
-      const toggle = (e.shiftKey || e.ctrlKey || e.metaKey) && !edge && !enterOnClick;
+      const toggle = (e.shiftKey || e.ctrlKey) && !edge;
       const card = cards.find(c => c.id === id);
-      const unit = card?.bundle ? bundles.get(card.bundle)?.map(c => c.id) ?? [id] : [id];
-      ids = toggle ? toggleSelection(id) :
-        selectedSet.has(id) ? ids : [id];
-      if (!edge && !toggle && ids.length > 1) singleOnClick = id;
+      if (el?.dataset.bundleHandle && card?.bundle) {
+        const group = groupIds(card.bundle);
+        ids = !toggle ? group : pickedGroups.has(card.bundle) ? ids.filter(i => !group.includes(i))
+          : [...new Set([...ids, ...group])];
+      } else ids = enterOnClick ? [id] : toggle ? toggleSelection(id) : indicators.has(id) ? ids : [id];
+      if (!edge && !toggle && !el?.dataset.bundleHandle && ids.length > 1) singleOnClick = id;
       p.select(ids);
-      if (!edge && !target.closest("[data-drag-title]")) {
+      if (!enterOnClick && !edge && !target.closest("[data-drag-title]")) {
         if (singleOnClick) p.select([singleOnClick]);
         return;
       }
-      if (!ids.includes(id) && !unit.some(i => ids.includes(i))) return;
+      if (!ids.includes(id)) return;
     }
     if (!pan && !id && !e.shiftKey && !e.ctrlKey) {
       ids = [];
       p.select([]);
     }
-    const capture = pan ? canvasRef.current! : target.closest<HTMLElement>("[data-drag-title]") ?? el ?? canvasRef.current!;
+    const capture = pan || enterOnClick ? canvasRef.current! : target.closest<HTMLElement>("[data-drag-title]") ?? el ?? canvasRef.current!;
     const fixed = !pan && id && el?.dataset.screenFixed ? cards.find(c => c.id === id) : undefined;
-    const moving = pan || !id ? [] : movableMembers(scene.cards, edge || fixed ? [id] : ids)
+    const focusOnly = enterOnClick && !target.closest("header[data-drag-title],[data-bundle-handle]");
+    const moving = pan || focusOnly || !id ? [] : movableMembers(scene.cards, edge || fixed ? [id] : ids)
       .filter(c => !!c.screenFixed === !!fixed);
     if (!pan && id && !moving.some(c => c.id === id) && !enterOnClick) {
       if (singleOnClick) p.select([singleOnClick]);
       return;
     }
-    motion.beginDrag();
+    if (!pan) motion.beginDrag();
     gesture.current = {
       pointer: e.pointerId,
       start: local(e.clientX, e.clientY),
@@ -700,10 +781,11 @@ export function Canvas(p: CanvasProps) {
       view,
       cards: scene.cards,
       ids,
-      mode: pan ? "pan" : edge ? "resize" : id ? "move" : "box",
+      mode: pan ? "pan" : edge && !enterOnClick ? "resize" : id ? "move" : "box",
       id,
       singleOnClick,
       enterOnClick,
+      restoreOnDrag: maximized,
       edge,
       guides: [],
       shift: e.shiftKey || e.ctrlKey,
@@ -714,12 +796,7 @@ export function Canvas(p: CanvasProps) {
       capture
     };
     if (e.pointerId !== nativePointer) capture.setPointerCapture(e.pointerId);
-    canvasRef.current!.dataset.gesture = "true";
-    // Arm the projected surfaces before the first pointer delta arrives.
-    if (pan) {
-      setDragging(true);
-      setDraft({ view });
-    }
+    if (!pan) canvasRef.current!.dataset.gesture = "true";
   }
   function compute(e: NonNullable<Gesture["lastPoint"]>, g: Gesture): Draft {
     const pt = local(e.clientX, e.clientY),
@@ -793,16 +870,60 @@ export function Canvas(p: CanvasProps) {
   function move(e: PointerSample) {
     const g = gesture.current;
     if (!g || g.pointer !== e.pointerId) return;
-    if (!g.travelled && Math.hypot(e.clientX - g.clientStart.x, e.clientY - g.clientStart.y) >= 3)
+    if (!g.travelled) {
+      if (Math.hypot(e.clientX - g.clientStart.x, e.clientY - g.clientStart.y) < 3) return;
       g.travelled = true;
+      if (g.mode === "pan") {
+        g.view = camera.current;
+        motion.beginDrag();
+        canvasRef.current!.dataset.gesture = "true";
+        if (!g.restoreOnDrag) {
+          // Start the handoff at the last painted pose, before the first translated frame.
+          flushSync(() => {
+            setDragging(true);
+            setDraft({ view: g.view });
+          });
+        }
+      }
+      if (g.restoreOnDrag && p.maximizedId === g.restoreOnDrag.id) p.toggleWindowSize(g.restoreOnDrag);
+    }
     g.lastPoint = { clientX: e.clientX, clientY: e.clientY, shiftKey: e.shiftKey, altKey: e.altKey };
+    if (g.mode === "pan") {
+      // The first native paint can span an out-and-back gesture. Retain
+      // the far end and the return turn, without replaying every event.
+      const tip = g.panPeak;
+      const { x, y } = g.panOrigin ?? g.clientStart;
+      if (!tip || Math.hypot(e.clientX - x, e.clientY - y) >= Math.hypot(tip.clientX - x, tip.clientY - y)) {
+        g.panPeak = g.lastPoint;
+        g.panTurn = undefined;
+      } else if (!g.panTurn || Math.hypot(e.clientX - tip.clientX, e.clientY - tip.clientY) >=
+          Math.hypot(g.panTurn.clientX - tip.clientX, g.panTurn.clientY - tip.clientY)) g.panTurn = g.lastPoint;
+    }
     updateDraft(g);
   }
   function updateDraft(g: Gesture) {
     frames.request("drag", () => {
       if (gesture.current !== g || !g.lastPoint) return;
       setDragging(true);
-      setDraft({ base: g.cards, ...compute(g.lastPoint, g) });
+      const tip = g.panPeak;
+      const progress = tip && !g.panOrigin ? frames.panProgress : 1;
+      if (tip && progress < 1) {
+        const { x, y } = g.clientStart;
+        setDraft({ base: g.cards, ...compute({ ...tip,
+          clientX: x + (tip.clientX - x) * progress, clientY: y + (tip.clientY - y) * progress }, g) });
+        updateDraft(g);
+        return;
+      }
+      const next = g.panTurn ?? g.lastPoint;
+      const turn = tip && Math.hypot(tip.clientX - next.clientX, tip.clientY - next.clientY) >= 8;
+      const sample = turn ? tip : g.lastPoint;
+      if (g.mode === "pan") {
+        g.panOrigin = { x: sample.clientX, y: sample.clientY };
+        g.panPeak = turn ? next : undefined;
+        g.panTurn = undefined;
+      }
+      setDraft({ base: g.cards, ...compute(sample, g) });
+      if (turn) updateDraft(g);
     });
   }
   function previewMap(view: View | null) {
@@ -816,16 +937,13 @@ export function Canvas(p: CanvasProps) {
     const g = gesture.current;
     if (!g || g.pointer !== e.pointerId) return;
     const result = compute(e, g);
+    if (g.travelled && g.restoreOnDrag && p.maximizedId === g.restoreOnDrag.id && !g.lastPoint)
+      p.toggleWindowSize(g.restoreOnDrag);
     try {
       if (g.mode === "move" && !g.travelled && !result.cards && !e.ctrlKey && !e.shiftKey && g.id) {
         const card = cards.find(c => c.id === g.id);
         if (!e.metaKey && card?.collapsed && isApplication(card)) p.toggleNode(card);
-        else if (card && g.enterOnClick) p.activate(card);
-      }
-      if (g.mode === "pan" && p.hand && g.id && e.button === 0 && !g.travelled) {
-        const card = cards.find(c => c.id === g.id);
-        if (card?.kind === "window" && p.bridge.syncWindows && p.bindings.has(card.id)) p.activate(card);
-        else if (card) p.focusCard(card);
+        else if (card && g.enterOnClick) p.zoomToCard(card);
       }
       if (g.singleOnClick && !g.travelled)
         p.select([g.singleOnClick]);
@@ -871,8 +989,9 @@ export function Canvas(p: CanvasProps) {
       }
       return;
     }
-    if (e.key === "Escape" && gesture.current) {
+    if (e.key === "Escape" && (gesture.current || space.current)) {
       e.preventDefault();
+      releaseSpace();
       cancel();
       return;
     }
@@ -880,7 +999,7 @@ export function Canvas(p: CanvasProps) {
       updateModifiers(e);
       return;
     }
-    if (e.code === "Space") {
+    if (e.code === "Space" && !e.repeat && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
       space.current = true;
       setSpaceDown(true);
@@ -968,6 +1087,22 @@ export function Canvas(p: CanvasProps) {
   const navigating = !!draft.view || zooming || motion.animating;
   const outside = !p.disabled && !p.working && !maximized && !roaming && !dragging && !navigating && !draft.rect &&
     all.length > 0 && !fixedCards.length && !visible.some(c => intersects(rectOf(c), clip));
+  const namesRequested = navigatingWithWin && !maximized && view.zoom < .94;
+  // A jump crosses unrelated destinations. Keep the departure labels until
+  // their cutouts close, then offer the next choices at the arrival point.
+  const showBearings = (p.directions || navigatingWithWin) && !maximized && !motion.jumping && (!dragging || !!draft.view);
+  const lastBearings = useRef<ReturnType<typeof offscreenTargets>>([]);
+  const bearings = showBearings ? offscreenTargets(all, clip, p.size, p.mapOpen ? p.mapCorner : undefined, !!folded.length, mapPosition, lastBearings.current)
+    : retainBearings ? lastBearings.current : [];
+  const panels = bearingPanels(bearings);
+  useLayoutEffect(() => { lastBearings.current = bearings; }, [bearings]);
+  const [showWindowNames, setShowWindowNames] = useState(false);
+  useLayoutEffect(() => {
+    // Allocate labels after the first zoom settles and reuse them across subsequent wheel ticks.
+    if (!namesRequested || !motion.tweening) setShowWindowNames(namesRequested);
+  }, [namesRequested, motion.tweening]);
+  const waypoint = namesRequested && showWindowNames && (!dragging || !!draft.view)
+    ? waypointLayout(clip, panels, p.mapOpen ? p.mapCorner : undefined, !!folded.length, mapPosition) : undefined;
   function renderCard(c: Card) {
     const Icon = typeIcon(c),
       choice = p.bindings.get(c.id);
@@ -984,20 +1119,27 @@ export function Canvas(p: CanvasProps) {
     const resizing = inMotion && gesture.current?.mode === "resize";
     const projectMove = inMotion && (!caption || resizing);
     const projected = hosted && !fallback && ((!fixed && mirror) || projectMove || mirrored.includes(choice!.id));
+    const restart = !choice && !!c.bundle && !!c.target && !!c.sourceTitle && c.kind === "window";
+    const launchInHeader = !!c.target && !restart;
     const openLabel = fallback ? "移回桌面" : c.kind === "folder" ? "打开此目录" :
-      choice ? "进入窗口" : c.target ? "启动并关联窗口" : "选择已开的窗口";
-    const launching = !!c.target && !choice && p.starting.has(c.target.id);
+      choice ? "进入窗口" : launchInHeader ? "启动并关联窗口" : "选择已开的窗口";
+    const launching = !!c.target && !choice && p.starting.has(launchKey(c.target.id, c.kind === "window" ? c.id : undefined));
     const tabs = c.stack ? cards.filter((t) => t.stack === c.stack && !minimized(t)).sort((a, b) => (a.tabOrder ?? 0) - (b.tabOrder ?? 0)) : [];
     const bounds = rectOf(c);
     const screenControls = media || c.kind === "folder";
     const compact = !maximized && screenControls && bounds.width * zoom < 72;
-    const marked = !maximized && showSelection && selectedSet.has(c.id);
+    const chosen = !maximized && indicators.has(c.id);
+    const shortSide = Math.min(bounds.width, bounds.height) * zoom;
+    const badge = chosen && showSelection && shortSide >= 36 ?
+      Math.min(18, Math.round(Math.max(10, 18 * Math.sqrt(zoom))), Math.floor(shortSide / 3)) : 0;
+    const inset = Math.round(badge * .34);
+    const guide = !fixed && waypoint?.(bounds);
     // Keep a usable hit target even in an overview. Only the invisible
     // edges compensate for zoom, never the application or its title.
     const handleScale = screenControls || zoom >= 1 ? undefined : Math.max(1, Math.round(2 / zoom) / 2);
     const more = <IconButton label={"更多操作 · " + c.name}
       icon={compact ? c.stack ? icons.Layers : Icon : icons.MoreHorizontal} disabled={p.disabled} action={(el) => {
-      if (!selectedSet.has(c.id)) p.select([c.id]);
+      if (!indicators.has(c.id)) p.select([c.id]);
       const r = el.getBoundingClientRect();
       p.menu({ type: "card", id: c.id, point: { x: r.left, y: r.bottom }, world: c, trigger: el, unavailable: !!fallback });
     }} />;
@@ -1009,24 +1151,25 @@ export function Canvas(p: CanvasProps) {
         icon={maximized ? icons.Minimize2 : icons.Maximize2} action={() => p.toggleWindowSize(c)} disabled={p.disabled} />
       : <QuietButton type="button" className="infd-open" disabled={p.disabled || launching}
         title={openLabel} aria-label={openLabel} aria-busy={launching || undefined}
-        onClick={() => fallback ? p.remove([c]) : p.activate(c)}>
-        {c.kind === "window" && !choice ? c.target ? <icons.Play size={15} /> : <icons.Link size={15} /> : <icons.ExternalLink size={15} />}
-        <span data-button-content>{fallback ? "移回桌面" : c.kind === "folder" ? "打开" : choice ? "进入" : c.target ? "启动" : "关联"}</span>
+        onClick={() => fallback ? p.remove([c]) : restart ? p.chooseWindow(c) : p.activate(c)}>
+        {c.kind === "window" && !choice ? launchInHeader ? <icons.Play size={15} /> : <icons.Link size={15} /> : <icons.ExternalLink size={15} />}
+        <span data-button-content>{fallback ? "移回桌面" : c.kind === "folder" ? "打开" : choice ? "进入" : launchInHeader ? "启动" : "关联"}</span>
       </QuietButton>}
       {more}
     </>;
     return (
-      <LiquidGlassSurface as="article" tone="panel" outlineOnly={media || c.kind === "window"}
+      <LiquidGlassSurface as="article" tone="panel" outlineOnly={media || library || c.kind === "window"}
         id={"infd-card-" + c.id}
         key={c.id}
         className="infd-card"
         data-card={c.id}
         data-screen-fixed={fixed || undefined}
         data-kind={c.kind}
-        data-selected={selectedSet.has(c.id)}
+        data-media-kind={c.media?.kind}
+        data-selected={indicators.has(c.id)}
         data-compact={compact || undefined}
         data-collapsed={c.collapsed || undefined}
-        data-current={selected.at(-1) === c.id}
+        data-current={indicators.has(c.id) && selected.at(-1) === c.id}
         data-group={!!c.group}
         data-bundle={c.bundle}
         data-mirrored={projected || undefined}
@@ -1041,7 +1184,8 @@ export function Canvas(p: CanvasProps) {
         data-maximized={!!maximized || undefined}
         style={maximized ? { inset: 0, width: "100%", height: "100%" } :
           { left: position.x, top: position.y, width: bounds.width, height: bounds.height,
-            "--infd-selection-gap": marked && !caption ? 32 / (screenControls ? 1 : zoom) + "px" : undefined,
+            "--infd-selection-gap": badge && !caption ? (badge + inset * 2) / (screenControls ? 1 : zoom) + "px" : undefined,
+            "--infd-halo": chosen ? 1 / zoom + "px" : undefined,
             "--infd-ui-scale": screenControls ? 1 / zoom : undefined } as CSSProperties}
       >
         {/* The world transform scales the application, chrome and native slot as one rectangle. */}
@@ -1138,8 +1282,8 @@ export function Canvas(p: CanvasProps) {
             ) : (
               <strong className="infd-window-grip" title={c.name}>{caption ? null : c.name}</strong>
             )}
-            {caption ? <div data-caption-controls={blocked ? "fallback" : "native"} style={{ width: caption.width - 4, height: caption.height - 4,
-              right: (caption.right ?? 0) + 2, marginTop: (caption.top ?? 0) + 2 }}>
+            {caption ? <div data-caption-controls={blocked ? "fallback" : "native"}
+              style={captionPlacement(caption, bounds, clip, zoom, !!tabs.length)}>
               {controls}
             </div> : controls}
           </header>}
@@ -1179,7 +1323,7 @@ export function Canvas(p: CanvasProps) {
                     key={t.id}
                     type="button"
                     data-tile={t.id}
-                    aria-busy={t.target && p.starting.has(t.target.id) || undefined}
+                    aria-busy={t.target && (p.starting.has(t.target.id) || p.starting.has(launchKey(t.target.id, t.cardId))) || undefined}
                     title={t.name}
                     disabled={p.disabled}
                     onKeyDown={e => {
@@ -1248,15 +1392,15 @@ export function Canvas(p: CanvasProps) {
                     <FoldedIcon card={c} choice={choice} bridge={p.bridge} />
                     {(roaming || zooming || blocked) && !!choice && <small>{c.app || c.name}</small>}
                     {blocked && !fallback && <small>暂不可预览 · Win + 左键进入</small>}
-                    {(!choice || fallback) && <small>
+                    {(!choice || fallback) && (!restart || launching) && <small>
                       {c.app && c.app !== c.name && <span>{c.app} · </span>}
                       {fallback ? "无法原位显示" : launching ? "正在启动…" : "未关联窗口"}
                     </small>}
                     {!choice && c.target && !launching && (
                       <LiquidGlassButton type="button" className="infd-link-window" disabled={p.disabled}
-                        onClick={() => p.chooseWindow(c)}>
-                        <icons.Link size={15} aria-hidden="true" />
-                        <span data-button-content>选择已开的窗口…</span>
+                        onClick={() => restart ? p.activate(c) : p.chooseWindow(c)}>
+                        {restart ? <icons.Play size={15} aria-hidden="true" /> : <icons.Link size={15} aria-hidden="true" />}
+                        <span data-button-content>{restart ? "启动窗口" : "选择已开的窗口…"}</span>
                       </LiquidGlassButton>
                     )}
                   </>}
@@ -1269,13 +1413,20 @@ export function Canvas(p: CanvasProps) {
             edges.map((edge) => <div key={edge} data-edge={edge} className={"infd-edge infd-edge-" + edge}
               style={handleScale ? { zoom: handleScale } : undefined} aria-hidden="true" />)}
         </div>
-        {marked &&
+        {guide && <span aria-hidden="true" className="infd-waypoint"
+          style={{ position: "absolute", zIndex: 4, left: guide.left, top: guide.top,
+            opacity: projected && choice && projectedLabels.includes(choice.id) ? 0 : undefined,
+            transform: `translate(-50%, -50%) scale(${1 / zoom})`, maxWidth: guide.width }}>
+          <FoldedIcon card={c} choice={choice} bridge={p.bridge} size={shortSide < 48 ? 14 : 18} />
+          {guide.width >= 86 && <span>{c.name}</span>}
+        </span>}
+        {badge > 0 &&
           <span className="infd-selection-mark" role="img" aria-label="已选中"
-            style={{ position: "absolute", zIndex: 5, transform: `scale(${1 / zoom})`,
+            style={{ position: "absolute", zIndex: 5, transform: `scale(${badge / (20 * zoom)})`,
               opacity: projected && choice && projectedMarks.includes(choice.id) ? 0 : undefined,
-              left: Math.max(0, fixed ? 0 : display.x - c.x) + 6 / zoom,
-              top: Math.max(0, fixed ? 0 : display.y - c.y) + 6 / zoom }}>
-            <icons.Check size={14} />
+              left: Math.min(bounds.width - (badge + inset) / zoom, Math.max(0, fixed ? 0 : display.x - c.x) + inset / zoom),
+              top: Math.min(bounds.height - (badge + inset) / zoom, Math.max(0, fixed ? 0 : display.y - c.y) + inset / zoom) }}>
+            <icons.Check size={15} />
           </span>}
       </LiquidGlassSurface>
     );
@@ -1291,9 +1442,14 @@ export function Canvas(p: CanvasProps) {
       data-zoom={maximized ? 1 : view.zoom}
       data-view-x={view.x}
       data-view-y={view.y}
+      data-pan-x={display.x}
+      data-pan-y={display.y}
       data-zooming={motion.animating || undefined}
-      data-zoom-preview={motion.zoomPreview || undefined}
+      data-scaling={motion.scaling && motion.tweening || undefined}
+      data-zoom-preview={motion.zoomPreview || navigatingWithWin || undefined}
+      data-win={navigatingWithWin || undefined}
       data-navigating={navigating || undefined}
+      data-panning={!!draft.view && gesture.current?.mode === "pan" && !gesture.current.restoreOnDrag || undefined}
       data-roaming={roaming || undefined}
       aria-activedescendant={selected.at(-1) ? "infd-card-" + selected.at(-1) : undefined}
       data-dots={p.showDots || undefined}
@@ -1303,17 +1459,27 @@ export function Canvas(p: CanvasProps) {
       } as CSSProperties}
       onKeyDown={key}
       onKeyUp={updateModifiers}
+      onBlur={e => { if (e.target === e.currentTarget) releaseSpace(); }}
+      onPointerDownCapture={e => {
+        if (p.disabled || p.working || !(e.metaKey || winDown) || e.ctrlKey || e.shiftKey || e.altKey) return;
+        if (e.button === 1 || (e.button === 0 && !maximized && (e.target as Element).closest("[data-card]"))) {
+          e.stopPropagation();
+          down(e);
+        }
+      }}
       onPointerDown={down}
       onPointerMove={e => {
+        if (gesture.current?.pointer === e.pointerId && e.pointerType === "mouse" && e.buttons === 0) {
+          cancel();
+          return;
+        }
         if (motion.animating && !gesture.current && !(e.target as Element).closest(".infd-minimap"))
           motion.trackPointer(local(e.clientX, e.clientY));
         move(e);
       }}
       onPointerUp={up}
-      onPointerCancel={() => cancel()}
-      onLostPointerCapture={() => {
-        if (gesture.current) cancel();
-      }}
+      onPointerCancel={e => { if (gesture.current?.pointer === e.pointerId) cancel(); }}
+      onLostPointerCapture={e => { if (gesture.current?.pointer === e.pointerId && gesture.current.capture === e.target) cancel(); }}
       onDragOver={(e) => {
         if (tabDrag.current) e.preventDefault();
         if (tileDrag.current) markTileDrop();
@@ -1338,16 +1504,31 @@ export function Canvas(p: CanvasProps) {
             .catch(error => latest.current.error(error instanceof Error ? error.message : "无法读取拖入的文件"));
         }
       }}
+      onContextMenuCapture={e => {
+        if (!navigatingWithWin) return;
+        const id = (e.target as Element).closest<HTMLElement>("[data-card]")?.dataset.card;
+        if (!id) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (gesture.current) cancel();
+        motion.trackPointer(local(e.clientX, e.clientY));
+        if (!indicators.has(id)) p.select([id]);
+        p.menu({ type: "card", id, point: { x: e.clientX, y: e.clientY },
+          world: world(view, local(e.clientX, e.clientY)), unavailable: unavailable.includes(p.bindings.get(id)?.id ?? "") });
+      }}
       onContextMenu={(e) => {
         if (p.disabled || (e.target as Element).closest(".infd-library-body")) return;
         e.preventDefault();
         if (gesture.current) cancel();
         const el = e.target as HTMLElement,
-          id = el.closest<HTMLElement>("[data-card]")?.dataset.card,
+          bundle = el.closest<HTMLElement>("[data-bundle-handle]")?.dataset.bundleHandle,
+          id = bundle ?? el.closest<HTMLElement>("[data-card]")?.dataset.card,
           tile = el.closest<HTMLElement>("[data-tile]")?.dataset.tile;
-        if (id && !selectedSet.has(id)) p.select([id]);
+        const group = bundle && cards.find(c => c.id === bundle)?.bundle;
+        if (group) p.select(groupIds(group));
+        else if (id && !indicators.has(id)) p.select([id]);
         p.menu({
-          type: tile ? "tile" : id ? "card" : "add",
+          type: tile ? "tile" : bundle ? "bundle" : id ? "card" : "add",
           point: { x: e.clientX, y: e.clientY },
           world: world(view, local(e.clientX, e.clientY)),
           id,
@@ -1376,14 +1557,39 @@ export function Canvas(p: CanvasProps) {
         </QuietButton>}
       </LiquidGlassSurface>}
       <div className="infd-world" style={{ transform: maximized ? undefined : `scale(${view.zoom}) translate(${originX - display.x}px, ${originY - display.y}px)` }}>
-      {!maximized && [...bundles].map(([id, group]) => {
+      {!maximized && [...bundles].map(([id, group], i) => {
         const bounds = box(group.map(rectOf));
-        if (!intersects(bounds, clip)) return null;
+        const zoom = view.zoom;
+        const pad = Math.min(12, Math.max(4, 12 * Math.sqrt(zoom)));
+        const header = bounds.width * zoom >= 82 ? 34 : 22;
+        const width = bounds.width + 2 * pad / zoom;
+        const frame = { x: bounds.x - pad / zoom, y: bounds.y - (pad + header) / zoom,
+          width, height: bounds.height + (2 * pad + header) / zoom };
+        if (!intersects(frame, clip)) return null;
+        const band = { ...frame, height: (pad + header) / zoom };
+        const slot = groupHeaderSlot(band, index(band).filter(c => c.bundle !== id).map(rectOf), zoom);
+        const barWidth = slot.width * zoom;
         const active = pickedGroups.has(id);
-        return <div key={id} className="infd-bundle" data-active={active} aria-hidden="true"
-          style={{ left: bounds.x - originX - 5 / view.zoom, top: bounds.y - originY - 5 / view.zoom,
-            width: bounds.width + 10 / view.zoom, height: bounds.height + 10 / view.zoom }}>
-          {group[0].bundleName && <span>{group[0].bundleName}</span>}
+        const lead = group[0], label = lead.bundleName || "编组 " + (i + 1);
+        return <div key={id} className="infd-bundle" data-active={active} data-bundle-id={id}
+          style={{ left: frame.x - originX, top: frame.y - originY, width, height: frame.height,
+            "--infd-bundle-color": lead.bundleColor || "var(--accent)", "--infd-bundle-scale": 1 / zoom } as CSSProperties}>
+          <div className="infd-bundle-bar" role="group" aria-label={label}
+            data-bundle-handle={lead.id} data-drag-title data-compact={barWidth < 90 || undefined}
+            style={{ marginLeft: slot.offset, width: barWidth, height: header + pad, transform: `scale(${1 / zoom})` }}
+            onDoubleClick={e => { if (!p.disabled && !(e.target as Element).closest("button")) p.focusGroup(group); }}>
+            {barWidth >= 90 && <>
+              {group.some(c => c.pinned) ? <icons.Pin size={14} aria-label="已锁定整组" /> : <span className="infd-bundle-dot" />}
+              <strong title={label}>{label}</strong>
+              {barWidth >= 160 && <small>{memberCounts.get(id)} 项</small>}
+            </>}
+            <IconButton label={"组操作 · " + label} icon={icons.MoreHorizontal} disabled={p.disabled}
+              action={trigger => {
+                p.select(groupIds(id));
+                const r = trigger.getBoundingClientRect();
+                p.menu({ type: "bundle", trigger, id: lead.id, point: { x: r.left, y: r.bottom }, world: lead });
+              }} />
+          </div>
         </div>;
       })}
       {visible.map(renderCard)}
@@ -1413,20 +1619,24 @@ export function Canvas(p: CanvasProps) {
             : { top: Math.round((g.at - view.y) * view.zoom), left: Math.round((g.from - view.x) * view.zoom) - 4, width: (g.to - g.from) * view.zoom + 8 }}
         />
       ))}
-      {p.hand && !maximized && !dragging && offscreenTargets(all, clip).map(([edge, { card }]) =>
-        <QuietButton key={edge} className="infd-bearing" data-side={edge} disabled={p.disabled}
-          aria-label={"前往 " + card.name} title={card.name} onClick={() => p.focusCard(card)}>
-          <icons.ArrowLeft size={15} aria-hidden="true" />
-          <span data-button-content>{card.bundleName || card.name}</span>
-        </QuietButton>
-      )}
-      {p.mapOpen && !maximized && <Minimap cards={mapped} bindings={p.bindings} miniatures={miniatures} selected={selectedSet} clip={clip}
+      {panels.map(panel => <div key={panel.x + ":" + panel.y} className="infd-bearing-panel"
+        data-bearing-surface={showBearings || undefined} aria-hidden="true"
+        style={{ left: panel.x, top: panel.y, width: panel.width, height: panel.height, pointerEvents: showBearings ? undefined : "none" }} />)}
+      {bearings.length > 0 && <div className="infd-directions">
+        {bearings.map(({ card, group, label, x, y, angle, width, height }) =>
+          <BearingButton key={group ? "group:" + card.bundle : "card:" + card.id} card={card} group={group} label={label}
+            choice={p.bindings.get(card.id)} bridge={p.bridge} left={x} top={y}
+            width={width} height={height} angle={height < 24 ? Math.round(angle * 10) / 10 : angle}
+            shown={showBearings} disabled={p.disabled} visit={visitBearing} />
+        )}
+      </div>}
+      {p.mapOpen && !maximized && <Minimap cards={mapped} bindings={p.bindings} miniatures={miniatures} selected={indicators} clip={clip}
         disabled={p.disabled} moving={dragging} navigating={navigating} size={p.size} corner={p.mapCorner}
         position={mapPosition} positionPreview={setMapPosition} dock={p.moveMap}
         fitAll={p.fitAll} focus={p.focusCard} jump={p.mapJump}
         dragging={mapDrag} interrupt={motion.beginDrag} endDrag={motion.endDrag} preview={previewMap}
         navigate={p.navigate} />}
-      {!!folded.length && !maximized && <WindowDock cards={folded} bindings={p.bindings} selected={selectedSet}
+      {!!folded.length && !maximized && <WindowDock cards={folded} bindings={p.bindings} selected={indicators}
         size={p.size} mapCorner={p.mapOpen ? p.mapCorner : undefined} libraryWindow={p.libraryWindow}
         disabled={p.disabled || !!p.working} moving={dragging || navigating}
         renderIcon={renderDockIcon} refresh={refresh} restore={p.toggleNode} find={p.findObject} menu={dockMenu} />}

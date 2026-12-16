@@ -1,9 +1,10 @@
 import { useLayoutEffect, useReducer, useRef, type MutableRefObject } from "react";
-import { world, zoomAt, type Point, type View } from "./layout.ts";
+import { heads, onCanvas, world, zoomAt, type Point, type Scene, type View } from "./layout.ts";
+import { nearestCard, nativeView } from "./spatial.ts";
 import { cameraFrame, jumpDuration, releasedView, wheelTarget, WHEEL_IDLE_MS } from "./zoomMotion.ts";
 import type { SurfaceFrames } from "./surfaceFrames.ts";
 
-const duration = { wheel: 112, fine: 84, step: 125 };
+const duration = { wheel: 112, fine: 52, step: 125 };
 type Motion = keyof typeof duration | "jump" | "return";
 interface Flight {
   from: View;
@@ -24,6 +25,7 @@ interface Gesture {
   modifier?: Modifier;
   ending: boolean;
   paused?: boolean;
+  menu?: boolean;
 }
 export interface CameraControls {
   zoomCanvas?: MutableRefObject<((factor: number | "reset") => void) | null>;
@@ -33,7 +35,8 @@ export interface CameraControls {
 const same = (a: View, b: View) => a.zoom === b.zoom && a.x === b.x && a.y === b.y;
 
 export function useCameraMotion(props: CameraControls & {
-  scene: { view: View };
+  scene: Scene;
+  menuOpen: boolean;
   navigate(view: View): void;
   size: { width: number; height: number };
   maximizedId: string | null;
@@ -69,20 +72,39 @@ export function useCameraMotion(props: CameraControls & {
   }
   useLayoutEffect(() => {
     if (interrupted) stop();
-    else if (props.disabled && pending) release();
-  }, [interrupted, props.disabled, pending]);
+    else if (pending && props.menuOpen && pending.modifier && !pending.menu) {
+      pending.target = pose();
+      pending.menu = true;
+      pending.ending = false;
+      pending.focus = world(pending.target, pending.anchor);
+      frames.cancel("camera");
+      motion.current = null;
+      clearTimeout(idle.current);
+      paint();
+    } else if (pending?.menu && !props.disabled) {
+      pending.menu = false;
+      release();
+    } else if (props.disabled && pending && !pending.menu) release();
+  }, [interrupted, props.disabled, props.menuOpen, pending]);
   // Only the zoom readout needs frame-by-frame updates outside Canvas.
   const percent = animating ? Math.round(view.zoom * 100) : null;
   useLayoutEffect(() => { showScale?.current?.(percent); }, [percent, showScale]);
 
+  // Commit the starting pose before scheduling the first scale change. The
+  // native surfaces can then hand off at the same size as the library.
+  useLayoutEffect(() => {
+    if (motion.current && motion.current.visible === motion.current.from) frames.request("camera", tick);
+  });
+
   function tick(time: number) {
     const flight = motion.current;
     if (!flight) return;
+    time = Math.max(flight.updated, time);
     // Time spent handing off input is not camera travel. Keep a delayed
     // first wheel frame from skipping most of the interpolation.
-    if ((flight.kind === "wheel" || flight.kind === "fine") && flight.visible === flight.from)
+    if (flight.from.zoom !== flight.to.zoom && flight.visible === flight.from)
       flight.started = Math.max(flight.started, time - 24);
-    const t = (time - flight.started) / flight.length;
+    const t = flight.length ? (time - flight.started) / flight.length : 1;
     // Present the exact 1:1 destination before handing input back to the
     // native clients. The final easing step can span several pixels.
     const handoff = !gesture.current && flight.from.zoom !== 1 && flight.to.zoom === 1 && flight.visible !== flight.to;
@@ -105,16 +127,17 @@ export function useCameraMotion(props: CameraControls & {
   function animate(from: View, to: View, kind: Motion, returnAnchor?: Point) {
     const previous = motion.current;
     const now = performance.now();
-    if (same(from, to) || latest.current.working || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (same(from, to) || latest.current.working || (reduced && from.zoom === to.zoom)) {
       frames.cancel("camera");
       motion.current = null;
     } else {
       const continuing = previous && (kind === "wheel" || kind === "fine");
       const started = continuing ? Math.max(now - 24, previous.updated) : now;
-      const length = kind === "jump" ? jumpDuration(from, to, latest.current.size) :
+      // Reduced motion still needs both endpoints, with no interpolation.
+      const length = reduced ? 0 : kind === "jump" ? jumpDuration(from, to, latest.current.size) :
         kind === "return" ? 205 + Math.min(145, 50 * Math.abs(Math.log2(from.zoom))) : duration[kind];
       motion.current = { from, to, visible: from, started, updated: started, length, kind, returnAnchor };
-      frames.request("camera", tick);
       // Retarget the scheduled frame. High-resolution wheels can send
       // several deltas before a single refresh of the monitor.
       if (continuing) return;
@@ -130,11 +153,11 @@ export function useCameraMotion(props: CameraControls & {
   }
   function trackPointer(point: Point) {
     const g = gesture.current;
-    if (g && !g.ending && !g.paused) g.anchor = point;
+    if (g && !g.ending && !g.paused && !g.menu) g.anchor = point;
   }
   function release(modifier?: Modifier, point?: Point) {
     const g = gesture.current;
-    if (!g || (modifier && g.modifier !== modifier)) return;
+    if (!g || g.menu || (modifier && g.modifier !== modifier)) return;
     clearTimeout(idle.current);
     if (point) trackPointer(point);
     if (!g.paused && !g.focus) g.focus = world(pose(), g.anchor);
@@ -143,7 +166,10 @@ export function useCameraMotion(props: CameraControls & {
       g.ending = true;
       return;
     }
-    const end = releasedView(g.target, g.anchor, latest.current.size, g.focus);
+    const { scene, size } = latest.current;
+    const target = g.modifier && g.target.zoom < 1 - 1e-8 && g.focus &&
+      nearestCard(heads(scene.cards.filter(onCanvas)), g.focus);
+    const end = target ? nativeView(target, size) : releasedView(g.target, g.anchor, size, g.focus);
     // A short excursion from 100% should not dirty the layout due to rounding.
     const original = g.base.zoom === end.zoom && Math.abs(g.base.x - end.x) < 1e-8 && Math.abs(g.base.y - end.y) < 1e-8;
     travel(original ? g.base : end, "return", g.anchor);
@@ -226,5 +252,6 @@ export function useCameraMotion(props: CameraControls & {
       if (flyTo) flyTo.current = null;
     };
   }, [zoomCanvas, flyTo, frames]);
-  return { view, animating, scaling, zoomPreview, wheel, beginDrag, endDrag, release, trackPointer, travel };
+  return { view, animating, scaling, tweening: !!current, jumping: current?.kind === "jump",
+    zoomPreview, wheel, beginDrag, endDrag, release, trackPointer, travel };
 }

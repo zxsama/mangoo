@@ -29,6 +29,16 @@ export interface DesktopRect {
   height: number;
   radius?: number;
 }
+export interface PanSurface {
+  dx: number;
+  dy: number;
+  scale?: number;
+  areas?: DesktopRect[];
+  blockers: DesktopRect[];
+  viewport?: DesktopRect;
+  marquee?: DesktopRect;
+  markerOnly?: boolean;
+}
 export interface WindowSurface {
   id: string;
   rect: DesktopRect;
@@ -36,12 +46,14 @@ export interface WindowSurface {
   occlusions?: DesktopRect[];
   /** The last cutout is this slot's unobstructed selection check. */
   selectionMark?: boolean;
+  waypoint?: string;
   controls?: DesktopRect;
   moving?: boolean;
   oversized?: boolean;
   radius?: number;
   /** Composite the original client into this slot without moving or resizing it. */
   mirror?: boolean;
+  dimmed?: boolean;
   minimap?: boolean;
   caption?: boolean;
   zoomPreview?: boolean;
@@ -66,7 +78,7 @@ export interface DesktopEvent {
   choice?: WindowChoice;
 }
 export type CanvasWheel = { x: number; y: number; deltaY: number; held?: boolean } |
-  { end: true; x?: number; y?: number } | { pan: "start" | "move" | "end"; x: number; y: number };
+  { modifier: boolean } | { end: true; x?: number; y?: number } | { pan: "start" | "move" | "end" | "cancel"; x: number; y: number };
 
 /** Provided only to the active renderer page by the authenticated desktop shell. */
 export interface InfiniteDesktopBridge {
@@ -81,9 +93,9 @@ export interface InfiniteDesktopBridge {
   onZoomWheel?(listener: (wheel: CanvasWheel) => void): () => void;
   setFullscreen?(value: boolean): Promise<boolean>;
   receiveWindow(): Promise<WindowChoice | null>;
-  syncWindows?(items: WindowSurface[], thumbnails?: WindowSurface[]): Promise<{
+  syncWindows?(items: WindowSurface[], thumbnails?: WindowSurface[], pan?: PanSurface): Promise<{
     unavailable: string[]; mirrored?: string[]; pending?: string[]; placeholders?: string[]; miniatures?: string[];
-    projectedMarks?: string[]; softwareCompositing?: boolean;
+    projectedMarks?: string[]; projectedLabels?: string[]; softwareCompositing?: boolean; panning?: boolean; tracking?: boolean; marquee?: boolean;
   }>;
   focusWindow?(id: string): Promise<string>;
   enterWindow(id: string, rect: DesktopRect): Promise<string>;
@@ -91,10 +103,11 @@ export interface InfiniteDesktopBridge {
   returnToCanvas(): Promise<void>;
   releaseWindow(id: string): Promise<void>;
   closeWindow?(id: string): Promise<void>;
+  windowTarget?(id: string): Promise<LaunchTarget | null>;
   duplicateWindow?(id: string): Promise<WindowChoice | null>;
   pickTarget(kind: TargetKind): Promise<LaunchTarget | null>;
   targetIcon?(id: string): Promise<string | null>;
-  launchTarget(id: string): Promise<WindowChoice | null | void>;
+  launchTarget(id: string, groupWindow?: boolean): Promise<WindowChoice | null | void>;
   previewWindow?(id: string, size: Pick<DesktopRect, "width" | "height"> & { displayed?: number }): Promise<PreviewUpdate>;
   onChange?(listener: (event: DesktopEvent) => void): () => void;
 }

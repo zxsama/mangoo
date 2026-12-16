@@ -47,8 +47,15 @@ const bridge = {
     const id = kind + "-" + ++nextTarget;
     return { id, kind, label: id, detail: "示例目录" };
   },
-  launchTarget: async (id) => {
+  launchTarget: async (id, batch) => {
     fixture.calls.push(["launch", id]);
+    if (fixture.folderLaunches) {
+      fixture.folderLaunches.push([id, batch]);
+      const number = fixture.folderLaunches.length;
+      if (number === 1) await new Promise(resolve => { fixture.finishLaunch = resolve; });
+      return {id:"shell"+number, title:"同名项目", app:"explorer", instanceKey:String(number).repeat(64)};
+    }
+    if (batch && fixture.groupTargets) return { id:"new-" + id, app:id, title:id };
     if (fixture.deferLaunch) await new Promise(resolve => { fixture.finishLaunch = resolve; });
     return fixture.nextWindow;
   },
@@ -107,6 +114,7 @@ if (mode === "composite" || mode === "caption")
     ({ id: "app" + index, title: "原窗 " + index, app: "tool", instanceKey,
       caption: mode === "caption" ? { inset: index ? 30 : 0, width: 138, height: 32 } : undefined }));
 if (mode === "caption") {
+  bridge.windowTarget = async id => fixture.groupTargets ? { id, kind:"application", label:id } : null;
   bridge.duplicateWindow = async id => {
     fixture.calls.push(["duplicate", id]);
     if (fixture.deferLaunch) await new Promise(resolve => { fixture.finishLaunch = resolve; });
@@ -115,15 +123,19 @@ if (mode === "caption") {
   bridge.closeWindow = async id => { fixture.calls.push(["close", id]); };
 }
 if (mode === "surfaces" || mode === "restore" || mode === "composite" || mode === "caption")
-  bridge.syncWindows = async (items, thumbnails) => {
+  bridge.syncWindows = async (items, thumbnails, pan) => {
     fixture.surfaces.push(items);
     fixture.thumbnails = thumbnails ?? [];
+    fixture.pan = pan;
     if (fixture.present) await fixture.present(items, fixture.thumbnails);
     const pending = items.filter(item => item.id === fixture.pendingWindow).map(item => item.id);
     const mirrored = items.filter(item => item.mirror || pending.includes(item.id) || fixture.forceMirror === item.id).map(item => item.id);
     fixture.forceMirror = null;
     const placeholders = mirrored.filter(id => id === fixture.blockedPreview);
     return { unavailable: fixture.unavailable, mirrored, pending, placeholders, miniatures: fixture.visiblePreviews,
+      panning: !!(fixture.panSupported && pan && !pan.markerOnly),
+      tracking: !!(fixture.panSupported && pan?.viewport),
+      marquee: !!(fixture.panSupported && pan?.marquee),
       softwareCompositing: fixture.software };
   };
 if (mode === "manager")

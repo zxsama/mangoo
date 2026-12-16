@@ -1,28 +1,225 @@
 import {
   box, clamp, fit, GAP, heads, indexCards, intersects, isApplication, makeCard, placeWindows,
-  onCanvas, rectOf, world, type Card, type Point, type Scene
+  onCanvas, rectOf, screen, world, type Card, type MapCorner, type Point, type Scene, type View
 } from "./layout.ts";
 import type { DesktopRect } from "./bridge.ts";
+import { mapDimensions } from "./mapProjection.ts";
+import { intersection } from "./panSurfaces.ts";
 
 type Size = Pick<DesktopRect, "width" | "height">;
 const mid = (r: DesktopRect) => ({ x: r.x + r.width / 2, y: r.y + r.height / 2 });
 const center = (size: Size) => ({ x: size.width / 2, y: size.height / 2 });
 
-/** At most one target per edge. Only used in hand mode, when native slots are parked. */
-export function offscreenTargets(items: Card[], viewport: DesktopRect) {
-  const origin = mid(viewport);
-  const closest = new Map<"left" | "right" | "top" | "bottom", { card: Card; distance: number }>();
-  for (const card of items) {
+/** Use the free part of the group header when a neighbouring window overlaps it. */
+export function groupHeaderSlot(band: DesktopRect, neighbours: DesktopRect[], zoom: number) {
+  const end = band.x + band.width;
+  let start = band.x;
+  let best = { offset: 0, width: 0 };
+  for (const card of [...neighbours].sort((a, b) => a.x - b.x)) {
+    if (card.y + card.height <= band.y || card.y >= band.y + band.height) continue;
+    const width = Math.min(card.x, end) - start;
+    if (width > best.width) best = { offset: start - band.x, width };
+    if (width * zoom >= 180) return best;
+    start = Math.max(start, card.x + card.width);
+    if (start >= end) break;
+  }
+  if (end - start > best.width) best = { offset: start - band.x, width: end - start };
+  return best.width * zoom >= 28 ? best : { offset: 0, width: band.width };
+}
+
+/** Paint order breaks ties, including the case of two overlapping windows. */
+export function nearestCard(items: Card[], point: Point) {
+  let distance = Infinity, target: Card | undefined;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const card = items[i];
     const rect = rectOf(card);
-    if (intersects(viewport, rect)) continue;
+    const x = Math.max(0, rect.x - point.x, point.x - rect.x - rect.width);
+    const y = Math.max(0, rect.y - point.y, point.y - rect.y - rect.height);
+    const d = x * x + y * y;
+    if (d === 0) return card;
+    if (d < distance) { distance = d; target = card; }
+  }
+  return target;
+}
+
+export function nativeView(card: Card, size: Size) {
+  const point = mid(rectOf(card));
+  return { x: point.x - size.width / 2, y: point.y - size.height / 2, zoom: 1 };
+}
+
+/** A label stays inside its visible window. Reserve the navigation controls in screen pixels. */
+export function waypointLayout(view: View & Size, bearings: DesktopRect[], map?: MapCorner, dock = false, position?: Point | null) {
+  const size = { width: view.width * view.zoom, height: view.height * view.zoom };
+  const reserved = [...bearings];
+  if (map) {
+    const panel = mapDimensions(size);
+    reserved.push({ ...panel,
+      x: position?.x ?? (map.endsWith("right") ? size.width - panel.width - 14 : 14),
+      y: position?.y ?? (map.startsWith("bottom") ? size.height - panel.height - 12 : 12) });
+  }
+  if (dock) reserved.push({ x: 0, y: size.height - 68, width: size.width, height: 68 });
+  reserved.sort((a, b) => b.y - a.y);
+  return (bounds: DesktopRect) => {
+    const box = intersection(bounds, view);
+    if (!box) return;
+    const height = box.height * view.zoom, width = Math.min(208, box.width * view.zoom - 12);
+    if (height < 26 || width < 22) return;
+    const top = screen(view, box);
+    const x = top.x + box.width * view.zoom / 2;
+    let y = top.y + height - Math.min(height / 2, 23);
+    const reach = (width < 86 ? 22 : width) / 2 + 6;
+    for (const rect of reserved) {
+      if (rect.x >= x + reach || rect.x + rect.width <= x - reach || rect.y >= y + 19 || rect.y + rect.height <= y - 19) continue;
+      y = rect.y - 19;
+    }
+    if (y < top.y + 13) return;
+    return { left: box.x - bounds.x + box.width / 2, top: box.y - bounds.y + (y - top.y) / view.zoom, width };
+  };
+}
+
+type Destination = {
+  card: Card; group?: Card[]; label: string; angle: number; distance: number;
+};
+type Bearing = DesktopRect & Destination;
+type Ray = Destination & { dx: number; dy: number; order: number };
+const separateLabels = 8;
+
+function reserveSlots(slots: Point[], targets: Ray[], previous: Bearing[], width: number, height: number) {
+  const placed: Bearing[] = [];
+  if (!previous.length || targets.length <= separateLabels ||
+      previous[0].width !== width || previous[0].height !== height) return placed;
+  // Keep nearby directions still while another window enters or leaves the view.
+  const key = (p: Destination) => p.group ? "group:" + p.card.bundle : "card:" + p.card.id;
+  const cell = (p: Point) => p.x + ":" + p.y;
+  const before = new Map(previous.map(p => [key(p), p]));
+  const free = new Set(slots.map(cell));
+  for (const target of targets) {
+    const old = before.get(key(target));
+    if (!old || Math.round(old.angle * 8) !== Math.round(target.angle * 8) || !free.delete(cell(old))) continue;
+    const { card, group, label, angle, distance } = target;
+    placed[target.order] = { card, group, label, angle, distance, x: old.x, y: old.y, width, height };
+  }
+  let count = 0;
+  for (const slot of slots) if (free.has(cell(slot))) slots[count++] = slot;
+  slots.length = count;
+  return placed;
+}
+
+/** Adjacent destinations can share a single glass surface and one native cutout. */
+export function bearingPanels(labels: Bearing[]) {
+  type Panel = DesktopRect & { labels: Bearing[] };
+  let panels: Panel[] = labels.map(item => ({
+    x: item.x, y: item.y, width: item.width, height: item.height, labels: [item]
+  }));
+  if (labels.length <= separateLabels) return panels;
+  for (const vertical of [true, false]) {
+    const [at, line, length, span] = vertical ? ["y", "x", "height", "width"] as const : ["x", "y", "width", "height"] as const;
+    const gap = Math.min(vertical ? 14 : 42, labels[0][length] - 1);
+    panels.sort((a, b) => a[line] - b[line] || a[at] - b[at]);
+    const merged: Panel[] = [];
+    for (const p of panels) {
+      const prev = merged.at(-1);
+      if (prev && prev[line] === p[line] && prev[span] === p[span] && p[at] - (prev[at] + prev[length]) <= gap) {
+        prev[length] = p[at] + p[length] - prev[at];
+        prev.labels.push(...p.labels);
+      } else merged.push(p);
+    }
+    panels = merged;
+  }
+  return panels;
+}
+
+/** Keep a free slot for each remaining label, even if every ray hits the same edge. */
+function bearingSlots(size: Size, count: number, avoid?: DesktopRect) {
+  let width = Math.min(168, Math.max(100, Math.floor(size.width * .24)));
+  let height = 32, gap = 6;
+  for (;;) {
+    const columns = Math.floor((size.width + gap) / (width + gap));
+    const rows = Math.floor((size.height + gap) / (height + gap));
+    const slots: Point[] = [];
+    for (let row = 0; row < rows; row++) {
+      const y = 12 + Math.round((size.height - height) * (rows > 1 ? row / (rows - 1) : .5));
+      for (let col = 0; col < columns; col++) {
+        const x = 12 + Math.round((size.width - width) * (columns > 1 ? col / (columns - 1) : .5));
+        if (!avoid || !intersects({ x, y, width, height }, avoid)) slots.push({ x, y });
+      }
+    }
+    if (slots.length >= count || (width === 1 && height === 1)) return { slots, width, height, gap };
+    width = Math.max(1, Math.floor(width * .83));
+    height = Math.max(1, Math.floor(height * .90));
+    gap = Math.max(0, gap - 1);
+  }
+}
+
+/** A displaced label keeps the actual angle to its destination. */
+export function offscreenTargets(items: Card[], viewport: DesktopRect, size: Size, map?: MapCorner, dock = false,
+  position?: Point | null, previous: Bearing[] = []): Bearing[] {
+  const available = { width: size.width - 24, height: size.height - 24 - (dock ? 68 : 0) };
+  if (available.width < 60 || available.height < 32) return [];
+  const origin = mid(viewport), half = center(size);
+  const groups = new Map<string, Card[]>();
+  const targets: Ray[] = [];
+  function add(card: Card, rect: DesktopRect, label: string, group?: Card[]) {
+    if (intersection(viewport, rect)) return;
     const point = mid(rect);
     const dx = point.x - origin.x, dy = point.y - origin.y;
-    const edge = Math.abs(dx) * viewport.height > Math.abs(dy) * viewport.width
-      ? dx < 0 ? "left" : "right" : dy < 0 ? "top" : "bottom";
-    const distance = dx * dx + dy * dy;
-    if (distance < (closest.get(edge)?.distance ?? Infinity)) closest.set(edge, {card, distance});
+    targets.push({ card, group, label, dx, dy, angle: Math.atan2(dy, dx), distance: dx * dx + dy * dy, order: targets.length });
   }
-  return [...closest];
+  for (const card of items) {
+    add(card, rectOf(card), card.name);
+    if (!card.bundle) continue;
+    if (!groups.has(card.bundle)) groups.set(card.bundle, []);
+    groups.get(card.bundle)!.push(card);
+  }
+  let number = 0;
+  for (const group of groups.values()) {
+    number++;
+    add(group[0], box(group.map(rectOf)), group[0].bundleName || "编组 " + number, group);
+  }
+  if (!targets.length) return [];
+  const panel = mapDimensions(size);
+  const avoid = map && available.width > panel.width + 12 ? {
+    x: (position?.x ?? (map.endsWith("right") ? size.width - panel.width - 14 : 14)) - 6,
+    y: (position?.y ?? (map.startsWith("bottom") ? size.height - panel.height - 12 : 12)) - 6,
+    width: panel.width + 12, height: panel.height + 12
+  } : undefined;
+  const { slots, width, height, gap } = bearingSlots(available, targets.length, avoid);
+  const placed = reserveSlots(slots, targets, previous, width, height);
+  const overlaps = (a: Point, b: Point) => Math.abs(a.x - b.x) < width + gap && Math.abs(a.y - b.y) < height + gap;
+  const right = half.x - width / 2 - 12, bottom = half.y - height / 2 - 12;
+  const pending = targets.filter(t => !placed[t.order]).sort((a, b) => a.distance - b.distance);
+  for (const [index, { dx, dy, order, ...target }] of pending.entries()) {
+    const ax = Math.abs(dx), ay = Math.abs(dy);
+    const vertical = dy > 0 && dock ? Math.max(0, bottom - 68) : bottom;
+    let t = Math.min(ax ? right / ax : Infinity, ay ? vertical / ay : Infinity);
+    if (avoid) {
+      const x = half.x + t * dx, y = half.y + t * dy;
+      if (x + width / 2 > avoid.x && x - width / 2 < avoid.x + avoid.width &&
+          y + height / 2 > avoid.y && y - height / 2 < avoid.y + avoid.height) {
+        const entryX = dx ? (avoid.x + (dx > 0 ? -width / 2 : avoid.width + width / 2) - half.x) / dx : 0;
+        const entryY = dy ? (avoid.y + (dy > 0 ? -height / 2 : avoid.height + height / 2) - half.y) / dy : 0;
+        t = Math.max(entryX, entryY) * (1 - 1e-10);
+      }
+    }
+    const ideal = { x: half.x + dx * t - width / 2, y: half.y + dy * t - height / 2 };
+    let point = ideal;
+    const room = slots.length - (pending.length - index);
+    if (targets.length <= separateLabels && room >= 3 && t > 0 && ideal.y + height <= available.height + 12.01 &&
+        !placed.some(p => overlaps(ideal, p)) && (!avoid || !intersects({ ...ideal, width, height }, avoid))) {
+      // At most four grid cells intersect a free-positioned label.
+      for (let i = slots.length - 1; i >= 0; i--) if (overlaps(ideal, slots[i])) slots.splice(i, 1);
+    } else if (slots.length) {
+      let best = 0, score = Infinity;
+      for (let i = 0; i < slots.length; i++) {
+        const x = slots[i].x - ideal.x, y = slots[i].y - ideal.y;
+        const distance = x * x + y * y + 2 * (x * dx + y * dy) ** 2 / target.distance;
+        if (distance < score) { score = distance; best = i; }
+      }
+      point = slots.splice(best, 1)[0];
+    }
+    placed[order] = { ...target, ...point, width, height };
+  }
+  return placed;
 }
 
 /** A built-in library card has no native handle, registered target or second session. */

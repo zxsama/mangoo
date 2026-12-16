@@ -65,16 +65,18 @@ export function createWorkspaceSession(transport: WorkspaceTransport, id: string
     receiveWindow: () => call("receiveWindow", pickerTheme()),
     enterWindow: (object, rect) => call("enterWindow", object, rect),
     enterPair: items => call("enterPair", items),
-    syncWindows: (items, thumbnails) => call("syncWindows", thumbnails?.length ? { items, thumbnails } : items),
+    syncWindows: (items, thumbnails, pan) => call("syncWindows", thumbnails?.length || pan
+      ? { items, thumbnails: thumbnails ?? [], ...(pan && { pan }) } : items),
     focusWindow: object => call("focusWindow", object),
     returnToCanvas: () => call("returnToCanvas"),
     releaseWindow: object => call("releaseWindow", object),
     closeWindow: object => call("closeWindow", object),
+    windowTarget: object => call("windowTarget", object),
     duplicateWindow: object => call("duplicateWindow", object),
     previewWindow: (object, size) => call("previewWindow", object, size),
     pickTarget: kind => call("pickTarget", { kind, theme: pickerTheme() }),
     targetIcon: target => call("targetIcon", target),
-    launchTarget: target => call("launchTarget", target),
+    launchTarget: (target, groupWindow) => call(groupWindow ? "launchGroupWindow" : "launchTarget", target),
     onChange: listener => {
       listeners.add(listener);
       return () => listeners.delete(listener);

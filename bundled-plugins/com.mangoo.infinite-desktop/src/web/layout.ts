@@ -30,6 +30,7 @@ export interface Card extends DesktopRect {
   /** A free group preserves the member positions and any internal tilings or stacks. */
   bundle?: string;
   bundleName?: string;
+  bundleColor?: string;
   group?: string;
   stack?: string;
   tabOrder?: number;
@@ -138,6 +139,7 @@ function validCard(v: unknown): v is Card {
       (!v.screenFixed || (!v.group && !v.stack && !v.bundle)))) &&
     optionalText(v.bundle) &&
     (v.bundleName === undefined || (!!v.bundle && string(v.bundleName))) &&
+    (v.bundleColor === undefined || (!!v.bundle && typeof v.bundleColor === "string" && /^#[0-9a-f]{6}$/i.test(v.bundleColor))) &&
     optionalText(v.group) &&
     optionalText(v.stack) &&
     optionalText(v.app) &&
@@ -172,7 +174,7 @@ function validScene(v: unknown): v is Scene {
   )
     return false;
   const stacks = new Map<string, Card>();
-  const bundleNames = new Map<string, string | undefined>();
+  const bundles = new Map<string, Card>();
   const tilings = new Map<string, string | undefined>();
   const linkable = new Set(v.cards.filter((c) => c.kind !== "launcher").map((c) => c.id));
   if (v.cards.filter(c => c.kind === "library").length > 1) return false;
@@ -180,8 +182,9 @@ function validScene(v: unknown): v is Scene {
     if (card.kind !== "launcher" && (card.tiles !== undefined || (card.collapsed && !isApplication(card)))) return false;
     if (card.tiles?.some((tile) => tile.cardId && !linkable.has(tile.cardId))) return false;
     if (card.bundle) {
-      if (bundleNames.has(card.bundle) && bundleNames.get(card.bundle) !== card.bundleName) return false;
-      bundleNames.set(card.bundle, card.bundleName);
+      const first = bundles.get(card.bundle);
+      if (first && (first.bundleName !== card.bundleName || first.bundleColor !== card.bundleColor)) return false;
+      bundles.set(card.bundle, card);
     }
     if (card.group) {
       if (tilings.has(card.group) && tilings.get(card.group) !== card.bundle) return false;
@@ -275,13 +278,17 @@ export function fixedPosition(rect: DesktopRect, viewport: Size): Point {
   };
 }
 
+export function groupLocked(cards: Card[], card: Card) {
+  return !!card.bundle && cards.some(c => c.bundle === card.bundle && c.pinned);
+}
+
 export function toggleScreenFixed(cards: Card[], current: Card, view: View, viewport: Size): Card[] {
-  if (!isApplication(current)) return cards;
+  if (!isApplication(current) || groupLocked(cards, current)) return cards;
   const point = current.screenFixed ? world(view, fixedPosition(current, viewport))
     : fixedPosition({ ...current, ...screen(view, current) }, viewport);
   const changed = { ...current, ...point, screenFixed: current.screenFixed ? undefined : true,
     automatic: current.screenFixed ? current.automatic : undefined,
-    stack: undefined, tabOrder: undefined, group: undefined, bundle: undefined, bundleName: undefined };
+    stack: undefined, tabOrder: undefined, group: undefined, ...noBundle };
   return tidy([...cards.filter(c => c.id !== current.id), changed]);
 }
 
@@ -336,15 +343,25 @@ export function indexCards(cards: Card[]): (region: DesktopRect) => Card[] {
       .filter((c) => intersects(rectOf(c), region));
   };
 }
-export function members(cards: Card[], ids: readonly string[], groups = false): Card[] {
+/** A tab shares its rectangle with its stack. A free group shares no geometry. */
+export function units(cards: Card[], ids: readonly string[], groups = false): Card[] {
   const keys = new Set(ids);
   const selected = cards.filter((c) => keys.has(c.id));
   const stacks = new Set(selected.map((c) => c.stack).filter(Boolean));
-  const tilings = new Set(groups ? selected.map((c) => c.group).filter(Boolean) : []);
-  const bundles = new Set(selected.map((c) => c.bundle).filter(Boolean));
+  const tilings = new Set(groups ? selected.map((c) => !c.bundle && c.group).filter(Boolean) : []);
   return cards.filter((c) => keys.has(c.id) || (c.stack && stacks.has(c.stack)) ||
-    (c.group && tilings.has(c.group)) || (c.bundle && bundles.has(c.bundle)));
+    (c.group && tilings.has(c.group)));
 }
+
+export function members(cards: Card[], ids: readonly string[], groups = false): Card[] {
+  const selected = units(cards, ids, groups);
+  const bundles = new Set(selected.map(c => c.bundle).filter(Boolean));
+  if (!bundles.size) return selected;
+  const included = new Set(selected);
+  return cards.filter(c => included.has(c) || (c.bundle && bundles.has(c.bundle)));
+}
+
+const noBundle = { bundle: undefined, bundleName: undefined, bundleColor: undefined };
 
 /** A free group can contain whole tilings and stacks, never half a tiling or half a stack. */
 export function groupSelection(cards: Card[], ids: readonly string[]): Card[] {
@@ -354,21 +371,37 @@ export function groupSelection(cards: Card[], ids: readonly string[]): Card[] {
   if (chosen.some(c => c.pinned || c.screenFixed) || (existing && chosen.every(c => c.bundle === existing.bundle))) return cards;
   const items = new Set(chosen);
   const bundle = existing?.bundle ?? uid();
-  return cards.map(c => items.has(c) ? { ...c, bundle, bundleName: existing?.bundleName } : c);
+  let bundleName = existing?.bundleName;
+  if (!bundleName) {
+    const names = new Set(cards.filter(c => c.bundle).map(c => c.bundleName));
+    let index = 1;
+    while (names.has("编组 " + index)) index++;
+    bundleName = "编组 " + index;
+  }
+  return cards.map(c => items.has(c) ? { ...c, bundle, bundleName, bundleColor: existing?.bundleColor } : c);
 }
 
 export function ungroupSelection(cards: Card[], ids: readonly string[]): Card[] {
   const chosen = members(cards, ids).filter(c => c.bundle);
   if (!chosen.length || chosen.some(c => c.pinned)) return cards;
   const items = new Set(chosen);
-  return cards.map(c => items.has(c) ? { ...c, bundle: undefined, bundleName: undefined } : c);
+  return cards.map(c => items.has(c) ? { ...c, ...noBundle } : c);
 }
 
 export function removeFromGroup(cards: Card[], id: string): Card[] {
   const current = cards.find(c => c.id === id);
-  if (!current?.bundle || members(cards, [id]).some(c => c.pinned)) return cards;
-  return tidy(cards.map(c => (c.id === id || (current.stack && c.stack === current.stack) ||
-    (current.group && c.group === current.group)) ? { ...c, bundle: undefined, bundleName: undefined } : c));
+  if (!current?.bundle || groupLocked(cards, current)) return cards;
+  const leaving = new Set(units(cards, [id]));
+  return tidy(cards.map(c => leaving.has(c) ? { ...c, group: undefined, ...noBundle } : c));
+}
+
+export function joinGroup(cards: Card[], ids: readonly string[], bundle: string): Card[] {
+  const target = cards.find(c => c.bundle === bundle);
+  if (!target || members(cards, [...ids, target.id], true).some(c => c.pinned || c.screenFixed)) return cards;
+  const moving = new Set(units(cards, ids).filter(c => c.bundle !== bundle));
+  if (!moving.size) return cards;
+  return tidy(cards.map(c => moving.has(c)
+    ? { ...c, group: undefined, bundle, bundleName: target.bundleName, bundleColor: target.bundleColor } : c));
 }
 
 export function withoutCards(cards: Card[], removed: ReadonlySet<string>) {
@@ -379,6 +412,16 @@ export function withoutCards(cards: Card[], removed: ReadonlySet<string>) {
 }
 
 export type Size = Pick<DesktopRect, "width" | "height">;
+
+export function overviewView(visible: Card[], viewport: Size, limit = 1): View {
+  const rects = visible.map(rectOf);
+  const view = fit(rects, viewport.width, viewport.height, limit);
+  if (!visible.some((c, i) => c.bundle && (rects[i].y - view.y) * view.zoom < 46)) return view;
+  // The group label stays readable at every zoom. Reserve its height in screen pixels.
+  const extra = Math.min(40, viewport.height / 4);
+  const inset = fit(rects, viewport.width, viewport.height - extra, limit);
+  return { ...inset, y: inset.y - extra / inset.zoom };
+}
 
 export function isWindowOverview(card: Size, zoom: number) {
   const portrait = card.height > card.width;
@@ -393,7 +436,7 @@ export function focusView(cards: Card[], viewport: Size): View {
     if (!isApplication(c)) return scale;
     return Math.max(scale, 1.5, WINDOW_W / c.width, WINDOW_H / c.height);
   }, 1);
-  return fit(visible.map(rectOf), viewport.width, viewport.height, limit);
+  return overviewView(visible, viewport, limit);
 }
 
 export function initialWindowSize(viewport: Size, content?: Size, keepOriginal = false, titleHeight = WINDOW_TITLE_HEIGHT): Size {
@@ -556,7 +599,7 @@ export function tidy(cards: Card[]): Card[] {
     const group = c.group && groups.get(c.group)!.size > 1 ? c.group : undefined;
     const bundle = c.bundle && bundles.get(c.bundle)!.size > 1 ? c.bundle : undefined;
     if (stack === c.stack && group === c.group && bundle === c.bundle) return c;
-    return { ...c, stack, group, bundle, bundleName: bundle ? c.bundleName : undefined,
+    return { ...c, stack, group, ...(bundle ? {} : noBundle),
       tabOrder: stack ? c.tabOrder : undefined };
   });
 }
@@ -590,7 +633,7 @@ function fitMedia(card: Card, cell: DesktopRect): DesktopRect {
 }
 
 export function arrange(cards: Card[], ids: string[], mode: Arrangement, groupId: string): Card[] {
-  const chosen = members(cards, ids);
+  const chosen = ids.length === 1 ? members(cards, ids) : units(cards, ids);
   const cells = heads(chosen.filter(c => !minimized(c)));
   // A minimized tab shares its visible stack's bounds but never occupies its own cell.
   const stacks = new Set(cells.map(c => c.stack).filter(Boolean));
@@ -609,7 +652,7 @@ export function arrange(cards: Card[], ids: string[], mode: Arrangement, groupId
   const height = Math.max(MIN_H, Math.min(WORKING_H, Math.max(...windows.map(c => c.height))),
     (bounds.height - GAP * (rows - 1)) / rows);
   const anchor = cells.find((c) => c.id === ids[0]) ?? cells[0];
-  const bundle = selected.find(c => c.bundle);
+  const tiling = selected.some(c => c.bundle) ? undefined : groupId;
   const media = cells.every(c => c.kind === "media") ? mediaLayout(cells, cols, bounds) : null;
   const positions = new Map<string, DesktopRect>();
   cells.forEach((cell, i) => {
@@ -620,28 +663,37 @@ export function arrange(cards: Card[], ids: string[], mode: Arrangement, groupId
   return tidy(cards.map(c => {
     if (!order.has(c)) return c;
     if (mode === "stack") return { ...c, x: anchor.x, y: anchor.y, width: anchor.width, height: anchor.height, collapsed: minimized(c), group: undefined,
-      stack: groupId, tabOrder: order.get(c), bundle: undefined, bundleName: undefined };
-    return { ...c, ...positions.get(c.stack ?? c.id), group: groupId, collapsed: minimized(c),
-      bundle: bundle?.bundle, bundleName: bundle?.bundleName };
+      stack: groupId, tabOrder: order.get(c), ...noBundle };
+    return { ...c, ...positions.get(c.stack ?? c.id), group: tiling, collapsed: minimized(c) };
   }));
 }
 export function detach(cards: Card[], id: string, at?: Point): Card[] {
   const c = cards.find((card) => card.id === id);
   if (!c || c.pinned || members(cards, [id]).some((m) => m.pinned)) return cards;
   return tidy(cards.map((card) => (card.id === id ? { ...card, ...at, group: undefined, stack: undefined,
-    tabOrder: undefined, bundle: undefined, bundleName: undefined } : card)));
+    tabOrder: undefined, ...noBundle } : card)));
 }
-export function unitKey(c: Card) {
-  return c.bundle ? "bundle:" + c.bundle : c.group ? "group:" + c.group : c.stack ? "stack:" + c.stack : "card:" + c.id;
+export function unitKey(c: Card, within?: string) {
+  return c.bundle && c.bundle !== within ? "bundle:" + c.bundle : !c.bundle && c.group ? "group:" + c.group : c.stack ? "stack:" + c.stack : "card:" + c.id;
 }
 export function movableMembers(cards: Card[], ids: string[]): Card[] {
-  const all = members(cards, ids, true);
-  const locked = new Set(all.filter(c => c.pinned).map(unitKey));
-  return all.filter(c => !locked.has(unitKey(c)));
+  const locked = new Set(cards.filter(c => c.pinned).map(c => unitKey(c)));
+  return units(cards, ids, true).filter(c => !locked.has(unitKey(c)));
 }
 export function translate(cards: Card[], ids: string[], dx: number, dy: number, moving = new Set(movableMembers(cards, ids))) {
   if (!moving.size || (!dx && !dy)) return cards;
-  return cards.map((c) => (moving.has(c) ? { ...c, x: c.x + dx, y: c.y + dy } : c));
+  const next = cards.map((c) => (moving.has(c) ? { ...c, x: c.x + dx, y: c.y + dy } : c));
+  return splitTiling(next, moving);
+}
+// An old tiling survives grouping until its members are moved independently.
+function splitTiling(next: Card[], moving: Set<Card>) {
+  const ids = new Set<string>();
+  for (const c of moving) if (c.bundle && c.group) ids.add(c.group);
+  if (!ids.size) return next;
+  const moved = new Set(Array.from(moving, c => c.id));
+  const split = new Set(next.filter(c => c.group && ids.has(c.group) && !moved.has(c.id)).map(c => c.group));
+  if (!split.size) return next;
+  return tidy(next.map(c => c.group && split.has(c.group) && moved.has(c.id) ? { ...c, group: undefined } : c));
 }
 export function resizeRect(
   c: DesktopRect,
@@ -668,17 +720,9 @@ export function resizeRect(
   };
 }
 
-/** Drag a free group's corners to scale it. A side still edits the individual tile or its divider. */
-function resizeMembers(cards: Card[], id: string, edge: Edge) {
-  const all = members(cards, [id], true);
-  const card = all.find(c => c.id === id);
-  if (!card?.bundle || edge.length === 2 || all.some(c => c.pinned)) return all;
-  return all.filter(c => c.id === id || (card.group && c.group === card.group) || (card.stack && c.stack === card.stack));
-}
-
 /** An internal edge divides adjacent columns/rows; the outline scales the full tiling. */
 export function resize(cards: Card[], id: string, edge: Edge, dx: number, dy: number, ratio: boolean,
-  group = resizeMembers(cards, id, edge)): Card[] {
+  group = movableMembers(cards, [id])): Card[] {
   const card = group.find((c) => c.id === id);
   if (!card || group.some((c) => c.pinned)) return cards;
   const outer = box(group);
@@ -710,13 +754,13 @@ export function resize(cards: Card[], id: string, edge: Edge, dx: number, dy: nu
   const sx = next.width / outer.width,
     sy = next.height / outer.height;
   const affected = new Set(group);
-  return cards.map((c) =>
+  return splitTiling(cards.map((c) =>
     affected.has(c)
       ? { ...c, x: next.x + (c.x - outer.x) * sx, y: next.y + (c.y - outer.y) * sy,
           width: Math.max(c.kind === "media" ? 1 : MIN_W, c.width * sx),
           height: Math.max(c.kind === "media" ? 1 : MIN_H, c.height * sy) }
       : c
-  );
+  ), affected);
 }
 
 export interface Guide {
@@ -780,7 +824,7 @@ export function snap(rect: DesktopRect, dx: number, dy: number, others: DesktopR
 /** Inspect the actual resized edge, so minimum sizes, dividers and aspect lock never advertise a false match. */
 export function snapResize(cards: Card[], id: string, edge: Edge, dx: number, dy: number, ratio: boolean,
   nearby: (rect: DesktopRect) => DesktopRect[], zoom: number, previous: Guide[] = []) {
-  const group = resizeMembers(cards, id, edge);
+  const group = movableMembers(cards, [id]);
   const raw = resize(cards, id, edge, dx, dy, ratio, group);
   if (raw === cards) return { cards, guides: [] };
   const ids = new Set(group.map(c => c.id));

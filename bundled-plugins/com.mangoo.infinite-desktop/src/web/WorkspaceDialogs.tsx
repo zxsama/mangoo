@@ -22,7 +22,7 @@ interface DialogProps {
 
 const shortcuts = [
   ["画布视角", [
-    ["平移画布", "中键拖动"], ["漫游模式", "H"], ["临时缩放，松手回到 100%", "滚轮"],
+    ["平移画布", "中键拖动"], ["方向标签", "H"], ["上一个或下一个窗口", "滚轮"],
     ["保持缩放", "+ / −"], ["原始比例", "0"], ["查看全部 / 聚焦所选", "1 / 2"], ["上一视角", "Backspace"]
   ]],
   ["窗口导航", [
@@ -30,11 +30,11 @@ const shortcuts = [
     ["按方向切换", "Alt + 方向键"], ["最小化 / 还原", "M"], ["切换小地图", "Shift + M"], ["移动小地图", "Shift + 拖动"]
   ]],
   ["选择与整理", [
-    ["追加选择", "Ctrl + 框选"], ["编组", "Ctrl + G"], ["取消编组", "Ctrl + Shift + G"],
+    ["追加选择", "Ctrl + 框选"], ["编组", "Shift + G / Ctrl + G"], ["取消编组", "Ctrl + Shift + G"],
     ["排列可见窗口", "Alt + A"], ["撤销 / 重做", "Ctrl + Z / Y"], ["移出画布", "Del"], ["取消多选", "Esc"]
   ]],
   ["工作区", [
-    ["进入原窗口", "Win + 左键"], ["跨窗口平移", "Win + 中键拖动"], ["跨窗口缩放", "Win + 滚轮"],
+    ["显示导航", "Win"], ["居中并进入窗口", "Win + 左键"], ["跨窗口平移", "Win + 中键拖动"], ["临时缩放，松手回到 100%", "Win + 滚轮"],
     ["保存布局", "Ctrl + S"], ["布局另存为", "Ctrl + Shift + S"], ["全屏画布", "F11"], ["快捷键与手势", "?"]
   ]]
 ] as const;
@@ -113,6 +113,26 @@ export function DeleteLayoutDialog({ snapshot, close, opener, remove }: DialogPr
         if (snapshot) remove(snapshot.id);
         close();
       }}>删除</LiquidGlassButton>
+    </OverlayDialogActions>
+  </ModalSurface>;
+}
+
+export function CloseGroupDialog({ items, close, opener, confirm }: DialogProps & {
+  items: Card[];
+  confirm(): void;
+}) {
+  const withoutTarget = items.filter(c => !c.target).length;
+  return <ModalSurface id="infd-close-group" className="library-operation-dialog library-forget-dialog" rootId="plugin-view"
+    open={!!items.length} ariaLabelledBy="infd-close-group-title" onDismiss={close} restoreFocusRef={opener}>
+    <OverlayDialogHeader title={"关闭组内 " + items.length + " 个窗口？"} titleId="infd-close-group-title" />
+    <OverlayDialogBody>
+      <p className="infd-dialog-delete">{items.slice(0, 3).map(c => c.name).join("、")}{items.length > 3 ? " 等" : ""}</p>
+      <p>保留组和窗口位置。再次启动时，打开的文档和标签页由应用自行恢复。</p>
+      {withoutTarget > 0 && <p>{withoutTarget} 个窗口没有启动项，关闭后需要手动关联。</p>}
+    </OverlayDialogBody>
+    <OverlayDialogActions>
+      <LiquidGlassButton type="button" onClick={close}>取消</LiquidGlassButton>
+      <LiquidGlassButton type="button" tone="danger" onClick={confirm}>关闭窗口</LiquidGlassButton>
     </OverlayDialogActions>
   </ModalSurface>;
 }
