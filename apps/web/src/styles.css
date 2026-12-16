@@ -6827,6 +6827,8 @@ details[open] > .section-disclosure > .section-disclosure-chevron {
 .library-operation-dialog form {
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   min-height: 0;
 }
 
@@ -6845,9 +6847,11 @@ details[open] > .section-disclosure > .section-disclosure-chevron {
 .managed-library-wizard-actions,
 .library-operation-dialog .overlay-dialog-actions {
   display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
-  gap: 16px;
+  gap: 8px;
   padding: 16px 24px;
   border-top: 1px solid var(--glass-center-stroke);
 }
@@ -7092,6 +7096,7 @@ details[open] > .section-disclosure > .section-disclosure-chevron {
 .managed-library-database-toggle:disabled { cursor: default; opacity: 0.5; }
 
 .managed-library-submit-status {
+  flex: 1 1 auto;
   margin: 0;
   color: var(--text-muted);
   font-size: var(--managed-library-body-size);
@@ -7128,22 +7133,42 @@ details[open] > .section-disclosure > .section-disclosure-chevron {
 
 .managed-library-action-buttons {
   display: flex;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  justify-content: flex-end;
+  margin-inline-start: auto;
   gap: 8px;
 }
 
-.managed-library-create {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
+.managed-library-action-buttons > .liquid-glass-button,
+.library-operation-dialog .overlay-dialog-actions > .liquid-glass-button,
+.library-open-pickers > .liquid-glass-button {
+  gap: 6px;
   min-height: 36px;
+  min-width: 76px;
   padding: 0 14px;
 }
 
-.managed-library-create:not(:disabled) {
+.managed-library-wizard .managed-library-create:not(:disabled),
+.library-open-dialog .liquid-glass-button[data-glass-tone="primary"]:not(:disabled) {
   color: var(--text-primary);
   background: color-mix(in srgb, var(--accent) 23%, var(--glass-center-fill));
+}
+
+.managed-library-action-buttons > .liquid-glass-button:disabled {
+  opacity: 0.55;
+}
+
+@media (max-width: 480px) {
+  .managed-library-action-buttons:has(> :nth-child(3)) {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 152px), 1fr));
+    width: 100%;
+  }
+  .managed-library-action-buttons:has(> :nth-child(3)) .managed-library-create {
+    grid-column: 1 / -1;
+  }
 }
 
 .managed-library-spinner {

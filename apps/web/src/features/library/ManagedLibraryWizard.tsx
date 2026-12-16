@@ -256,11 +256,13 @@ export function ManagedLibraryWizard({ kind = "media", workspaceActions, onOpenP
     <OverlayDialogActions className="managed-library-wizard-actions">
       <span className="managed-library-submit-status" data-quiet={!status} id="managed-library-submit-status" role="status">{status}</span>
       <div className="managed-library-action-buttons">
-          {firstRun && workspaceActions?.map(w => <LiquidGlassButton key={w.name} disabled={busy} onClick={w.enter} type="button">{w.name}</LiquidGlassButton>)}
-      {firstRun && onOpenPlugins && !onChangeKind && <LiquidGlassButton disabled={busy} onClick={onOpenPlugins} type="button">管理插件…</LiquidGlassButton>}
-      {firstRun && onOpenExisting ? <LiquidGlassButton disabled={busy} onClick={onOpenExisting} type="button">打开已有资源库…</LiquidGlassButton> : null}
-      {!firstRun ? <LiquidGlassButton disabled={busy} onClick={onClose} type="button">取消</LiquidGlassButton> : null}
-      <LiquidGlassButton aria-describedby="managed-library-submit-status" className="managed-library-create" disabled={busy || !ready} type="submit">{operation === "creating" ? <Loader2 aria-hidden="true" className="managed-library-spinner" size={16} /> : null}{operation === "creating" ? "正在创建…" : "创建并打开"}{!busy ? <ArrowRight aria-hidden="true" size={16} /> : null}</LiquidGlassButton>
+        {firstRun && workspaceActions?.map(w => <LiquidGlassButton key={w.name} disabled={busy} onClick={w.enter}>{w.name}</LiquidGlassButton>)}
+        {firstRun && onOpenPlugins && !onChangeKind && <LiquidGlassButton disabled={busy} onClick={onOpenPlugins}>管理插件…</LiquidGlassButton>}
+        {firstRun && onOpenExisting && <LiquidGlassButton disabled={busy} onClick={onOpenExisting}><FolderOpen aria-hidden="true" size={16} />打开已有资源库…</LiquidGlassButton>}
+        {!firstRun && <LiquidGlassButton disabled={busy} onClick={onClose}>取消</LiquidGlassButton>}
+        <LiquidGlassButton aria-describedby="managed-library-submit-status" className="managed-library-create" tone="primary" disabled={busy || !ready} type="submit">
+          {operation === "creating" ? <><Loader2 aria-hidden="true" className="managed-library-spinner" size={16} />正在创建…</> : <>创建并打开<ArrowRight aria-hidden="true" size={16} /></>}
+        </LiquidGlassButton>
       </div>
     </OverlayDialogActions>
     </form>

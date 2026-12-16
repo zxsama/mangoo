@@ -512,6 +512,18 @@ ipcMain.handle("mangoo:pick-folder", async (event, rawRequest?: unknown) => {
   return showFolderPicker(dialog.showOpenDialog.bind(dialog), owner, request);
 });
 
+ipcMain.handle("mangoo:choose-catalog", async (event) => {
+  requireDesktopIpcAccess(event, "mangoo:choose-catalog");
+  const owner = windowForIpcEvent(event) ?? mainWindow;
+  const options: Electron.OpenDialogOptions = {
+    title: "选择资源库中的 catalog.sqlite",
+    properties: ["openFile"],
+    filters: [{ name: "Mangoo 资源库数据库", extensions: ["sqlite"] }]
+  };
+  const result = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options);
+  return result.canceled ? null : result.filePaths[0] ?? null;
+});
+
 ipcMain.handle("mangoo:diagnostics", async (event) => {
   requireDesktopIpcAccess(event, "mangoo:diagnostics");
   const session = coreSession;

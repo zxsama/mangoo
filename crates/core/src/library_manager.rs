@@ -3410,7 +3410,8 @@ impl LibraryManager {
         let _operation = self.operation.lock().await;
         self.ensure_library_operations_open()?;
         self.ensure_context_revision(expected_revision)?;
-        let candidate = ExistingLibraryRoot::open(&managed_root)?;
+        let candidate = ExistingLibraryRoot::from_selection(&managed_root)?;
+        let managed_root = candidate.path.clone();
         self.registry.ensure_kind_available(candidate.marker.kind)?;
         let candidate_content = Database::inspect_existing_catalog(
             &candidate.path.join("catalog.sqlite"),
@@ -6063,6 +6064,42 @@ mod tests {
             read_marker(&database).unwrap().library_uuid,
             library.library_uuid
         );
+    }
+
+    #[tokio::test]
+    async fn open_library_accepts_container_directory_and_catalog_without_duplicate_registration() {
+        let base = tempfile::tempdir().unwrap();
+        let manager = test_manager(base.path());
+        let container = base.path().join("My Library");
+        let (library, _, _) = manager
+            .create_library(
+                "My Library".into(),
+                None,
+                None,
+                container.join("Database"),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let catalog = library.managed_root.join("catalog.sqlite");
+        for path in [container, catalog, library.managed_root.clone()] {
+            let revision = manager.active_snapshot().context_revision;
+            let (opened, active, error) = manager
+                .open_library_with_revision(path, revision)
+                .await
+                .unwrap();
+            assert!(active, "{error:?}");
+            assert_eq!(opened.library_uuid, library.library_uuid);
+            assert_eq!(opened.managed_root, library.managed_root);
+        }
+        assert_eq!(
+            manager.registry.listed_snapshot().unwrap().libraries.len(),
+            1
+        );
+        let other = library.managed_root.join("other.sqlite");
+        fs::write(&other, b"not a catalog").unwrap();
+        assert!(ExistingLibraryRoot::from_selection(&other).is_err());
     }
 
     #[tokio::test]

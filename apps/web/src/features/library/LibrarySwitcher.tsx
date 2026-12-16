@@ -526,7 +526,22 @@ export function LibrarySwitcher({
           <LiquidGlassButton disabled={forgetPending} onClick={() => void confirmForget()} tone="primary" type="button">{forgetPending ? "正在移除…" : "从列表移除"}</LiquidGlassButton>
         </OverlayDialogActions>
       </ModalSurface>
-      <OpenLibraryDialog onClose={() => { setOpenDialog(false); overlays.closeRoot("managed-library"); }} onFailure={(cause) => void reportFailure("library-open", "managed-root", cause)} onOpened={() => { setFirstRun(false); void reload(); }} open={openDialog} restoreFocusRef={wizardRestoreFocusRef} />
+      <OpenLibraryDialog
+        onClose={() => {
+          setOpenDialog(false);
+          if (firstRun) setWizardOpen(true);
+          else overlays.closeRoot("managed-library");
+        }}
+        onFailure={(cause) => void reportFailure("library-open", "managed-root", cause)}
+        onOpened={() => {
+          setOpenDialog(false);
+          setFirstRun(false);
+          overlays.closeRoot("managed-library");
+          void reload();
+        }}
+        open={openDialog}
+        restoreFocusRef={wizardRestoreFocusRef}
+      />
       <ManagedLibraryWizard
         workspaceActions={workspaces.map(w => ({ name: w.name, enter: () => { closeManagedLibraryWizard(); w.enter(); } }))}
         key={creationKind}

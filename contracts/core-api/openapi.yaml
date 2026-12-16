@@ -312,7 +312,7 @@ paths:
               $ref: "#/components/schemas/OpenLibraryRequest"
       responses:
         "200":
-          description: Existing committed Mangoo Library registered or made visible; activation is reported separately. Same-Host catalog and appearance are retained. Other Hosts rebuild their own catalog without modifying the selected directory.
+          description: Existing committed Mangoo Library registered or made visible. Activation is reported separately. Foreign device catalogs require sync recovery.
           content:
             application/json:
               schema:
@@ -3928,6 +3928,7 @@ components:
       properties:
         databasePath:
           type: string
+          description: Absolute path of the library folder, its Database directory, or the catalog.sqlite file inside a committed database directory.
           minLength: 1
     OpenLibraryResponse:
       type: object

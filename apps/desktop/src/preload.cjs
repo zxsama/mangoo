@@ -298,6 +298,7 @@ const fullBridge = {
   sessionToken: readArg("--mangoo-session-token="),
   notifyShellReady: () => ipcRenderer.invoke("mangoo:shell-ready"),
   pickFolder: (request) => ipcRenderer.invoke("mangoo:pick-folder", request),
+  ...(windowRole === "main" ? { chooseCatalog: () => ipcRenderer.invoke("mangoo:choose-catalog") } : {}),
   diagnostics: () => ipcRenderer.invoke("mangoo:diagnostics"),
   openSettingsWindow: () => ipcRenderer.invoke("mangoo:open-settings-window"),
   closeSettingsWindow: () => ipcRenderer.invoke("mangoo:close-settings-window"),

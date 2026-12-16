@@ -116,6 +116,7 @@ export interface MangooDesktopBridge {
     role: DesktopSecondaryWindowRole
   ) => Promise<DesktopSecondaryWindowRevealResult | false>;
   pickFolder?: (request?: DesktopFolderPickerRequest) => Promise<string | null>;
+  chooseCatalog?: () => Promise<string | null>;
   diagnostics?: () => Promise<DesktopDiagnostics>;
   openSettingsWindow?: () => Promise<boolean>;
   closeSettingsWindow?: () => Promise<boolean>;

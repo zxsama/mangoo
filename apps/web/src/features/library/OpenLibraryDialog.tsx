@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { getDesktopBridge, openExistingLibrary, pickNativeFolder } from "../../core/desktop";
 import { LiquidGlassButton } from "../../design/liquid-glass";
+import { Database, FolderOpen } from "../../design/icons";
 import { ModalSurface, OverlayDialogActions, OverlayDialogBody, OverlayDialogHeader, OverlayField } from "../../design/overlays";
 import { libraryOperationError } from "./libraryOperationError";
 
@@ -12,20 +13,21 @@ export function OpenLibraryDialog({ open, onClose, onOpened, onFailure, restoreF
   restoreFocusRef: RefObject<HTMLElement | null>;
 }) {
   const [path, setPath] = useState("");
-  const [operation, setOperation] = useState<"picking" | "opening" | null>(null);
+  const [operation, setOperation] = useState<"folder" | "catalog" | "opening" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const generation = useRef(0);
   const pending = useRef(false);
   const busy = operation !== null;
   const canPick = Boolean(getDesktopBridge()?.pickFolder);
+  const chooseCatalog = getDesktopBridge()?.chooseCatalog;
 
   useEffect(() => {
     generation.current += 1;
     pending.current = false;
     setOperation(null);
     setError(null);
-    if (open && canPick) void run("picking", true);
+    setPath("");
     return () => { generation.current += 1; };
   }, [open]);
 
@@ -35,26 +37,29 @@ export function OpenLibraryDialog({ open, onClose, onOpened, onFailure, restoreF
     inputRef.current?.closest(".overlay-field")?.querySelector('[role="alert"]')?.scrollIntoView({ block: "nearest" });
   }, [open, busy, error]);
 
-  async function run(operation: "picking" | "opening", fromLauncher = false) {
+  async function run(operation: "folder" | "catalog" | "opening") {
     if (!open || pending.current || (operation === "opening" && !path.trim())) return;
     pending.current = true;
     setOperation(operation);
     setError(null);
     const owner = generation.current;
     try {
-      let selectedPath = path.trim();
-      if (operation === "picking") {
-        const picked = await pickNativeFolder();
+      let selectedPath = path.trim().replace(/^"(.+)"$/, "$1");
+      if (operation !== "opening") {
+        const picked = operation === "folder" ? await pickNativeFolder() : await chooseCatalog?.();
         if (owner !== generation.current) return;
-        if (!picked) { if (fromLauncher) onClose(); return; }
+        if (!picked) return;
         selectedPath = picked;
         setPath(picked);
         setOperation("opening");
       }
+      if (/\.sqlite$/i.test(selectedPath) && !/(^|[\\/])catalog\.sqlite$/i.test(selectedPath)) {
+        setError("请选择 Mangoo 资源库中的 catalog.sqlite 文件。");
+        return;
+      }
       await openExistingLibrary(selectedPath);
       if (owner !== generation.current) return;
       onOpened();
-      onClose();
     } catch (cause) {
       if (owner !== generation.current) return;
       setError(libraryOperationError(cause));
@@ -65,14 +70,18 @@ export function OpenLibraryDialog({ open, onClose, onOpened, onFailure, restoreF
   }
 
   return <ModalSurface ariaLabelledBy="library-open-title" busy={busy} className="library-operation-dialog library-open-dialog" id="library-open-dialog" initialFocusRef={inputRef} onDismiss={() => { if (!pending.current) onClose(); }} open={open} restoreFocusRef={restoreFocusRef} rootId="managed-library">
-    <OverlayDialogHeader title="打开其它资源库" titleId="library-open-title" />
+    <OverlayDialogHeader title="打开已有资源库" titleId="library-open-title" />
     <form onSubmit={(event) => { event.preventDefault(); void run("opening"); }}>
       <OverlayDialogBody data-overlay-scroll-container>
-        <OverlayField autoComplete="off" disabled={busy} error={error} inputRef={inputRef} label={canPick ? "资源库数据库目录" : "服务器上的资源库数据库目录"} onChange={(event) => { setPath(event.target.value); setError(null); }} placeholder="已有 Mangoo 资源库的 Database 目录" title={path || undefined} value={path} />
-        {canPick ? <LiquidGlassButton className="library-open-picker" disabled={busy} onClick={() => void run("picking")} type="button">选择文件夹…</LiquidGlassButton> : null}
+        <p className="library-open-guidance" id="library-open-help">指向资源库文件夹、其中的 Database 目录或 catalog.sqlite 文件。{canPick ? "选择后会直接打开，也可以粘贴路径。" : "请输入服务器上的完整路径。"}</p>
+        {canPick ? <div className="library-open-pickers">
+          <LiquidGlassButton disabled={busy} onClick={() => void run("folder")}><FolderOpen aria-hidden="true" size={18} />选择文件夹…</LiquidGlassButton>
+          {chooseCatalog && <LiquidGlassButton disabled={busy} onClick={() => void run("catalog")}><Database aria-hidden="true" size={18} />选择数据库文件…</LiquidGlassButton>}
+        </div> : null}
+        <OverlayField aria-describedby="library-open-help" autoComplete="off" disabled={busy} error={error} inputRef={inputRef} label={canPick ? "资源库路径" : "服务器上的资源库数据库目录"} onChange={(event) => { setPath(event.target.value); setError(null); }} placeholder={canPick ? "粘贴文件夹或数据库文件路径" : "/srv/Mangoo/Libraries/…"} title={path || undefined} value={path} />
       </OverlayDialogBody>
       <OverlayDialogActions>
-        {busy ? <span role="status">{operation === "picking" ? "正在选择…" : "正在打开…"}</span> : null}
+        {busy ? <span role="status">{operation === "opening" ? "正在打开…" : "正在选择…"}</span> : null}
         <LiquidGlassButton disabled={busy} onClick={onClose} type="button">取消</LiquidGlassButton>
         <LiquidGlassButton disabled={busy || !path.trim()} tone="primary" type="submit">打开资源库</LiquidGlassButton>
       </OverlayDialogActions>

@@ -1606,6 +1606,29 @@ pub struct ExistingLibraryRoot {
 }
 
 impl ExistingLibraryRoot {
+    pub fn from_selection(path: &Path) -> anyhow::Result<Self> {
+        let path = normalize_absolute(path).map_err(|_| anyhow::anyhow!("invalid-path"))?;
+        if path.file_name().is_some_and(|name| {
+            name == "catalog.sqlite"
+                || (cfg!(windows) && name.eq_ignore_ascii_case("catalog.sqlite"))
+        }) && !path.is_dir()
+        {
+            return Self::open(
+                path.parent()
+                    .ok_or_else(|| anyhow::anyhow!("invalid-path"))?,
+            );
+        }
+        match Self::open(&path) {
+            Err(error) if error.to_string() == "library-marker-not-found" => {
+                match Self::open(&path.join("Database")) {
+                    Err(nested) if nested.to_string() == "library-path-not-found" => Err(error),
+                    result => result,
+                }
+            }
+            result => result,
+        }
+    }
+
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let path = normalize_absolute(path).map_err(|_| anyhow::anyhow!("invalid-path"))?;
         let directory = MarkerDirectoryGuard::open_readonly(&path).map_err(|error| {

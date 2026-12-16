@@ -752,7 +752,9 @@
 .library-operation-dialog .overlay-inline-status[data-tone="error"] { color: var(--danger); overflow-wrap: anywhere; }
 .library-operation-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .library-forget-dialog { grid-template-rows: auto minmax(0, 1fr) auto; }
-.library-open-picker { justify-self: start; }
+.library-open-guidance { color: var(--text-muted); line-height: 1.55; }
+.library-open-pickers { display: flex; flex-wrap: wrap; gap: 8px; }
+.library-open-pickers > button { flex: 1 1 154px; }
 
 .library-switcher-remove-menu.overlay-menu-list {
   position: static;
