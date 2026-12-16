@@ -118,7 +118,7 @@ def main() -> None:
 
     conn.close()
     result = {
-        "db": str(args.db),
+        "db": "[benchmark-database]",
         "folders": args.folders,
         "iterations": args.iterations,
         "limit": args.limit,

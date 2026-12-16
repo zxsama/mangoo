@@ -1,6 +1,6 @@
 // End-to-end real load test for the disclosure-scan priority flow:
-// 1. Spawn mangoo-core with a known session token + dynamic data dir.
-// 2. addRoot pointing at the real Stable Diffusion outputs directory.
+// 1. Spawn mangoo-core with a per-run session token + dynamic data dir.
+// 2. Add the media directory selected by MANGOO_REAL_LOAD_ROOT or MANGOO_BENCH_ROOT.
 // 3. Measure add-root -> first visible media before the root scan completes.
 // 4. Switch between real folders during the active scan.
 // 5. Request only current visible grid_320 thumbnails and prove background
@@ -9,6 +9,8 @@
 //
 // Run via: node --experimental-strip-types tools/bench/browsing/real-load-test.mts
 
+import { randomUUID } from "node:crypto";
+import { benchmarkJson, benchmarkText, relayBenchmarkLog, requireBenchmarkRoot } from "../benchmark-privacy.mjs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -21,13 +23,9 @@ import {
   managedLibraryHostEnv
 } from "../../dev/managed-library-harness.mjs";
 
-const TOKEN = "real-load-test-token";
+const TOKEN = randomUUID();
 const ADDR = process.env.MANGOO_REAL_LOAD_CORE_ADDR ?? "127.0.0.1:47391";
 const BASE = `http://${ADDR}/api`;
-const ROOT_PATH = normalizeRootPath(
-  process.env.MANGOO_REAL_LOAD_ROOT ??
-    "G:/AI_Painter/stable-diffusion/stable-diffusion-webui/outputs"
-);
 const VISIBLE_LIMIT = Number(process.env.MANGOO_REAL_LOAD_VISIBLE_LIMIT ?? 24);
 const PRIORITY_SCOPE_COUNT = Number(process.env.MANGOO_REAL_LOAD_PRIORITY_SCOPE_COUNT ?? 4);
 const PRIORITY_SCOPE_PAGE_LIMIT = 1 + PRIORITY_SCOPE_COUNT * 2;
@@ -62,7 +60,7 @@ type ThumbnailPriority = "background" | "ahead" | "visible" | "selected";
 
 function log(...args: unknown[]) {
   // eslint-disable-next-line no-console
-  console.log("[test]", ...args);
+  console.log("[test]", ...args.map(value => typeof value === "object" ? benchmarkJson(value, 0) : benchmarkText(value)));
 }
 
 function normalizeRootPath(input: string): string {
@@ -503,10 +501,10 @@ async function verifyFolderSwitching(rootId: number, folders: MediaFolder[]): Pr
     const page = await listMediaPage(rootId, candidate.folder.id, SWITCH_SAMPLE_LIMIT);
     const elapsedMs = elapsedSince(startedAt);
     if (page.items.length === 0) {
-      throw new Error(`folder switch to ${candidate.folder.name} returned no media`);
+      throw new Error(`folder switch to ${candidate.folder.id} returned no media`);
     }
     timings.push(elapsedMs);
-    log(`folder switch: ${candidate.folder.name} -> ${page.items.length} media in ${formatMs(elapsedMs)}`);
+    log(`folder switch: ${candidate.folder.id} -> ${page.items.length} media in ${formatMs(elapsedMs)}`);
   }
   return timings;
 }
@@ -558,7 +556,7 @@ function planPriorityScopes(candidates: MediaFolder[]): PriorityScopePlan {
   if (!currentFolder) {
     throw new Error(
       `did not find a folder with enough media for selected/visible/ahead samples (need 1 + 2 scopes, saw ${ranked
-        .map((candidate) => `${candidate.folder.name}:${candidate.media.length}`)
+        .map((candidate) => `${candidate.folder.id}:${candidate.media.length}`)
         .join(", ")})`
     );
   }
@@ -572,14 +570,14 @@ function planPriorityScopes(candidates: MediaFolder[]): PriorityScopePlan {
   const scopedMedia = currentFolder.media.slice(0, 1 + tierCount * 2);
   const [selected, ...remaining] = scopedMedia;
   if (!selected) {
-    throw new Error(`current folder ${currentFolder.folder.name} produced no selected media sample`);
+    throw new Error(`current folder ${currentFolder.folder.id} produced no selected media sample`);
   }
 
   const visibleScope = remaining.slice(0, tierCount);
   const aheadScope = remaining.slice(tierCount, tierCount * 2);
   if (visibleScope.length !== tierCount || aheadScope.length !== tierCount) {
     throw new Error(
-      `current folder ${currentFolder.folder.name} did not retain balanced visible/ahead scopes ` +
+      `current folder ${currentFolder.folder.id} did not retain balanced visible/ahead scopes ` +
         `(visible=${visibleScope.length}, ahead=${aheadScope.length}, tierCount=${tierCount})`
     );
   }
@@ -722,7 +720,7 @@ async function countMediaFiles(rootPath: string): Promise<number> {
     try {
       entries = await readdir(current, { withFileTypes: true });
     } catch (error) {
-      log(`WARN: cannot read ${current}: ${String(error)}`);
+      log(`WARN: skipped an unreadable folder (${(error as NodeJS.ErrnoException).code ?? "unknown"}).`);
       continue;
     }
     for (const entry of entries) {
@@ -738,15 +736,16 @@ async function countMediaFiles(rootPath: string): Promise<number> {
 }
 
 async function main() {
+  const ROOT_PATH = normalizeRootPath(requireBenchmarkRoot("MANGOO_REAL_LOAD_ROOT"));
   if (!existsSync(ROOT_PATH)) {
-    throw new Error(`Test directory does not exist: ${ROOT_PATH}`);
+    throw new Error("The benchmark media directory is no longer available.");
   }
   const expectedFiles = await countMediaFiles(ROOT_PATH);
-  log(`Source dir: ${ROOT_PATH} (${expectedFiles} supported media files, recursive)`);
+  log(`Source directory: ${expectedFiles} supported media files, recursive`);
 
   const dataDir = await mkdtemp(path.join(tmpdir(), "mangoo-real-load-"));
   const managedRoot = path.join(dataDir, "library");
-  log(`Data dir: ${dataDir}`);
+  log("Using isolated benchmark data.");
 
   const env = {
     ...process.env,
@@ -761,8 +760,8 @@ async function main() {
     cwd: process.cwd(),
     env
   });
-  core.stdout?.on("data", (chunk) => process.stdout.write(`[core] ${chunk}`));
-  core.stderr?.on("data", (chunk) => process.stderr.write(`[core] ${chunk}`));
+  relayBenchmarkLog(core.stdout, process.stdout, "[core] ");
+  relayBenchmarkLog(core.stderr, process.stderr, "[core] ");
 
   let stopPromise: Promise<void> | null = null;
   const stop = () => {
@@ -773,7 +772,7 @@ async function main() {
     stop()
       .catch((error) => {
         // eslint-disable-next-line no-console
-        console.error("[test] FAILED TO STOP CORE:", error);
+        console.error("[test] FAILED TO STOP CORE:", benchmarkText(error));
       })
       .finally(() => process.exit(signal === "SIGINT" ? 130 : 143));
   };
@@ -791,7 +790,7 @@ async function main() {
       managedRoot
     });
 
-    log(`addRoot ${ROOT_PATH}`);
+    log("Adding benchmark media root");
     const addRootStartedAt = Date.now();
     const root = await addExistingMediaRoot({
       baseUrl: BASE,
@@ -800,7 +799,7 @@ async function main() {
       mediaRoot: ROOT_PATH
     });
     if (!root.accepted || !root.taskId || !root.rootId) {
-      throw new Error(`addRoot did not produce a scan task: ${JSON.stringify(root)}`);
+      throw new Error(`addRoot did not produce a scan task: ${benchmarkJson(root)}`);
     }
     log(`scan task ${root.taskId} queued for root ${root.rootId}`);
 
@@ -814,7 +813,7 @@ async function main() {
     const discovered = await waitForFoldersWithMedia(root.rootId, rootRecord.rootFolderId!, root.taskId, 4);
     log(
       `media folders discovered while scan=${discovered.scanStatus}: ` +
-        discovered.folders.map((item) => `${item.folder.name}(${item.media.length})`).join(", ")
+        discovered.folders.map((item) => `${item.folder.id}(${item.media.length})`).join(", ")
     );
     if (discovered.scanStatus === "succeeded") {
       log("WARN: real-directory scan completed before folder switching assertion could observe an active scan");
@@ -838,15 +837,15 @@ async function main() {
     ).length;
     if (backgroundReadyBefore > 0) {
       throw new Error(
-        `background folder ${priorityPlan.backgroundFolder.folder.name} already had ` +
+        `background folder ${priorityPlan.backgroundFolder.folder.id} already had ` +
           `${backgroundReadyBefore} ready thumbnails before being requested`
       );
     }
 
     log(
-      `priority scopes: current=${priorityPlan.currentFolder.folder.name} ` +
+      `priority scopes: current=${priorityPlan.currentFolder.folder.id} ` +
         `(selected=1 visible=${priorityPlan.visibleScope.length} ahead=${priorityPlan.aheadScope.length}) ` +
-        `background=${priorityPlan.backgroundFolder.folder.name}; ` +
+        `background=${priorityPlan.backgroundFolder.folder.id}; ` +
         `background ready before request=${backgroundReadyBefore}/${priorityPlan.backgroundFolder.media.length}`
     );
 
@@ -854,8 +853,8 @@ async function main() {
     const interactiveScan = await enqueueInteractiveFolderScan(priorityPlan.currentFolder.folder.id);
     if (!interactiveScan.accepted || !interactiveScan.taskId) {
       throw new Error(
-        `interactive folder scan was not accepted for ${priorityPlan.currentFolder.folder.name}: ` +
-          `${JSON.stringify(interactiveScan)}`
+        `interactive folder scan was not accepted for ${priorityPlan.currentFolder.folder.id}: ` +
+          `${benchmarkJson(interactiveScan)}`
       );
     }
     const interactiveTask = await pollTask(
@@ -894,13 +893,13 @@ async function main() {
     ]);
 
     if (selectedClear.ready + selectedClear.skipped !== 1) {
-      throw new Error(`selected thumbnail did not settle cleanly: ${JSON.stringify(selectedClear)}`);
+      throw new Error(`selected thumbnail did not settle cleanly: ${benchmarkJson(selectedClear, 0)}`);
     }
     if (visibleClear.ready + visibleClear.skipped === 0) {
-      throw new Error(`visible scope did not produce usable thumbnails: ${JSON.stringify(visibleClear)}`);
+      throw new Error(`visible scope did not produce usable thumbnails: ${benchmarkJson(visibleClear, 0)}`);
     }
     if (aheadClear.ready + aheadClear.skipped === 0) {
-      throw new Error(`ahead scope did not produce usable thumbnails: ${JSON.stringify(aheadClear)}`);
+      throw new Error(`ahead scope did not produce usable thumbnails: ${benchmarkJson(aheadClear, 0)}`);
     }
     if (visibleClear.pendingOrQueuedAtStart === 0) {
       throw new Error("visible scope did not expose a pending/queued placeholder phase");
@@ -916,7 +915,7 @@ async function main() {
     ).length;
     if (backgroundReadyBeforeRequest > 0) {
       throw new Error(
-        `background folder ${priorityPlan.backgroundFolder.folder.name} already had ` +
+        `background folder ${priorityPlan.backgroundFolder.folder.id} already had ` +
           `${backgroundReadyBeforeRequest} ready thumbnails before being requested`
       );
     }
@@ -931,7 +930,7 @@ async function main() {
       backgroundInitial
     );
     if (backgroundClear.ready + backgroundClear.skipped !== 1) {
-      throw new Error(`background request did not settle cleanly: ${JSON.stringify(backgroundClear)}`);
+      throw new Error(`background request did not settle cleanly: ${benchmarkJson(backgroundClear, 0)}`);
     }
 
     log(
@@ -952,14 +951,14 @@ async function main() {
         `(ready=${backgroundClear.ready}, skipped=${backgroundClear.skipped}, failed=${backgroundClear.failed})`
     );
     log(
-      `interactive folder scan current folder: ${priorityPlan.currentFolder.folder.name} ` +
+      `interactive folder scan current folder: ${priorityPlan.currentFolder.folder.id} ` +
         `-> task ${interactiveTask.id} succeeded in ${formatMs(interactiveTaskElapsedMs)} ` +
         `(items=${interactiveTask.itemsSeen}, media=${interactiveTask.mediaFilesSeen})`
     );
 
     const previewResult = await verifyOriginalPreview(priorityPlan.selected);
     log(
-      `center preview original: file=${priorityPlan.selected.name}, content-type=${previewResult.contentType ?? "null"}, ` +
+      `center preview original: fileId=${priorityPlan.selected.id}, content-type=${previewResult.contentType ?? "null"}, ` +
         `size=${priorityPlan.selected.size}, loaded headers in ${formatMs(previewResult.elapsedMs)}`
     );
 
@@ -1007,7 +1006,7 @@ async function main() {
 
     log("");
     log("=== SUCCESS ===");
-    log(`Root scanned: ${ROOT_PATH}`);
+    log("Benchmark root scanned.");
     log(`Add root -> first visible media: ${formatMs(firstVisible.elapsedMs)}`);
     log(`Folder switch timings: ${switchTimings.map(formatMs).join(", ")}`);
     log(
@@ -1020,7 +1019,6 @@ async function main() {
     log(`Background first clear after request: ${formatMs(backgroundClear.firstTerminalElapsedMs)}`);
     log(`Center preview original header load: ${formatMs(previewResult.elapsedMs)}`);
     log(`Media indexed: ${indexedMedia.length} (on disk: ${expectedFiles})`);
-    log(`Data dir: ${dataDir}`);
   } finally {
     process.off("SIGINT", handleStopSignal);
     process.off("SIGTERM", handleStopSignal);
@@ -1028,12 +1026,12 @@ async function main() {
     if (process.env.MANGOO_KEEP_DATA !== "1") {
       try {
         await rm(dataDir, { recursive: true, force: true });
-        log(`Cleaned ${dataDir}`);
+        log("Removed temporary benchmark data.");
       } catch {
         // ignore
       }
     } else {
-      log(`MANGOO_KEEP_DATA=1, keeping ${dataDir}`);
+      log("MANGOO_KEEP_DATA=1, keeping temporary benchmark data.");
     }
   }
 }
@@ -1043,6 +1041,6 @@ const entrypoint =
 
 entrypoint().catch((error) => {
   // eslint-disable-next-line no-console
-  console.error("[test] FAILED:", error);
+  console.error("[test] FAILED:", benchmarkText(error));
   process.exit(1);
 });

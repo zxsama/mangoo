@@ -66,7 +66,7 @@ def generate_images() -> list[dict[str, object]]:
                     image.save(path, optimize=True)
             manifest.append(
                 {
-                    "path": str(path),
+                    "path": path.relative_to(OUT).as_posix(),
                     "group": group,
                     "width": width,
                     "height": height,
@@ -122,7 +122,7 @@ def generate_videos() -> list[dict[str, object]]:
                 subprocess.run(cmd, check=True)
             manifest.append(
                 {
-                    "path": str(path),
+                    "path": path.relative_to(OUT).as_posix(),
                     "group": group,
                     "width": width,
                     "height": height,

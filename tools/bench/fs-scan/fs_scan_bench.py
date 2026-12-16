@@ -96,7 +96,8 @@ def generate_tree(root: Path, files: int, folders: int, overwrite: bool) -> dict
     root.mkdir(parents=True, exist_ok=True)
     marker = root / ".mangoo_fs_scan_manifest.json"
     if marker.exists() and not overwrite:
-        return json.loads(marker.read_text(encoding="utf-8"))
+        previous = json.loads(marker.read_text(encoding="utf-8"))
+        return {"root": "[generated-tree]", **{key: previous[key] for key in ("files", "folders", "elapsed_ms")}}
 
     start = now()
     folder_paths = []
@@ -118,7 +119,7 @@ def generate_tree(root: Path, files: int, folders: int, overwrite: bool) -> dict
             print(f"created/touched {created:,} / {files:,} files", flush=True)
 
     manifest = {
-        "root": str(root),
+        "root": "[generated-tree]",
         "files": files,
         "folders": folders,
         "elapsed_ms": ms(now() - start),
@@ -219,8 +220,8 @@ def scan_tree(root: Path, db_path: Path, batch_size: int) -> dict[str, object]:
 
     db_size = db_path.stat().st_size if db_path.exists() else 0
     return {
-        "root": str(root),
-        "db": str(db_path),
+        "root": "[generated-tree]",
+        "db": "[benchmark-database]",
         "scanned_dirs": scanned_dirs,
         "scanned_files": scanned_files,
         "media_files": media_files,

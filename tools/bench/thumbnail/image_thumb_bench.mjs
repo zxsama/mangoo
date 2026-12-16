@@ -1,3 +1,4 @@
+import { benchmarkText, sampleFile } from "../benchmark-privacy.mjs";
 import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -54,7 +55,7 @@ async function processImage(file) {
 
   if (minSide < targetMinSide) {
     return {
-      file,
+      file: sampleFile(file),
       skipped: true,
       reason: "short-side-below-target",
       width,
@@ -78,7 +79,7 @@ async function processImage(file) {
   await writeFile(output, buffer);
 
   return {
-    file,
+    file: sampleFile(file),
     skipped: false,
     width,
     height,
@@ -151,6 +152,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(error);
+  console.error(benchmarkText(error));
   process.exitCode = 1;
 });

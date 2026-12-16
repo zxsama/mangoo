@@ -2,6 +2,7 @@
 // varying legal PPM trailing whitespace; records OS peak working set plus
 // sampled working/private bytes, then verifies disable joins the child.
 import assert from 'node:assert/strict';
+import { benchmarkText } from './benchmark-privacy.mjs';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, mkdtemp, open, readFile, writeFile, stat } from 'node:fs/promises';
@@ -17,7 +18,7 @@ const root=process.cwd();
 const executable=resolveCoreBinary({ root });
 await mkdir('.tmp/all-file-library-validation',{recursive:true});
 const dir=await mkdtemp(path.join(root,'.tmp/all-file-library-validation/decoder-resources-'));
-const report={dir,passed:false,platform:process.platform,coreSha256:createHash('sha256').update(await readFile(executable)).digest('hex'),runs:[]};
+const report={dir:path.relative(root,dir),passed:false,platform:process.platform,coreSha256:createHash('sha256').update(await readFile(executable)).digest('hex'),runs:[]};
 const wait=async(fn,label)=>{const end=Date.now()+30000;let last;while(Date.now()<end){try{const r=await fn();if(r)return r;}catch(e){last=e;}await delay(40);}throw Error(`${label}: ${last?.message}`);};
 async function run(sizeMiB,index){
  const fixture=path.join(dir,String(index));await mkdir(fixture);
@@ -64,7 +65,7 @@ async function run(sizeMiB,index){
   await writeFile(stop,'stop').catch(()=>{});
   if(monitor?.exitCode===null)monitor.kill();
   if(child.exitCode===null){child.kill();await Promise.race([new Promise(r=>child.once('exit',r)),delay(5000)]);}
-  await writeFile(path.join(fixture,'core.log'),log.replaceAll(token,'[session]'));
+  await writeFile(path.join(fixture,'core.log'),benchmarkText(log.replaceAll(token,'[session]')));
  }
 }
 try{
@@ -75,4 +76,4 @@ try{
  assert.ok(report.comparison.corePeakGrowthBytes<16*1024*1024,'Host memory tracks full input size');
  assert.ok(report.comparison.decoderPeakGrowthBytes<16*1024*1024,'decoder memory tracks full input size');
  report.passed=true;
-}catch(error){report.error=error.stack;process.exitCode=1;console.error(error);}finally{await writeFile(path.join(dir,'result.json'),JSON.stringify(report,null,2));console.log(`Evidence: ${dir}`);}
+}catch(error){report.error=benchmarkText(error);process.exitCode=1;console.error(report.error);}finally{await writeFile(path.join(dir,'result.json'),JSON.stringify(report,null,2));console.log(`Evidence: ${report.dir}`);}

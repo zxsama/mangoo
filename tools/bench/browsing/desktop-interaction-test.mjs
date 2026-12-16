@@ -8,11 +8,12 @@
 // Run from repo root:
 //   node tools/bench/browsing/desktop-interaction-test.mjs
 // Env:
-//   MANGOO_INTERACTION_ROOT     library to add (default Y:\Repository\Billfish\Artists)
+//   MANGOO_INTERACTION_ROOT     library to add (or use MANGOO_BENCH_ROOT)
 //   MANGOO_INTERACTION_OPS      number of operations (default 60)
 //   MANGOO_INTERACTION_PORT     CDP debug port (default 9240)
 //   MANGOO_INTERACTION_WARMUP_MS   wait before driving (default 18000)
 //   MANGOO_KEEP_DATA=1          keep the temp DB + screenshots
+import { benchmarkJson, benchmarkText, relayBenchmarkLog, requireBenchmarkRoot } from "../benchmark-privacy.mjs";
 import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -20,7 +21,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { connectCdp, resolvePageWsUrl } from "../../dev/cdp-client.mjs";
 import { managedLibraryHostEnv } from "../../dev/managed-library-harness.mjs";
 
-const ROOT = (process.env.MANGOO_INTERACTION_ROOT ?? "Y:/Repository/Billfish/Artists").replace(/\\/g, "/");
+const ROOT = requireBenchmarkRoot("MANGOO_INTERACTION_ROOT").replace(/\\/g, "/");
 const OPS = Number(process.env.MANGOO_INTERACTION_OPS ?? 60);
 const PORT = Number(process.env.MANGOO_INTERACTION_PORT ?? 9240);
 const WARMUP_MS = Number(process.env.MANGOO_INTERACTION_WARMUP_MS ?? 18000);
@@ -53,8 +54,8 @@ const dev = spawn("npm", ["run", "dev"], {
   shell: true,
   windowsHide: true
 });
-dev.stdout.on("data", (d) => process.stderr.write(`[dev] ${d}`));
-dev.stderr.on("data", (d) => process.stderr.write(`[dev] ${d}`));
+relayBenchmarkLog(dev.stdout, process.stderr, "[dev] ");
+relayBenchmarkLog(dev.stderr, process.stderr, "[dev] ");
 
 async function stop() {
   for (const args of [
@@ -70,7 +71,7 @@ async function stop() {
   }
 }
 
-const log = (...a) => console.log("[interaction]", ...a);
+const log = (...args) => console.log("[interaction]", ...args.map(benchmarkText));
 
 // A single DOM snapshot of everything the test cares about.
 const SNAP = `(() => {
@@ -201,7 +202,7 @@ async function switchToFolder(cdp, snap, op, folderId, label) {
 }
 
 async function main() {
-  log(`launching desktop against ${ROOT} (ops=${OPS}, warmup=${WARMUP_MS}ms)`);
+  log(`launching desktop with the configured media root (ops=${OPS}, warmup=${WARMUP_MS}ms)`);
   let ws = null;
   for (let i = 0; i < 180; i++) {
     try {
@@ -345,9 +346,9 @@ async function main() {
   log(`failures: ${results.failures.length}`);
   writeFileSync(
     path.join(DATA_DIR, "summary.json"),
-    JSON.stringify({ summary, failures: results.failures, consoleErrors: cdp.consoleErrors }, null, 2)
+    benchmarkJson({ summary, failures: results.failures, consoleErrors: cdp.consoleErrors })
   );
-  log(`screenshots + summary in ${DATA_DIR}`);
+  log(`screenshots + summary in ${path.relative(process.cwd(), DATA_DIR)}`);
   cdp.close();
   if (results.failures.length > 0 || cdp.consoleErrors.length > 0) {
     throw new Error(`${results.failures.length} interaction failure(s), ${cdp.consoleErrors.length} console error(s)`);
@@ -357,7 +358,7 @@ async function main() {
 main()
   .then(() => log("=== PASS ==="))
   .catch((error) => {
-    console.error("[interaction] FAILED:", error.message || error);
+    console.error("[interaction] FAILED:", benchmarkText(error.message || error));
     process.exitCode = 1;
   })
   .finally(async () => {
@@ -369,6 +370,6 @@ main()
         rmSync(`${DB_PATH}-shm`, { force: true });
       } catch {}
     } else {
-      log(`MANGOO_KEEP_DATA=1, kept ${DATA_DIR}`);
+      log(`MANGOO_KEEP_DATA=1, kept ${path.relative(process.cwd(), DATA_DIR)}`);
     }
   });

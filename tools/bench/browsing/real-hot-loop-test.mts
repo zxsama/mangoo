@@ -1,7 +1,7 @@
 // Real hot-loop stress driver for the disclosure-scan / thumbnail priority flow
 // against a huge real directory (millions of files):
 //
-// 1. Spawn mangoo-core with a known session token + dynamic data dir.
+// 1. Spawn mangoo-core with a per-run session token + dynamic data dir.
 // 2. addRoot pointing at a large real directory and wait until the index has
 //    grown past a threshold (or the scan finishes), so the loop below runs
 //    against a realistic, large media set instead of an empty/tiny one.
@@ -18,6 +18,8 @@
 //
 // Run via: node --experimental-strip-types tools/bench/browsing/real-hot-loop-test.mts
 
+import { randomUUID } from "node:crypto";
+import { benchmarkJson, benchmarkText, relayBenchmarkLog, requireBenchmarkRoot } from "../benchmark-privacy.mjs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
@@ -33,10 +35,10 @@ import {
 import { buildOperationPlan, type Operation } from "./operationPlan.mts";
 import { summarize, checkBudgets, type Budgets, type Summary } from "./metrics.mts";
 
-const TOKEN = "real-load-test-token";
+const TOKEN = randomUUID();
 const ADDR = process.env.MANGOO_REAL_LOAD_CORE_ADDR ?? "127.0.0.1:47391";
 const BASE = `http://${ADDR}/api`;
-const ROOT_PATH = (process.env.MANGOO_REAL_LOAD_ROOT ?? "Y:/Repository/Billfish/Artists").replace(/\\/g, "/");
+const ROOT_PATH = requireBenchmarkRoot("MANGOO_REAL_LOAD_ROOT").replace(/\\/g, "/");
 const TOTAL_OPERATIONS = Number(process.env.MANGOO_HOTLOOP_OPS ?? 100);
 const INDEX_THRESHOLD = Number(process.env.MANGOO_HOTLOOP_INDEX_THRESHOLD ?? 20000);
 const INDEX_WAIT_TIMEOUT_MS = Number(process.env.MANGOO_HOTLOOP_INDEX_TIMEOUT_MS ?? 600_000);
@@ -53,7 +55,7 @@ const closedChildren = new WeakSet<ChildProcess>();
 
 function log(...args: unknown[]) {
   // eslint-disable-next-line no-console
-  console.log("[hotloop]", ...args);
+  console.log("[hotloop]", ...args.map(value => typeof value === "object" ? benchmarkJson(value, 0) : benchmarkText(value)));
 }
 
 function isExited(child: ChildProcess): boolean {
@@ -301,7 +303,7 @@ async function addRoot(contextRevision: number): Promise<AcceptedRoot> {
     mediaRoot: ROOT_PATH
   });
   if (!root.accepted || !root.taskId || !root.rootId) {
-    throw new Error(`addRoot did not produce a scan task: ${JSON.stringify(root)}`);
+    throw new Error(`addRoot did not produce a scan task: ${benchmarkJson(root, 0)}`);
   }
   return root;
 }
@@ -512,13 +514,12 @@ async function opThumbnailBlob(fileId: number): Promise<number | null> {
 
 async function main() {
   if (!existsSync(ROOT_PATH)) {
-    throw new Error(`Test directory does not exist: ${ROOT_PATH}`);
+    throw new Error("The benchmark media directory is no longer available.");
   }
 
   const dataDir = await mkdtemp(path.join(tmpdir(), "mangoo-hotloop-"));
   const managedRoot = path.join(dataDir, "library");
-  log(`Source dir: ${ROOT_PATH}`);
-  log(`Data dir: ${dataDir}`);
+  log("Using the configured media root with isolated benchmark data.");
 
   const env = {
     ...process.env,
@@ -533,8 +534,8 @@ async function main() {
     cwd: process.cwd(),
     env
   });
-  core.stdout?.on("data", (chunk) => process.stdout.write(`[core] ${chunk}`));
-  core.stderr?.on("data", (chunk) => process.stderr.write(`[core] ${chunk}`));
+  relayBenchmarkLog(core.stdout, process.stdout, "[core] ");
+  relayBenchmarkLog(core.stderr, process.stderr, "[core] ");
 
   let stopPromise: Promise<void> | null = null;
   const stop = () => {
@@ -545,7 +546,7 @@ async function main() {
     stop()
       .catch((error) => {
         // eslint-disable-next-line no-console
-        console.error("[hotloop] FAILED TO STOP CORE:", error);
+        console.error("[hotloop] FAILED TO STOP CORE:", benchmarkText(error));
       })
       .finally(() => process.exit(signal === "SIGINT" ? 130 : 143));
   };
@@ -563,7 +564,7 @@ async function main() {
       managedRoot
     });
 
-    log(`addRoot ${ROOT_PATH}`);
+    log("Adding benchmark media root");
     const root = await addRoot(library.contextRevision);
     log(`scan task ${root.taskId} queued for root ${root.rootId}`);
     const rootId = root.rootId!;
@@ -820,18 +821,18 @@ async function main() {
     if (process.env.MANGOO_KEEP_DATA !== "1") {
       try {
         await rm(dataDir, { recursive: true, force: true });
-        log(`Cleaned ${dataDir}`);
+        log("Removed temporary benchmark data.");
       } catch {
         // ignore
       }
     } else {
-      log(`MANGOO_KEEP_DATA=1, keeping ${dataDir}`);
+      log("MANGOO_KEEP_DATA=1, keeping temporary benchmark data.");
     }
   }
 }
 
 main().catch((error) => {
   // eslint-disable-next-line no-console
-  console.error("[hotloop] FAILED:", error);
+  console.error("[hotloop] FAILED:", benchmarkText(error));
   process.exit(1);
 });

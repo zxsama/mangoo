@@ -188,7 +188,7 @@ def insert_roots_and_folders(
     base_time: int,
 ) -> None:
     roots = [
-        (idx, f"D:/MediaRoot{idx}", f"MediaRoot{idx}", 1, base_time, None)
+        (idx, f"fixtures/MediaRoot{idx}", f"MediaRoot{idx}", 1, base_time, None)
         for idx in range(1, root_count + 1)
     ]
     conn.executemany(
@@ -565,7 +565,7 @@ def main() -> None:
         "roots": args.roots,
         "batch_size": args.batch_size,
         "fts": enable_fts,
-        "db": str(args.db),
+        "db": "[benchmark-database]",
         "db_size_mb": compact_size(args.db),
         "timings": timings,
         "queries": query_results,

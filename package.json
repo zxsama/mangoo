@@ -17,6 +17,7 @@
   ],
   "scripts": {
     "dev": "node tools/dev/run-dev.mjs",
+    "check:privacy": "node tools/checks/validate-privacy.mjs",
     "check:structure": "node tools/checks/validate-structure.mjs",
     "check:core-api": "node tools/checks/validate-core-api.mjs",
     "check:core-client": "npm --workspace @mangoo/core-client run check && npm --workspace @mangoo/core-client run typecheck && npm --workspace @mangoo/core-client run test",

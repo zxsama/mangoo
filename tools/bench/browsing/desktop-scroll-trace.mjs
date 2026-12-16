@@ -2,12 +2,13 @@
 // the virtual grid, and asserts render-thread health (no long tasks over budget,
 // no tiles stuck loading/failed, no console errors).
 //
-// Terminal 1: MANGOO_REMOTE_DEBUG=1 MANGOO_AUTO_ADD_ROOT="Y:/Repository/Billfish/Artists" npm run dev
+// Terminal 1: MANGOO_REMOTE_DEBUG=1 MANGOO_AUTO_ADD_ROOT="${MANGOO_BENCH_ROOT:?Set a test media directory}" npm run dev
 // Terminal 2:
 //   WS=$(curl -sS http://127.0.0.1:9222/json | python -c "import json,sys; print([p for p in json.load(sys.stdin) if p['type']=='page'][0]['webSocketDebuggerUrl'])")
 //   node tools/bench/browsing/desktop-scroll-trace.mjs "$WS"
 
 import { WebSocket } from "ws";
+import { benchmarkJson, benchmarkText } from "../benchmark-privacy.mjs";
 import { assessScrollTrace } from "./traceAssertions.mjs";
 
 const PAGE_WS = process.argv[2];
@@ -96,13 +97,13 @@ ws.on("open", async () => {
 
   const budget = { maxLongTaskMs: Number(process.env.MANGOO_TRACE_MAX_LONGTASK_MS ?? 100) };
   const verdict = assessScrollTrace(trace, budget);
-  console.log("[scroll-trace] trace:", JSON.stringify(trace));
-  console.log("[scroll-trace] verdict:", JSON.stringify(verdict));
+  console.log("[scroll-trace] trace:", benchmarkJson(trace, 0));
+  console.log("[scroll-trace] verdict:", benchmarkJson(verdict, 0));
   ws.close();
   process.exit(verdict.ok ? 0 : 1);
 });
 
 ws.on("error", (err) => {
-  console.error("ws error:", err);
+  console.error("ws error:", benchmarkText(err));
   process.exit(1);
 });

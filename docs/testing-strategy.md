@@ -37,6 +37,20 @@ Push-Location apps/web
 try { node --experimental-strip-types --test tests/unit/icons.test.mts } finally { Pop-Location }
 ```
 
+## Real media benchmarks
+
+Choose a controlled media tree and set `MANGOO_BENCH_ROOT` in the current shell. The real-media drivers stop if the directory is missing or unavailable. Each driver can override the shared setting.
+
+| Driver under `tools/bench/` | Override |
+| --- | --- |
+| `browsing/real-load-test.mts` and `browsing/real-hot-loop-test.mts` | `MANGOO_REAL_LOAD_ROOT` |
+| `browsing/desktop-interaction-test.mjs` | `MANGOO_INTERACTION_ROOT` |
+| `browsing/large-library-desktop-sweep.mjs` and `thumbnail/persistent_cache_pressure_harness.mjs` | `MANGOO_BROWSE_SWEEP_ROOT` |
+
+The sweep resets its scratch directory by default. Use `MANGOO_BROWSE_SWEEP_DATA_DIR` only for a disposable directory outside the source tree and media tree. Earlier sweep environment variables remain supported.
+
+Before sharing results, review screenshots and reports for private media or file names. Run `npm run check:privacy` after copying a report into the repository. The check excludes ignored local data and does not inspect image pixels.
+
 ## Adding or retiring tests
 
 - Put behavioral coverage beside its owner. A small reproducible case should fail before the fix and assert an observable result. Reserve source checks for boundaries that cannot be exercised directly.

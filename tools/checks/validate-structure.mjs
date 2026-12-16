@@ -831,7 +831,11 @@ const requiredFiles = [
   "tools/checks/validate-web-client.mjs",
   "tools/checks/validate-subfolder-hierarchy.mjs",
   "tools/checks/validate-ui-design.mjs",
-  "tools/checks/validate-artists-sweep.mjs",
+  "tools/checks/validate-large-library-sweep.mjs",
+  "tools/checks/validate-privacy.mjs",
+  "tools/checks/repository-privacy.test.mjs",
+  "tools/bench/benchmark-privacy.mjs",
+  "tools/bench/browsing/benchmark-privacy.test.mjs",
   "tools/checks/validate_sqlite_schema.py",
   "tools/checks/verify-rust.mjs",
   "tools/bench/browsing/budgets.json",
@@ -886,6 +890,7 @@ if (!packageJson.workspaces?.includes("packages/plugin-sdk")) {
 }
 for (const scriptName of [
   "check:structure",
+  "check:privacy",
   "check:core-api",
   "check:notification-contract",
   "check:plugin-sdk",
@@ -1018,6 +1023,13 @@ for (const sourcePath of [
 const dockerIgnore = readText(".dockerignore");
 if (!dockerIgnore.split(/\r?\n/).some((line) => line.trim() === "secrets/")) {
   fail("Docker build context must exclude the local secrets directory");
+}
+const buildExclusions = new Set(dockerIgnore.split(/\r?\n/).map(line => line.trim()));
+const gitExclusions = new Set(readText(".gitignore").split(/\r?\n/).map(line => line.trim()));
+for (const entry of [".tmp/", "tmp/", ".data/", ".superpowers/", ".serena/", ".claude/", ".codex/",
+  ".env", ".env.*", "*.sqlite", "*.db", "*.log", "*.pem", "*.key", "*.pfx", "*.local.json", ".git-credentials"]) {
+  if (!gitExclusions.has(entry)) fail(`Missing local file exclusion in .gitignore (${entry})`);
+  if (!buildExclusions.has("**/" + entry)) fail(`Missing recursive Docker exclusion (${entry})`);
 }
 
 requireDocumentSection("README.md", ["Unified Notification Center", "统一通知中心"]);

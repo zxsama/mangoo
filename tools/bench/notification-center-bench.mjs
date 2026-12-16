@@ -863,4 +863,4 @@ function publishLatestEvidence(metrics) {
 
 const metrics = await runBenchmark();
 publishLatestEvidence(metrics);
-console.log(JSON.stringify({ ...metrics, evidencePath: LATEST_EVIDENCE_PATH }, null, 2));
+console.log(JSON.stringify({ ...metrics, evidencePath: path.relative(REPOSITORY_ROOT, LATEST_EVIDENCE_PATH) }, null, 2));

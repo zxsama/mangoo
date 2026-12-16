@@ -1,3 +1,4 @@
+import { assertSeparateDirectories, benchmarkJson, benchmarkText, relayBenchmarkLog, requireBenchmarkRoot, sweepEnvironment } from "../benchmark-privacy.mjs";
 import { spawn } from "node:child_process";
 import { createWriteStream, statSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -8,29 +9,31 @@ import process from "node:process";
 import WebSocket from "ws";
 import { managedLibraryHostEnv } from "../../dev/managed-library-harness.mjs";
 
+const sweepEnv = sweepEnvironment();
 const root = path.resolve(import.meta.dirname, "../../..");
 const visualRoot = path.join(root, ".tmp", "visual-check");
 const logDir = path.join(visualRoot, "logs");
 const dataDir =
-  process.env.MANGOO_ARTISTS_SWEEP_DATA_DIR ?? path.join(visualRoot, "data-artists-million");
+  sweepEnv.MANGOO_BROWSE_SWEEP_DATA_DIR ?? path.join(visualRoot, "data-large-library");
 const managedRoot = path.join(dataDir, "library");
 const electronUserDataDir = path.join(dataDir, "electron-user-data");
 const startDesktopCommand = path.join(root, "start-desktop.cmd");
-const autoRoot = process.env.MANGOO_ARTISTS_SWEEP_ROOT ?? "Y:\\Repository\\Billfish\\Artists";
-const webUrl = process.env.MANGOO_ARTISTS_SWEEP_WEB_URL ?? "http://127.0.0.1:5181";
-let debugPort = Number(process.env.MANGOO_ARTISTS_SWEEP_DEBUG_PORT ?? 9251);
-const targetOperationCount = Number(process.env.MANGOO_ARTISTS_SWEEP_OPERATION_COUNT ?? 500);
-const resetData = process.env.MANGOO_ARTISTS_SWEEP_RESET_DB !== "0";
-const failOnSlow = process.env.MANGOO_ARTISTS_SWEEP_FAIL_ON_SLOW === "1";
-const allowPartialCoverage = process.env.MANGOO_ARTISTS_SWEEP_ALLOW_PARTIAL_COVERAGE === "1";
-const thumbnailCacheMode = process.env.MANGOO_ARTISTS_SWEEP_THUMBNAIL_CACHE_MODE ?? "none";
+const autoRoot = requireBenchmarkRoot("MANGOO_BROWSE_SWEEP_ROOT", sweepEnv);
+assertSeparateDirectories(autoRoot, dataDir);
+const webUrl = sweepEnv.MANGOO_BROWSE_SWEEP_WEB_URL ?? "http://127.0.0.1:5181";
+let debugPort = Number(sweepEnv.MANGOO_BROWSE_SWEEP_DEBUG_PORT ?? 9251);
+const targetOperationCount = Number(sweepEnv.MANGOO_BROWSE_SWEEP_OPERATION_COUNT ?? 500);
+const resetData = sweepEnv.MANGOO_BROWSE_SWEEP_RESET_DB !== "0";
+const failOnSlow = sweepEnv.MANGOO_BROWSE_SWEEP_FAIL_ON_SLOW === "1";
+const allowPartialCoverage = sweepEnv.MANGOO_BROWSE_SWEEP_ALLOW_PARTIAL_COVERAGE === "1";
+const thumbnailCacheMode = sweepEnv.MANGOO_BROWSE_SWEEP_THUMBNAIL_CACHE_MODE ?? "none";
 const thumbnailCacheBatchLimit = Number(
-  process.env.MANGOO_ARTISTS_SWEEP_THUMBNAIL_CACHE_LIMIT ?? 256
+  sweepEnv.MANGOO_BROWSE_SWEEP_THUMBNAIL_CACHE_LIMIT ?? 256
 );
-const waitForBulkIdleBeforeSweep = process.env.MANGOO_ARTISTS_SWEEP_WAIT_FOR_BULK_IDLE_BEFORE_SWEEP === "1";
+const waitForBulkIdleBeforeSweep = sweepEnv.MANGOO_BROWSE_SWEEP_WAIT_FOR_BULK_IDLE_BEFORE_SWEEP === "1";
 const waitForThumbnailTaskDrainAfterSweep =
-  process.env.MANGOO_ARTISTS_SWEEP_WAIT_FOR_THUMBNAIL_TASK_DRAIN_AFTER_SWEEP === "1";
-const warmSeenFileIdsPath = process.env.MANGOO_ARTISTS_SWEEP_WARM_FILE_IDS_PATH ?? "";
+  sweepEnv.MANGOO_BROWSE_SWEEP_WAIT_FOR_THUMBNAIL_TASK_DRAIN_AFTER_SWEEP === "1";
+const warmSeenFileIdsPath = sweepEnv.MANGOO_BROWSE_SWEEP_WARM_FILE_IDS_PATH ?? "";
 const FETCH_REPORT_LIMIT = 20;
 const TILE_READY_SELECTOR = ".tile-thumb-ready, .tile-thumb-image, .tile-thumb-failed, img";
 const MEDIA_TILE_SELECTOR = '.media-tile[role="button"][data-media-id]';
@@ -43,9 +46,9 @@ const REQUIRED_LAYOUT_CLASSES = [
   "virtual-grid--list"
 ];
 
-const stdoutPath = path.join(logDir, "artists-million-desktop-sweep.stdout.log");
-const stderrPath = path.join(logDir, "artists-million-desktop-sweep.stderr.log");
-const summaryPath = path.join(logDir, "artists-million-desktop-sweep-summary.json");
+const stdoutPath = path.join(logDir, "large-library-desktop-sweep.stdout.log");
+const stderrPath = path.join(logDir, "large-library-desktop-sweep.stderr.log");
+const summaryPath = path.join(logDir, "large-library-desktop-sweep-summary.json");
 await mkdir(logDir, { recursive: true });
 const stdout = createWriteStream(stdoutPath, { flags: "w" });
 const stderr = createWriteStream(stderrPath, { flags: "w" });
@@ -54,7 +57,6 @@ const operationRecords = [];
 const failures = [];
 const consoleErrors = [];
 const networkProblems = [];
-const startupOutput = [];
 const indexedMediaFolderIdsByRoot = new Map();
 const folderAncestorIdsByFolder = new Map();
 let thumbnailCacheStatsBefore = null;
@@ -67,31 +69,24 @@ if (resetData) {
 await mkdir(dataDir, { recursive: true });
 await mkdir(electronUserDataDir, { recursive: true });
 
-function appendOutput(source, chunk) {
-  const text = chunk.toString();
-  startupOutput.push({ source, text });
-  if (source === "stderr") stderr.write(text);
-  else stdout.write(text);
-}
-
 function fileStats(filePath) {
   try {
     const stats = statSync(filePath);
     return {
-      path: filePath,
+      path: path.relative(dataDir, filePath),
       bytes: stats.size,
       mtimeUtc: stats.mtime.toISOString()
     };
   } catch (error) {
     if (error?.code === "ENOENT") {
       return {
-        path: filePath,
+        path: path.relative(dataDir, filePath),
         bytes: 0,
         missing: true
       };
     }
     return {
-      path: filePath,
+      path: path.relative(dataDir, filePath),
       error: String(error?.message ?? error)
     };
   }
@@ -131,8 +126,8 @@ function startDevApp() {
     windowsHide: true
   });
 
-  child.stdout.on("data", (chunk) => appendOutput("stdout", chunk));
-  child.stderr.on("data", (chunk) => appendOutput("stderr", chunk));
+  relayBenchmarkLog(child.stdout, stdout);
+  relayBenchmarkLog(child.stderr, stderr);
 }
 
 async function stopDevApp() {
@@ -239,7 +234,7 @@ async function waitForThumbnailCacheIdle(client, timeoutMs = 10 * 60_000) {
     await delay(1_000);
   }
   throw new Error(
-    `Timed out waiting for thumbnail cache to go idle: ${JSON.stringify(lastStats)}`
+    `Timed out waiting for thumbnail cache to go idle: ${benchmarkJson(lastStats)}`
   );
 }
 
@@ -266,7 +261,7 @@ async function waitForThumbnailTaskDrain(client, timeoutMs = 10 * 60_000) {
     await delay(1_000);
   }
   throw new Error(
-    `Timed out waiting for thumbnail tasks to drain: ${JSON.stringify(lastActiveTasks)}`
+    `Timed out waiting for thumbnail tasks to drain: ${benchmarkJson(lastActiveTasks)}`
   );
 }
 
@@ -477,7 +472,7 @@ class CdpClient {
     } else if (message.method === "Network.loadingFinished") {
       this.requestUrls.delete(message.params.requestId);
     } else if (message.method === "Runtime.exceptionThrown") {
-      consoleErrors.push(message.params?.exceptionDetails?.exception?.description ?? JSON.stringify(message.params));
+      consoleErrors.push(message.params?.exceptionDetails?.exception?.description ?? benchmarkJson(message.params));
     } else if (message.method === "Log.entryAdded") {
       const entry = message.params?.entry;
       if (entry?.level === "error") consoleErrors.push(entry.text);
@@ -529,7 +524,7 @@ async function evaluate(client, expression, timeoutMs = 30_000) {
     },
     timeoutMs
   );
-  if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
+  if (result.exceptionDetails) throw new Error(benchmarkJson(result.exceptionDetails));
   return result.result?.value;
 }
 
@@ -577,7 +572,7 @@ async function waitFor(client, expression, timeoutMs = 60_000, label = expressio
     if (lastValue) return lastValue;
     await delay(250);
   }
-  throw new Error(`Timed out waiting for ${label}; last=${JSON.stringify(lastValue)}`);
+  throw new Error(`Timed out waiting for ${label}; last=${benchmarkJson(lastValue)}`);
 }
 
 async function installInstrumentation(client) {
@@ -585,9 +580,9 @@ async function installInstrumentation(client) {
     client,
     `(() => {
       if (
-        window.__artistsSweep?.installed &&
-        typeof window.__artistsSweepStart === "function" &&
-        typeof window.__artistsSweepFinish === "function"
+        window.__librarySweep?.installed &&
+        typeof window.__librarySweepStart === "function" &&
+        typeof window.__librarySweepFinish === "function"
       ) {
         return true;
       }
@@ -598,7 +593,7 @@ async function installInstrumentation(client) {
         fetches: [],
         longTasks: []
       };
-      window.__artistsSweep = state;
+      window.__librarySweep = state;
       const originalFetch = window.fetch.bind(window);
       window.fetch = async (...args) => {
         const id = state.nextFetchId++;
@@ -652,7 +647,7 @@ async function installInstrumentation(client) {
       } catch {
         state.longTaskObserver = null;
       }
-      window.__artistsSweepStart = (label) => {
+      window.__librarySweepStart = (label) => {
         state.opStart = {
           label,
           startedAt: performance.now(),
@@ -660,7 +655,7 @@ async function installInstrumentation(client) {
         };
         return state.opStart;
       };
-      window.__artistsSweepFinish = () => {
+      window.__librarySweepFinish = () => {
         const opStart = state.opStart ?? {
           label: "unknown",
           startedAt: performance.now(),
@@ -831,7 +826,7 @@ function optionalGridScrollActionResult(scrollResult) {
 async function runOperation(client, label, action, options = {}) {
   await installInstrumentation(client);
   const index = operationRecords.length + 1;
-  await evaluate(client, `window.__artistsSweepStart(${JSON.stringify(label)})`);
+  await evaluate(client, `window.__librarySweepStart(${JSON.stringify(label)})`);
   const startedAt = Date.now();
   let actionResult = null;
   let ok = true;
@@ -840,7 +835,7 @@ async function runOperation(client, label, action, options = {}) {
     actionResult = await action();
     if (options.requireAction && (actionResult?.ok === false || actionResult?.skipped === true)) {
       ok = false;
-      error = actionResult.reason ?? JSON.stringify(actionResult);
+      error = actionResult.reason ?? benchmarkJson(actionResult);
     }
     const shouldWaitForMedia = actionResult?.ok !== false && actionResult?.skipped !== true;
     if (options.waitVisible && shouldWaitForMedia) {
@@ -870,7 +865,7 @@ async function runOperation(client, label, action, options = {}) {
     error = String(cause);
   }
 
-  const metrics = await evaluate(client, "window.__artistsSweepFinish()");
+  const metrics = await evaluate(client, "window.__librarySweepFinish()");
   const elapsedMs = Date.now() - startedAt;
   const longTaskDurationMs = Math.round(metrics.longTasks.reduce((sum, item) => sum + item.duration, 0));
   const thresholdMs = operationThreshold(label);
@@ -897,7 +892,7 @@ async function runOperation(client, label, action, options = {}) {
   operationRecords.push(record);
   if (!ok) failures.push(record);
   console.log(
-    `[artists-sweep] ${String(index).padStart(3, "0")} ${ok ? "OK" : "FAIL"} ${slow ? "SLOW" : "    "} ${elapsedMs}ms ${label}`
+    `[large-library-sweep] ${String(index).padStart(3, "0")} ${ok ? "OK" : "FAIL"} ${slow ? "SLOW" : "    "} ${elapsedMs}ms ${label}`
   );
   if (!ok || index % 10 === 0) {
     await writePartialSummary();
@@ -933,9 +928,9 @@ function reconcileVisibleReadyWithFinalDom(actionResult, dom) {
 
 async function writePartialSummary() {
   try {
-    await writeFile(summaryPath, JSON.stringify(buildSummary(failures.length === 0), null, 2));
+    await writeFile(summaryPath, benchmarkJson(buildSummary(failures.length === 0)));
   } catch (error) {
-    console.warn(`[artists-sweep] failed to write partial summary: ${String(error)}`);
+    console.warn(`[large-library-sweep] failed to write partial summary: ${benchmarkText(error)}`);
   }
 }
 
@@ -1018,7 +1013,7 @@ function visibleReadyExpression() {
   return `(() => {
     const now = performance.now();
     const tileReadySelector = ${JSON.stringify(TILE_READY_SELECTOR)};
-    const pendingMediaPageFetches = (window.__artistsSweep?.fetches ?? []).filter((item) => item.pending && item.url.includes("/api/media?"));
+    const pendingMediaPageFetches = (window.__librarySweep?.fetches ?? []).filter((item) => item.pending && item.url.includes("/api/media?"));
     const grid = document.querySelector(".virtual-grid");
     const tiles = [...document.querySelectorAll(${JSON.stringify(MEDIA_TILE_SELECTOR)})].filter((tile) => {
       const rect = tile.getBoundingClientRect();
@@ -1179,7 +1174,7 @@ async function visibleMediaStatus(client) {
     client,
     `(() => {
       const now = performance.now();
-      const pendingMediaPageFetches = (window.__artistsSweep?.fetches ?? []).filter((item) => item.pending && item.url.includes("/api/media?"));
+      const pendingMediaPageFetches = (window.__librarySweep?.fetches ?? []).filter((item) => item.pending && item.url.includes("/api/media?"));
       const visibleTiles = [...document.querySelectorAll(${JSON.stringify(MEDIA_TILE_SELECTOR)})].filter((tile) => {
         const rect = tile.getBoundingClientRect();
         return rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < window.innerWidth;
@@ -1240,12 +1235,12 @@ async function ensureVisibleMediaTiles(client, seed) {
   status = await waitForAnyVisibleMedia(client, 600);
   if (status.ok) return { ok: true, source: "current-recursive-off", recursiveOff, status };
 
-  const rootResult = await selectArtistsRoot(client);
+  const rootResult = await selectBenchmarkRoot(client);
   if (!rootResult?.ok || !rootResult.rootId || !rootResult.rootFolderId) {
     return {
       ok: false,
       skipped: true,
-      reason: "Artists root is unavailable for indexed media selection",
+      reason: "Benchmark root is unavailable for indexed media selection",
       rootResult
     };
   }
@@ -1580,17 +1575,16 @@ async function clickTreeFolder(client, offset) {
   );
 }
 
-async function selectArtistsRoot(client) {
+async function selectBenchmarkRoot(client) {
+  const expectedName = path.basename(autoRoot);
   const rootSelection = await evaluate(
     client,
     `(() => {
       const rootItems = [...document.querySelectorAll('.tree-list > .tree-branch > .tree-item[data-depth="0"][data-root-id]')]
         .filter((node) => node instanceof HTMLElement);
       const rootItem =
-        rootItems.find((node) => (node.querySelector(".tree-label span")?.textContent || "").trim() === "Artists") ??
-        rootItems.find((node) => (node.querySelector(".tree-label span")?.textContent || "").includes("Artists")) ??
-        rootItems[0] ??
-        null;
+        rootItems.find((node) => (node.querySelector(".tree-label span")?.textContent || "").trim() === ${JSON.stringify(expectedName)}) ??
+        (rootItems.length === 1 ? rootItems[0] : null);
       const rootLabel = rootItem?.querySelector(".tree-label") ?? null;
       if (!(rootItem instanceof HTMLElement) || !(rootLabel instanceof HTMLElement)) {
         return { ok: false, reason: "no top-level root label" };
@@ -1666,7 +1660,7 @@ async function selectArtistsRoot(client) {
     }
     if (!lastSelection?.selected) {
       throw new Error(
-        `Timed out waiting for Artists top-level root selected; last=${JSON.stringify(lastSelection)}`
+        `Timed out waiting for Benchmark top-level root selected; last=${benchmarkJson(lastSelection)}`
       );
     }
     await delay(350);
@@ -1676,7 +1670,7 @@ async function selectArtistsRoot(client) {
   return rootSelection;
 }
 
-async function waitForArtistsRootSubfolders(client, timeoutMs = 5_000) {
+async function waitForBenchmarkRootSubfolders(client, timeoutMs = 5_000) {
   return await waitFor(
     client,
     `(() => {
@@ -1684,13 +1678,13 @@ async function waitForArtistsRootSubfolders(client, timeoutMs = 5_000) {
       return Boolean(selectedRoot) && document.querySelectorAll('.subfolder-card').length > 0;
     })()`,
     timeoutMs,
-    "Artists root selected with subfolder cards"
+    "Benchmark root selected with subfolder cards"
   );
 }
 
-async function ensureArtistsRootSubfolderContext(client) {
+async function ensureBenchmarkRootSubfolderContext(client) {
   await ensureLibrary(client);
-  const rootResult = await selectArtistsRoot(client);
+  const rootResult = await selectBenchmarkRoot(client);
   const initialTopScroll = await scrollGridToRatio(client, 0);
   let lastContext = null;
   const deadline = Date.now() + 12_000;
@@ -1741,7 +1735,7 @@ async function ensureArtistsRootSubfolderContext(client) {
     await delay(250);
   }
   if (!lastContext?.ready) {
-    throw new Error(`Timed out waiting for Artists root subfolder context; last=${JSON.stringify(lastContext)}`);
+    throw new Error(`Timed out waiting for Benchmark root subfolder context; last=${benchmarkJson(lastContext)}`);
   }
   const expanded = await evaluate(
     client,
@@ -1758,7 +1752,7 @@ async function ensureArtistsRootSubfolderContext(client) {
   if (expanded?.clicked) {
     await delay(250);
   }
-  await waitForArtistsRootSubfolders(client, 12_000);
+  await waitForBenchmarkRootSubfolders(client, 12_000);
   return { rootResult, topScroll: initialTopScroll, context: lastContext, expanded };
 }
 
@@ -1957,7 +1951,7 @@ async function expandSubfolderHierarchy(client, offset) {
 
   let rootContext = null;
   try {
-    rootContext = await ensureArtistsRootSubfolderContext(client);
+    rootContext = await ensureBenchmarkRootSubfolderContext(client);
   } catch (cause) {
     return {
       ok: false,
@@ -1967,14 +1961,14 @@ async function expandSubfolderHierarchy(client, offset) {
     };
   }
   const toggleResult = await setRecursiveChildContents(client, true);
-  const rootContentReady = await waitForArtistsRootSubfolders(client).then(
+  const rootContentReady = await waitForBenchmarkRootSubfolders(client).then(
     () => ({ ok: true }),
     (cause) => ({ ok: false, reason: String(cause) })
   );
   if (!rootContentReady.ok) {
     return {
       ok: false,
-      reason: rootContentReady.reason ?? "Artists root subfolder cards were not ready",
+      reason: rootContentReady.reason ?? "Benchmark root subfolder cards were not ready",
       currentResult,
       rootContext,
       toggleResult,
@@ -1982,7 +1976,7 @@ async function expandSubfolderHierarchy(client, offset) {
     };
   }
   await scrollGridToRatio(client, 0);
-  await waitForArtistsRootSubfolders(client).catch(() => undefined);
+  await waitForBenchmarkRootSubfolders(client).catch(() => undefined);
   const rootResult = await attemptExpand(true);
   if (rootResult.ok) return rootResult;
   return {
@@ -2213,9 +2207,9 @@ async function runSweep(client) {
     })`);
   }, { waitVisible: true, visibleTimeoutMs: 2500 });
 
-  await runOperation(client, "artists root recursive child contents on: initial total directory", async () => {
+  await runOperation(client, "benchmark root recursive child contents on: initial total directory", async () => {
     await ensureLibrary(client);
-    const rootContext = await ensureArtistsRootSubfolderContext(client);
+    const rootContext = await ensureBenchmarkRootSubfolderContext(client);
     const toggleResult = await setRecursiveChildContents(client, true);
     return { ok: toggleResult?.ok !== false, rootContext, toggleResult };
   }, { requireAction: true, waitVisible: true, visibleTimeoutMs: 3500 });
@@ -2298,7 +2292,7 @@ function buildFocusedOperationFactories(client) {
 
   add(45, async (i) => runOperation(client, `recursive child contents deep scroll ${i}`, async () => {
     await ensureLibrary(client);
-    const rootContext = await ensureArtistsRootSubfolderContext(client);
+    const rootContext = await ensureBenchmarkRootSubfolderContext(client);
     const toggleResult = await setRecursiveChildContents(client, true);
     await setLayout(client, i % 2 === 0 ? "Adaptive" : "Waterfall");
     const scrollResult = i % 3 === 0
@@ -2308,9 +2302,9 @@ function buildFocusedOperationFactories(client) {
     return { ok: scrollAction.ok, rootContext, toggleResult, scrollAction, scrollResult };
   }, { requireAction: true, waitVisible: true, visibleTimeoutMs: 3500 }));
 
-  add(35, async (i) => runOperation(client, `artists root recursive total deep scroll ${i}`, async () => {
+  add(35, async (i) => runOperation(client, `benchmark root recursive total deep scroll ${i}`, async () => {
     await ensureLibrary(client);
-    const rootContext = await ensureArtistsRootSubfolderContext(client);
+    const rootContext = await ensureBenchmarkRootSubfolderContext(client);
     const toggleResult = await setRecursiveChildContents(client, true);
     await setLayout(client, i % 2 === 0 ? "Adaptive" : "Waterfall");
     const scrollResult = i % 2 === 0
@@ -2392,14 +2386,14 @@ function buildFocusedOperationFactories(client) {
 
   add(15, async (i) => runOperation(client, `toggle recursive child contents ${i}`, async () => {
     await ensureLibrary(client);
-    const rootContext = await ensureArtistsRootSubfolderContext(client);
+    const rootContext = await ensureBenchmarkRootSubfolderContext(client);
     const toggleResult = await setRecursiveChildContents(client, i % 2 === 0);
     return { ok: toggleResult?.ok !== false, rootContext, toggleResult };
   }, { requireAction: true, waitVisible: true, visibleTimeoutMs: 3500 }));
 
   add(25, async (i) => runOperation(client, `subfolder hierarchy expand ${i}`, async () => {
     await ensureLibrary(client);
-    await ensureArtistsRootSubfolderContext(client);
+    await ensureBenchmarkRootSubfolderContext(client);
     await setRecursiveChildContents(client, true);
     await setLayout(client, i % 2 === 0 ? "Adaptive" : "Waterfall");
     return await expandSubfolderHierarchy(client, i);
@@ -2407,7 +2401,7 @@ function buildFocusedOperationFactories(client) {
 
   add(10, async (i) => runOperation(client, `empty subfolder has no expand button ${i}`, async () => {
     await ensureLibrary(client);
-    await ensureArtistsRootSubfolderContext(client);
+    await ensureBenchmarkRootSubfolderContext(client);
     await setRecursiveChildContents(client, true);
     await delay(1200);
     return await verifyEmptySubfolderExpandButtons(client);
@@ -2601,7 +2595,7 @@ function validateCoverage(coverage) {
     "waterfall deep scroll",
     "grid deep scroll",
     "list deep scroll",
-    "artists root recursive total deep scroll",
+    "benchmark root recursive total deep scroll",
     "tree directory deep scroll and switch",
     "tree directory scrollbar drag",
     "subfolder hierarchy expand",
@@ -2646,10 +2640,8 @@ function buildSummary(ok) {
   return {
     run: {
       ok: runOk,
-      root: autoRoot,
-      launchCommand: startDesktopCommand,
-      dataDir,
-      dbPath,
+      root: "[media]",
+      launchCommand: path.basename(startDesktopCommand),
       debugPort,
       targetOperationCount,
       actualOperationCount: operationRecords.length,
@@ -2682,7 +2674,7 @@ function buildSummary(ok) {
       previewNavigation: statsFor(/preview next|preview previous/i),
       layoutSwitch: statsFor(/layout/i),
       adaptiveWaterfallFolderSwitch: statsFor(/adaptive cross-tree folder switch|waterfall cross-tree folder switch/i),
-      recursiveDeepScroll: statsFor(/recursive child contents deep scroll|artists root recursive total deep scroll/i),
+      recursiveDeepScroll: statsFor(/recursive child contents deep scroll|benchmark root recursive total deep scroll/i),
       treeDirectory: statsFor(/tree directory/i),
       scrollbarDrag: statsFor(/scrollbar drag/i),
       visibleThumbnailWait: summarizeActionWait("visibleReady"),
@@ -2709,8 +2701,8 @@ function buildSummary(ok) {
     consoleErrors,
     networkProblems,
     operationRecords,
-    stdoutPath,
-    stderrPath
+    stdoutPath: path.relative(root, stdoutPath),
+    stderrPath: path.relative(root, stderrPath)
   };
 }
 
@@ -2794,14 +2786,15 @@ try {
     failures.push(`unexpected network failures: ${unexpectedNetworkProblems.length}`);
   }
   const summary = buildSummary(failures.length === 0);
-  await writeFile(summaryPath, JSON.stringify(summary, null, 2));
-  console.log(`Artists million desktop sweep complete. Summary: ${summaryPath}`);
+  await writeFile(summaryPath, benchmarkJson(summary));
+  console.log(`Large library desktop sweep complete. Summary: ${path.relative(root, summaryPath)}`);
   if (!summary.run.ok) process.exitCode = 1;
 } catch (error) {
-  failures.push(String(error));
+  failures.push(benchmarkText(error));
   const summary = buildSummary(false);
-  await writeFile(summaryPath, JSON.stringify(summary, null, 2));
-  throw error;
+  await writeFile(summaryPath, benchmarkJson(summary));
+  console.error(benchmarkText(error));
+  process.exitCode = 1;
 } finally {
   await stopDevApp();
 }

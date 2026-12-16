@@ -78,7 +78,7 @@ const migratedHostHarnesses = [
   [read("tools/bench/browsing/real-load-test.mts"), "real-load harness"],
   [read("tools/bench/browsing/real-hot-loop-test.mts"), "real-hot-loop harness"],
   [read("tools/bench/browsing/desktop-interaction-test.mjs"), "desktop interaction harness"],
-  [read("tools/bench/browsing/artists-million-desktop-sweep.mjs"), "Artists sweep harness"],
+  [read("tools/bench/browsing/large-library-desktop-sweep.mjs"), "Benchmark sweep harness"],
   [read("tests/visual/desktop-ui-regression.mjs"), "desktop visual harness"],
   [read("tests/visual/desktop-ui-exhaustive-interaction-sweep.mjs"), "desktop interaction sweep"],
   [managedLibraryBench, "managed Library lifecycle benchmark"]

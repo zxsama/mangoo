@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,7 +11,7 @@ import {
 } from "../dev/managed-library-harness.mjs";
 
 const root = process.cwd();
-const token = "managed-library-lifecycle-bench";
+const token = randomUUID();
 const addr = process.env.MANGOO_LIBRARY_BENCH_ADDR ?? "127.0.0.1:47421";
 const baseUrl = `http://${addr}/api`;
 const output = process.env.MANGOO_LIBRARY_BENCH_OUTPUT ?? path.join(root, ".tmp", "bench", "managed-library-lifecycle.json");
@@ -119,7 +120,7 @@ async function main() {
     const afterIdle = processSample(core.pid);
     const report = {
       capturedAtUtc: new Date().toISOString(),
-      environment: { platform: process.platform, arch: process.arch, node: process.version, corePath, sampleMedia: 100, idleWindowMs },
+      environment: { platform: process.platform, arch: process.arch, node: process.version, coreBinary: path.basename(corePath), sampleMedia: 100, idleWindowMs },
       firstCreationMs,
       librarySwitch: { samples: switchMs.length, p50Ms: percentile(switchMs, 0.5), p95Ms: percentile(switchMs, 0.95), maxMs: Math.max(...switchMs) },
       browseHotPath: { samples: browseMs.length, p50Ms: percentile(browseMs, 0.5), p95Ms: percentile(browseMs, 0.95), maxMs: Math.max(...browseMs) },

@@ -2,11 +2,11 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 
 const root = process.cwd();
-const scriptPath = path.join(root, "tools", "bench", "browsing", "artists-million-desktop-sweep.mjs");
+const scriptPath = path.join(root, "tools", "bench", "browsing", "large-library-desktop-sweep.mjs");
 const script = readFileSync(scriptPath, "utf8");
 
 function fail(message) {
-  console.error(`[validate-artists-sweep] ${message}`);
+  console.error(`[validate-large-library-sweep] ${message}`);
   process.exit(1);
 }
 
@@ -19,7 +19,7 @@ for (const label of [
   "waterfall deep scroll",
   "grid deep scroll",
   "list deep scroll",
-  "artists root recursive total deep scroll",
+  "benchmark root recursive total deep scroll",
   "tree directory deep scroll and switch",
   "tree directory scrollbar drag",
   "subfolder hierarchy expand",
@@ -54,32 +54,32 @@ if (!/options\.requireAction\s*&&\s*\(\s*actionResult\?\.ok\s*===\s*false\s*\|\|
   fail("requireAction operations must treat skipped actions as failures");
 }
 
-if (!/async function ensureArtistsRootSubfolderContext\(client\)/.test(script)) {
-  fail("sweep must have a shared Artists root subfolder precondition helper");
+if (!/async function ensureBenchmarkRootSubfolderContext\(client\)/.test(script)) {
+  fail("sweep must have a shared Benchmark root subfolder precondition helper");
 }
 
 if (
-  !/async function ensureArtistsRootSubfolderContext\(client\)[\s\S]*?ensureLibrary\(client\)[\s\S]*?scrollGridToRatio\(client,\s*0\)[\s\S]*?rootLabel\.click\(\)[\s\S]*?document\.querySelector\("\.subfolder-strip"\)[\s\S]*?selected\s*&&\s*Boolean\(strip\)/.test(
+  !/async function ensureBenchmarkRootSubfolderContext\(client\)[\s\S]*?ensureLibrary\(client\)[\s\S]*?scrollGridToRatio\(client,\s*0\)[\s\S]*?rootLabel\.click\(\)[\s\S]*?document\.querySelector\("\.subfolder-strip"\)[\s\S]*?selected\s*&&\s*Boolean\(strip\)/.test(
     script
   )
 ) {
-  fail("Artists root subfolder precondition must close preview, retry root selection, scroll to top, and verify the subfolder strip");
+  fail("Benchmark root subfolder precondition must close preview, retry root selection, scroll to top, and verify the subfolder strip");
 }
 
 if (
-  !/ensureArtistsRootSubfolderContext\(client\)[\s\S]*?setRecursiveChildContents\(client,\s*true\)[\s\S]*?artists root recursive total deep scroll/.test(
+  !/ensureBenchmarkRootSubfolderContext\(client\)[\s\S]*?setRecursiveChildContents\(client,\s*true\)[\s\S]*?benchmark root recursive total deep scroll/.test(
     script
   )
 ) {
-  fail("Artists root recursive deep-scroll operations must wait for root subfolder cards before toggling recursive contents");
+  fail("Benchmark root recursive deep-scroll operations must wait for root subfolder cards before toggling recursive contents");
 }
 
 if (
-  !/`subfolder hierarchy expand \$\{i\}`[\s\S]*?ensureArtistsRootSubfolderContext\(client\)[\s\S]*?\},\s*\{\s*requireAction:\s*true/.test(
+  !/`subfolder hierarchy expand \$\{i\}`[\s\S]*?ensureBenchmarkRootSubfolderContext\(client\)[\s\S]*?\},\s*\{\s*requireAction:\s*true/.test(
     script
   )
 ) {
-  fail("subfolder hierarchy expand must be a required action after the Artists root subfolder context is ready");
+  fail("subfolder hierarchy expand must be a required action after the Benchmark root subfolder context is ready");
 }
 
 if (
@@ -121,19 +121,19 @@ if (
   fail("clickVisibleTile must retry briefly because virtualized media can rerender between visible-ready and click");
 }
 
-const selectArtistsRootMatch = script.match(
-  /async function selectArtistsRoot\(client\) \{[\s\S]*?\n\}/
+const selectBenchmarkRootMatch = script.match(
+  /async function selectBenchmarkRoot\(client\) \{[\s\S]*?\n\}/
 );
-const selectArtistsRootSource = selectArtistsRootMatch?.[0] ?? "";
+const selectBenchmarkRootSource = selectBenchmarkRootMatch?.[0] ?? "";
 if (
-  !selectArtistsRootSource.includes("data-root-id") ||
-  !selectArtistsRootSource.includes("data-folder-id") ||
-  !selectArtistsRootSource.includes("lastSelection") ||
-  !selectArtistsRootSource.includes("rootSelection")
+  !selectBenchmarkRootSource.includes("data-root-id") ||
+  !selectBenchmarkRootSource.includes("data-folder-id") ||
+  !selectBenchmarkRootSource.includes("lastSelection") ||
+  !selectBenchmarkRootSource.includes("rootSelection")
 ) {
   fail(
-    "selectArtistsRoot must retry and verify the selected top-level root by data-root-id/data-folder-id, not by label text alone"
+    "selectBenchmarkRoot must retry and verify the selected top-level root by data-root-id/data-folder-id, not by label text alone"
   );
 }
 
-console.log("[validate-artists-sweep] ok");
+console.log("[validate-large-library-sweep] ok");

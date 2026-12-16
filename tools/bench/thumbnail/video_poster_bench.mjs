@@ -1,3 +1,4 @@
+import { benchmarkText, sampleFile } from "../benchmark-privacy.mjs";
 import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import path from "node:path";
@@ -90,7 +91,7 @@ async function processVideo(file) {
   const source = await stat(file);
   const poster = await stat(output);
   return {
-    file,
+    file: sampleFile(file),
     sourceBytes: source.size,
     outputBytes: poster.size,
     ms: performance.now() - started
@@ -131,6 +132,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(error);
+  console.error(benchmarkText(error));
   process.exitCode = 1;
 });

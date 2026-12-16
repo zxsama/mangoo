@@ -1,64 +1,66 @@
+import { benchmarkJson, requireBenchmarkRoot, sweepEnvironment } from "../benchmark-privacy.mjs";
 import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 
+const sweepEnv = sweepEnvironment();
 const root = path.resolve(import.meta.dirname, "..", "..", "..");
-const sweepScript = path.join(root, "tools", "bench", "browsing", "artists-million-desktop-sweep.mjs");
+const sweepScript = path.join(root, "tools", "bench", "browsing", "large-library-desktop-sweep.mjs");
 const sweepSummaryPath = path.join(
   root,
   ".tmp",
   "visual-check",
   "logs",
-  "artists-million-desktop-sweep-summary.json"
+  "large-library-desktop-sweep-summary.json"
 );
 const resultsDir = path.join(root, "tools", "bench", "thumbnail", "results");
-const defaultArtistsRoot = process.env.MANGOO_ARTISTS_SWEEP_ROOT ?? "Y:\\Repository\\Billfish\\Artists";
-const defaultOperationCount = process.env.MANGOO_ARTISTS_SWEEP_OPERATION_COUNT ?? "500";
-const defaultWebUrl = process.env.MANGOO_ARTISTS_SWEEP_WEB_URL ?? "http://127.0.0.1:5181";
-const defaultDebugPort = Number(process.env.MANGOO_ARTISTS_SWEEP_DEBUG_PORT ?? "9251");
+const defaultBenchmarkRoot = requireBenchmarkRoot("MANGOO_BROWSE_SWEEP_ROOT", sweepEnv);
+const defaultOperationCount = sweepEnv.MANGOO_BROWSE_SWEEP_OPERATION_COUNT ?? "500";
+const defaultWebUrl = sweepEnv.MANGOO_BROWSE_SWEEP_WEB_URL ?? "http://127.0.0.1:5181";
+const defaultDebugPort = Number(sweepEnv.MANGOO_BROWSE_SWEEP_DEBUG_PORT ?? "9251");
 const scenarioDebugPortBase = defaultDebugPort + 10;
 const runId = new Date().toISOString().replace(/[:.]/g, "-");
 const sharedHotCacheDataDir = path.join(
   root,
   ".tmp",
   "visual-check",
-  `data-artists-million-cold-hot-${runId}`
+  `data-large-library-cold-hot-${runId}`
 );
 const warmSeenFileIdsPath = path.join(
   root,
   ".tmp",
   "visual-check",
-  `artists-million-seen-file-ids-${runId}.json`
+  `large-library-seen-file-ids-${runId}.json`
 );
 
 const scenarios = [
   {
     name: "cold-cache",
     env: {
-      MANGOO_ARTISTS_SWEEP_DATA_DIR: sharedHotCacheDataDir,
-      MANGOO_ARTISTS_SWEEP_RESET_DB: "1",
-      MANGOO_ARTISTS_SWEEP_THUMBNAIL_CACHE_MODE: "clear",
-      MANGOO_ARTISTS_SWEEP_OPERATION_COUNT: defaultOperationCount
+      MANGOO_BROWSE_SWEEP_DATA_DIR: sharedHotCacheDataDir,
+      MANGOO_BROWSE_SWEEP_RESET_DB: "1",
+      MANGOO_BROWSE_SWEEP_THUMBNAIL_CACHE_MODE: "clear",
+      MANGOO_BROWSE_SWEEP_OPERATION_COUNT: defaultOperationCount
     }
   },
   {
     name: "warm-seen-thumbnails",
     env: {
-      MANGOO_ARTISTS_SWEEP_DATA_DIR: sharedHotCacheDataDir,
-      MANGOO_ARTISTS_SWEEP_RESET_DB: "0",
-      MANGOO_ARTISTS_SWEEP_THUMBNAIL_CACHE_MODE: "warmSeen",
-      MANGOO_ARTISTS_SWEEP_WARM_FILE_IDS_PATH: warmSeenFileIdsPath,
-      MANGOO_ARTISTS_SWEEP_OPERATION_COUNT: "0"
+      MANGOO_BROWSE_SWEEP_DATA_DIR: sharedHotCacheDataDir,
+      MANGOO_BROWSE_SWEEP_RESET_DB: "0",
+      MANGOO_BROWSE_SWEEP_THUMBNAIL_CACHE_MODE: "warmSeen",
+      MANGOO_BROWSE_SWEEP_WARM_FILE_IDS_PATH: warmSeenFileIdsPath,
+      MANGOO_BROWSE_SWEEP_OPERATION_COUNT: "0"
     }
   },
   {
     name: "hot-cache",
     env: {
-      MANGOO_ARTISTS_SWEEP_DATA_DIR: sharedHotCacheDataDir,
-      MANGOO_ARTISTS_SWEEP_RESET_DB: "0",
-      MANGOO_ARTISTS_SWEEP_THUMBNAIL_CACHE_MODE: "none",
-      MANGOO_ARTISTS_SWEEP_OPERATION_COUNT: defaultOperationCount
+      MANGOO_BROWSE_SWEEP_DATA_DIR: sharedHotCacheDataDir,
+      MANGOO_BROWSE_SWEEP_RESET_DB: "0",
+      MANGOO_BROWSE_SWEEP_THUMBNAIL_CACHE_MODE: "none",
+      MANGOO_BROWSE_SWEEP_OPERATION_COUNT: defaultOperationCount
     }
   }
 ];
@@ -66,9 +68,9 @@ const scenarios = [
 async function runScenario(scenario, index) {
   const env = {
     ...process.env,
-    MANGOO_ARTISTS_SWEEP_ROOT: defaultArtistsRoot,
-    MANGOO_ARTISTS_SWEEP_WEB_URL: defaultWebUrl,
-    MANGOO_ARTISTS_SWEEP_DEBUG_PORT: String(scenarioDebugPortBase + index),
+    MANGOO_BROWSE_SWEEP_ROOT: defaultBenchmarkRoot,
+    MANGOO_BROWSE_SWEEP_WEB_URL: defaultWebUrl,
+    MANGOO_BROWSE_SWEEP_DEBUG_PORT: String(scenarioDebugPortBase + index),
     ...scenario.env
   };
   await new Promise((resolve, reject) => {
@@ -93,10 +95,10 @@ async function runScenario(scenario, index) {
     resultsDir,
     `persistent-cache-pressure-${scenario.name}.json`
   );
-  await writeFile(scenarioSummaryPath, JSON.stringify(summary, null, 2));
+  await writeFile(scenarioSummaryPath, benchmarkJson(summary));
   return {
     name: scenario.name,
-    summaryPath: scenarioSummaryPath,
+    summaryPath: path.relative(root, scenarioSummaryPath),
     summary
   };
 }
@@ -118,7 +120,7 @@ for (const [index, scenario] of scenarios.entries()) {
 
 const report = {
   generatedAtUtc: new Date().toISOString(),
-  root: defaultArtistsRoot,
+  root: "[media]",
   scenarios: scenarioResults.map((result) => ({
     name: result.name,
     summaryPath: result.summaryPath,
@@ -131,4 +133,4 @@ const report = {
 
 const reportPath = path.join(resultsDir, "persistent-cache-pressure-summary.json");
 await writeFile(reportPath, JSON.stringify(report, null, 2));
-console.log(`Persistent cache pressure harness complete. Summary: ${reportPath}`);
+console.log(`Persistent cache pressure harness complete. Summary: ${path.relative(root, reportPath)}`);

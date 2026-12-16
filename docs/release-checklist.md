@@ -106,8 +106,8 @@ that `apps/desktop/dist/preload.cjs` exists and is loaded by the BrowserWindow.
 ### 2.2 Disclosure-scan real outputs benchmark
 
 Run this smoke before release candidates that touch root scanning, folder
-disclosure, thumbnail priority, or preview loading. It uses a clean temporary DB
-and the real Stable Diffusion outputs directory by default:
+disclosure, thumbnail priority, or preview loading. Set `MANGOO_BENCH_ROOT` to a
+controlled media tree in the current shell. The test creates a temporary database.
 
 ```bash
 node --experimental-strip-types tools/bench/browsing/real-load-test.mts
@@ -115,8 +115,8 @@ node --experimental-strip-types tools/bench/browsing/real-load-test.mts
 
 Expected:
 
-- The source directory is `G:\AI_Painter\stable-diffusion\stable-diffusion-webui\outputs`
-  unless `MANGOO_REAL_LOAD_ROOT` overrides it.
+- `MANGOO_REAL_LOAD_ROOT` overrides `MANGOO_BENCH_ROOT`. The script stops before
+  launching Core if neither variable identifies an accessible directory.
 - The script reports add-root to first visible media timing before scan
   completion when the real tree is large enough for an active-scan observation.
 - Switching between media-bearing folders returns scoped media while the scan is

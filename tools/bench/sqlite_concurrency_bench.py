@@ -195,7 +195,7 @@ def main() -> None:
         grouped.setdefault(name, []).append(value)
 
     result = {
-        "db": str(args.db),
+        "db": "[benchmark-database]",
         "readers": args.readers,
         "writes": args.writes,
         "write_batch_size": args.batch_size,

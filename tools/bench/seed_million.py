@@ -21,7 +21,7 @@ for name, _ in idx:
 n_small_folders = 1000
 total_folders = 2 + n_small_folders
 c.execute("DELETE FROM roots"); c.execute("DELETE FROM folders")
-c.execute("INSERT INTO roots(id,path,display_name,enabled,created_at,last_scan_at,active_scan_generation) VALUES (1,'D:/MillionLib','MillionLib',1,?,?,NULL)", (base, base))
+c.execute("INSERT INTO roots(id,path,display_name,enabled,created_at,last_scan_at,active_scan_generation) VALUES (1,'fixtures/million','MillionLib',1,?,?,NULL)", (base, base))
 folders = [(1, 1, None, '', 'roothash', base, 'active', base)]
 for fid in range(2, total_folders + 1):
     folders.append((fid, 1, 1, f'folder_{fid:05d}', f'{fid:016x}', base, 'active', base))

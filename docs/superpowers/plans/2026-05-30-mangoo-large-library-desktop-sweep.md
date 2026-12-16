@@ -1,8 +1,8 @@
-# Mangoo Artists Million Desktop Sweep Implementation Plan
+# Mangoo Large Library Desktop Sweep Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Run a real Electron desktop sweep against `Y:\Repository\Billfish\Artists` with 200 deterministic browsing operations, measure folder/media/preview responsiveness, and fix measured bottlenecks.
+**Goal:** Run a real Electron desktop sweep against `<large-media-library>` with 200 deterministic browsing operations, measure folder/media/preview responsiveness, and fix measured bottlenecks.
 
 **Architecture:** Reuse the existing Electron dev harness pattern: isolated SQLite DB, isolated Electron user-data dir, `MANGOO_AUTO_ADD_ROOT`, and CDP remote debugging. The sweep records every operation with elapsed time, long-task data, DOM state, and Core API timing so bottlenecks can be traced to UI rendering, Core paging, scan/disclosure, thumbnail generation, or preview loading.
 
@@ -10,23 +10,23 @@
 
 ---
 
-### Task 1: Add The Artists Desktop Sweep Harness
+### Task 1: Add The Benchmark Desktop Sweep Harness
 
 **Files:**
-- Create: `tools/dev/artists-million-desktop-sweep.mjs`
-- Output: `.tmp/visual-check/logs/artists-million-desktop-sweep-summary.json`
-- Output: `.tmp/visual-check/logs/artists-million-desktop-sweep.stdout.log`
-- Output: `.tmp/visual-check/logs/artists-million-desktop-sweep.stderr.log`
+- Create: `tools/dev/large-library-desktop-sweep.mjs`
+- Output: `.tmp/visual-check/logs/large-library-desktop-sweep-summary.json`
+- Output: `.tmp/visual-check/logs/large-library-desktop-sweep.stdout.log`
+- Output: `.tmp/visual-check/logs/large-library-desktop-sweep.stderr.log`
 
 - [ ] **Step 1: Write the harness**
 
 Create a Node script that:
 
 ```js
-const autoRoot = process.env.MANGOO_ARTISTS_SWEEP_ROOT ?? "Y:\\Repository\\Billfish\\Artists";
-const targetOperationCount = Number(process.env.MANGOO_ARTISTS_SWEEP_OPERATION_COUNT ?? 200);
-const webUrl = process.env.MANGOO_ARTISTS_SWEEP_WEB_URL ?? "http://127.0.0.1:5181";
-const debugPort = Number(process.env.MANGOO_ARTISTS_SWEEP_DEBUG_PORT ?? 9251);
+const autoRoot = requireBenchmarkRoot("MANGOO_BROWSE_SWEEP_ROOT");
+const targetOperationCount = Number(process.env.MANGOO_BROWSE_SWEEP_OPERATION_COUNT ?? 200);
+const webUrl = process.env.MANGOO_BROWSE_SWEEP_WEB_URL ?? "http://127.0.0.1:5181";
+const debugPort = Number(process.env.MANGOO_BROWSE_SWEEP_DEBUG_PORT ?? 9251);
 ```
 
 It must start `npm run dev` with:
@@ -121,7 +121,7 @@ document.querySelector(".central-preview-stage") is missing after preview open
 Run:
 
 ```powershell
-node tools/dev/artists-million-desktop-sweep.mjs
+node tools/dev/large-library-desktop-sweep.mjs
 ```
 
 Expected before fixes: the script completes all 200 operations or fails with a summary pointing to the first operation that violates a threshold.
@@ -144,7 +144,7 @@ if scroll is slow -> inspect virtualization/windowed-layout path
 
 - [ ] **Step 2: Add a validator or focused regression probe**
 
-Add a static validator when the failure is a known contract regression, or keep the Artists sweep as the executable regression when the issue depends on real data.
+Add a static validator when the failure is a known contract regression, or keep the Benchmark sweep as the executable regression when the issue depends on real data.
 
 - [ ] **Step 3: Patch the root cause**
 
@@ -153,14 +153,14 @@ Use `apply_patch` for manual edits. Do not revert unrelated dirty files.
 ### Task 3: Verify And Report
 
 **Files:**
-- Read: `.tmp/visual-check/logs/artists-million-desktop-sweep-summary.json`
+- Read: `.tmp/visual-check/logs/large-library-desktop-sweep-summary.json`
 
 - [ ] **Step 1: Rerun the real desktop sweep**
 
 Run:
 
 ```powershell
-node tools/dev/artists-million-desktop-sweep.mjs
+node tools/dev/large-library-desktop-sweep.mjs
 ```
 
 Expected: 200 operation records, no failed operation, no renderer console errors.

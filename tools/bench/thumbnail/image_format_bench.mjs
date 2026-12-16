@@ -1,3 +1,4 @@
+import { benchmarkText, sampleFile } from "../benchmark-privacy.mjs";
 import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -104,7 +105,7 @@ async function encodeOne(item, format) {
 
   const buffer = await format.configure(pipeline).toBuffer();
   return {
-    file: item.file,
+    file: sampleFile(item.file),
     sourceBytes: item.sourceBytes,
     outputBytes: buffer.length,
     ms: performance.now() - started
@@ -167,7 +168,7 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(error);
+  console.error(benchmarkText(error));
   process.exitCode = 1;
 });
 

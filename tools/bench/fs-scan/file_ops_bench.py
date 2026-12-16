@@ -171,7 +171,7 @@ def verify(conn: sqlite3.Connection, root: Path) -> dict[str, object]:
     for file_id, name, status, rel_path in rows:
         path = root / rel_path / name
         if not path.exists():
-            mismatches.append({"file_id": file_id, "path": str(path), "status": status})
+            mismatches.append({"file_id": file_id, "status": status})
     op_counts = dict(conn.execute("SELECT operation || ':' || status, count(*) FROM file_operations GROUP BY operation, status").fetchall())
     return {
         "files": len(rows),

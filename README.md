@@ -61,3 +61,5 @@ npm test             # Adds Web integration, Rust formatting and workspace tests
 ```
 
 The first two levels run without Electron or Rust. Windows desktop appearance changes also need `npm run test:visual`, which opens real windows. See the [testing strategy](docs/testing-strategy.md) for focused runs, failure logs and release checks.
+
+Run `npm run check:privacy` to check source files, tests and reports for local paths and credentials before sharing. This check also runs in the fast level. Use relative paths and synthetic examples in the repository. Keep real media and raw diagnostics outside the files you share.
