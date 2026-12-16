@@ -30,7 +30,10 @@ const languageNames: Record<string, string> = {
   h: "C", hpp: "C++", glsl: "C", frag: "C", vert: "C", gradle: "Groovy", kts: "Kotlin",
   cfg: "Properties files", ini: "Properties files", toml: "TOML", cmake: "CMake", "cmakelists.txt": "CMake",
   dockerfile: "Dockerfile", containerfile: "Dockerfile", gemfile: "Ruby", rakefile: "Ruby",
-  mdx: "Markdown", patch: "diff", vue: "Vue", svelte: "HTML", astro: "HTML", proto: "ProtoBuf"
+  mdx: "Markdown", patch: "diff", vue: "Vue", svelte: "HTML", astro: "HTML", proto: "ProtoBuf",
+  asm: "Gas", hrl: "Erlang", ddl: "SQL", dml: "SQL", xslt: "XML", conf: "Properties files", latex: "LaTeX",
+  readme: "Markdown", changelog: "Markdown", ".editorconfig": "Properties files", ".eslintrc": "JSON",
+  ".clang-format": "YAML", ".clang-tidy": "YAML"
 };
 
 export function languageHint(name: string): string | undefined {

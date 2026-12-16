@@ -286,7 +286,8 @@ async function verifyDocuments() {
   const data = [
     { name: "example.ts", text: 'const title: string = "中文";' },
     { name: "index.html", text: '<h1>你好</h1><script>parent.alert(1)</script><form><input></form><img onerror="alert(2)">' },
-    { name: "invalid.url", text: "[InternetShortcut]\nURL=file:///invalid" }
+    { name: "invalid.url", text: "[InternetShortcut]\nURL=file:///invalid" },
+    { name: "build.CMD", text: "@echo off\nrem 源码预览" }
   ];
   let settled = 0, closed = 0;
   const waitFor = async (check: () => boolean, message: string) => {
@@ -327,6 +328,10 @@ async function verifyDocuments() {
     await show(2);
     await waitFor(() => !!document.querySelector(".cm-line"), "unusable shortcut falls back to source");
     ensure(!document.querySelector("iframe"), "unsupported protocols never navigate");
+    await show(3);
+    await waitFor(() => document.querySelector(".source-preview strong")?.textContent === "Windows 批处理"
+      && !!document.querySelector(".cm-line span"), "Windows script is highlighted without executing it");
+    ensure(!document.querySelector(".cm-search"), "new document starts with a closed search panel");
     await act(async () => { document.querySelector(".cm-content")!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" })); });
     ensure(closed === 1, "Escape closes document preview");
   } finally { window.fetch = priorFetch; }

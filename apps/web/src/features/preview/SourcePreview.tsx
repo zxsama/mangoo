@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { HighlightStyle, LanguageDescription, syntaxHighlighting } from "@codemirror/language";
-import { languages } from "@codemirror/language-data";
+import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
@@ -9,7 +8,7 @@ import type { TextPreviewResponse } from "@mangoo/core-client";
 import { copyText } from "../../core/desktop";
 import { Check, Code, Copy, Search } from "../../design/icons";
 import { LiquidGlassButton } from "../../design/liquid-glass";
-import { languageHint } from "./documentSource";
+import { sourceLanguage } from "./sourceLanguages";
 
 const syntaxColors = HighlightStyle.define([
   { tag: [tags.keyword, tags.modifier, tags.operatorKeyword], color: "#cfacfc" },
@@ -47,9 +46,7 @@ export default function SourcePreview({ fileName, content }: { fileName: string;
       ]
     });
     editor.current = view;
-    const hint = languageHint(fileName);
-    const description = hint ? LanguageDescription.matchLanguageName(languages, hint, false)
-      : LanguageDescription.matchFilename(languages, fileName);
+    const description = sourceLanguage(fileName);
     if (description) {
       void description.load().then(support => {
         if (disposed) return;
