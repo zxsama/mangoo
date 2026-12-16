@@ -15,6 +15,7 @@ import {
   type WebContents
 } from "electron";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promises as fsp } from "node:fs";
 import fsSync from "node:fs";
 import path from "node:path";
@@ -2660,7 +2661,11 @@ async function maybeAutoAddRoot(session: CoreSession): Promise<void> {
       desktopLogger.warn("main", `[mangoo] MANGOO_AUTO_ADD_ROOT addRoot failed (${response.status}): ${text}`);
     } else {
       const addedRoot = (await response.json()) as { rootId?: unknown };
-      desktopLogger.info("main", `[mangoo] auto-added root ${target}`);
+      const runId = isVisualHarnessEnabled() ? visualHarnessRunId() : null;
+      const receipt = runId
+        ? createHash("sha256").update(JSON.stringify([runId, target])).digest("hex").slice(0, 24)
+        : null;
+      desktopLogger.info("main", receipt ? `[mangoo] auto-added root ${receipt}` : "[mangoo] auto-added root");
       // The harness creates an empty Files root alongside Database. The
       // development harness adds an existing media tree instead; retire the
       // empty bootstrap root before the renderer loads so it opens the fixture

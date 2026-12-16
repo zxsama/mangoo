@@ -18,7 +18,7 @@ import {
   collectUnexpectedConsoleErrors,
   collectUnexpectedNetworkProblems
 } from "./network-diagnostics.mjs";
-import { collectStartupDiagnostics as parseStartupDiagnostics } from "./startup-diagnostics.mjs";
+import { collectStartupDiagnostics as parseStartupDiagnostics, hasControlledRootReceipt } from "./startup-diagnostics.mjs";
 
 const root = await resolveRepositoryRoot(import.meta.url);
 const visualRoot = path.join(root, ".tmp", "visual-check");
@@ -6480,7 +6480,7 @@ function collectRunDiagnostics(scenarioFailures = []) {
   const startupProblems = startup.startupProblems;
   const controlledRootStartup = {
     expectedRoot: mediaDir,
-    added: startupOutput.some((entry) => entry.text.includes(`[mangoo] auto-added root ${mediaDir}`)),
+    added: hasControlledRootReceipt(startupOutput, visualRunId, mediaDir),
     failureLines: startupProblems.filter((problem) => /MANGOO_AUTO_ADD_ROOT|auto-add|auto.?added root/i.test(problem.line))
   };
   const unknownConsoleWarnings = consoleWarnings.filter((warning) => !warning.known);

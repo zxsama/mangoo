@@ -13,7 +13,7 @@ import {
   collectUnexpectedConsoleErrors,
   collectUnexpectedPhaseAwareNetworkProblems
 } from "./network-diagnostics.mjs";
-import { collectStartupDiagnostics as parseStartupDiagnostics } from "./startup-diagnostics.mjs";
+import { collectStartupDiagnostics as parseStartupDiagnostics, hasControlledRootReceipt } from "./startup-diagnostics.mjs";
 
 const root = await resolveRepositoryRoot(import.meta.url);
 const visualRoot = path.join(root, ".tmp", "visual-check");
@@ -70,10 +70,9 @@ function collectStartupProblems() {
 }
 
 async function waitForControlledRootStartup(timeoutMs = 60_000) {
-  const expected = `[mangoo] auto-added root ${autoRoot}`;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (startupOutput.some((entry) => entry.text.includes(expected))) return;
+    if (hasControlledRootReceipt(startupOutput, visualRunId, autoRoot)) return;
     const startupProblems = collectStartupProblems();
     const rootFailure = startupProblems.find((problem) =>
       /MANGOO_AUTO_ADD_ROOT|auto-add|auto.?added root/i.test(problem.line)
@@ -81,7 +80,7 @@ async function waitForControlledRootStartup(timeoutMs = 60_000) {
     if (rootFailure) throw new Error(`Controlled root startup failed: ${rootFailure.line}`);
     await delay(100);
   }
-  throw new Error(`Timed out waiting for controlled root startup evidence: ${expected}`);
+  throw new Error("Timed out waiting for controlled root startup evidence");
 }
 
 function startDevApp() {

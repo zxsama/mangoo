@@ -19,7 +19,7 @@ import {
   collectUnexpectedPhaseAwareNetworkProblems,
   isExpectedTeardownNetworkProblem
 } from "./network-diagnostics.mjs";
-import { collectStartupDiagnostics } from "./startup-diagnostics.mjs";
+import { collectStartupDiagnostics, hasControlledRootReceipt } from "./startup-diagnostics.mjs";
 
 const harnessDirectory = path.dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = path.resolve(harnessDirectory, "..", "..");
@@ -113,6 +113,17 @@ test("script-opened fixture reveal is visual-only, same-origin and owned by each
     assert.equal(showCount, expected, "a retired owner must not reveal its child");
     parentDestroyed = false;
   }
+});
+
+test("visual startup requires the exact run and folder without printing a local path", () => {
+  const output = [
+    { source: "stdout", text: "[mangoo] auto-added ro" },
+    { source: "stdout", text: "ot 0cee60cd05dddf709fd8a2e5\r\n" }
+  ];
+  assert.ok(hasControlledRootReceipt(output, "test-run", "example-root"));
+  assert.ok(!hasControlledRootReceipt(output, "another-run", "example-root"));
+  assert.ok(!hasControlledRootReceipt(output, "test-run", "another-root"));
+  assert.ok(!hasControlledRootReceipt([{ source: "stdout", text: "[mangoo] auto-added root [redacted]" }], "test-run", "example-root"));
 });
 
 test("repository root resolves from the harness URL instead of cwd", async () => {

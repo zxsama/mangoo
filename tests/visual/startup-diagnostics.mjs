@@ -1,3 +1,11 @@
+import { createHash } from "node:crypto";
+
+export function hasControlledRootReceipt(output, runId, root) {
+  const receipt = createHash("sha256").update(JSON.stringify([runId, root])).digest("hex").slice(0, 24);
+  const stdout = output.filter(entry => entry.source === "stdout").map(entry => entry.text).join("");
+  return stdout.split(/\r?\n/).some(line => line.trim() === `[mangoo] auto-added root ${receipt}`);
+}
+
 const ANSI_ESCAPE_PATTERN = /\u001B\[[0-?]*[ -/]*[@-~]/g;
 const CARGO_FINISHED_PATTERN = /Finished [`'](?:dev|test|release)[`'] profile/i;
 const CARGO_DIAGNOSTIC_PATTERN =
