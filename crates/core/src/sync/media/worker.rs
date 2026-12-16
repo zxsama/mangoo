@@ -2217,6 +2217,10 @@ mod tests {
         let corpus = [
             ("empty", Vec::new()),
             ("notes.bin", b"generic bytes".to_vec()),
+            (
+                "repeated.bin",
+                vec![0; 2 * super::super::CDC_MAX_BYTES as usize],
+            ),
             ("nested/a..b.jpg", b"corrupt but classified media".to_vec()),
             (long_path.as_str(), b"long path".to_vec()),
             (unicode_path, b"decomposed name".to_vec()),
@@ -2315,7 +2319,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(checkpoint.projection.files.len(), 6);
+        assert_eq!(checkpoint.projection.files.len(), corpus.len());
         assert_eq!(
             checkpoint
                 .projection
@@ -2409,12 +2413,9 @@ mod tests {
             }
         }
         for (name, bytes) in &corpus {
-            assert_eq!(
-                std::fs::read(target.join(name))
-                    .unwrap_or_else(|error| panic!("restore corpus {name}: {error}")),
-                *bytes,
-                "{name}"
-            );
+            let actual = std::fs::read(target.join(name))
+                .unwrap_or_else(|error| panic!("restore corpus {name}: {error}"));
+            assert!(actual == *bytes, "restored bytes differ for {name}");
         }
         // Queue paths are derived from the current Catalog projection each turn.
         // Exercise an unsupported remote destination through that projection,
@@ -2491,13 +2492,20 @@ mod tests {
             std::fs::read(target.join("later.hlsl")).unwrap(),
             b"new generic file"
         );
+        let dependencies_pending = |db: &mut crate::db::Database| {
+            persistence::checkpoint_dependencies_pending(db.connection_for_fsops())
+        };
+        assert!(receiver_writer.write(dependencies_pending).await.unwrap());
+        restore.recover_index().await.unwrap();
+        assert!(!receiver_writer.write(dependencies_pending).await.unwrap());
         let mut receiver_db = crate::db::Database::open(&receiver_path).unwrap();
         let receiver_root = receiver_db.list_roots().unwrap().remove(0);
         crate::scan::scan_root(&mut receiver_db, &receiver_root).unwrap();
         let counts:(i64,i64,i64)=receiver_db.connection_for_fsops().query_row("SELECT (SELECT COUNT(*) FROM sync_publication_intents),(SELECT COUNT(*) FROM files),(SELECT COUNT(*) FROM media_materialization_jobs WHERE phase='complete')",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-        assert_eq!(counts, (0, 7, 7));
+        let total = corpus.len() as i64 + 1;
+        assert_eq!(counts, (0, total, total));
         let presentation:(i64,i64,i64)=receiver_db.connection_for_fsops().query_row("SELECT (SELECT COUNT(*) FROM media),(SELECT COUNT(*) FROM media_fts),(SELECT COUNT(*) FROM files WHERE browse_visible=0)",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
-        assert_eq!(presentation,(1,7,6),"all restored files must remain searchable while only recognized media carries media presentation");
+        assert_eq!(presentation,(1,total,total - 1),"all restored files must remain searchable while only recognized media carries media presentation");
         assert!(std::fs::read_dir(&target).unwrap().all(|entry| !entry
             .unwrap()
             .file_name()

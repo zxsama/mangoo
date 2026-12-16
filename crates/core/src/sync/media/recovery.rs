@@ -40,7 +40,8 @@ pub fn plan_ranges(manifest: &ContentManifestV1) -> anyhow::Result<Vec<PlannedRa
     }
     let mut ranges = Vec::new();
     for (pack_hash, mut chunks) in by_pack {
-        chunks.sort_by_key(|chunk| chunk.2);
+        chunks.sort_by_key(|chunk| (chunk.2, chunk.3, chunk.1));
+        chunks.dedup_by_key(|chunk| (chunk.2, chunk.3, chunk.1));
         let mut current: Option<PlannedRange> = None;
         for chunk in chunks {
             let end = chunk
@@ -349,6 +350,12 @@ mod tests {
         let ranges = plan_ranges(&manifest).unwrap();
         assert_eq!(ranges.len(), 1);
         assert_eq!((ranges[0].start, ranges[0].end), (0, 6));
+        let mut repeated = manifest.clone();
+        let mut first = repeated.chunks[0].clone();
+        first.ordinal = 2;
+        repeated.chunks.push(first);
+        repeated.byte_length += 3;
+        assert_eq!(plan_ranges(&repeated).unwrap(), ranges);
     }
 
     #[test]

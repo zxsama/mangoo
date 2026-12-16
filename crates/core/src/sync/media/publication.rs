@@ -43,39 +43,33 @@ pub fn build_publication(
 ) -> anyhow::Result<SealedPublication> {
     let mut builder = DataPackBuilder::new();
     let mut data_objects = Vec::<SealedObject>::new();
-    let mut manifest_chunks = Vec::new();
+    let mut unique_chunks = Vec::new();
+    let mut slots = std::collections::BTreeMap::new();
+    let mut seal = |builder: DataPackBuilder| -> anyhow::Result<()> {
+        let (object, chunks) = builder.seal(object_root)?;
+        crate::sync::fault::hit("media.after-data-seal");
+        unique_chunks.extend(chunks);
+        data_objects.push(object);
+        Ok(())
+    };
     let source = stable_chunk_file(
         Path::new(&job.source_path),
         cancelled,
         |descriptor, bytes| {
+            let next = slots.len();
+            let std::collections::btree_map::Entry::Vacant(slot) = slots.entry(descriptor.sha256)
+            else {
+                return Ok(());
+            };
+            slot.insert(next);
             if !builder.push(descriptor.sha256, bytes.to_vec())? {
-                let sealed =
-                    std::mem::replace(&mut builder, DataPackBuilder::new()).seal(object_root)?;
-                crate::sync::fault::hit("media.after-data-seal");
-                let base = manifest_chunks.len() as u32;
-                manifest_chunks.extend(sealed.1.into_iter().enumerate().map(
-                    |(index, mut chunk)| {
-                        chunk.ordinal = base + index as u32;
-                        chunk
-                    },
-                ));
-                data_objects.push(sealed.0);
+                seal(std::mem::replace(&mut builder, DataPackBuilder::new()))?;
                 if !builder.push(descriptor.sha256, bytes.to_vec())? {
                     anyhow::bail!("chunk cannot fit empty data pack");
                 }
             }
             if builder.should_seal() {
-                let sealed =
-                    std::mem::replace(&mut builder, DataPackBuilder::new()).seal(object_root)?;
-                crate::sync::fault::hit("media.after-data-seal");
-                let base = manifest_chunks.len() as u32;
-                manifest_chunks.extend(sealed.1.into_iter().enumerate().map(
-                    |(index, mut chunk)| {
-                        chunk.ordinal = base + index as u32;
-                        chunk
-                    },
-                ));
-                data_objects.push(sealed.0);
+                seal(std::mem::replace(&mut builder, DataPackBuilder::new()))?;
             }
             Ok(())
         },
@@ -96,15 +90,17 @@ pub fn build_publication(
         anyhow::bail!("media source changed since capture");
     }
     if !builder.is_empty() {
-        let sealed = builder.seal(object_root)?;
-        crate::sync::fault::hit("media.after-data-seal");
-        let base = manifest_chunks.len() as u32;
-        manifest_chunks.extend(sealed.1.into_iter().enumerate().map(|(index, mut chunk)| {
-            chunk.ordinal = base + index as u32;
-            chunk
-        }));
-        data_objects.push(sealed.0);
+        seal(builder)?;
     }
+    let manifest_chunks = source
+        .chunks
+        .iter()
+        .map(|descriptor| {
+            let mut chunk = unique_chunks[slots[&descriptor.sha256]].clone();
+            chunk.ordinal = descriptor.ordinal;
+            chunk
+        })
+        .collect();
     let manifest = ContentManifestV1 {
         format_version: super::MEDIA_FORMAT_VERSION,
         byte_length: source.identity.byte_length,
