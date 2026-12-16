@@ -254,6 +254,17 @@ async function run() {
       ensure(getComputedStyle(badge).pointerEvents === "none", `${mode}: passive metadata`);
       ensure(getComputedStyle(badge).borderTopWidth === "1px", `${mode}: outline`);
       ensure(badge.getBoundingClientRect().right <= shell.getBoundingClientRect().right - 20, `${mode}: locate reserved`);
+      const wheel = async (deltaY: number, ctrlKey = true) => {
+        const event = new WheelEvent("wheel", { ctrlKey, deltaY, bubbles: true, cancelable: true });
+        await act(async () => { tile.dispatchEvent(event); await delay(45); });
+        ensure(event.defaultPrevented === ctrlKey, `${mode}: only Ctrl+wheel is intercepted`);
+      };
+      const before = shell.getBoundingClientRect().width;
+      await wheel(-100, false);
+      await wheel(-100);
+      ensure(shell.getBoundingClientRect().width > before, `${mode}: Ctrl+wheel enlarges the thumbnail`);
+      await wheel(100);
+      ensure(Math.abs(shell.getBoundingClientRect().width - before) < 1, `${mode}: Ctrl+wheel shrinks the thumbnail`);
       await act(async () => { tile.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); await delay(20); });
       ensure(document.querySelector("#central .file-format-artwork"), `${mode}: static double click`);
       ensure(!document.querySelector("#central img, #central video, #central canvas"), `${mode}: no raw player`);

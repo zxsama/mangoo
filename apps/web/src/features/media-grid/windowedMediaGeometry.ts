@@ -1,9 +1,6 @@
 import type { LibraryLayoutMode } from "./layoutMode.ts";
+import { listThumbnailMetrics } from "./gridZoom.ts";
 
-const LIST_ROW_HEIGHT_PX = 104;
-const LIST_FRAME_HEIGHT_PX = 90;
-const LIST_THUMBNAIL_WIDTH_PX = 108;
-const LIST_THUMBNAIL_HEIGHT_PX = 72;
 const ADAPTIVE_MIN_ROW_HEIGHT_PX = 112;
 const WATERFALL_MIN_BAND_PX = 120;
 const WATERFALL_BAND_SCALE = 0.9;
@@ -189,6 +186,7 @@ export function buildWindowedMediaGeometry({
   gap,
   labelHeight,
   layoutMode,
+  listScale,
   tileMinWidth,
   viewportWidth
 }: {
@@ -196,13 +194,14 @@ export function buildWindowedMediaGeometry({
   gap: number;
   labelHeight: number;
   layoutMode: LibraryLayoutMode;
+  listScale?: number;
   tileMinWidth: number;
   viewportWidth: number;
 }): WindowedMediaGeometry {
   const itemCount = Math.max(0, Math.floor(count));
   const contentWidth = Math.max(tileMinWidth, Math.floor(viewportWidth || tileMinWidth));
   if (layoutMode === "list") {
-    return buildListGeometry(itemCount, contentWidth);
+    return buildListGeometry(itemCount, contentWidth, listScale);
   }
   const columnCount = Math.max(1, Math.floor((contentWidth + gap) / (tileMinWidth + gap)));
   const tileWidth = Math.max(1, Math.floor((contentWidth - gap * (columnCount - 1)) / columnCount));
@@ -243,18 +242,19 @@ export function stableWindowedAspectRatio(itemIndex: number): number {
   return RATIO_PATTERN[positiveModulo(itemIndex, RATIO_PATTERN.length)]!;
 }
 
-function buildListGeometry(count: number, contentWidth: number): WindowedMediaGeometry {
+function buildListGeometry(count: number, contentWidth: number, listScale?: number): WindowedMediaGeometry {
+  const { rowHeight, frameHeight, thumbWidth, thumbHeight } = listThumbnailMetrics(listScale);
   const resolvePlacement = (itemIndex: number): WindowedMediaPlacement | undefined => {
     if (!validItemIndex(itemIndex, count)) return undefined;
     return {
       itemIndex,
       left: 0,
-      top: itemIndex * LIST_ROW_HEIGHT_PX,
+      top: itemIndex * rowHeight,
       width: contentWidth,
-      height: LIST_ROW_HEIGHT_PX,
-      frameHeight: LIST_FRAME_HEIGHT_PX,
-      thumbWidth: LIST_THUMBNAIL_WIDTH_PX,
-      thumbHeight: LIST_THUMBNAIL_HEIGHT_PX
+      height: rowHeight,
+      frameHeight,
+      thumbWidth,
+      thumbHeight
     };
   };
   return {
@@ -262,14 +262,14 @@ function buildListGeometry(count: number, contentWidth: number): WindowedMediaGe
     contentWidth,
     columnCount: 1,
     segmentCount: count,
-    estimatedSegmentSize: LIST_ROW_HEIGHT_PX,
-    totalSize: count * LIST_ROW_HEIGHT_PX,
+    estimatedSegmentSize: rowHeight,
+    totalSize: count * rowHeight,
     resolvePlacement,
     resolveSegment: (segmentIndex) => validSegmentIndex(segmentIndex, count)
       ? {
           index: segmentIndex,
-          start: segmentIndex * LIST_ROW_HEIGHT_PX,
-          size: LIST_ROW_HEIGHT_PX,
+          start: segmentIndex * rowHeight,
+          size: rowHeight,
           itemIndexes: [segmentIndex]
         }
       : undefined,
@@ -277,7 +277,7 @@ function buildListGeometry(count: number, contentWidth: number): WindowedMediaGe
     itemIndexesInRange: (rangeStart, rangeEnd) => fixedRowIndexes(
       count,
       1,
-      LIST_ROW_HEIGHT_PX,
+      rowHeight,
       rangeStart,
       rangeEnd
     )
@@ -436,7 +436,7 @@ function adaptiveRowMetrics(
   const naturalHeight = availableWidth / ratioSum;
   const thumbHeight = itemCount < input.columnCount
     ? Math.min(naturalHeight, input.tileMinWidth * 1.16)
-    : Math.max(ADAPTIVE_MIN_ROW_HEIGHT_PX, naturalHeight);
+    : Math.max(Math.min(ADAPTIVE_MIN_ROW_HEIGHT_PX, input.tileMinWidth), naturalHeight);
   const widths: number[] = [];
   const lefts: number[] = [];
   let left = 0;

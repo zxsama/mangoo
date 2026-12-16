@@ -1,11 +1,8 @@
 import type { MediaRecord } from "@mangoo/core-client";
 import { mediaContentSignature } from "../../core/mediaContentSignature.ts";
 import type { LibraryLayoutMode } from "./layoutMode.ts";
+import { listThumbnailMetrics } from "./gridZoom.ts";
 
-const LIST_ROW_HEIGHT_PX = 104;
-const LIST_FRAME_HEIGHT_PX = 90;
-const LIST_THUMBNAIL_WIDTH_PX = 108;
-const LIST_THUMBNAIL_HEIGHT_PX = 72;
 const ADAPTIVE_TARGET_ROW_HEIGHT_SCALE = 1;
 const ADAPTIVE_MIN_ROW_HEIGHT_PX = 112;
 const ADAPTIVE_LAST_ROW_MAX_SCALE = 1.16;
@@ -67,6 +64,7 @@ export interface ScopedMedia {
 }
 
 interface LayoutBuildOptions {
+  listScale?: number;
   gap: number;
   items: MediaRecord[];
   labelHeight: number;
@@ -375,14 +373,13 @@ function buildGridLayout({
 }
 
 function buildListLayout({
-  gap,
+  listScale,
   items,
   tileMinWidth,
   viewportWidth
 }: Omit<LayoutBuildOptions, "labelHeight" | "layoutMode"> & { labelHeight: number }): LayoutGeometry {
   const contentWidth = normalizeViewportWidth(viewportWidth, tileMinWidth);
-  const rowHeight = LIST_ROW_HEIGHT_PX;
-  const frameHeight = LIST_FRAME_HEIGHT_PX;
+  const { rowHeight, frameHeight, thumbWidth, thumbHeight } = listThumbnailMetrics(listScale);
   const placements: LayoutPlacement[] = items.map((item, index) => ({
     item,
     itemIndex: index,
@@ -391,8 +388,8 @@ function buildListLayout({
     width: contentWidth,
     height: rowHeight,
     frameHeight,
-    thumbWidth: LIST_THUMBNAIL_WIDTH_PX,
-    thumbHeight: LIST_THUMBNAIL_HEIGHT_PX
+    thumbWidth,
+    thumbHeight
   }));
   const segments: LayoutSegment[] = placements.map((placement, index) => ({
     index,
@@ -421,7 +418,8 @@ function buildAdaptiveLayout({
   estimatedRatio
 }: Omit<LayoutBuildOptions, "layoutMode">): LayoutGeometry {
   const contentWidth = normalizeViewportWidth(viewportWidth, tileMinWidth);
-  const targetRowHeight = Math.max(ADAPTIVE_MIN_ROW_HEIGHT_PX, tileMinWidth * ADAPTIVE_TARGET_ROW_HEIGHT_SCALE);
+  const minimumHeight = Math.min(ADAPTIVE_MIN_ROW_HEIGHT_PX, tileMinWidth);
+  const targetRowHeight = Math.max(minimumHeight, tileMinWidth * ADAPTIVE_TARGET_ROW_HEIGHT_SCALE);
   const placements: LayoutPlacement[] = [];
   const segments: LayoutSegment[] = [];
   let rowItems: Array<{ item: MediaRecord | undefined; itemIndex: number; ratio: number }> = [];
@@ -444,7 +442,7 @@ function buildAdaptiveLayout({
     const rawHeight = widthWithoutGaps / Math.max(ratioSum, 0.01);
     const maxLastRowHeight = targetRowHeight * ADAPTIVE_LAST_ROW_MAX_SCALE;
     const rowThumbHeight = justify
-      ? Math.max(ADAPTIVE_MIN_ROW_HEIGHT_PX, rawHeight)
+      ? Math.max(minimumHeight, rawHeight)
       : Math.min(rawHeight, maxLastRowHeight);
     const frameHeight = rowThumbHeight + labelHeight;
     const rowHeight = frameHeight + gap;

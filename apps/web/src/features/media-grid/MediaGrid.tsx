@@ -33,6 +33,8 @@ import {
 } from "../../core/mediaResources";
 import { folderCoverWindow } from "../../core/mediaWindow";
 import { workbenchLayout } from "../../design/tokens";
+import { normalizeWheelDelta } from "../../core/dampedMotion";
+import { readThumbnailWidth, stepThumbnailWidth, storeThumbnailWidth } from "./gridZoom";
 import type { LibraryGridPreferences } from "./gridPreferences";
 import type { LibraryLayoutMode } from "./layoutMode";
 import {
@@ -253,6 +255,47 @@ export function MediaGrid({
   const [viewportSize, setViewportSize] = useState({ height: 0, width: 0 });
   const [scrollTop, setScrollTop] = useState(savedScrollTop);
   const [fastScrolling, setFastScrolling] = useState(false);
+  const [thumbnailWidth, setThumbnailWidth] = useState(readThumbnailWidth);
+  const tileMinWidth = Math.min(thumbnailWidth, viewportSize.width || thumbnailWidth);
+  const listScale = Math.min(thumbnailWidth / workbenchLayout.tileMinWidth, Math.max(0.55, (viewportSize.width - 120) / 108));
+  const zoomAnchor = useRef<{ folder: boolean; index: number; ratio: number; y: number } | null>(null);
+
+  useEffect(() => {
+    const element = parentRef.current;
+    if (!element) return;
+    let distance = 0;
+    let last = -Infinity;
+    let frame = 0;
+    const onWheel = (event: WheelEvent) => {
+      if (event.defaultPrevented || !event.ctrlKey || !event.deltaY) return;
+      event.preventDefault();
+      const delta = normalizeWheelDelta(event.deltaY, event.deltaMode);
+      if (event.timeStamp - last > 180 || Math.sign(delta) !== Math.sign(distance)) distance = 0;
+      last = event.timeStamp;
+      distance += delta;
+      if (Math.abs(distance) < 32 || frame) return;
+      const cell = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-zoom-index]") : null;
+      const bounds = cell?.getBoundingClientRect();
+      const anchor = cell && bounds?.height ? {
+        folder: cell.classList.contains("folder-gridcell"),
+        index: Number(cell.dataset.zoomIndex),
+        ratio: Math.min(1, Math.max(0, (event.clientY - bounds.top) / bounds.height)),
+        y: event.clientY - element.getBoundingClientRect().top
+      } : null;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        const direction = distance < 0 ? 1 : -1;
+        distance = 0;
+        zoomAnchor.current = anchor;
+        setThumbnailWidth(width => stepThumbnailWidth(width, direction, layoutMode, viewportSize.width, gridPreferences.tileGap));
+      });
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      element.removeEventListener("wheel", onWheel);
+      window.cancelAnimationFrame(frame);
+    };
+  }, [gridPreferences.tileGap, layoutMode, viewportSize.width]);
 
   useEffect(() => {
     const element = parentRef.current;
@@ -356,7 +399,8 @@ export function MediaGrid({
         labelHeight: labelBlockHeight,
         layoutMode,
         viewportWidth: viewportSize.width,
-        tileMinWidth: workbenchLayout.tileMinWidth,
+        tileMinWidth,
+        listScale,
         ...(justifiedFullTotal
           ? {
               totalCount: mediaItemCount,
@@ -368,6 +412,8 @@ export function MediaGrid({
     [
       gridPreferences.tileGap,
       labelBlockHeight,
+      tileMinWidth,
+      listScale,
       layoutItems,
       layoutMode,
       viewportSize.width,
@@ -383,12 +429,15 @@ export function MediaGrid({
         gap: gridPreferences.tileGap,
         labelHeight: labelBlockHeight,
         layoutMode,
-        tileMinWidth: workbenchLayout.tileMinWidth,
+        tileMinWidth,
+        listScale,
         viewportWidth: viewportSize.width
       }),
     [
       gridPreferences.tileGap,
       labelBlockHeight,
+      tileMinWidth,
+      listScale,
       layoutMode,
       mediaItemCount,
       viewportSize.width
@@ -403,12 +452,13 @@ export function MediaGrid({
         count: folderSection && !folderSection.collapsed ? folderSection.itemCount : 0,
         gap: gridPreferences.tileGap,
         labelHeight: labelBlockHeight,
-        tileMinWidth: workbenchLayout.tileMinWidth,
+        tileMinWidth,
         viewportWidth: viewportSize.width
       }),
     [
       folderSection?.collapsed,
       folderSection?.itemCount,
+      tileMinWidth,
       gridPreferences.tileGap,
       labelBlockHeight,
       viewportSize.width
@@ -882,6 +932,31 @@ export function MediaGrid({
       restoringScrollRef.current = false;
     };
   }, [folderSection?.itemCount, mediaItemCount, savedScrollTop, scrollPositionKey]);
+
+  const lastZoom = useRef(thumbnailWidth);
+  useLayoutEffect(() => {
+    if (lastZoom.current === thumbnailWidth) return;
+    lastZoom.current = thumbnailWidth;
+    storeThumbnailWidth(thumbnailWidth);
+    virtualRows.measure();
+    const element = parentRef.current;
+    const anchor = zoomAnchor.current;
+    zoomAnchor.current = null;
+    if (!element || !anchor) return;
+    const placement = anchor.folder
+      ? resolveFolderWindowPlacement(anchor.index, folderWindow, gridPreferences.tileGap)
+      : windowedMedia ? mediaWindow.resolvePlacement(anchor.index) : layout.placements[anchor.index];
+    if (!placement) return;
+    const top = placement.top + anchor.ratio * placement.height - anchor.y;
+    element.scrollTop = !anchor.folder && windowedMedia && top >= 0
+      ? windowedPhysicalScrollTopForLogicalMediaScroll({
+          geometry: mediaWindow, logicalMediaScrollTop: top, mediaOffset, viewportHeight: element.clientHeight
+        })
+      : (anchor.folder ? folderGridOffset : mediaOffset) + top;
+    setScrollTop(element.scrollTop);
+    if (scrollPositionKey) scrollPositionByKey.set(scrollPositionKey, element.scrollTop);
+  }, [thumbnailWidth, virtualRows, folderGridOffset, folderWindow, gridPreferences.tileGap, layout,
+    mediaOffset, mediaWindow, scrollPositionKey, windowedMedia]);
 
   const mediaScrollTop = windowedMedia
     ? windowedVirtualization.logicalMediaScrollTop
@@ -1482,6 +1557,8 @@ export function MediaGrid({
   return (
     <div
       aria-label={`Media ${layoutMode} view`}
+      aria-description="按住 Ctrl 滚动滚轮可调整缩略图大小"
+      data-thumbnail-width={thumbnailWidth}
       aria-busy={loading || loadingMore}
       className={`virtual-grid virtual-grid--${layoutMode}${mediaItemCount === 0 ? " media-grid-empty-shell" : ""}`}
       ref={parentRef}
@@ -1529,6 +1606,7 @@ export function MediaGrid({
                 <div
                   className={`folder-gridcell${rowStart ? " folder-gridcell--row-start" : ""}${rowEnd ? " folder-gridcell--row-end" : ""}`}
                   key={`folder-${placement.itemIndex}`}
+                  data-zoom-index={placement.itemIndex}
                   role="listitem"
                   style={{
                     height: placement.height,
@@ -1588,6 +1666,7 @@ export function MediaGrid({
             <div
               className={`media-gridcell media-gridcell--${layoutMode}`}
               key={item ? item.id : `media-window-placeholder-${mediaIndex}`}
+              data-zoom-index={mediaIndex}
               role="row"
               style={{
                 height: placement.height,
@@ -1641,6 +1720,7 @@ export function MediaGrid({
               <div
                 className={`media-gridcell media-gridcell--${layoutMode}`}
                 key={`placement-placeholder-${placementIndex}`}
+                data-zoom-index={placementIndex}
                 role="row"
                 style={{
                   height: placement.height,
@@ -1662,6 +1742,7 @@ export function MediaGrid({
             <div
               className={`media-gridcell media-gridcell--${layoutMode}`}
               key={item.id}
+              data-zoom-index={placementIndex}
               role="row"
               style={{
                 height: placement.height,
