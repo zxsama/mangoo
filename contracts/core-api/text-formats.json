@@ -1,0 +1,28 @@
+{
+  "code": [
+    "c", "cc", "cpp", "cxx", "h", "hpp", "hxx", "hh", "m", "mm", "cs", "fs",
+    "fsx", "vb", "vbs", "java", "kt", "kts", "scala", "groovy", "go", "rs", "swift", "dart",
+    "jl", "zig", "d", "asm", "s", "v", "sv", "vhd", "js", "jsx", "mjs", "cjs",
+    "ts", "tsx", "mts", "cts", "vue", "svelte", "astro", "css", "scss", "sass", "less", "styl",
+    "php", "phtml", "py", "pyw", "pyi", "pyx", "rb", "pl", "pm", "lua", "r", "sh",
+    "bash", "zsh", "fish", "ps1", "psm1", "cmd", "bat", "tcl", "ex", "exs", "erl", "hrl",
+    "hs", "clj", "cljs", "lisp", "el", "scm", "ml", "pas", "sql", "ddl", "dml", "graphql",
+    "gql", "proto", "json", "jsonl", "jsonc", "json5", "ipynb", "yaml", "yml", "toml", "xml", "xsd",
+    "xsl", "xslt", "xaml", "csproj", "config", "ini", "cfg", "conf", "properties", "gradle", "cmake", "make",
+    "mk", "dockerfile", "diff", "patch", "md", "markdown", "mdx", "tex", "latex", "rst", "shader", "glsl",
+    "frag", "vert", "wgsl", "sol", "smali"
+  ],
+  "plain": [
+    "txt", "log", "csv", "tsv", "srt", "vtt", "ass", "nfo", "manifest"
+  ],
+  "pages": [
+    "html", "htm", "xhtml"
+  ],
+  "links": [
+    "url", "webloc"
+  ],
+  "names": [
+    "dockerfile", "containerfile", "makefile", "gnumakefile", "cmakelists.txt", "gemfile", "rakefile", "readme", "license", "changelog", ".gitignore", ".gitattributes",
+    ".editorconfig", ".dockerignore", ".prettierrc", ".eslintrc", ".npmignore", ".babelrc", ".clang-format", ".clang-tidy"
+  ]
+}

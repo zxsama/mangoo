@@ -71,9 +71,9 @@ pub fn media_kind_for_extension(ext: &str) -> Option<&'static str> {
     None
 }
 
-/// A TypeScript source and an MPEG transport stream can both end in .ts.
+/// TypeScript sources and MPEG transport streams share the .ts and .mts suffixes.
 pub fn media_kind_for_entry(path: &Path, ext: &str) -> Option<&'static str> {
-    if ext != ".ts" {
+    if !matches!(ext, ".ts" | ".mts") {
         return media_kind_for_extension(ext);
     }
     use std::io::Read;
@@ -153,6 +153,7 @@ mod tests {
         let path = folder.path().join("clip.ts");
         std::fs::write(&path, "export const value = 42;".repeat(200)).unwrap();
         assert_eq!(media_kind_for_entry(&path, ".ts"), None);
+        assert_eq!(media_kind_for_entry(&path, ".mts"), None);
         let mut data = vec![0; 188 * 4];
         for frame in data.chunks_mut(188) {
             frame[0] = 0x47;

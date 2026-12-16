@@ -181,6 +181,7 @@ pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/thumbnails/cache/clear",
     "/api/thumbnails/cache/cancel-bulk",
     "/api/media/{fileId}/preview",
+    "/api/media/{fileId}/text-preview",
     "/api/media/{fileId}/playback-sessions",
     "/api/playback-sessions/{sessionId}",
     "/api/playback-sessions/{sessionId}/renew",
@@ -1063,6 +1064,7 @@ pub fn router(state: AppState) -> Router {
             post(cancel_bulk_thumbnail_cache),
         )
         .route("/api/media/:file_id/preview", get(get_preview))
+        .route("/api/media/:file_id/text-preview", get(get_text_preview))
         .route(
             "/api/media/:file_id/metadata",
             get(get_user_metadata).put(update_user_metadata),
@@ -8101,6 +8103,55 @@ async fn cancel_bulk_thumbnail_cache(
     Ok(response)
 }
 
+fn unsupported_text() -> CoreError {
+    CoreError::coded(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "text_preview_unsupported",
+        "Unsupported or binary document".into(),
+    )
+}
+
+async fn get_text_preview(
+    State(state): State<AppState>,
+    Path(file_id): Path<i64>,
+) -> ApiResult<impl IntoResponse> {
+    use axum::http::header;
+    let (path, token) = run_read_database(state.clone(), move |db| {
+        let file = db
+            .get_media(file_id)?
+            .ok_or_else(|| CoreError::not_found("File unavailable".into()))?;
+        if file.kind.is_some() || !crate::decode::text::supported(&file.name, &file.ext) {
+            return Err(unsupported_text());
+        }
+        let (path, token) = db
+            .resolve_file_source_path_with_root_token(file_id)?
+            .ok_or_else(|| CoreError::not_found("File unavailable".into()))?;
+        if let Some(token) = &token {
+            db.require_sync_root_binding_token(token)?;
+        }
+        Ok((path, token))
+    })
+    .await?;
+    if let Some(token) = &token {
+        state.require_current_root_token(token)?;
+    }
+    let response = tokio::task::spawn_blocking(move || crate::decode::text::read(&path))
+        .await
+        .map_err(|_| CoreError::internal("Document preview failed".into()))?
+        .map_err(|_| CoreError::not_found("Document unavailable".into()))?
+        .ok_or_else(unsupported_text)?;
+    if let Some(token) = &token {
+        state.require_current_root_token(token)?;
+    }
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(response),
+    ))
+}
+
 async fn get_preview(
     State(state): State<AppState>,
     Path(file_id): Path<i64>,
@@ -12904,6 +12955,73 @@ mod tests {
         drop(state);
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         let _ = fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn text_preview_serves_only_supported_documents_as_json() {
+        let root = tempfile::tempdir().unwrap();
+        let mut database = test_database();
+        let root_id = database
+            .add_root(NewRoot {
+                path: root.path().to_string_lossy().into_owned(),
+                display_name: "Documents".into(),
+            })
+            .unwrap();
+        database
+            .connection_for_fsops()
+            .execute(
+                "UPDATE roots SET file_collection_version=1 WHERE id=?1",
+                [root_id],
+            )
+            .unwrap();
+        let files = [
+            ("test.ts", "const code = 1;", StatusCode::OK),
+            ("文档.html", "<h1>正文</h1>", StatusCode::OK),
+            (
+                "link.url",
+                "[InternetShortcut]\nURL=https://example.org",
+                StatusCode::OK,
+            ),
+            ("unknown.bin", "test", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (
+                "not-text.js",
+                "abc\0def",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+        ];
+        for (name, value, _) in files {
+            fs::write(root.path().join(name), value).unwrap();
+        }
+        let record = database.get_root(root_id).unwrap().unwrap();
+        crate::scan::scan_root(&mut database, &record).unwrap();
+        let ids = files.map(|(name, _, _)| {
+            database
+                .connection_for_fsops()
+                .query_row("SELECT id FROM files WHERE name=?1", [name], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        });
+        let app = router(AppState::new(database));
+        for ((name, value, status), id) in files.into_iter().zip(ids) {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/media/{id}/text-preview"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{name}");
+            if status == StatusCode::OK {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let body = response_json(response).await;
+                assert_eq!(body["text"], value);
+                assert_eq!(body["truncated"], false);
+            }
+        }
     }
 
     #[tokio::test]

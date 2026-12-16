@@ -3,6 +3,7 @@ import type {
   ImageViewerFolder,
   ImageViewerFormats,
   ImageViewerMetadata,
+  TextPreviewResponse,
   PlaybackCompatibility,
   PlaybackSession,
   AddFileTagRequest,
@@ -875,6 +876,10 @@ export function createCoreClient(config: CoreClientConfig) {
     revokePlaybackSession: (sessionId: string, options: CoreRequestOptions = {}) =>
       requestNoContent(`/playback-sessions/${encodeURIComponent(sessionId)}`, {
         ...options, method: "DELETE", requestPriority: options.requestPriority ?? "interactive"
+      }),
+    getTextPreview: (fileId: number, options: CoreRequestOptions = {}) =>
+      request<TextPreviewResponse>(`/media/${fileId}/text-preview`, {
+        ...options, requestPriority: options.requestPriority ?? "interactive"
       }),
     getPreviewBlob: (fileId: number, options: BlobRequestOptions = {}) =>
       fetchBlob(`/media/${fileId}/preview${query({ v: options.version })}`, {

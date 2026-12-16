@@ -491,6 +491,8 @@ assertExactOperationParameters("updateRootAppearance", ["rootId", "contextRevisi
 assertInterfaceMatchesSchema("MediaRecord");
 assertInterfaceMatchesSchema("PlaybackSession");
 assertInterfaceMatchesSchema("PlaybackCompatibility");
+assertInterfaceMatchesSchema("TextPreviewResponse");
+assertOperationRoute("getTextPreview", "get", "/media/{fileId}/text-preview");
 assertOperationRoute("getPlaybackCompatibility", "get", "/playback-sessions/{sessionId}/compatibility");
 assertOperationRoute("getPlaybackSegment", "get", "/playback-sessions/{sessionId}/segments/{index}");
 assertExactOperationParameters("getPlaybackSegment", ["sessionId", "index", "profile"]);

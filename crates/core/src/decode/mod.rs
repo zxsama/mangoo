@@ -17,6 +17,7 @@ pub mod raw_finish;
 pub mod raw_preview;
 pub mod rawler;
 pub mod subprocess;
+pub(crate) mod text;
 pub(crate) mod video;
 
 use std::fmt::Write as _;

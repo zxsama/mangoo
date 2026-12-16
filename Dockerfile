@@ -12,6 +12,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY bundled-plugins ./bundled-plugins
 COPY contracts/plugins/fixtures ./contracts/plugins/fixtures
+COPY contracts/core-api/text-formats.json ./contracts/core-api/text-formats.json
 
 RUN cargo test --release -p mangoo-fake-provider --test process_conformance \
     && cargo test --release -p mangoo-ppm-decoder --test process_conformance \

@@ -1785,6 +1785,22 @@ paths:
         "404": { description: Missing or expired grant/source. }
         "409": { description: Source or Library changed. }
         "416": { description: Invalid or unsatisfiable range. }
+  /media/{fileId}/text-preview:
+    get:
+      operationId: getTextPreview
+      description: Return up to 512 KiB from recognized text, source, HTML or link files. Reject binary content and files outside the active library.
+      parameters:
+        - $ref: "#/components/parameters/fileId"
+      responses:
+        "200":
+          description: Decoded text for a read-only preview. Never interpreted as markup by Core.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TextPreviewResponse" }
+        "401": { description: Session authentication required. }
+        "404": { description: File unavailable. }
+        "409": { description: Source or Library changed. }
+        "415": { description: Unsupported file format or binary data. }
   /media/{fileId}/preview:
     get:
       operationId: getPreview
@@ -3764,6 +3780,14 @@ components:
         width: { type: integer, nullable: true }
         height: { type: integer, nullable: true }
         exif: { anyOf: [{ $ref: "#/components/schemas/ImageViewerExif" }, { type: "null" }], nullable: true }
+    TextPreviewResponse:
+      type: object
+      additionalProperties: false
+      required: [text, encoding, truncated]
+      properties:
+        text: { type: string }
+        encoding: { type: string }
+        truncated: { type: boolean }
     PlaybackCompatibility:
       type: object
       additionalProperties: false
