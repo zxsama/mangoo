@@ -282,6 +282,8 @@ function RootNode({
   const hasMore = rootFolderId !== null && Boolean(library.folderChildNextCursorByParent[rootFolderId]);
   const pending = rootFolderId === null || root.lastScanAt == null ||
     library.rescanningRootIds.has(root.id) || Boolean(library.scanningRootIds?.has(root.id));
+  const countPending = pending || root.fileCount == null ||
+    (rootFolderId !== null && Boolean(library.scanningFolderIds?.has(rootFolderId)));
 
   return (
     <div className="tree-branch">
@@ -322,7 +324,7 @@ function RootNode({
           <FolderGlyph icon={root.icon} color={root.color} open={folderShowsOpenIcon({ expanded, knownChildless, selected })} size={18} />
           <span data-button-content className="tree-name">{root.displayName}</span>
           {root.reachable === false ? <FolderX size={14} className="tree-root-offline" aria-label="资源库离线" /> : null}
-          <TreeFileCount library={library} selected={selected} stored={root.fileCount ?? root.mediaCount} pending={pending || root.fileCount == null} />
+          <TreeFileCount library={library} selected={selected} stored={root.fileCount ?? root.mediaCount} pending={countPending} />
         </button>
       </div>
       {expanded ? (
@@ -370,6 +372,7 @@ function FolderNode({
   const showsOpenIcon = folderShowsOpenIcon({ expanded, knownChildless, selected });
   const color = folder.color ?? DEFAULT_FOLDER_COLOR;
   const hasMore = Boolean(library.folderChildNextCursorByParent[folder.id]);
+  const countPending = pending || folder.fileCount == null || Boolean(library.scanningFolderIds?.has(folder.id));
 
   return (
     <div className="tree-branch">
@@ -412,7 +415,7 @@ function FolderNode({
         >
           <FolderGlyph icon={folder.icon} color={folder.color} open={showsOpenIcon} size={18} />
           <span data-button-content className="tree-name">{folder.name}</span>
-          <TreeFileCount library={library} selected={selected} stored={folder.fileCount ?? folder.mediaCount} pending={pending || folder.fileCount == null} />
+          <TreeFileCount library={library} selected={selected} stored={folder.fileCount ?? folder.mediaCount} pending={countPending} />
         </button>
       </div>
       {expanded ? (

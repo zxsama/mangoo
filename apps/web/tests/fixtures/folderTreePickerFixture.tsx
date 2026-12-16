@@ -27,10 +27,17 @@ let rows = [makeFolder(2, 1, true, "#dd8844"), makeFolder(3, 1), makeFolder(4, 1
   ...Array.from({ length: 12 }, (_, index) => makeFolder(40 + index, 1)), makeFolder(90, 1, true), makeFolder(900, 90, true), makeFolder(901, 90), makeFolder(9000, 900)];
 // A transport without hasChildren remains unknown, not a false leaf.
 Object.assign(rows.find((row) => row.id === 4)!, { hasChildren: undefined });
+rootRecord.lastScanAt = 1;
+for (const id of [40, 41]) Object.assign(rows.find((row) => row.id === id)!, { mediaCount: 0, fileCount: 0 });
+let scanning = true;
 window.mangooDesktop = { coreUrl: `${location.origin}/api` };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "x-mangoo-context-revision": "1" } });
 globalThis.fetch = async (input, init) => {
   const url = new URL(String(input)), path = url.pathname;
+  if (path === "/api/tasks") return json({ items: [
+    { id: 1, kind: "interactive_folder_scan", status: scanning ? "running" : "succeeded", rootId: 1, folderId: 40 },
+    { id: 2, kind: "thumbnail", status: "pending", rootId: 1, fileId: 60 }
+  ] });
   if (path === "/api/libraries/active") return json({ library: { libraryUuid: "tree-fixture", name: "Fixture" }, contextRevision: 1, runtimeGeneration: 1 });
   if (path === "/api/roots") return json({ items: [rootRecord, { ...rootRecord, id: 2, rootFolderId: null, fileCount: 0, displayName: "Pre-scan" }, { ...rootRecord, id: 3, rootFolderId: 30, lastScanAt: 1, fileCount: 0, displayName: "Empty root" }], nextCursor: null });
   const appearance = path.match(/\/(roots|folders)\/(\d+)\/appearance$/);
@@ -129,6 +136,9 @@ async function run() {
     const ring = preScan.querySelector(".tree-count-progress")?.getBoundingClientRect();
     check(ring && ring.width === ring.height && ring.width === 14 && !preScan.querySelector('[aria-label="0 files"]'), "pending count has a square progress ring");
     check(row(30).querySelector('[aria-label="0 files"]'), "confirmed empty count remains zero");
+    await waitFor(() => library.scanActive && !!row(40).querySelector(".tree-count-progress"), "interactive scan hides unconfirmed zero");
+    check(row(41).querySelector('[aria-label="0 files"]'), "sibling keeps confirmed zero during interactive scan");
+    scanning = false;
     check(!preScan.querySelector("button.tree-disclosure") && !preScan.hasAttribute("aria-expanded"), "pre-scan root keeps content without disabled expander");
     await expand(30); check(!toggle(30) && !row(30).hasAttribute("aria-expanded"), "completed empty root becomes leaf");
     holdId = 4; await expand(4); check(toggle(4) && library.loadingFolderIds.has(4), "loading unknown remains reachable");
@@ -172,6 +182,7 @@ async function run() {
     check(row(60), "load more remains reachable");
     check(!row(6).parentElement!.querySelector('.tree-page-row') && guides(60).at(-1)!.dataset.treeGuideLast === 'true', 'completed pagination transfers terminal to final child');
     scenarios.push("child-added-pagination");
+    await waitFor(() => !library.scanActive && !!row(40).querySelector('[aria-label="0 files"]'), "thumbnail-only activity leaves the confirmed zero visible");
 
     const selected = library.selectedFolderId, mediaCount = mediaRequests.length;
     await expand(2); await expand(20);

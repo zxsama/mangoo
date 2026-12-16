@@ -15,7 +15,40 @@ export interface ScanRefreshTask {
   id: number;
   kind: string;
   rootId: number | null;
+  folderId?: number | null;
   status: string;
+}
+
+export function scanTargets(
+  activeTasks: readonly ScanRefreshTask[],
+  children: Readonly<Record<number, readonly { id: number }[]>>
+) {
+  const scanningRootIds = new Set<number>();
+  const scanningFolderIds = new Set<number>();
+  for (const task of activeTasks) {
+    if (task.kind === "root_scan" && task.rootId !== null) scanningRootIds.add(task.rootId);
+    if (task.kind === "interactive_folder_scan" && task.folderId != null) scanningFolderIds.add(task.folderId);
+  }
+  if (scanningFolderIds.size) {
+    const parentById = new Map<number, number>();
+    for (const [parent, rows] of Object.entries(children)) {
+      for (const row of rows) parentById.set(row.id, Number(parent));
+    }
+    // Ancestors include the scanned subtree in their counts. Their other children keep their own totals.
+    const ancestors = new Set<number>();
+    for (const id of scanningFolderIds) {
+      let parent = parentById.get(id);
+      while (parent !== undefined && !ancestors.has(parent)) {
+        ancestors.add(parent);
+        parent = parentById.get(parent);
+      }
+    }
+    for (const id of scanningFolderIds) {
+      for (const child of children[id] ?? []) scanningFolderIds.add(child.id);
+    }
+    for (const id of ancestors) scanningFolderIds.add(id);
+  }
+  return { scanningRootIds, scanningFolderIds, scanActive: scanningRootIds.size + scanningFolderIds.size > 0 };
 }
 
 export interface ScanRefreshDecision {

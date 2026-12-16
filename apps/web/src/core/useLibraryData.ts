@@ -61,7 +61,7 @@ import {
   missingMediaWindow,
   scanRefreshIntervalMs
 } from "./mediaWindow";
-import { decideRootScanRefresh } from "./scanRefresh";
+import { decideRootScanRefresh, scanTargets } from "./scanRefresh";
 import { decideRemoveRootRedirect, prepareRootRemoval } from "./removeRootRedirect";
 import {
   createLibraryErrorReportAttempt,
@@ -176,6 +176,7 @@ export interface LibraryState {
   addingRoot: boolean;
   rescanningRootIds: Set<number>;
   scanningRootIds?: ReadonlySet<number>;
+  scanningFolderIds?: ReadonlySet<number>;
   scanActive: boolean;
   tags: TagRecord[];
   tagsById: Map<number, TagRecord>;
@@ -596,10 +597,12 @@ export function useLibraryData(
     () => Object.values(folderChildrenByParent).flat(),
     [folderChildrenByParent]
   );
-  const scanActive = tasks.some((task) => task.status === "pending" || task.status === "running");
-  const scanningRootIds = useMemo(() => new Set(tasks.flatMap((task) =>
-    task.kind === "root_scan" && task.rootId !== null && isTaskActive(task) ? [task.rootId] : []
-  )), [tasks]);
+  const activeTasks = useMemo(() => tasks.filter(isTaskActive), [tasks]);
+  const tasksActive = activeTasks.length > 0;
+  const { scanningRootIds, scanningFolderIds, scanActive } = useMemo(
+    () => scanTargets(activeTasks, folderChildrenByParent),
+    [activeTasks, folderChildrenByParent]
+  );
   const scanActiveRootTask = selectedRootId !== null && scanningRootIds.has(selectedRootId);
   const tagsById = useMemo(() => new Map(tags.map((tag) => [tag.id, tag])), [tags]);
 
@@ -3361,7 +3364,7 @@ export function useLibraryData(
   ]);
 
   useEffect(() => {
-    if (!scanActive || taskPollFailures >= 3) {
+    if (!tasksActive || taskPollFailures >= 3) {
       return;
     }
 
@@ -3371,7 +3374,7 @@ export function useLibraryData(
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [loadTasksSafely, scanActive, taskPollFailures]);
+  }, [loadTasksSafely, tasksActive, taskPollFailures]);
 
   const usesBrowseInventory = !searchActive && hasInventoryOrder(searchState.sort);
   const scanRefreshInterval = scanRefreshIntervalMs(
@@ -4431,6 +4434,7 @@ export function useLibraryData(
     addingRoot,
     rescanningRootIds,
     scanningRootIds,
+    scanningFolderIds,
     scanActive,
     tags,
     tagsById,

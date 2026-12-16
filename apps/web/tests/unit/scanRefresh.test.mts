@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   decideRootScanRefresh,
+  scanTargets,
   type ScanRefreshTask
 } from "../../src/core/scanRefresh.ts";
 
@@ -13,6 +14,28 @@ function task(
 ): ScanRefreshTask {
   return { id, kind, rootId, status };
 }
+
+describe("scanTargets", () => {
+  it("keeps thumbnail generation and root cleanup out of folder scan feedback", () => {
+    const result = scanTargets([task(1, "thumbnail", 1, "running"), task(2, "root_purge", 2, "pending")], {});
+    assert.equal(result.scanActive, false);
+  });
+
+  it("includes ancestors and descendants of scanned folders without affecting siblings", () => {
+    const targets = scanTargets([
+      task(1, "root_scan", 5, "running"),
+      { ...task(2, "interactive_folder_scan", 1, "pending"), folderId: 3 }
+    ], {
+      1: [{ id: 2 }, { id: 7 }],
+      2: [{ id: 3 }, { id: 8 }],
+      3: [{ id: 4 }],
+      4: [{ id: 6 }]
+    });
+    assert.equal(targets.scanActive, true);
+    assert.deepEqual(targets.scanningRootIds, new Set([5]));
+    assert.deepEqual(targets.scanningFolderIds, new Set([1, 2, 3, 4, 6]));
+  });
+});
 
 describe("decideRootScanRefresh", () => {
   it("refreshes the roots list when a NON-selected root scan finishes", () => {
