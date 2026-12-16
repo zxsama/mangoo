@@ -14,40 +14,40 @@
 
 **Create:**
 
-- `D:/Mangoo/packages/design-tokens/package.json`
-- `D:/Mangoo/packages/design-tokens/src/index.css`
-- `D:/Mangoo/packages/design-tokens/src/index.ts`
-- `D:/Mangoo/packages/ui/package.json`
-- `D:/Mangoo/packages/ui/src/index.ts`
-- `D:/Mangoo/packages/ui/src/glass-button.tsx`
-- `D:/Mangoo/packages/ui/src/glass-input.tsx`
-- `D:/Mangoo/packages/ui/src/glass-toolbar.tsx`
-- `D:/Mangoo/packages/ui/src/glass-sidebar.tsx`
-- `D:/Mangoo/packages/ui/src/inspector-panel.tsx`
-- `D:/Mangoo/packages/ui/src/task-drawer.tsx`
-- `D:/Mangoo/apps/web/src/app-shell/AppShell.tsx`
-- `D:/Mangoo/apps/web/src/app-shell/WindowChrome.tsx`
-- `D:/Mangoo/apps/web/src/app-shell/PrimarySidebar.tsx`
-- `D:/Mangoo/apps/web/src/app-shell/ContextInspector.tsx`
-- `D:/Mangoo/apps/web/src/app-shell/TaskDrawerHost.tsx`
-- `D:/Mangoo/apps/web/src/features/library/LibraryPage.tsx`
-- `D:/Mangoo/apps/web/src/features/settings/SettingsPage.tsx`
-- `D:/Mangoo/apps/web/src/features/plugins/PluginsPage.tsx`
-- `D:/Mangoo/apps/web/src/features/tasks/TasksPage.tsx`
+- `packages/design-tokens/package.json`
+- `packages/design-tokens/src/index.css`
+- `packages/design-tokens/src/index.ts`
+- `packages/ui/package.json`
+- `packages/ui/src/index.ts`
+- `packages/ui/src/glass-button.tsx`
+- `packages/ui/src/glass-input.tsx`
+- `packages/ui/src/glass-toolbar.tsx`
+- `packages/ui/src/glass-sidebar.tsx`
+- `packages/ui/src/inspector-panel.tsx`
+- `packages/ui/src/task-drawer.tsx`
+- `apps/web/src/app-shell/AppShell.tsx`
+- `apps/web/src/app-shell/WindowChrome.tsx`
+- `apps/web/src/app-shell/PrimarySidebar.tsx`
+- `apps/web/src/app-shell/ContextInspector.tsx`
+- `apps/web/src/app-shell/TaskDrawerHost.tsx`
+- `apps/web/src/features/library/LibraryPage.tsx`
+- `apps/web/src/features/settings/SettingsPage.tsx`
+- `apps/web/src/features/plugins/PluginsPage.tsx`
+- `apps/web/src/features/tasks/TasksPage.tsx`
 
 **Modify:**
 
-- `D:/Mangoo/package.json`
-- `D:/Mangoo/apps/web/package.json`
-- `D:/Mangoo/apps/desktop/src/main.ts`
-- `D:/Mangoo/apps/desktop/src/preload.ts`
-- `D:/Mangoo/apps/web/src/main.tsx`
-- `D:/Mangoo/apps/web/src/app/App.tsx`
-- `D:/Mangoo/apps/web/src/features/library/LibraryView.tsx`
-- `D:/Mangoo/apps/web/src/styles.css`
-- `D:/Mangoo/tools/checks/validate-structure.mjs`
-- `D:/Mangoo/docs/README.md`
-- `D:/Mangoo/.codex/memory.md`
+- `package.json`
+- `apps/web/package.json`
+- `apps/desktop/src/main.ts`
+- `apps/desktop/src/preload.ts`
+- `apps/web/src/main.tsx`
+- `apps/web/src/app/App.tsx`
+- `apps/web/src/features/library/LibraryView.tsx`
+- `apps/web/src/styles.css`
+- `tools/checks/validate-structure.mjs`
+- `docs/README.md`
+- `.codex/memory.md`
 
 **Verify With:**
 
@@ -60,15 +60,15 @@
 
 **Files:**
 
-- Create: `D:/Mangoo/packages/design-tokens/package.json`
-- Create: `D:/Mangoo/packages/ui/package.json`
-- Modify: `D:/Mangoo/package.json`
-- Modify: `D:/Mangoo/apps/web/package.json`
-- Modify: `D:/Mangoo/tools/checks/validate-structure.mjs`
+- Create: `packages/design-tokens/package.json`
+- Create: `packages/ui/package.json`
+- Modify: `package.json`
+- Modify: `apps/web/package.json`
+- Modify: `tools/checks/validate-structure.mjs`
 
 - [ ] **Step 1: Extend the root workspace list**
 
-Update `D:/Mangoo/package.json` so the workspace list includes the two new shared UI packages.
+Update `package.json` so the workspace list includes the two new shared UI packages.
 
 ```json
 {
@@ -84,7 +84,7 @@ Update `D:/Mangoo/package.json` so the workspace list includes the two new share
 
 - [ ] **Step 2: Add Web-facing UI dependencies**
 
-Update `D:/Mangoo/apps/web/package.json` to include the foundation UI stack.
+Update `apps/web/package.json` to include the foundation UI stack.
 
 ```json
 {
@@ -139,7 +139,7 @@ Create the package manifests below.
 
 - [ ] **Step 4: Tighten the structure check**
 
-Extend `D:/Mangoo/tools/checks/validate-structure.mjs` so it expects the new package roots.
+Extend `tools/checks/validate-structure.mjs` so it expects the new package roots.
 
 ```js
 const requiredPaths = [
@@ -171,14 +171,14 @@ Expected:
 
 **Files:**
 
-- Create: `D:/Mangoo/packages/design-tokens/src/index.css`
-- Create: `D:/Mangoo/packages/design-tokens/src/index.ts`
-- Modify: `D:/Mangoo/apps/web/src/main.tsx`
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
+- Create: `packages/design-tokens/src/index.css`
+- Create: `packages/design-tokens/src/index.ts`
+- Modify: `apps/web/src/main.tsx`
+- Modify: `apps/web/src/styles.css`
 
 - [ ] **Step 1: Define the shared CSS variable tokens**
 
-Create `D:/Mangoo/packages/design-tokens/src/index.css` with the first stable token set.
+Create `packages/design-tokens/src/index.css` with the first stable token set.
 
 ```css
 :root {
@@ -205,7 +205,7 @@ Create `D:/Mangoo/packages/design-tokens/src/index.css` with the first stable to
 
 - [ ] **Step 2: Export the token package entry**
 
-Create `D:/Mangoo/packages/design-tokens/src/index.ts`.
+Create `packages/design-tokens/src/index.ts`.
 
 ```ts
 import "./index.css";
@@ -215,7 +215,7 @@ export const mangooThemeVersion = "2026-05-16-ui-foundation";
 
 - [ ] **Step 3: Load shared tokens before app-specific CSS**
 
-Update `D:/Mangoo/apps/web/src/main.tsx`.
+Update `apps/web/src/main.tsx`.
 
 ```ts
 import "@mangoo/design-tokens/styles.css";
@@ -224,7 +224,7 @@ import "./styles.css";
 
 - [ ] **Step 4: Strip `styles.css` back to app-specific layout rules**
 
-Keep `D:/Mangoo/apps/web/src/styles.css` focused on resets and page-specific glue instead of storing the entire permanent design system.
+Keep `apps/web/src/styles.css` focused on resets and page-specific glue instead of storing the entire permanent design system.
 
 ```css
 body {
@@ -255,17 +255,17 @@ Expected:
 
 **Files:**
 
-- Create: `D:/Mangoo/packages/ui/src/index.ts`
-- Create: `D:/Mangoo/packages/ui/src/glass-button.tsx`
-- Create: `D:/Mangoo/packages/ui/src/glass-input.tsx`
-- Create: `D:/Mangoo/packages/ui/src/glass-toolbar.tsx`
-- Create: `D:/Mangoo/packages/ui/src/glass-sidebar.tsx`
-- Create: `D:/Mangoo/packages/ui/src/inspector-panel.tsx`
-- Create: `D:/Mangoo/packages/ui/src/task-drawer.tsx`
+- Create: `packages/ui/src/index.ts`
+- Create: `packages/ui/src/glass-button.tsx`
+- Create: `packages/ui/src/glass-input.tsx`
+- Create: `packages/ui/src/glass-toolbar.tsx`
+- Create: `packages/ui/src/glass-sidebar.tsx`
+- Create: `packages/ui/src/inspector-panel.tsx`
+- Create: `packages/ui/src/task-drawer.tsx`
 
 - [ ] **Step 1: Create the first UI primitive exports**
 
-Create `D:/Mangoo/packages/ui/src/index.ts`.
+Create `packages/ui/src/index.ts`.
 
 ```ts
 export * from "./glass-button";
@@ -278,7 +278,7 @@ export * from "./task-drawer";
 
 - [ ] **Step 2: Implement a reusable glass button**
 
-Create `D:/Mangoo/packages/ui/src/glass-button.tsx`.
+Create `packages/ui/src/glass-button.tsx`.
 
 ```tsx
 import { forwardRef, type ButtonHTMLAttributes } from "react";
@@ -335,13 +335,13 @@ Expected:
 
 **Files:**
 
-- Modify: `D:/Mangoo/apps/desktop/src/main.ts`
-- Modify: `D:/Mangoo/apps/desktop/src/preload.ts`
-- Create: `D:/Mangoo/apps/web/src/app-shell/WindowChrome.tsx`
+- Modify: `apps/desktop/src/main.ts`
+- Modify: `apps/desktop/src/preload.ts`
+- Create: `apps/web/src/app-shell/WindowChrome.tsx`
 
 - [ ] **Step 1: Turn the Electron window into a frameless shell**
 
-Update `D:/Mangoo/apps/desktop/src/main.ts`.
+Update `apps/desktop/src/main.ts`.
 
 ```ts
 import { app, BrowserWindow, ipcMain } from "electron";
@@ -375,7 +375,7 @@ ipcMain.on("window:close", () => mainWindow?.close());
 
 - [ ] **Step 2: Expose minimal safe window controls in preload**
 
-Update `D:/Mangoo/apps/desktop/src/preload.ts`.
+Update `apps/desktop/src/preload.ts`.
 
 ```ts
 import { contextBridge, ipcRenderer } from "electron";
@@ -393,7 +393,7 @@ contextBridge.exposeInMainWorld("mangooDesktop", {
 
 - [ ] **Step 3: Render a web-side chrome component**
 
-Create `D:/Mangoo/apps/web/src/app-shell/WindowChrome.tsx`.
+Create `apps/web/src/app-shell/WindowChrome.tsx`.
 
 ```tsx
 import { Minus, Square, X } from "lucide-react";
@@ -436,18 +436,18 @@ Expected:
 
 **Files:**
 
-- Create: `D:/Mangoo/apps/web/src/app-shell/AppShell.tsx`
-- Create: `D:/Mangoo/apps/web/src/app-shell/PrimarySidebar.tsx`
-- Create: `D:/Mangoo/apps/web/src/app-shell/ContextInspector.tsx`
-- Create: `D:/Mangoo/apps/web/src/app-shell/TaskDrawerHost.tsx`
-- Create: `D:/Mangoo/apps/web/src/features/settings/SettingsPage.tsx`
-- Create: `D:/Mangoo/apps/web/src/features/plugins/PluginsPage.tsx`
-- Create: `D:/Mangoo/apps/web/src/features/tasks/TasksPage.tsx`
-- Modify: `D:/Mangoo/apps/web/src/app/App.tsx`
+- Create: `apps/web/src/app-shell/AppShell.tsx`
+- Create: `apps/web/src/app-shell/PrimarySidebar.tsx`
+- Create: `apps/web/src/app-shell/ContextInspector.tsx`
+- Create: `apps/web/src/app-shell/TaskDrawerHost.tsx`
+- Create: `apps/web/src/features/settings/SettingsPage.tsx`
+- Create: `apps/web/src/features/plugins/PluginsPage.tsx`
+- Create: `apps/web/src/features/tasks/TasksPage.tsx`
+- Modify: `apps/web/src/app/App.tsx`
 
 - [ ] **Step 1: Create the shell layout component**
 
-Create `D:/Mangoo/apps/web/src/app-shell/AppShell.tsx`.
+Create `apps/web/src/app-shell/AppShell.tsx`.
 
 ```tsx
 import type { ReactNode } from "react";
@@ -499,7 +499,7 @@ export function TasksPage() {
 
 - [ ] **Step 3: Route `App.tsx` through the shell**
 
-Update `D:/Mangoo/apps/web/src/app/App.tsx` so the renderer no longer returns the library page directly.
+Update `apps/web/src/app/App.tsx` so the renderer no longer returns the library page directly.
 
 ```tsx
 import { LibraryPage } from "../features/library/LibraryPage";
@@ -526,13 +526,13 @@ Expected:
 
 **Files:**
 
-- Create: `D:/Mangoo/apps/web/src/features/library/LibraryPage.tsx`
-- Modify: `D:/Mangoo/apps/web/src/features/library/LibraryView.tsx`
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
+- Create: `apps/web/src/features/library/LibraryPage.tsx`
+- Modify: `apps/web/src/features/library/LibraryView.tsx`
+- Modify: `apps/web/src/styles.css`
 
 - [ ] **Step 1: Split page orchestration from feature rendering**
 
-Create `D:/Mangoo/apps/web/src/features/library/LibraryPage.tsx`.
+Create `apps/web/src/features/library/LibraryPage.tsx`.
 
 ```tsx
 import { AppShell } from "../../app-shell/AppShell";
@@ -551,7 +551,7 @@ export function LibraryPage() {
 
 - [ ] **Step 2: Refactor `LibraryView` to render shell regions instead of the whole page**
 
-Update `D:/Mangoo/apps/web/src/features/library/LibraryView.tsx` so it produces:
+Update `apps/web/src/features/library/LibraryView.tsx` so it produces:
 
 ```tsx
 return (
@@ -567,7 +567,7 @@ return (
 
 - [ ] **Step 3: Rework CSS around shell regions**
 
-Update `D:/Mangoo/apps/web/src/styles.css` so classes map to the permanent shell structure.
+Update `apps/web/src/styles.css` so classes map to the permanent shell structure.
 
 ```css
 .app-shell {
@@ -602,12 +602,12 @@ Expected:
 
 **Files:**
 
-- Modify: `D:/Mangoo/docs/README.md`
-- Modify: `D:/Mangoo/.codex/memory.md`
+- Modify: `docs/README.md`
+- Modify: `.codex/memory.md`
 
 - [ ] **Step 1: Document the new UI foundation entry points**
 
-Ensure `D:/Mangoo/docs/README.md` points readers to:
+Ensure `docs/README.md` points readers to:
 
 ```md
 - UI Layered Liquid Glass Design
@@ -616,7 +616,7 @@ Ensure `D:/Mangoo/docs/README.md` points readers to:
 
 - [ ] **Step 2: Update project memory after the first foundation slice lands**
 
-Append the resulting implementation status to `D:/Mangoo/.codex/memory.md`, including:
+Append the resulting implementation status to `.codex/memory.md`, including:
 
 ```md
 - frameless desktop chrome foundation exists

@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build a 100-operation real-usage test against the real ~500k+ library `Y:\Repository\Billfish\Artists`, use it to reproduce and quantify thumbnail-refresh / DB-persistence stutter, then fix the stutter, wrong-refresh, and never-displayed-thumbnail defects until the test passes hard latency budgets.
+**Goal:** Build a 100-operation real-usage test against the real ~500k+ library `<large-media-library>`, use it to reproduce and quantify thumbnail-refresh / DB-persistence stutter, then fix the stutter, wrong-refresh, and never-displayed-thumbnail defects until the test passes hard latency budgets.
 
 **Architecture:** Two harnesses over the real Core + real directory. Test A drives the Core HTTP API through a weighted 100-operation interaction loop while background scan + thumbnail generation runs, records per-category latency percentiles, and fails on hard budgets + correctness assertions. Test B is a desktop CDP scroll-trace smoke that catches render-thread jank Test A cannot see. Pure logic (percentiles, budget checks, trace assertions) is extracted into small unit-tested modules; the drivers stay thin. Fixes are applied measurement-first: baseline → confirm root cause → fix → re-measure.
 
@@ -16,7 +16,7 @@
 
 ## Conventions used by every task
 
-- Real drive path default: `Y:/Repository/Billfish/Artists`, overridable via `MANGOO_REAL_LOAD_ROOT`.
+- Set `MANGOO_REAL_LOAD_ROOT` to the read-only test library before running the benchmark.
 - Session token for tests: `real-load-test-token` (matches existing `real-load-test.mts`).
 - Core address default: `127.0.0.1:47391`, overridable via `MANGOO_REAL_LOAD_CORE_ADDR`.
 - Run a single web unit test file: `node --experimental-strip-types --test <file>`.
@@ -290,7 +290,7 @@ This driver is an integration harness; it is validated by running it against the
 - [ ] **Step 1: Create the driver skeleton (process + HTTP + index wait)**
 
 Create `tools/dev/real-hot-loop-test.mts` with:
-- Constants: `TOKEN = "real-load-test-token"`, `ADDR = process.env.MANGOO_REAL_LOAD_CORE_ADDR ?? "127.0.0.1:47391"`, `BASE = http://${ADDR}/api`, `ROOT_PATH = (process.env.MANGOO_REAL_LOAD_ROOT ?? "Y:/Repository/Billfish/Artists").replace(/\\/g,"/")`, `TOTAL_OPERATIONS = Number(process.env.MANGOO_HOTLOOP_OPS ?? 100)`, `INDEX_THRESHOLD = Number(process.env.MANGOO_HOTLOOP_INDEX_THRESHOLD ?? 20000)`, `INDEX_WAIT_TIMEOUT_MS = Number(process.env.MANGOO_HOTLOOP_INDEX_TIMEOUT_MS ?? 600_000)`.
+- Constants: `TOKEN = randomUUID()`, `ADDR = process.env.MANGOO_REAL_LOAD_CORE_ADDR ?? "127.0.0.1:47391"`, `BASE = http://${ADDR}/api`, `ROOT_PATH = requireBenchmarkRoot("MANGOO_REAL_LOAD_ROOT").replace(/\\/g,"/")`, `TOTAL_OPERATIONS = Number(process.env.MANGOO_HOTLOOP_OPS ?? 100)`, `INDEX_THRESHOLD = Number(process.env.MANGOO_HOTLOOP_INDEX_THRESHOLD ?? 20000)`, `INDEX_WAIT_TIMEOUT_MS = Number(process.env.MANGOO_HOTLOOP_INDEX_TIMEOUT_MS ?? 600_000)`.
 - Copy `spawnManaged`, `terminateProcessTree`, `waitForClose`, `runTaskkill`, `isExited`, `fetchJson`, `fetchResponse`, `waitForHealth`, `getTask` from `real-load-test.mts` (verbatim — the engineer may read tasks out of order, so these must be present in this file).
 - `spawn("cargo", ["run","--release","-q","-p","mangoo-core"], { env: { ...process.env, MANGOO_SESSION_TOKEN: TOKEN, MANGOO_CORE_ADDR: ADDR, MANGOO_DB_PATH: <temp>, RUST_LOG: "warn" }})`.
 - `addRoot`: `POST /roots {path: ROOT_PATH}` → `{accepted, taskId, rootId}`.
@@ -549,7 +549,7 @@ await send("Runtime.evaluate", { expression: `
 
 Add a header comment with the run recipe:
 ```
-# Terminal 1: MANGOO_REMOTE_DEBUG=1 MANGOO_AUTO_ADD_ROOT="Y:/Repository/Billfish/Artists" npm run dev
+# Terminal 1: MANGOO_REMOTE_DEBUG=1 MANGOO_AUTO_ADD_ROOT="${MANGOO_BENCH_ROOT:?Set a controlled media folder}" npm run dev
 # Terminal 2:
 WS=$(curl -sS http://127.0.0.1:9222/json | python -c "import json,sys; print([p for p in json.load(sys.stdin) if p['type']=='page'][0]['webSocketDebuggerUrl'])")
 node tools/dev/desktop-scroll-trace.mjs "$WS"
@@ -967,7 +967,7 @@ git commit -m "docs(perf): record final hot-loop results and fixes"
 
 ## Appendix A — Baseline & fix measurements
 
-### Baseline (2026-07-04, real library `Y:\Repository\Billfish\Artists`, 100 ops, index threshold 20k, mid-run generate-all storm)
+### Baseline (2026-07-04, real library `<large-media-library>`, 100 ops, index threshold 20k, mid-run generate-all storm)
 
 Current perf-diff working tree (before any fix in this branch):
 
@@ -1005,7 +1005,7 @@ Settle pass: 96 ready, 0 skipped, 0 failed, **0 stuck, 0 locked-failures**.
 
 _(Post-fix numbers appended after Phase 4.)_
 
-### Final results (steady-state, real 652,091-file library `Y:\Repository\Billfish\Artists`, 200-op loop)
+### Final results (steady-state, real 652,091-file library `<large-media-library>`, 200-op loop)
 
 | category | baseline p95 | final p95 | budget |
 |---|---|---|---|
@@ -1075,7 +1075,7 @@ Follow-up user reports, both root-caused and real-window verified:
 
 Guard `tools/checks/validate-web-client.mjs` "must incrementally refresh current folder media and children during scan" updated for the new refresh order (children force-refresh before tasks). `npm test` green (all 8 gates, 254 Rust tests).
 
-Note on the test library: Billfish `Artists` has no leaf folders in the first 60 top-level folders (Artist → collection → images); leaf folders start around depth 2 — use depth≥2 BFS to find one for leaf-folder tests.
+Note on the test library: the test library has no leaf folders in the first 60 top-level folders (Artist → collection → images); leaf folders start around depth 2 — use depth≥2 BFS to find one for leaf-folder tests.
 
 ### Phase 9 addendum 2 — startup latency + thumbnail re-flash (`2812d7a`)
 
@@ -1101,7 +1101,7 @@ From real use on the 299-folder library:
 
 ### Phase 9 addendum 4 — post-structure-first interaction bugs (`fa8b441`)
 
-Real-window verified against the Billfish library (fresh DB, active scan, CDP):
+Real-window verified against the test library (fresh DB, active scan, CDP):
 
 12. **Subfolder covers never refresh (regression from structure-first scan).** `useFolderCovers` cached a folder's cover once, including an empty `[]`; structure-first scanning commits folders before their media is indexed, so covers fetched early cached empty forever. Fix: while a scan is active, periodically drop cached-empty cover entries so they re-fetch (idle → empty is final). Verified: covers on a stable 48-card set grew 12→48/48 over 40s.
 

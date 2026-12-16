@@ -18,7 +18,7 @@
 - Clicking a log row with valid media metadata focuses Main, switches to its library when necessary, opens the containing folder, loads/selects the exact file in the media viewport, and does not open preview. Rows without media metadata remain selectable text only.
 - Process logs must show Main/Core/Renderer activity in a normal clean launch. Core tracing is initialized once with an info default and `RUST_LOG` override; no unbounded or per-thumbnail success logging is added.
 - All active `interactive_folder_scan` operations are rendered as one aggregate status item. Its path list contains one line per active underlying operation and removes a line as soon as that operation becomes terminal. Underlying operations remain independent in Core persistence/history/action handling.
-- Scan paths are library-relative and include the root display name to disambiguate multiple roots, for example `Artists\\Portraits\\Concept`. Root scan displays the root display name instead of `Root 7`. Long paths use one-line ellipsis and expose the complete path with `title`.
+- Scan paths are library-relative and include the root display name to disambiguate multiple roots, for example `Gallery\\Portraits\\Concept`. Root scan displays the root display name instead of `Root 7`. Long paths use one-line ellipsis and expose the complete path with `title`.
 - The aggregate progress sums known current/total values. It is determinate only when every active underlying scan has a known total; otherwise it stays indeterminate. Aggregate cancellation, if shown in the full center, cancels every still-active underlying operation and reports partial failures without inventing a synthetic Core operation id.
 - The notification status dot uses `left: 50%` plus horizontal translation so its center aligns with the Bell icon; vertical placement and existing colors/opacity stay unchanged.
 
@@ -41,7 +41,7 @@
 Test a JSON tracing line such as:
 
 ```json
-{"timestamp":"2026-07-24T12:00:00.000Z","level":"ERROR","fields":{"message":"thumbnail generation failed","eventKind":"thumbnail_failure","fileId":42,"folderId":7,"rootId":3,"relativePath":"Artists\\Portraits\\a.jpg","failureKind":"permanent","error":"decode failed"},"target":"mangoo_core::tasks"}
+{"timestamp":"2026-07-24T12:00:00.000Z","level":"ERROR","fields":{"message":"thumbnail generation failed","eventKind":"thumbnail_failure","fileId":42,"folderId":7,"rootId":3,"relativePath":"Gallery\\Portraits\\a.jpg","failureKind":"permanent","error":"decode failed"},"target":"mangoo_core::tasks"}
 ```
 
 Assert Desktop maps it to an error log with those metadata fields, adds the launch-time `libraryId`, and `ProcessLogBuffer.page({ eventKind: "thumbnail_failure", libraryId: "lib-a" })` returns it while excluding unrelated errors.

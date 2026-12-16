@@ -22,20 +22,20 @@
 ## File Structure
 
 **Modify (backend):**
-- `D:/Mangoo/crates/core/src/api/mod.rs` (add `nest_service` for static UI files when env var set)
-- `D:/Mangoo/crates/core/src/main.rs` (read `MANGOO_SERVE_WEB`, `MANGOO_BASIC_AUTH`)
-- `D:/Mangoo/crates/core/Cargo.toml` (`tower-http` already present; ensure `fs` feature)
-- `D:/Mangoo/contracts/core-api/openapi.yaml` (no API changes; document the new env vars in `info.description`)
+- `crates/core/src/api/mod.rs` (add `nest_service` for static UI files when env var set)
+- `crates/core/src/main.rs` (read `MANGOO_SERVE_WEB`, `MANGOO_BASIC_AUTH`)
+- `crates/core/Cargo.toml` (`tower-http` already present; ensure `fs` feature)
+- `contracts/core-api/openapi.yaml` (no API changes; document the new env vars in `info.description`)
 
 **Create:**
-- `D:/Mangoo/Dockerfile` (multi-stage: builder + runtime)
-- `D:/Mangoo/compose.yaml` (sample with mounted roots, healthcheck)
-- `D:/Mangoo/.dockerignore`
-- `D:/Mangoo/docs/deployment.md` (user-facing deploy doc)
+- `Dockerfile` (multi-stage: builder + runtime)
+- `compose.yaml` (sample with mounted roots, healthcheck)
+- `.dockerignore`
+- `docs/deployment.md` (user-facing deploy doc)
 
 **Modify (frontend):**
-- `D:/Mangoo/apps/web/src/core/client.ts` (when `import.meta.env.PROD`, default `baseUrl` to `/api` and `sessionToken` to undefined; let Core's static-serve mode hand cookies/auth instead — sketch the path)
-- `D:/Mangoo/apps/web/vite.config.ts` (set `base: '/'` and ensure `dist/` is the deployable folder)
+- `apps/web/src/core/client.ts` (when `import.meta.env.PROD`, default `baseUrl` to `/api` and `sessionToken` to undefined; let Core's static-serve mode hand cookies/auth instead — sketch the path)
+- `apps/web/vite.config.ts` (set `base: '/'` and ensure `dist/` is the deployable folder)
 
 ---
 

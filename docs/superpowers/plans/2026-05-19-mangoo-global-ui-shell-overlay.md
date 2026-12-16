@@ -12,40 +12,40 @@
 
 ## File Structure
 
-- Create: `D:/Mangoo/apps/web/src/app-shell/AppShell.tsx`
+- Create: `apps/web/src/app-shell/AppShell.tsx`
   - Owns persistent shell grid and slots.
-- Create: `D:/Mangoo/apps/web/src/app-shell/ShellTopBar.tsx`
+- Create: `apps/web/src/app-shell/ShellTopBar.tsx`
   - Owns top chrome, primary navigation buttons, task action, recent action, and window chrome slot.
-- Create: `D:/Mangoo/apps/web/src/app-shell/ShellOverlayHost.tsx`
+- Create: `apps/web/src/app-shell/ShellOverlayHost.tsx`
   - Owns overlay composition for task palette, task center, recent operations, context menus, and dialogs.
-- Create: `D:/Mangoo/apps/web/src/features/tasks/TaskOverlay.tsx`
+- Create: `apps/web/src/features/tasks/TaskOverlay.tsx`
   - Wraps compact and full task content in floating windows.
-- Modify: `D:/Mangoo/apps/web/src/app/App.tsx`
+- Modify: `apps/web/src/app/App.tsx`
   - Becomes state wiring and shell composition; removes permanent Task workspace path.
-- Modify: `D:/Mangoo/apps/web/src/features/library/LibraryView.tsx`
+- Modify: `apps/web/src/features/library/LibraryView.tsx`
   - Owns inline preview state handoff and previous/next callbacks.
-- Modify: `D:/Mangoo/apps/web/src/features/media-grid/MediaGrid.tsx`
+- Modify: `apps/web/src/features/media-grid/MediaGrid.tsx`
   - Changes click behavior to select-only and double-click to open.
-- Modify: `D:/Mangoo/apps/web/src/features/preview/PreviewPanel.tsx`
+- Modify: `apps/web/src/features/preview/PreviewPanel.tsx`
   - Replaces modal preview path with summary/inline preview states and wheel navigation.
-- Modify: `D:/Mangoo/apps/web/src/features/tasks/TaskPanel.tsx`
+- Modify: `apps/web/src/features/tasks/TaskPanel.tsx`
   - Keeps compact task rendering but removes drawer-specific backdrop assumptions.
-- Modify: `D:/Mangoo/apps/web/src/features/tasks/TaskCenter.tsx`
+- Modify: `apps/web/src/features/tasks/TaskCenter.tsx`
   - Makes task center content embeddable in a floating overlay.
-- Modify: `D:/Mangoo/apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx`
+- Modify: `apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx`
   - Adds unified pointer opacity state.
-- Modify: `D:/Mangoo/apps/web/src/design/tokens.ts`
+- Modify: `apps/web/src/design/tokens.ts`
   - Adds shared radius/layout tokens for TypeScript usage.
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
+- Modify: `apps/web/src/styles.css`
   - Adds radius tokens, shell/overlay layout classes, preview inline styles, task overlay styles, and pointer-opacity glass CSS.
-- Modify: `D:/Mangoo/tools/checks/validate-ui-design.mjs`
+- Modify: `tools/checks/validate-ui-design.mjs`
   - Encodes static design contract for shell, overlay, preview, media interaction, radius, and glass pointer behavior.
 
 ## Task 1: Guard The New UI Contract First
 
 **Files:**
 
-- Modify: `D:/Mangoo/tools/checks/validate-ui-design.mjs`
+- Modify: `tools/checks/validate-ui-design.mjs`
 
 - [ ] **Step 1: Add failing static checks**
 
@@ -102,10 +102,10 @@ Do not commit. Report the failing messages in the agent result.
 
 **Files:**
 
-- Create: `D:/Mangoo/apps/web/src/app-shell/AppShell.tsx`
-- Create: `D:/Mangoo/apps/web/src/app-shell/ShellTopBar.tsx`
-- Create: `D:/Mangoo/apps/web/src/app-shell/ShellOverlayHost.tsx`
-- Modify: `D:/Mangoo/apps/web/src/app/App.tsx`
+- Create: `apps/web/src/app-shell/AppShell.tsx`
+- Create: `apps/web/src/app-shell/ShellTopBar.tsx`
+- Create: `apps/web/src/app-shell/ShellOverlayHost.tsx`
+- Modify: `apps/web/src/app/App.tsx`
 
 - [ ] **Step 1: Create `AppShell.tsx`**
 
@@ -182,11 +182,11 @@ Expected after this task: TypeScript passes or only reports issues in the next u
 
 **Files:**
 
-- Create: `D:/Mangoo/apps/web/src/features/tasks/TaskOverlay.tsx`
-- Modify: `D:/Mangoo/apps/web/src/features/tasks/TaskPanel.tsx`
-- Modify: `D:/Mangoo/apps/web/src/features/tasks/TaskCenter.tsx`
-- Modify: `D:/Mangoo/apps/web/src/app-shell/ShellOverlayHost.tsx`
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
+- Create: `apps/web/src/features/tasks/TaskOverlay.tsx`
+- Modify: `apps/web/src/features/tasks/TaskPanel.tsx`
+- Modify: `apps/web/src/features/tasks/TaskCenter.tsx`
+- Modify: `apps/web/src/app-shell/ShellOverlayHost.tsx`
+- Modify: `apps/web/src/styles.css`
 
 - [ ] **Step 1: Create `TaskOverlay.tsx`**
 
@@ -219,10 +219,10 @@ Expected after this task: no task-workspace contract failure; typecheck passes e
 
 **Files:**
 
-- Modify: `D:/Mangoo/apps/web/src/features/library/LibraryView.tsx`
-- Modify: `D:/Mangoo/apps/web/src/features/preview/PreviewPanel.tsx`
-- Modify: `D:/Mangoo/apps/web/src/app/App.tsx`
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
+- Modify: `apps/web/src/features/library/LibraryView.tsx`
+- Modify: `apps/web/src/features/preview/PreviewPanel.tsx`
+- Modify: `apps/web/src/app/App.tsx`
+- Modify: `apps/web/src/styles.css`
 
 - [ ] **Step 1: Remove modal preview rendering from Library**
 
@@ -291,7 +291,7 @@ Expected after this task: no modal preview contract failure; no TypeScript error
 
 **Files:**
 
-- Modify: `D:/Mangoo/apps/web/src/features/media-grid/MediaGrid.tsx`
+- Modify: `apps/web/src/features/media-grid/MediaGrid.tsx`
 
 - [ ] **Step 1: Make single click select only**
 
@@ -333,9 +333,9 @@ Expected: no single-click preview contract failure; typecheck passes.
 
 **Files:**
 
-- Modify: `D:/Mangoo/apps/web/src/design/tokens.ts`
-- Modify: `D:/Mangoo/apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx`
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
+- Modify: `apps/web/src/design/tokens.ts`
+- Modify: `apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx`
+- Modify: `apps/web/src/styles.css`
 
 - [ ] **Step 1: Add radius tokens**
 
@@ -458,7 +458,7 @@ Expected: all commands exit 0.
 
 Dispatch a reviewer with:
 
-- requirements from `D:/Mangoo/docs/superpowers/specs/2026-05-19-mangoo-global-ui-shell-overlay-design.md`
+- requirements from `docs/superpowers/specs/2026-05-19-mangoo-global-ui-shell-overlay-design.md`
 - changed files
 - verification output
 - screenshots captured in Task 7

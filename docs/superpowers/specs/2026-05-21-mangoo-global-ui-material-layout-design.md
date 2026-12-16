@@ -6,9 +6,9 @@ Updated: 2026-05-21
 
 Mangoo has already moved toward a global app shell, floating overlays, and Liquid Glass controls, but the current visual result still shows local fixes fighting the underlying layout model. Recent visual evidence shows these failures:
 
-- `D:\Mangoo\.tmp\visual-check\screenshots\ui-integrated-titlebar-main.png`: visible separation lines between titlebar, left sidebar, and right inspector; heavy middle titlebar buttons; search placed too far left; black middle workspace.
-- `D:\Mangoo\.tmp\visual-check\screenshots\ui-central-landscape-fit-long-edge.png`: central image is visually framed and cropped by stage padding and sample image border.
-- `D:\Mangoo\.tmp\visual-check\logs\desktop-ui-regression-summary.json`: titlebar and side panels have transparent outer surfaces with borders while Liquid Glass blur is visually weak or missing.
+- `.tmp/visual-check/screenshots/ui-integrated-titlebar-main.png`: visible separation lines between titlebar, left sidebar, and right inspector; heavy middle titlebar buttons; search placed too far left; black middle workspace.
+- `.tmp/visual-check/screenshots/ui-central-landscape-fit-long-edge.png`: central image is visually framed and cropped by stage padding and sample image border.
+- `.tmp/visual-check/logs/desktop-ui-regression-summary.json`: titlebar and side panels have transparent outer surfaces with borders while Liquid Glass blur is visually weak or missing.
 
 The next phase is a global layout and material refactor, not a patch set for isolated symptoms. The approved direction is a unified Workbench Material Layer: the left titlebar and left sidebar read as one continuous glass surface, the middle titlebar and center content column read as one continuous visual surface, the right titlebar and right inspector read as one continuous glass surface, floating popovers behave consistently, and preview areas stop adding frames around media.
 
@@ -146,31 +146,31 @@ The central preview may still use interaction state for pan, zoom, fit, and actu
 
 ## 5. Component And File Boundaries
 
-- `D:\Mangoo\apps\web\src\styles.css`
+- `apps/web/src/styles.css`
   - Owns CSS variables, Workbench Material Layer rules, left/right titlebar-panel fusion, center titlebar-content fusion, middle titlebar button presentation, popover material, preview stage sizing, and transparent root rules.
-- `D:\Mangoo\apps\web\src\design\liquid-glass\LiquidGlassSurface.tsx`
+- `apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx`
   - Owns shared Liquid Glass pointer state, edge highlight variables, material attributes, and any API needed to disable internal joining edges.
-- `D:\Mangoo\apps\web\src\features\settings\interfaceStyle.ts`
+- `apps/web/src/features/settings/interfaceStyle.ts`
   - Owns interface style persistence and maps blur/highlight controls to CSS variables used by real surfaces.
-- `D:\Mangoo\apps\web\src\app-shell\AppShell.tsx`
+- `apps/web/src/app-shell/AppShell.tsx`
   - Owns top-level shell layout and material-region slots, including direct left, center, and right titlebar-to-content adjacency. It must preserve transparent app root behavior and must not add a global root/app-shell backing plate.
-- `D:\Mangoo\apps\web\src\app-shell\ShellTopBar.tsx`
+- `apps/web/src/app-shell/ShellTopBar.tsx`
   - Owns titlebar control composition. Middle titlebar buttons must be icon-only and unframed; search is the only visible glass input.
-- `D:\Mangoo\apps\web\src\app-shell\ShellOverlayHost.tsx`
+- `apps/web/src/app-shell/ShellOverlayHost.tsx`
   - Owns overlay composition and shared close coordination for Tasks, Recent, Filter, Sort, and modal Task Center.
-- `D:\Mangoo\apps\web\src\features\library\FilterMenu.tsx`
+- `apps/web/src/features/library/FilterMenu.tsx`
   - Owns Filter trigger and content behavior, wired into shared popover close semantics.
-- `D:\Mangoo\apps\web\src\features\library\SortMenu.tsx`
+- `apps/web/src/features/library/SortMenu.tsx`
   - Owns Sort trigger and content behavior, wired into shared popover close semantics.
-- `D:\Mangoo\apps\web\src\features\preview\PreviewPanel.tsx`
+- `apps/web/src/features/preview/PreviewPanel.tsx`
   - Owns right preview stage height and media centering.
-- `D:\Mangoo\apps\web\src\features\preview\CentralPreviewStage.tsx`
+- `apps/web/src/features/preview/CentralPreviewStage.tsx`
   - Owns center preview unframed media rendering, fit/zoom behavior, and titlebar state handoff.
-- `D:\Mangoo\apps\web\src\features\tasks\TaskOverlay.tsx`
+- `apps/web/src/features/tasks/TaskOverlay.tsx`
   - Owns Tasks floating popover material and center Task Center modal behavior.
-- `D:\Mangoo\tools\checks\validate-ui-design.mjs`
+- `tools/checks/validate-ui-design.mjs`
   - Owns static UI contract checks for this design.
-- `D:\Mangoo\.tmp\visual-check\desktop-ui-regression.mjs`
+- `.tmp/visual-check/desktop-ui-regression.mjs`
   - Owns visual and startup regression checks when present.
 
 ## 6. Interaction Rules
@@ -228,7 +228,7 @@ Implementation is not complete until all applicable checks pass:
    - `npm run check:web`
    - `npm run check:desktop`
    - Web build and desktop build.
-3. Visual harness checks when `D:\Mangoo\.tmp\visual-check\desktop-ui-regression.mjs` exists:
+3. Visual harness checks when `.tmp/visual-check/desktop-ui-regression.mjs` exists:
    - Initial integrated titlebar screenshot shows left, center, and right material fusion.
    - Middle titlebar and center content have no internal seam, gap, or double border at their join.
    - Blur slider visibly changes major glass blur.

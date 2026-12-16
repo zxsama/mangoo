@@ -22,14 +22,14 @@ import { IMAGE_VIEWER_CHANNELS, parsePathList } from "../src/shared/ipc.ts";
 const extensions = new Set([".jpg", ".png", ".heic"]);
 
 test("launch args keep files and drop switches, the app script and URLs", () => {
-  const argv = ["C:\\Mangoo\\Mangoo.exe", "--allow-file-access-from-files", "C:\\Photos\\a.jpg", "relative\\b.png", "mangoo://x", "-x"];
+  const argv = ["X:\\Fixtures\\App\\Mangoo.exe", "--allow-file-access-from-files", "C:\\Photos\\a.jpg", "relative\\b.png", "mangoo://x", "-x"];
   assert.deepEqual(extractOpenPaths(argv, { defaultApp: false, cwd: "D:\\work", platform: "win32" }), [
     "C:\\Photos\\a.jpg",
     "D:\\work\\relative\\b.png"
   ]);
   assert.deepEqual(
-    extractOpenPaths(["electron", "dist/main.js", "/home/u/p.png"], { defaultApp: true, cwd: "/", platform: "linux" }),
-    ["/home/u/p.png"]
+    extractOpenPaths(["electron", "dist/main.js", "/fixtures/gallery/p.png"], { defaultApp: true, cwd: "/", platform: "linux" }),
+    ["/fixtures/gallery/p.png"]
   );
   assert.deepEqual(extractOpenPaths(["electron", "dist/main.js"], { defaultApp: true, cwd: "/", platform: "linux" }), []);
 });
@@ -48,9 +48,9 @@ test("access policy admits only images directly inside folders the user opened",
   assert.equal(policy.allows("C:\\Photos\\Trip\\b.png", extensions), false, "cleared with the window");
 
   const posix = new ViewerAccessPolicy("linux");
-  posix.admitFolder("/home/u/Pictures");
-  assert.equal(posix.allows("/home/u/Pictures/x.heic", extensions), true);
-  assert.equal(posix.allows("/home/u/pictures/x.heic", extensions), false, "case-sensitive on Linux");
+  posix.admitFolder("/fixtures/gallery/Pictures");
+  assert.equal(posix.allows("/fixtures/gallery/Pictures/x.heic", extensions), true);
+  assert.equal(posix.allows("/fixtures/gallery/pictures/x.heic", extensions), false, "case-sensitive on Linux");
 });
 
 test("desktop state parsing is defensive and restored windows stay visible", () => {

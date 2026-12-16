@@ -625,7 +625,8 @@ git commit -m "chore(core): checks assert DbWriter route usage; client comments 
 export PATH="$HOME/.cargo/bin:$PATH"
 powershell.exe -NoProfile -Command "Get-Process electron,mangoo-core -ErrorAction SilentlyContinue | Stop-Process -Force"
 sleep 3 && cargo build -p mangoo-core
-MANGOO_DB_PATH="D:/Mangoo/.data/mangoo-dev.sqlite" MANGOO_REMOTE_DEBUG=1 nohup npm run dev > /tmp/mangoo-dev.log 2>&1 &
+mkdir -p "${TMPDIR:-.tmp}"
+MANGOO_DB_PATH="$PWD/.tmp/profiling.sqlite" MANGOO_REMOTE_DEBUG=1 nohup npm run dev > "${TMPDIR:-.tmp}/mangoo-dev.log" 2>&1 &
 ```
 Wait for CDP page on 9222.
 

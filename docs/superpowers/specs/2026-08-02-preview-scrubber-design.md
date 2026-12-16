@@ -12,7 +12,7 @@ to stop it auto-hiding. Mangoo has no equivalent.
 
 ## 2. Reference: what BandiView actually does
 
-Inspected at `C:\Program Files\BandiView` — its language file, registry
+Inspected at `%ProgramFiles%/BandiView` — its language file, registry
 settings, and the `BandiView.exe` string tables — rather than inferred from the
 screenshot.
 

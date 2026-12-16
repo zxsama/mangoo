@@ -381,7 +381,7 @@ root scan 只做：
 
 使用：
 
-- `G:\AI_Painter\stable-diffusion\stable-diffusion-webui\outputs`
+- `<media-fixture>`
 
 验收指标：
 

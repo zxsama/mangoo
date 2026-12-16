@@ -275,7 +275,7 @@ Expected: PASS.
 - [ ] **Step 3: Run the real-directory benchmark smoke**
 
 Run: `node --experimental-strip-types tools/dev/real-load-test.mts`
-Expected: PASS against `G:\\AI_Painter\\stable-diffusion\\stable-diffusion-webui\\outputs` with recorded timing for:
+Expected: PASS against `<media-fixture>` with recorded timing for:
 - add root to first visible media
 - visible media to clear `grid_320`
 - center preview to original

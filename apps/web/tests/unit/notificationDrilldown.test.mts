@@ -48,7 +48,7 @@ function scan(id: string, summary: string, current: number, total: number | null
     updatedAt: 200,
     completedAt: null,
     libraryId: "library-a",
-    libraryName: "Artists"
+    libraryName: "Gallery"
   };
 }
 
@@ -56,7 +56,7 @@ function summary(failedCount: number): DesktopThumbnailCacheSummary {
   const visibleCount = Math.min(failedCount, 100);
   return {
     libraryId: "library-a",
-    libraryName: "Artists",
+    libraryName: "Gallery",
     observedAt: 500,
     cachedCount: 10,
     totalCandidateCount: 12,
@@ -72,7 +72,7 @@ function summary(failedCount: number): DesktopThumbnailCacheSummary {
       fileId: 42 + index,
       folderId: 7,
       rootId: 3,
-      relativePath: `Artists\\Portraits\\${index}.jpg`,
+      relativePath: `Gallery\\Portraits\\${index}.jpg`,
       failureKind: "permanent",
       error: "decode failed",
       updatedAt: 123 + index
@@ -86,9 +86,9 @@ describe("notification drilldown", () => {
   it("aggregates active folder scans only at presentation time", () => {
     const snapshot: DesktopNotificationCompactSnapshot = {
       active: [
-        scan("task:7", "Artists\\Portraits", 20, 100),
-        scan("task:8", "Artists\\Archive", 10, 50),
-        { ...scan("task:9", "Artists", 1, 2), kind: "root_scan", title: "Scan library" }
+        scan("task:7", "Gallery\\Portraits", 20, 100),
+        scan("task:8", "Gallery\\Archive", 10, 50),
+        { ...scan("task:9", "Gallery", 1, 2), kind: "root_scan", title: "Scan library" }
       ],
       thumbnailSummaries: [],
       latestImportantResults: [],
@@ -104,13 +104,13 @@ describe("notification drilldown", () => {
         key: "library-a\u0000task:8",
         libraryId: "library-a",
         operationId: "task:8",
-        path: "Artists\\Archive"
+        path: "Gallery\\Archive"
       },
       {
         key: "library-a\u0000task:7",
         libraryId: "library-a",
         operationId: "task:7",
-        path: "Artists\\Portraits"
+        path: "Gallery\\Portraits"
       }
     ]);
     assert.deepEqual(aggregate?.sourceOperations.map((item) => item.operationId), ["task:8", "task:7"]);
@@ -170,11 +170,11 @@ describe("notification drilldown", () => {
       syncHealth: { state: "healthy", libraryId: "library-a", detail: null, updatedAt: 1 }
     });
     const both = buildCompactNotificationModel(compact([
-      scan("task:7", "Artists\\Portraits", 20, 100),
-      scan("task:8", "Artists\\Archive", 10, 50)
+      scan("task:7", "Gallery\\Portraits", 20, 100),
+      scan("task:8", "Gallery\\Archive", 10, 50)
     ]));
     const one = buildCompactNotificationModel(compact([
-      scan("task:8", "Artists\\Archive", 20, 50)
+      scan("task:8", "Gallery\\Archive", 20, 50)
     ]));
     const none = buildCompactNotificationModel(compact([]));
 
@@ -186,8 +186,8 @@ describe("notification drilldown", () => {
   it("keeps one path row per active scan operation even when display paths match", () => {
     const snapshot: DesktopNotificationCompactSnapshot = {
       active: [
-        scan("task:7", "Artists\\Portraits", 20, 100),
-        scan("task:8", "Artists\\Portraits", 10, 50)
+        scan("task:7", "Gallery\\Portraits", 20, 100),
+        scan("task:8", "Gallery\\Portraits", 10, 50)
       ],
       thumbnailSummaries: [],
       latestImportantResults: [],
@@ -197,8 +197,8 @@ describe("notification drilldown", () => {
 
     const aggregate = buildCompactNotificationModel(snapshot).active[0];
     assert.deepEqual(aggregate?.scanPaths.map((row) => row.path), [
-      "Artists\\Portraits",
-      "Artists\\Portraits"
+      "Gallery\\Portraits",
+      "Gallery\\Portraits"
     ]);
     assert.deepEqual(aggregate?.scanPaths.map((row) => row.key), [
       "library-a\u0000task:7",
@@ -248,7 +248,7 @@ describe("notification drilldown", () => {
         fileId: 42,
         folderId: 7,
         rootId: 3,
-        relativePath: "Artists\\Portraits\\a.jpg",
+        relativePath: "Gallery\\Portraits\\a.jpg",
         failureKind: "permanent",
         error: "decode failed"
       }

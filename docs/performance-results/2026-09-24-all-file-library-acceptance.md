@@ -45,7 +45,7 @@ The original continuation ended before its final gate. The following dated close
 
 ## Continuation closeout — 2026-10-25
 
-The approved parent and four child tasks were resumed from session `01a0cf5c-873e-7ee3-8cf1-653ff8780b46`. Current dirty bytes/hashes/patches were saved under `.tmp/task-baselines/20261025-resume-all-file-library/`; unrelated work was preserved. This is validation of the integrated working tree, not a committed release or production-package rebuild.
+The approved parent and four child tasks were resumed from a prior session. Current dirty bytes/hashes/patches were saved under `.tmp/task-baselines/20261025-resume-all-file-library/`; unrelated work was preserved. This is validation of the integrated working tree, not a committed release or production-package rebuild.
 
 ### Changes needed to complete verification
 
@@ -98,7 +98,7 @@ Independent review found an upward-placement CSS specificity issue: the header c
 - Web validation/typecheck and **493/493** tests passed; final mounted dropdown coverage is **13/13** groups, included in that total.
 - SDK build and **6/6** tests passed. A separate fixture rendered the built JS and CSS, confirming an 8px popup radius and zero independent descendant pointer targets.
 - UI-design validation passed. Focused positioning/stack/lifecycle/focus coverage passed **39/39**.
-- Actual History filtering changed the real select to Artists, issued history queries and displayed 120 matching records. Actual Log filtering changed to Main and created the expected subscription. These consumers kept their existing native change-event contracts.
+- Actual History filtering changed the real select to Gallery, issued history queries and displayed 120 matching records. Actual Log filtering changed to Main and created the expected subscription. These consumers kept their existing native change-event contracts.
 - Six renderer captures cover below/above placement, long-list scrolling, disabled/grouped options, the shared modal, actual History/Log consumers, and built SDK output. Mounted hit-testing and selection establish that the child is above the modal even where the parent's edge remains visible through the glass.
 
 Evidence is under `.tmp/integrated-dropdown/`: `check-report.md`, `mounted-final.log`, `web.log`, `sdk.log`, `ui-design.log`, `consumer-results.json`, and `screenshots/01-integrated-below.png` through `06-built-sdk.png`. Renderer evidence establishes shape, placement, state and highlight ownership; physical-display anti-aliasing remains outside those captures.

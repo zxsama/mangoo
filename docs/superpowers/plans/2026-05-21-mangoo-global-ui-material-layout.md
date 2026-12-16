@@ -12,31 +12,31 @@
 
 ## File Structure
 
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
+- Modify: `apps/web/src/styles.css`
   - Normalize Workbench Material Layer tokens, transparent root rules, joined titlebar/content edges for left, center, and right regions, icon-only middle titlebar buttons, popover material, right preview stage sizing, and center preview unframing.
-- Modify: `D:/Mangoo/apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx`
+- Modify: `apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx`
   - Ensure material blur, pointer glow, and edge highlight variables apply consistently to glass borders and surfaces.
-- Modify: `D:/Mangoo/apps/web/src/features/settings/interfaceStyle.ts`
+- Modify: `apps/web/src/features/settings/interfaceStyle.ts`
   - Ensure blur/highlight sliders map to CSS variables used by major surfaces.
-- Modify: `D:/Mangoo/apps/web/src/app-shell/AppShell.tsx`
+- Modify: `apps/web/src/app-shell/AppShell.tsx`
   - Preserve transparent root shell and support fused left, center, and right material regions without adding a root/app-shell backing plate.
-- Modify: `D:/Mangoo/apps/web/src/app-shell/ShellTopBar.tsx`
+- Modify: `apps/web/src/app-shell/ShellTopBar.tsx`
   - Make middle titlebar buttons icon-only/unframed, keep accessible labels, right-align search, and center preview title.
-- Modify: `D:/Mangoo/apps/web/src/app-shell/ShellOverlayHost.tsx`
+- Modify: `apps/web/src/app-shell/ShellOverlayHost.tsx`
   - Coordinate one active compact popover among Tasks, Recent, Filter, and Sort where state currently lives in the shell.
-- Modify: `D:/Mangoo/apps/web/src/features/library/FilterMenu.tsx`
+- Modify: `apps/web/src/features/library/FilterMenu.tsx`
   - Match floating popover material and shared close behavior.
-- Modify: `D:/Mangoo/apps/web/src/features/library/SortMenu.tsx`
+- Modify: `apps/web/src/features/library/SortMenu.tsx`
   - Match floating popover material and shared close behavior.
-- Modify: `D:/Mangoo/apps/web/src/features/preview/PreviewPanel.tsx`
+- Modify: `apps/web/src/features/preview/PreviewPanel.tsx`
   - Keep right preview stage around `260px` and center successful media.
-- Modify: `D:/Mangoo/apps/web/src/features/preview/CentralPreviewStage.tsx`
+- Modify: `apps/web/src/features/preview/CentralPreviewStage.tsx`
   - Remove center preview frame/padding and expose or preserve titlebar title state.
-- Modify: `D:/Mangoo/apps/web/src/features/tasks/TaskOverlay.tsx`
+- Modify: `apps/web/src/features/tasks/TaskOverlay.tsx`
   - Keep Tasks floating material aligned with Recent/Filter/Sort and close compact popovers when center Task Center opens.
-- Modify: `D:/Mangoo/tools/checks/validate-ui-design.mjs`
+- Modify: `tools/checks/validate-ui-design.mjs`
   - Encode the new global material/layout contract.
-- Modify: `D:/Mangoo/.tmp/visual-check/desktop-ui-regression.mjs`
+- Modify: `.tmp/visual-check/desktop-ui-regression.mjs`
   - Update screenshots, startup log checks, blur/material assertions, popover dismissal checks, and preview assertions when the file exists.
 
 Execution discipline: the worktree may contain unrelated user or agent changes. At the start of each task, run `git status --short` only to observe. Do not stage, commit, reset, checkout, or revert unrelated changes. Execute tasks in order with one subagent active at a time.
@@ -44,9 +44,9 @@ Execution discipline: the worktree may contain unrelated user or agent changes. 
 ## Task 1: Normalize Material Tokens And Glass Blur/Highlight Behavior
 
 **Files:**
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
-- Modify: `D:/Mangoo/apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx`
-- Modify: `D:/Mangoo/apps/web/src/features/settings/interfaceStyle.ts`
+- Modify: `apps/web/src/styles.css`
+- Modify: `apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx`
+- Modify: `apps/web/src/features/settings/interfaceStyle.ts`
 
 - [ ] **Step 1: Inspect current material token usage**
 
@@ -61,7 +61,7 @@ Expected: current blur variables, pointer variables, edge variables, root select
 
 - [ ] **Step 2: Ensure root selectors stay transparent**
 
-In `D:/Mangoo/apps/web/src/styles.css`, ensure `html`, `body`, `#root`, and `.app-shell` do not set a non-transparent full-window background, backdrop filter, or large opaque pseudo-element. The intended root contract is:
+In `apps/web/src/styles.css`, ensure `html`, `body`, `#root`, and `.app-shell` do not set a non-transparent full-window background, backdrop filter, or large opaque pseudo-element. The intended root contract is:
 
 ```css
 html,
@@ -82,7 +82,7 @@ Expected: any contrast layers are scoped to actual panels, titlebars, overlays, 
 
 - [ ] **Step 3: Map interface sliders to major surface blur**
 
-In `D:/Mangoo/apps/web/src/features/settings/interfaceStyle.ts`, confirm `glassBlur` maps to these variables or equivalent existing variables used by major surfaces:
+In `apps/web/src/features/settings/interfaceStyle.ts`, confirm `glassBlur` maps to these variables or equivalent existing variables used by major surfaces:
 
 ```ts
 "--glass-blur"
@@ -94,7 +94,7 @@ Expected: changing the blur slider updates variables consumed by titlebar region
 
 - [ ] **Step 4: Apply real backdrop blur to glass material selectors**
 
-In `D:/Mangoo/apps/web/src/styles.css`, ensure major glass surfaces use actual backdrop material:
+In `apps/web/src/styles.css`, ensure major glass surfaces use actual backdrop material:
 
 ```css
 .liquid-glass-surface,
@@ -114,7 +114,7 @@ Use the repo's actual selectors if names differ, but preserve the requirement th
 
 - [ ] **Step 5: Unify pointer and edge highlight variables**
 
-In `D:/Mangoo/apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx` and `D:/Mangoo/apps/web/src/styles.css`, ensure every glass surface receives shared pointer variables such as:
+In `apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx` and `apps/web/src/styles.css`, ensure every glass surface receives shared pointer variables such as:
 
 ```ts
 "--glass-pointer-x"
@@ -145,9 +145,9 @@ Expected: checks either pass or fail only on later-task contracts not yet implem
 ## Task 2: Fuse Titlebar And Content Material Regions
 
 **Files:**
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
-- Modify: `D:/Mangoo/apps/web/src/app-shell/AppShell.tsx`
-- Modify: `D:/Mangoo/apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx`
+- Modify: `apps/web/src/styles.css`
+- Modify: `apps/web/src/app-shell/AppShell.tsx`
+- Modify: `apps/web/src/design/liquid-glass/LiquidGlassSurface.tsx`
 
 - [ ] **Step 1: Inspect shell grid and surface boundaries**
 
@@ -162,7 +162,7 @@ Expected: all selectors and component props controlling titlebar, sidebar, cente
 
 - [ ] **Step 2: Add or use internal edge suppression**
 
-In `D:/Mangoo/apps/web/src/styles.css`, add explicit internal edge rules for joined regions. Use the repo's current classes, including `.shell-titlebar-center` and `.grid-surface` or the actual center workspace content selector, but the intended result is:
+In `apps/web/src/styles.css`, add explicit internal edge rules for joined regions. Use the repo's current classes, including `.shell-titlebar-center` and `.grid-surface` or the actual center workspace content selector, but the intended result is:
 
 ```css
 .shell-titlebar-left {
@@ -203,7 +203,7 @@ Expected: only the internal joining edges are suppressed; the outer window/panel
 
 - [ ] **Step 3: Align titlebar and panel material tokens**
 
-In `D:/Mangoo/apps/web/src/styles.css`, ensure the fused pairs use the same material variables:
+In `apps/web/src/styles.css`, ensure the fused pairs use the same material variables:
 
 ```css
 .shell-titlebar-left,
@@ -243,8 +243,8 @@ Expected: no static failure for transparent root or fused titlebar/content selec
 ## Task 3: Redesign Middle Titlebar Controls
 
 **Files:**
-- Modify: `D:/Mangoo/apps/web/src/app-shell/ShellTopBar.tsx`
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
+- Modify: `apps/web/src/app-shell/ShellTopBar.tsx`
+- Modify: `apps/web/src/styles.css`
 
 - [ ] **Step 1: Inspect middle titlebar controls**
 
@@ -259,7 +259,7 @@ Expected: every visible middle titlebar control and its styling is visible.
 
 - [ ] **Step 2: Remove visible labels from middle titlebar buttons**
 
-In `D:/Mangoo/apps/web/src/app-shell/ShellTopBar.tsx`, update middle titlebar tool buttons so each non-search button renders an icon only:
+In `apps/web/src/app-shell/ShellTopBar.tsx`, update middle titlebar tool buttons so each non-search button renders an icon only:
 
 ```tsx
 <button
@@ -276,7 +276,7 @@ Expected: no visible `<span>` label remains inside middle titlebar tool buttons.
 
 - [ ] **Step 3: Make middle titlebar buttons unframed**
 
-In `D:/Mangoo/apps/web/src/styles.css`, style middle titlebar icon buttons as transparent controls:
+In `apps/web/src/styles.css`, style middle titlebar icon buttons as transparent controls:
 
 ```css
 .shell-titlebar-center .titlebar-tool-button {
@@ -302,7 +302,7 @@ Use existing variable names if needed. Expected: persistent border and persisten
 
 - [ ] **Step 4: Keep search as the only visible glass input and right-align it**
 
-In `D:/Mangoo/apps/web/src/styles.css`, align the search group to the right side of the middle titlebar:
+In `apps/web/src/styles.css`, align the search group to the right side of the middle titlebar:
 
 ```css
 .shell-titlebar-center {
@@ -322,7 +322,7 @@ Expected: search remains visibly glass-framed and appears right-aligned relative
 
 - [ ] **Step 5: Center opened image title/name**
 
-In `D:/Mangoo/apps/web/src/app-shell/ShellTopBar.tsx` and `D:/Mangoo/apps/web/src/styles.css`, ensure preview-open title text is centered in the middle titlebar:
+In `apps/web/src/app-shell/ShellTopBar.tsx` and `apps/web/src/styles.css`, ensure preview-open title text is centered in the middle titlebar:
 
 ```tsx
 <div className="titlebar-preview-title" title={selectedMediaName}>
@@ -360,12 +360,12 @@ Expected: no TypeScript errors, no static failures for visible middle titlebar l
 ## Task 4: Unify Floating Popover Close Behavior
 
 **Files:**
-- Modify: `D:/Mangoo/apps/web/src/app-shell/ShellOverlayHost.tsx`
-- Modify: `D:/Mangoo/apps/web/src/app-shell/ShellTopBar.tsx`
-- Modify: `D:/Mangoo/apps/web/src/features/library/FilterMenu.tsx`
-- Modify: `D:/Mangoo/apps/web/src/features/library/SortMenu.tsx`
-- Modify: `D:/Mangoo/apps/web/src/features/tasks/TaskOverlay.tsx`
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
+- Modify: `apps/web/src/app-shell/ShellOverlayHost.tsx`
+- Modify: `apps/web/src/app-shell/ShellTopBar.tsx`
+- Modify: `apps/web/src/features/library/FilterMenu.tsx`
+- Modify: `apps/web/src/features/library/SortMenu.tsx`
+- Modify: `apps/web/src/features/tasks/TaskOverlay.tsx`
+- Modify: `apps/web/src/styles.css`
 
 - [ ] **Step 1: Inspect current popover state and close handlers**
 
@@ -435,7 +435,7 @@ Adapt the selector strategy if multiple roots/triggers are needed. Expected: cli
 
 - [ ] **Step 5: Match Filter and Sort material to Tasks/Recent**
 
-In `D:/Mangoo/apps/web/src/features/library/FilterMenu.tsx`, `D:/Mangoo/apps/web/src/features/library/SortMenu.tsx`, and `D:/Mangoo/apps/web/src/styles.css`, make Filter and Sort content use the same floating material class family:
+In `apps/web/src/features/library/FilterMenu.tsx`, `apps/web/src/features/library/SortMenu.tsx`, and `apps/web/src/styles.css`, make Filter and Sort content use the same floating material class family:
 
 ```tsx
 <LiquidGlassSurface
@@ -461,10 +461,10 @@ Expected: checks pass or only fail on later preview/visual harness tasks. Manual
 ## Task 5: Fix Preview Stage Sizing, Centering, And Center Preview Framing
 
 **Files:**
-- Modify: `D:/Mangoo/apps/web/src/features/preview/PreviewPanel.tsx`
-- Modify: `D:/Mangoo/apps/web/src/features/preview/CentralPreviewStage.tsx`
-- Modify: `D:/Mangoo/apps/web/src/app-shell/ShellTopBar.tsx`
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
+- Modify: `apps/web/src/features/preview/PreviewPanel.tsx`
+- Modify: `apps/web/src/features/preview/CentralPreviewStage.tsx`
+- Modify: `apps/web/src/app-shell/ShellTopBar.tsx`
+- Modify: `apps/web/src/styles.css`
 
 - [ ] **Step 1: Inspect preview stage selectors and rendering**
 
@@ -479,7 +479,7 @@ Expected: right preview and center preview wrappers, image classes, title handof
 
 - [ ] **Step 2: Keep right preview stage fixed near 260px**
 
-In `D:/Mangoo/apps/web/src/styles.css`, ensure the right preview stage has stable height and centering:
+In `apps/web/src/styles.css`, ensure the right preview stage has stable height and centering:
 
 ```css
 .preview-stage {
@@ -509,7 +509,7 @@ Expected: landscape, portrait, and square media are centered and contained insid
 
 - [ ] **Step 3: Remove center preview frame styles**
 
-In `D:/Mangoo/apps/web/src/styles.css`, remove or override center preview frame styles:
+In `apps/web/src/styles.css`, remove or override center preview frame styles:
 
 ```css
 .central-preview,
@@ -540,7 +540,7 @@ Expected: no visible stage frame, padding, border, or inset mat remains around t
 
 - [ ] **Step 4: Confirm center preview fit mode does not crop**
 
-In `D:/Mangoo/apps/web/src/features/preview/CentralPreviewStage.tsx`, ensure fit-long-edge or fit-to-stage math uses `Math.min(stageWidth / naturalWidth, stageHeight / naturalHeight)` for contained fit behavior:
+In `apps/web/src/features/preview/CentralPreviewStage.tsx`, ensure fit-long-edge or fit-to-stage math uses `Math.min(stageWidth / naturalWidth, stageHeight / naturalHeight)` for contained fit behavior:
 
 ```ts
 const fitScale = Math.min(stageWidth / naturalWidth, stageHeight / naturalHeight);
@@ -550,7 +550,7 @@ Expected: fit mode does not crop the image.
 
 - [ ] **Step 5: Confirm preview title is centered**
 
-In `D:/Mangoo/apps/web/src/app-shell/ShellTopBar.tsx`, verify the preview-open state renders the opened media title/name into `.titlebar-preview-title` from Task 3.
+In `apps/web/src/app-shell/ShellTopBar.tsx`, verify the preview-open state renders the opened media title/name into `.titlebar-preview-title` from Task 3.
 
 Expected: the title appears centered in the titlebar while preview is open.
 
@@ -568,7 +568,7 @@ Expected: no static failure for right preview fixed height, media centering, cen
 ## Task 6: Update Static UI Validator
 
 **Files:**
-- Modify: `D:/Mangoo/tools/checks/validate-ui-design.mjs`
+- Modify: `tools/checks/validate-ui-design.mjs`
 
 - [ ] **Step 1: Inspect existing validator helpers and file reads**
 
@@ -614,7 +614,7 @@ left, center, and right titlebar/content material regions must be visually fused
 
 - [ ] **Step 4: Add middle titlebar control checks**
 
-Add checks that inspect `D:/Mangoo/apps/web/src/app-shell/ShellTopBar.tsx` and `D:/Mangoo/apps/web/src/styles.css` for:
+Add checks that inspect `apps/web/src/app-shell/ShellTopBar.tsx` and `apps/web/src/styles.css` for:
 
 - `.titlebar-tool-button`
 - `aria-label`
@@ -683,7 +683,7 @@ Expected: validator exits `0` only when Tasks 1-5 are implemented. If it fails, 
 ## Task 7: Update Visual Harness And Screenshot Assertions
 
 **Files:**
-- Modify: `D:/Mangoo/.tmp/visual-check/desktop-ui-regression.mjs`
+- Modify: `.tmp/visual-check/desktop-ui-regression.mjs`
 
 - [ ] **Step 1: Check whether the visual harness exists**
 

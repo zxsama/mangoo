@@ -9,10 +9,7 @@ Library markers and plugin IDs use the new identity. There are no former-name
 aliases or automatic migration paths. Existing user data is preserved rather
 than silently opened or rewritten.
 
-The working checkouts are `D:\Mangoo` and `D:\Mangoo_OneDriveSync`. Five absolute
-npm workspace junctions were recreated under the new Host root. The Host remote
-is `https://github.com/zxsama/mangoo.git`. The independent provider has no Git
-remote configured; Host synchronization does not publish that repository.
+The Host and provider use separate checkouts. Five npm workspace junctions were recreated under the new Host root. Only the Host has a configured Git remote.
 
 The working tree already contained Library creation/storage separation,
 appearance controls, expanded folder icon catalogs, folder sorting/tree layout,
@@ -75,7 +72,7 @@ workspace-feature test executables were refreshed and rerun
 for the remaining crates as well. This is combined gate evidence, not a claim
 that one uninterrupted final `npm test` invocation succeeded.
 
-Production Web and Desktop builds passed from `D:\Mangoo`. Vite's existing
+Production Web and Desktop builds passed from the repository root. Vite's existing
 chunk-size advisory remains; it is a build advisory rather than a startup error.
 The independent provider also passed `npm test` and `test:emulator` from its new
 root (36 tests each, with 2 live-service cases intentionally ignored), followed
@@ -135,7 +132,7 @@ Host root is still held by the running conversation applications; no source,
 Git object or user file remains there. A hidden, bounded local helper waits up to 24 hours for those holders to release
 it, then preserves the empty shell under ignored evidence. It refuses to move
 anything if new content appears. Its state is recorded in local
-`directory-move.json`; reopen subsequent development from `D:\Mangoo`.
+`directory-move.json`; reopen subsequent development from the repository root.
 
 Detailed logs, hash inventories, isolated test data and screenshots are under
 `.tmp/mangoo-rename/`; they are intentionally excluded from Git. Historical

@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Make prev/next preview navigation of large images near-instant (BandiView-class, ~8s → ~2s over the 31-image `C:\Users\84460\Pictures\normal` folder) and make AVIF/HEIC/TIFF/PSD/RAW previewable, by decoding **once, ahead of time, off the main thread, into a paint-ready form** and by putting a pluggable decoder chain behind every Core decode.
+**Goal:** Make prev/next preview navigation of large images near-instant (BandiView-class, ~8s → ~2s over the 31-image `<media-fixture>` folder) and make AVIF/HEIC/TIFF/PSD/RAW previewable, by decoding **once, ahead of time, off the main thread, into a paint-ready form** and by putting a pluggable decoder chain behind every Core decode.
 
 **Architecture:** Three units. (1) A Rust `DecoderRegistry` responsibility chain (`crates/core/src/decode/`) that all thumbnail and preview decoding flows through — `image` crate first, ffmpeg subprocess second, format-specific crates later. (2) `GET /api/media/{fileId}/preview` becomes a **preview-source resolver**: browser-renderable originals ≤4096px still stream raw bytes byte-for-byte as today; larger ones return a discretized, on-demand, cached downscaled WebP tier from a **new `preview_blobs` table**; browser-unrenderable images transcode to WebP through the registry. (3) The React preview surface paints a **`<canvas>` from a pre-decoded `ImageBitmap` pool** filled by a Web Worker, so navigating to a pooled neighbor is a synchronous `drawImage` instead of a fresh full-resolution main-thread `<img>` decode.
 
@@ -1775,11 +1775,11 @@ Add to `crates/core/src/db/mod.rs`'s existing `mod tests`:
 ```rust
     fn seed_media_files(database: &Database, count: usize) -> Vec<i64> {
         let root_id = database
-            .upsert_root("C:/fixtures", "fixtures")
+            .upsert_root("fixtures/media", "fixtures")
             .expect("root")
             .id;
         let folder_id = database
-            .upsert_folder(root_id, None, "fixtures", "C:/fixtures")
+            .upsert_folder(root_id, None, "fixtures", "fixtures/media")
             .expect("folder");
         (0..count)
             .map(|index| {
@@ -4740,7 +4740,7 @@ git commit -m "feat(web): prefetch decoded neighbours and drop the preview nav l
 - Consumes: everything above.
 - Produces: a benchmark record with real measured numbers, not estimates.
 
-**This task is not optional and its numbers may not be guessed.** The stated goal is "~8s → toward BandiView's ~2s" over `C:\Users\84460\Pictures\normal`; a plan that ships without measuring has not delivered it.
+**This task is not optional and its numbers may not be guessed.** The stated goal is "~8s → toward BandiView's ~2s" over `<media-fixture>`; a plan that ships without measuring has not delivered it.
 
 - [ ] **Step 1: Run the full gate**
 
@@ -4754,7 +4754,7 @@ Expected: every stage prints PASS. Fix anything that does not before continuing 
 - [ ] **Step 2: Launch the real app against the benchmark folder**
 
 ```bash
-MANGOO_AUTO_ADD_ROOT="C:/Users/84460/Pictures/normal" MANGOO_REMOTE_DEBUG=1 npm run dev
+MANGOO_AUTO_ADD_ROOT="${MANGOO_BENCH_ROOT:?Set a controlled media folder}" MANGOO_REMOTE_DEBUG=1 npm run dev
 ```
 
 Wait for the grid to populate and thumbnails to finish (so `media.width/height` are real, which is what the tier selector reads).

@@ -3,7 +3,6 @@ name = "mangoo-explorer-thumbnails"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
 description = "Windows Explorer thumbnail provider (IThumbnailProvider) for formats Windows lacks."
 
 [lib]

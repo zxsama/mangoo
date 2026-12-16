@@ -54,8 +54,8 @@ This follow-up pass moves the Liquid Glass direction from a material baseline in
 
 **Files:**
 
-- Modify: `D:/Mangoo/package.json`
-- Create: `D:/Mangoo/tools/checks/validate-ui-design.mjs`
+- Modify: `package.json`
+- Create: `tools/checks/validate-ui-design.mjs`
 
 - [x] **Step 1: Add a fast UI design validation script**
 
@@ -79,7 +79,7 @@ Expected before implementation: failure messages for missing acrylic settings, m
 
 **Files:**
 
-- Modify: `D:/Mangoo/apps/desktop/src/main.ts`
+- Modify: `apps/desktop/src/main.ts`
 
 - [x] **Step 1: Keep the existing frameless shell**
 
@@ -114,7 +114,7 @@ Expected: desktop boundary check and TypeScript check pass.
 
 **Files:**
 
-- Modify: `D:/Mangoo/apps/web/src/styles.css`
+- Modify: `apps/web/src/styles.css`
 
 - [x] **Step 1: Replace flat root surface values with liquid-glass tokens**
 
@@ -213,7 +213,7 @@ Expected: all commands exit 0.
 Run the app with:
 
 ```powershell
-$env:MANGOO_AUTO_ADD_ROOT='C:\Users\84460\OneDrive\图片\动漫背景图'
+$env:MANGOO_AUTO_ADD_ROOT=$env:MANGOO_BENCH_ROOT
 npm run dev
 ```
 
@@ -223,8 +223,8 @@ Expected: Electron opens the Mangoo shell, auto-adds the test root if Core accep
 
 **Files:**
 
-- Modify: `D:/Mangoo/.codex/memory.md`
-- Modify: `D:/Mangoo/docs/implementation-roadmap.md`
+- Modify: `.codex/memory.md`
+- Modify: `docs/implementation-roadmap.md`
 
 - [x] **Step 1: Update project memory**
 

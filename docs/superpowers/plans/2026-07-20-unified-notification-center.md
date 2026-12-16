@@ -1320,9 +1320,9 @@ git commit -m "feat(web): add full notification center"
 Test thumbnail summary math and renderer-error deduplication input:
 
 ```ts
-assert.deepEqual(thumbnailSummary(stats, "lib-a", "Artists", 1000), {
+assert.deepEqual(thumbnailSummary(stats, "lib-a", "Gallery", 1000), {
   libraryId: "lib-a",
-  libraryName: "Artists",
+  libraryName: "Gallery",
   cachedCount: 80,
   remainingCount: 20,
   failedCount: 2,

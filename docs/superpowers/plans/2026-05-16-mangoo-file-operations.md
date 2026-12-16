@@ -20,31 +20,31 @@
 
 **Modify (backend):**
 
-- `D:/Mangoo/contracts/core-api/openapi.yaml`
-- `D:/Mangoo/packages/core-client/src/generated-contract.ts`
-- `D:/Mangoo/packages/core-client/src/client.ts`
-- `D:/Mangoo/crates/core/Cargo.toml` (add `trash = "5"`)
-- `D:/Mangoo/crates/core/src/fsops/mod.rs` (currently nearly empty)
-- `D:/Mangoo/crates/core/src/db/mod.rs` (helpers for file_operations log + atomic rename/move/delete)
-- `D:/Mangoo/crates/core/src/api/mod.rs`, `routes.rs`
-- `D:/Mangoo/tools/checks/validate-core-api.mjs`
+- `contracts/core-api/openapi.yaml`
+- `packages/core-client/src/generated-contract.ts`
+- `packages/core-client/src/client.ts`
+- `crates/core/Cargo.toml` (add `trash = "5"`)
+- `crates/core/src/fsops/mod.rs` (currently nearly empty)
+- `crates/core/src/db/mod.rs` (helpers for file_operations log + atomic rename/move/delete)
+- `crates/core/src/api/mod.rs`, `routes.rs`
+- `tools/checks/validate-core-api.mjs`
 
 **Create (backend):**
 
-- `D:/Mangoo/crates/core/migrations/0011_file_operations_columns.sql` only if `file_operations` table needs new columns (it currently has `id, operation, source_path, target_path, status, created_at, finished_at, error` — likely sufficient).
+- `crates/core/migrations/0011_file_operations_columns.sql` only if `file_operations` table needs new columns (it currently has `id, operation, source_path, target_path, status, created_at, finished_at, error` — likely sufficient).
 
 **Modify (frontend):**
 
-- `D:/Mangoo/apps/web/src/core/useLibraryData.ts` (mutations + recent-ops query)
-- `D:/Mangoo/apps/web/src/app/App.tsx` (context menus, confirmation dialogs, recent-ops drawer)
-- `D:/Mangoo/apps/web/src/styles.css`
+- `apps/web/src/core/useLibraryData.ts` (mutations + recent-ops query)
+- `apps/web/src/app/App.tsx` (context menus, confirmation dialogs, recent-ops drawer)
+- `apps/web/src/styles.css`
 
 **Create (frontend):**
 
-- `D:/Mangoo/apps/web/src/features/file-ops/RenameDialog.tsx`
-- `D:/Mangoo/apps/web/src/features/file-ops/MoveDialog.tsx`
-- `D:/Mangoo/apps/web/src/features/file-ops/DeleteConfirm.tsx`
-- `D:/Mangoo/apps/web/src/features/file-ops/RecentOpsPanel.tsx`
+- `apps/web/src/features/file-ops/RenameDialog.tsx`
+- `apps/web/src/features/file-ops/MoveDialog.tsx`
+- `apps/web/src/features/file-ops/DeleteConfirm.tsx`
+- `apps/web/src/features/file-ops/RecentOpsPanel.tsx`
 
 ---
 

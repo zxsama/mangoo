@@ -10,7 +10,6 @@ members = [
 [workspace.package]
 edition = "2021"
 license = "UNLICENSED"
-repository = "https://github.com/zxsama/mangoo"
 
 [workspace.dependencies]
 anyhow = "1"

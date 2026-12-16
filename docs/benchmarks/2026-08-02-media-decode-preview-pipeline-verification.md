@@ -29,7 +29,7 @@ Web unit tests: 301 passed / 0 failed (baseline before this plan: 253).
 
 ## 2. Continuous navigation — the headline result
 
-Setup: `MANGOO_AUTO_ADD_ROOT="C:/Users/84460/Pictures/normal"` (31 multi-megabyte
+Setup: `MANGOO_AUTO_ADD_ROOT="${MANGOO_BENCH_ROOT:?Set a controlled media folder}"` (31 multi-megabyte
 illustrations), preview opened on the first image, then N synthetic `ArrowRight`
 key events dispatched through CDP `Input.dispatchKeyEvent` at a fixed interval.
 "Frames painted" counts distinct `data-preview-media-id` values committed to the

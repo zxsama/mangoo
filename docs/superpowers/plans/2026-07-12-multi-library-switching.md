@@ -90,7 +90,7 @@ test("loadRegistry recovers from corrupt JSON", () => {
 test("addLibrary assigns an id and persists via save/load round-trip", () => {
   const dir = tmpDir();
   let reg = loadRegistry(dir);
-  const { registry, entry } = addLibrary(reg, { name: "A", dbPath: "C:/a.sqlite", now: 1000 });
+  const { registry, entry } = addLibrary(reg, { name: "A", dbPath: "fixtures/a.sqlite", now: 1000 });
   assert.match(entry.id, /^lib_[0-9a-f]{8}$/);
   assert.equal(entry.name, "A");
   assert.equal(registry.libraries.length, 1);
@@ -100,15 +100,15 @@ test("addLibrary assigns an id and persists via save/load round-trip", () => {
 
 test("addLibrary is idempotent by dbPath", () => {
   let reg = { activeLibraryId: null as string | null, libraries: [] };
-  reg = addLibrary(reg, { name: "A", dbPath: "C:/a.sqlite", now: 1 }).registry;
-  const second = addLibrary(reg, { name: "A again", dbPath: "C:/a.sqlite", now: 2 });
+  reg = addLibrary(reg, { name: "A", dbPath: "fixtures/a.sqlite", now: 1 }).registry;
+  const second = addLibrary(reg, { name: "A again", dbPath: "fixtures/a.sqlite", now: 2 });
   assert.equal(second.registry.libraries.length, 1);
   assert.equal(second.entry.name, "A"); // existing entry returned, not duplicated
 });
 
 test("setActive sets id and bumps lastOpenedAt", () => {
   let reg = { activeLibraryId: null as string | null, libraries: [] };
-  const added = addLibrary(reg, { name: "A", dbPath: "C:/a.sqlite", now: 1 });
+  const added = addLibrary(reg, { name: "A", dbPath: "fixtures/a.sqlite", now: 1 });
   reg = setActive(added.registry, added.entry.id, 5000);
   assert.equal(reg.activeLibraryId, added.entry.id);
   assert.equal(reg.libraries[0].lastOpenedAt, 5000);
@@ -116,7 +116,7 @@ test("setActive sets id and bumps lastOpenedAt", () => {
 
 test("removeLibrary clears active id when removing the active library", () => {
   let reg = { activeLibraryId: null as string | null, libraries: [] };
-  const added = addLibrary(reg, { name: "A", dbPath: "C:/a.sqlite", now: 1 });
+  const added = addLibrary(reg, { name: "A", dbPath: "fixtures/a.sqlite", now: 1 });
   reg = setActive(added.registry, added.entry.id, 2);
   reg = removeLibrary(reg, added.entry.id);
   assert.equal(reg.activeLibraryId, null);
@@ -125,10 +125,10 @@ test("removeLibrary clears active id when removing the active library", () => {
 
 test("renameLibrary changes the name only", () => {
   let reg = { activeLibraryId: null as string | null, libraries: [] };
-  const added = addLibrary(reg, { name: "A", dbPath: "C:/a.sqlite", now: 1 });
+  const added = addLibrary(reg, { name: "A", dbPath: "fixtures/a.sqlite", now: 1 });
   reg = renameLibrary(added.registry, added.entry.id, "B");
   assert.equal(reg.libraries[0].name, "B");
-  assert.equal(reg.libraries[0].dbPath, "C:/a.sqlite");
+  assert.equal(reg.libraries[0].dbPath, "fixtures/a.sqlite");
 });
 ```
 
@@ -402,12 +402,12 @@ test("sessionForDbPath swaps only dbPath, reusing bind + token", () => {
   const base = {
     baseUrl: "http://127.0.0.1:47000/api",
     bindAddress: "127.0.0.1:47000",
-    dbPath: "C:/old.sqlite",
-    sessionToken: "tok123",
+    dbPath: "fixtures/old.sqlite",
+    sessionToken: "<session-token>",
     allowedOrigin: "http://127.0.0.1:5173"
   };
-  const next = sessionForDbPath(base, "C:/new.sqlite");
-  assert.equal(next.dbPath, "C:/new.sqlite");
+  const next = sessionForDbPath(base, "fixtures/new.sqlite");
+  assert.equal(next.dbPath, "fixtures/new.sqlite");
   assert.equal(next.bindAddress, base.bindAddress);
   assert.equal(next.sessionToken, base.sessionToken);
   assert.equal(next.baseUrl, base.baseUrl);

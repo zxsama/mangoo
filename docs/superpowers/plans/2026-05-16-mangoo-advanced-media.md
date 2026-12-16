@@ -21,15 +21,15 @@
 
 **Modify (backend):**
 
-- `D:/Mangoo/crates/core/Cargo.toml` (add `image = "0.25"`, `webp = "0.3"`).
-- `D:/Mangoo/crates/core/src/thumbnails/mod.rs` (real decoder + resizer + WebP encoder; replaces placeholder).
-- `D:/Mangoo/crates/core/src/scan/mod.rs` or a new `crates/core/src/media/mod.rs` for image-dimension probing on scan (decide based on what stays small).
-- `D:/Mangoo/crates/core/src/tasks.rs` (drive ffmpeg poster path for video task kind; fall through to failed state on missing ffmpeg).
+- `crates/core/Cargo.toml` (add `image = "0.25"`, `webp = "0.3"`).
+- `crates/core/src/thumbnails/mod.rs` (real decoder + resizer + WebP encoder; replaces placeholder).
+- `crates/core/src/scan/mod.rs` or a new `crates/core/src/media/mod.rs` for image-dimension probing on scan (decide based on what stays small).
+- `crates/core/src/tasks.rs` (drive ffmpeg poster path for video task kind; fall through to failed state on missing ffmpeg).
 
 **Create (backend):**
 
-- `D:/Mangoo/crates/core/src/thumbnails/image_decoder.rs` (only if `mod.rs` becomes too long).
-- `D:/Mangoo/crates/core/src/thumbnails/video_poster.rs` (FFmpeg invocation; reusable from tasks).
+- `crates/core/src/thumbnails/image_decoder.rs` (only if `mod.rs` becomes too long).
+- `crates/core/src/thumbnails/video_poster.rs` (FFmpeg invocation; reusable from tasks).
 
 **Frontend:** No new files for Phase 7. Possibly minor PreviewPanel tweak to show duration_ms / codec when populated.
 

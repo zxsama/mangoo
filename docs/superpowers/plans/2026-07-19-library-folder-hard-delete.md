@@ -854,7 +854,7 @@ git commit -m "feat(core): hide pending-delete roots from list_roots/get_root"
 #[test]
 fn commit_scan_batch_refuses_pending_delete_root() {
     let mut database = migrated_database();
-    let root_id = database.add_root(NewRoot{ path:"D:/X".into(), display_name:"X".into() }).expect("add");
+    let root_id = database.add_root(NewRoot{ path:"fixtures/X".into(), display_name:"X".into() }).expect("add");
     database.mark_root_for_purge(root_id).expect("mark");
     let result = database.commit_scan_batch(ScanWriteBatch{
         folders: vec![FolderUpsert{ root_id, parent_id:None, name:String::new(), path_hash:"h".into(), mtime:Some(1) }],
@@ -924,9 +924,9 @@ git commit -m "feat(core): scans/sweep/reachability/watcher skip pending-delete 
 #[test]
 fn add_root_rejects_path_being_purged() {
     let database = migrated_database();
-    let root_id = database.add_root(NewRoot{ path:"D:/Y".into(), display_name:"Y".into() }).expect("add");
+    let root_id = database.add_root(NewRoot{ path:"fixtures/Y".into(), display_name:"Y".into() }).expect("add");
     database.mark_root_for_purge(root_id).expect("mark");
-    let err = database.add_root(NewRoot{ path:"D:/Y".into(), display_name:"Y".into() });
+    let err = database.add_root(NewRoot{ path:"fixtures/Y".into(), display_name:"Y".into() });
     assert!(err.is_err(), "must reject re-adding a path mid-purge");
 }
 ```

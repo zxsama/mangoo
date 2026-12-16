@@ -1,6 +1,6 @@
 # Persistent Thumbnail Cache Regression Follow-up (2026-06-03)
 
-Dataset: `Y:\Repository\Billfish\Artists`
+Dataset: `<large-media-library>`
 
 ## Root causes found
 
@@ -20,14 +20,14 @@ Evidence before the fix:
 - `apps/web/src/features/media-grid/MediaGrid.tsx`
   - Added a short "recently visible thumbnail sticky" window.
   - Items that were visibly rendered but still pending keep `ahead` priority briefly after leaving the viewport, increasing the chance they finish and persist to `thumb_blobs`.
-- `tools/dev/artists-million-desktop-sweep.mjs`
+- `tools/dev/large-library-desktop-sweep.mjs`
   - Added dynamic debug-port probing and stricter desktop-core readiness checks.
 - `tools/bench/thumbnail/persistent_cache_pressure_harness.mjs`
   - Uses scenario-scoped data directories so repeated real sweeps do not fail with SQLite file locks.
 
 ## Real-run result
 
-I executed well over 500 real `Artists` operations cumulatively while diagnosing and rechecking the regression, then used a clean cold/bulk/hot 50-op tri-scenario run to compare before/after with the repaired harness.
+I executed well over 500 real `Gallery` operations cumulatively while diagnosing and rechecking the regression, then used a clean cold/bulk/hot 50-op tri-scenario run to compare before/after with the repaired harness.
 
 Key improvement after the final fix set:
 
@@ -39,10 +39,10 @@ Key improvement after the final fix set:
 
 Remaining hotspot:
 
-- Recursive total-directory deep scroll is still the dominant slow path on the `Artists` dataset.
+- Recursive total-directory deep scroll is still the dominant slow path on the `Gallery` dataset.
 - That hotspot is broader than the persistent-cache regression itself; it still appears even after the cache fixes and now stands out as a separate tuning target.
 
 ## Verification
 
 - `npm test`
-- repeated real Electron desktop pressure sweeps against `Y:\Repository\Billfish\Artists`
+- repeated real Electron desktop pressure sweeps against `<large-media-library>`

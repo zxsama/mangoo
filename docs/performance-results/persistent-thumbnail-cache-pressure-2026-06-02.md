@@ -1,10 +1,10 @@
 # Persistent Thumbnail Cache Pressure Smoke (2026-06-02)
 
-Dataset: `Y:\Repository\Billfish\Artists`
+Dataset: `<large-media-library>`
 
 Harness:
 
-- `tools/dev/artists-million-desktop-sweep.mjs`
+- `tools/dev/large-library-desktop-sweep.mjs`
 - `tools/bench/thumbnail/persistent_cache_pressure_harness.mjs`
 
 Run shape:
@@ -81,7 +81,7 @@ Reasoning:
 Use the same harness with a larger operation count after this smoke:
 
 ```powershell
-$env:MANGOO_ARTISTS_SWEEP_OPERATION_COUNT='200'
+$env:MANGOO_BROWSE_SWEEP_OPERATION_COUNT='200'
 npm --prefix tools/bench/thumbnail run bench:persistent-cache
 ```
 

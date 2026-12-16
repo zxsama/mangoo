@@ -16,21 +16,21 @@
 ## File Structure
 
 **Modify:**
-- `D:/Mangoo/apps/desktop/src/main.ts` (production-ready window state, frameless chrome polish)
-- `D:/Mangoo/apps/web/src/app/App.tsx` (onboarding empty state, settings page, shortcuts)
-- `D:/Mangoo/apps/web/src/features/library/*` (empty state, no-roots state)
-- `D:/Mangoo/apps/web/src/features/preview/PreviewPanel.tsx` (empty / failed / skipped polish)
-- `D:/Mangoo/apps/web/src/features/tasks/TaskCenter.tsx` (final spacing / accessibility pass)
-- `D:/Mangoo/apps/web/src/styles.css` (design system audit; no orphan classes; consistent spacing scale)
-- `D:/Mangoo/CLAUDE.md` (final state snippet)
-- `D:/Mangoo/docs/README.md` (point at the master plan as complete)
-- `D:/Mangoo/.codex/memory.md` (mirror of CLAUDE.md final state, if still in use)
+- `apps/desktop/src/main.ts` (production-ready window state, frameless chrome polish)
+- `apps/web/src/app/App.tsx` (onboarding empty state, settings page, shortcuts)
+- `apps/web/src/features/library/*` (empty state, no-roots state)
+- `apps/web/src/features/preview/PreviewPanel.tsx` (empty / failed / skipped polish)
+- `apps/web/src/features/tasks/TaskCenter.tsx` (final spacing / accessibility pass)
+- `apps/web/src/styles.css` (design system audit; no orphan classes; consistent spacing scale)
+- `CLAUDE.md` (final state snippet)
+- `docs/README.md` (point at the master plan as complete)
+- `.codex/memory.md` (mirror of CLAUDE.md final state, if still in use)
 
 **Create:**
-- `D:/Mangoo/apps/web/src/features/settings/SettingsView.tsx`
-- `D:/Mangoo/apps/web/src/features/onboarding/OnboardingHero.tsx` (no-roots state)
-- `D:/Mangoo/apps/web/src/features/shortcuts/useShortcuts.ts` (global keybinds)
-- `D:/Mangoo/docs/release-checklist.md`
+- `apps/web/src/features/settings/SettingsView.tsx`
+- `apps/web/src/features/onboarding/OnboardingHero.tsx` (no-roots state)
+- `apps/web/src/features/shortcuts/useShortcuts.ts` (global keybinds)
+- `docs/release-checklist.md`
 
 ---
 

@@ -19,29 +19,29 @@
 
 **Modify (backend):**
 
-- `D:/Mangoo/contracts/core-api/openapi.yaml` — add metadata + tag + search paths and DTOs.
-- `D:/Mangoo/packages/core-client/src/generated-contract.ts` — add the new TypeScript shapes.
-- `D:/Mangoo/crates/core/src/db/mod.rs` — DB helpers for user_metadata, tags, file_tags, FTS sync, search query.
-- `D:/Mangoo/crates/core/src/api/routes.rs` and `mod.rs` — new route constants, handlers, axum wiring.
-- `D:/Mangoo/tools/checks/validate-core-api.mjs` — assert new paths/DTO names/sort enums are aligned.
+- `contracts/core-api/openapi.yaml` — add metadata + tag + search paths and DTOs.
+- `packages/core-client/src/generated-contract.ts` — add the new TypeScript shapes.
+- `crates/core/src/db/mod.rs` — DB helpers for user_metadata, tags, file_tags, FTS sync, search query.
+- `crates/core/src/api/routes.rs` and `mod.rs` — new route constants, handlers, axum wiring.
+- `tools/checks/validate-core-api.mjs` — assert new paths/DTO names/sort enums are aligned.
 
 **Create (backend):**
 
-- `D:/Mangoo/crates/core/migrations/0010_metadata_indexes.sql` — only if a missing hot-path index is found while implementing search; otherwise skip.
+- `crates/core/migrations/0010_metadata_indexes.sql` — only if a missing hot-path index is found while implementing search; otherwise skip.
 
 **Modify (frontend):**
 
-- `D:/Mangoo/apps/web/src/core/useLibraryData.ts` — query/filter/sort state, search debouncing, mutation helpers.
-- `D:/Mangoo/apps/web/src/app/App.tsx` — wire new toolbar search, filter chips, sort menu into the Library shell.
-- `D:/Mangoo/apps/web/src/styles.css` — classes for chip row, rating stars, tag pills.
+- `apps/web/src/core/useLibraryData.ts` — query/filter/sort state, search debouncing, mutation helpers.
+- `apps/web/src/app/App.tsx` — wire new toolbar search, filter chips, sort menu into the Library shell.
+- `apps/web/src/styles.css` — classes for chip row, rating stars, tag pills.
 
 **Create (frontend):**
 
-- `D:/Mangoo/apps/web/src/features/library/SearchBar.tsx` — toolbar search.
-- `D:/Mangoo/apps/web/src/features/library/FilterChips.tsx` — kind/rating/favorite/tag chips.
-- `D:/Mangoo/apps/web/src/features/library/SortMenu.tsx` — sort-by selector.
-- `D:/Mangoo/apps/web/src/features/preview/InspectorMetadata.tsx` — rating stars, favorite toggle, tag editor, note edit (used inside existing preview/inspector area).
-- `D:/Mangoo/apps/web/src/features/library/TagChip.tsx` — small reusable chip.
+- `apps/web/src/features/library/SearchBar.tsx` — toolbar search.
+- `apps/web/src/features/library/FilterChips.tsx` — kind/rating/favorite/tag chips.
+- `apps/web/src/features/library/SortMenu.tsx` — sort-by selector.
+- `apps/web/src/features/preview/InspectorMetadata.tsx` — rating stars, favorite toggle, tag editor, note edit (used inside existing preview/inspector area).
+- `apps/web/src/features/library/TagChip.tsx` — small reusable chip.
 
 ---
 

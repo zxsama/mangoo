@@ -8,13 +8,13 @@ describe("managed root folder picker request", () => {
       libraryUuid: "018f26a2-c25e-7e51-9a82-42866f27d504",
       rootUuid: "018f26a2-c25e-7e51-9a82-42866f27d505",
       mode: "relocate",
-      suggestedPath: "D:\\Media\\Artists",
+      suggestedPath: "D:\\Media\\Gallery",
       dialogTitle: "选择新的同步位置"
     }), {
       libraryUuid: "018f26a2-c25e-7e51-9a82-42866f27d504",
       rootUuid: "018f26a2-c25e-7e51-9a82-42866f27d505",
       mode: "relocate",
-      suggestedPath: "D:\\Media\\Artists",
+      suggestedPath: "D:\\Media\\Gallery",
       dialogTitle: "选择新的同步位置"
     });
   });

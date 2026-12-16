@@ -17,7 +17,7 @@ The existing real test (`tools/dev/real-load-test.mts`) verifies scan/priority o
 
 ## Data source
 
-Real image directory (not synthetic seed): `Y:\Repository\Billfish\Artists`, ~500k+ files, deeply nested. Overridable via `MANGOO_REAL_LOAD_ROOT`. Because it is genuinely million-scale, no synthetic row top-up is needed — the real scan produces real deep-scroll depth and real write-lock contention.
+Real image directory (not synthetic seed): `<large-media-library>`, ~500k+ files, deeply nested. Set `MANGOO_REAL_LOAD_ROOT` to the chosen test directory. Because it is genuinely million-scale, no synthetic row top-up is needed — the real scan produces real deep-scroll depth and real write-lock contention.
 
 ## Verified hot-path map (from code)
 
@@ -35,7 +35,7 @@ Real image directory (not synthetic seed): `Y:\Repository\Billfish\Artists`, ~50
 New file `tools/dev/real-hot-loop-test.mts`, reusing the process lifecycle + HTTP helpers from `real-load-test.mts`.
 
 1. Spawn real Core (`cargo run --release -p mangoo-core`) against a fresh temp `MANGOO_DB_PATH`.
-2. `addRoot` → `Y:\Repository\Billfish\Artists`. Wait until enough media is indexed for deep pagination (do not require full scan completion).
+2. `addRoot` → `<large-media-library>`. Wait until enough media is indexed for deep pagination (do not require full scan completion).
 3. Run the 100 operations WHILE background scan + thumbnail generation is still active (worst case: browsing while ingesting). Mid-run, trigger one `enqueueThumbnailCache` generate-all to create the write-lock storm.
 4. The 100 operations are a weighted real-interaction sequence, each timed:
    - Deep-scroll pagination: `list_media` windows at increasing offsets (0 → near tail).

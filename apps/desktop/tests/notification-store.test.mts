@@ -539,7 +539,7 @@ describe("notification store", () => {
         fileId: index + 1,
         folderId: 7,
         rootId: 3,
-        relativePath: `Artists\\${index}.jpg`,
+        relativePath: `Gallery\\${index}.jpg`,
         failureKind: "permanent",
         error: "decode failed",
         updatedAt: NOW + index

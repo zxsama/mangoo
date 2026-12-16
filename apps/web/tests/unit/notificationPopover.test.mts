@@ -11,7 +11,7 @@ function operation(
   overrides: Partial<NotificationOperationViewModel> = {}
 ): NotificationOperationViewModel {
   return {
-    operationId: "scan:artists",
+    operationId: "scan:gallery",
     revision: 2,
     kind: "root_scan",
     category: "task",
@@ -19,7 +19,7 @@ function operation(
     presentation: "important",
     status: "running",
     phase: "索引文件",
-    title: "扫描 Artists",
+    title: "扫描 Gallery",
     summary: "扫描完成",
     taskId: 1,
     rootId: 1,
@@ -37,9 +37,9 @@ function operation(
     startedAt: 100,
     updatedAt: 200,
     completedAt: null,
-    libraryId: "artists",
-    libraryName: "Artists",
-    libraryLabel: "Artists",
+    libraryId: "gallery",
+    libraryName: "Gallery",
+    libraryLabel: "Gallery",
     progress: { determinate: true, percent: 42, label: "42 / 100" },
     scanPaths: [],
     sourceOperations: [],
@@ -108,7 +108,7 @@ describe("compact notification product contract", () => {
       /type FixtureState = "full" \| "scan" \| "thumbnail" \| "failure" \| "empty" \| "degraded"/
     );
     assert.match(fixtureSource, /design\/overlays\/overlay\.css/);
-    assert.match(fixtureSource, /Artists\\\\Portraits/);
+    assert.match(fixtureSource, /Gallery\\\\Portraits/);
     assert.match(fixtureSource, /indicator: "failure"/);
     assert.match(fixtureSource, /results: \[\]/);
   });

@@ -14,29 +14,29 @@
 
 **Existing Inputs:**
 
-- `D:/Mangoo/docs/implementation-roadmap.md`
-- `D:/Mangoo/docs/superpowers/specs/2026-05-16-mangoo-ui-liquid-glass-design.md`
-- `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-ui-foundation.md`
-- `D:/Mangoo/docs/final-solution.md`
-- `D:/Mangoo/.codex/memory.md`
+- `docs/implementation-roadmap.md`
+- `docs/superpowers/specs/2026-05-16-mangoo-ui-liquid-glass-design.md`
+- `docs/superpowers/plans/2026-05-16-mangoo-ui-foundation.md`
+- `docs/final-solution.md`
+- `.codex/memory.md`
 
 **Create Over Time:**
 
-- `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-real-directory-browsing.md`
-- `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-thumbnail-preview.md`
-- `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-task-center-and-watcher.md`
-- `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-metadata-search.md`
-- `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-file-operations.md`
-- `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-advanced-media.md`
-- `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-plugin-manager.md`
-- `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-web-docker.md`
-- `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-release-hardening.md`
+- `docs/superpowers/plans/2026-05-16-mangoo-real-directory-browsing.md`
+- `docs/superpowers/plans/2026-05-16-mangoo-thumbnail-preview.md`
+- `docs/superpowers/plans/2026-05-16-mangoo-task-center-and-watcher.md`
+- `docs/superpowers/plans/2026-05-16-mangoo-metadata-search.md`
+- `docs/superpowers/plans/2026-05-16-mangoo-file-operations.md`
+- `docs/superpowers/plans/2026-05-16-mangoo-advanced-media.md`
+- `docs/superpowers/plans/2026-05-16-mangoo-plugin-manager.md`
+- `docs/superpowers/plans/2026-05-16-mangoo-web-docker.md`
+- `docs/superpowers/plans/2026-05-16-mangoo-release-hardening.md`
 
 **Modify During Coordination:**
 
-- `D:/Mangoo/docs/implementation-roadmap.md`
-- `D:/Mangoo/docs/README.md`
-- `D:/Mangoo/.codex/memory.md`
+- `docs/implementation-roadmap.md`
+- `docs/README.md`
+- `.codex/memory.md`
 
 **Verify With:**
 
@@ -49,13 +49,13 @@
 
 **Files:**
 
-- Modify: `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-ui-foundation.md`
-- Modify: `D:/Mangoo/.codex/memory.md`
+- Modify: `docs/superpowers/plans/2026-05-16-mangoo-ui-foundation.md`
+- Modify: `.codex/memory.md`
 - Verify: `npm test`
 
 - [x] **Step 1: Treat the UI foundation plan as the first implementation gate**
 
-Use `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-ui-foundation.md` as the first executable slice.
+Use `docs/superpowers/plans/2026-05-16-mangoo-ui-foundation.md` as the first executable slice.
 
 - [x] **Step 2: Do not start feature-specific page polish before the shell is real**
 
@@ -87,8 +87,8 @@ Expected:
 
 **Files:**
 
-- Create: `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-real-directory-browsing.md`
-- Modify: `D:/Mangoo/docs/implementation-roadmap.md`
+- Create: `docs/superpowers/plans/2026-05-16-mangoo-real-directory-browsing.md`
+- Modify: `docs/implementation-roadmap.md`
 - Verify: `npm test`
 
 - [x] **Step 1: Write the detailed Phase 2 browsing plan**
@@ -120,8 +120,8 @@ Acceptance target:
 
 **Files:**
 
-- Create: `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-thumbnail-preview.md`
-- Verify: performance benchmark references under `D:/Mangoo/docs/performance-results/`
+- Create: `docs/superpowers/plans/2026-05-16-mangoo-thumbnail-preview.md`
+- Verify: performance benchmark references under `docs/performance-results/`
 
 - [x] **Step 1: Write the thumbnail/preview child plan**
 
@@ -154,8 +154,8 @@ Acceptance target:
 
 **Files:**
 
-- Create: `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-task-center-and-watcher.md`
-- Modify: `D:/Mangoo/.codex/memory.md`
+- Create: `docs/superpowers/plans/2026-05-16-mangoo-task-center-and-watcher.md`
+- Modify: `.codex/memory.md`
 
 - [x] **Step 1: Write the watcher/task-center child plan**
 
@@ -186,7 +186,7 @@ Acceptance target:
 
 **Files:**
 
-- Create: `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-metadata-search.md`
+- Create: `docs/superpowers/plans/2026-05-16-mangoo-metadata-search.md`
 - Verify: `npm test`
 
 - [x] **Step 1: Write the metadata/search child plan**
@@ -221,7 +221,7 @@ Acceptance target:
 
 **Files:**
 
-- Create: `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-file-operations.md`
+- Create: `docs/superpowers/plans/2026-05-16-mangoo-file-operations.md`
 - Verify: file operation consistency checks and manual confirmation flows
 
 - [x] **Step 1: Write the file-operations child plan**
@@ -255,7 +255,7 @@ Acceptance target:
 
 **Files:**
 
-- Create: `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-advanced-media.md`
+- Create: `docs/superpowers/plans/2026-05-16-mangoo-advanced-media.md`
 
 - [x] **Step 1: Write the advanced-media child plan**
 
@@ -285,7 +285,7 @@ Acceptance target:
 
 **Files:**
 
-- Create: `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-plugin-manager.md`
+- Create: `docs/superpowers/plans/2026-05-16-mangoo-plugin-manager.md`
 
 - [x] **Step 1: Write the plugin-manager child plan**
 
@@ -316,7 +316,7 @@ Acceptance target:
 
 **Files:**
 
-- Create: `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-web-docker.md`
+- Create: `docs/superpowers/plans/2026-05-16-mangoo-web-docker.md`
 
 - [x] **Step 1: Write the Web/Docker child plan**
 
@@ -346,9 +346,9 @@ Acceptance target:
 
 **Files:**
 
-- Create: `D:/Mangoo/docs/superpowers/plans/2026-05-16-mangoo-release-hardening.md`
-- Modify: `D:/Mangoo/docs/README.md`
-- Modify: `D:/Mangoo/.codex/memory.md`
+- Create: `docs/superpowers/plans/2026-05-16-mangoo-release-hardening.md`
+- Modify: `docs/README.md`
+- Modify: `.codex/memory.md`
 
 - [x] **Step 1: Write the release-hardening child plan**
 

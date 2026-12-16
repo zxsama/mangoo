@@ -63,7 +63,7 @@ function operation(
     updatedAt: 200,
     completedAt: null,
     libraryId: "library-a",
-    libraryName: "Artists",
+    libraryName: "Gallery",
     ...overrides
   };
 }
@@ -92,7 +92,7 @@ function thumbnail(
   const visibleFailureCount = Math.min(failedCount, 100);
   return {
     libraryId,
-    libraryName: libraryId === "library-a" ? "Artists" : "References",
+    libraryName: libraryId === "library-a" ? "Gallery" : "References",
     observedAt: 500,
     cachedCount: 80,
     totalCandidateCount: 100,
@@ -191,12 +191,12 @@ describe("notification reporting", () => {
           activeBulkTaskCount: 1
         },
         "lib-a",
-        "Artists",
+        "Gallery",
         1000
       ),
       {
         libraryId: "lib-a",
-        libraryName: "Artists",
+        libraryName: "Gallery",
         cachedCount: 80,
         remainingCount: 20,
         failedCount: 2,
@@ -227,7 +227,7 @@ describe("notification reporting", () => {
     try {
       (globalThis as { window?: unknown }).window = {};
       const attempt = createLibraryErrorReportAttempt(
-        { libraryId: "lib-a", libraryName: "Artists" },
+        { libraryId: "lib-a", libraryName: "Gallery" },
         "attempt-bounds"
       );
       assert.equal(
@@ -263,7 +263,7 @@ describe("notification reporting", () => {
       assert.equal(
         await reportLibraryError(
           createLibraryErrorReportAttempt(
-            { libraryId: "lib-a", libraryName: "Artists" },
+            { libraryId: "lib-a", libraryName: "Gallery" },
             "attempt-overlong"
           ),
           {
@@ -303,7 +303,7 @@ describe("notification reporting", () => {
       };
 
       const attempt = createLibraryErrorReportAttempt(
-        { libraryId: "lib-a", libraryName: "Artists" },
+        { libraryId: "lib-a", libraryName: "Gallery" },
         "attempt-retry"
       );
       const input = {
@@ -321,7 +321,7 @@ describe("notification reporting", () => {
         {
           reportId: "attempt-retry",
           libraryId: "lib-a",
-          libraryName: "Artists",
+          libraryName: "Gallery",
           source: "media-load",
           code: "reload-failed",
           target: "folder:4",
@@ -332,7 +332,7 @@ describe("notification reporting", () => {
         {
           reportId: "attempt-retry",
           libraryId: "lib-a",
-          libraryName: "Artists",
+          libraryName: "Gallery",
           source: "media-load",
           code: "reload-failed",
           target: "folder:4",
@@ -366,7 +366,7 @@ describe("notification reporting", () => {
       };
 
       const attempt = createLibraryErrorReportAttempt(
-        { libraryId: "lib-a", libraryName: "Artists" },
+        { libraryId: "lib-a", libraryName: "Gallery" },
         "attempt-scan"
       );
       const input = {
@@ -389,7 +389,7 @@ describe("notification reporting", () => {
       assert.deepEqual(reports[0], {
         reportId: "attempt-scan",
         libraryId: "lib-a",
-        libraryName: "Artists",
+        libraryName: "Gallery",
         source: "scan-refresh",
         code: "refresh-failed",
         target: "root:2",
@@ -422,7 +422,7 @@ describe("notification reporting", () => {
       };
 
       const attempt = createLibraryErrorReportAttempt(
-        { libraryId: "lib-a", libraryName: "Artists" },
+        { libraryId: "lib-a", libraryName: "Gallery" },
         "attempt-nested"
       );
       let propagated: unknown;
@@ -445,7 +445,7 @@ describe("notification reporting", () => {
       try {
         await reportLibraryErrorAndRethrow(
           createLibraryErrorReportAttempt(
-            { libraryId: "lib-a", libraryName: "Artists" },
+            { libraryId: "lib-a", libraryName: "Gallery" },
             "attempt-nested-outer"
           ),
           {
@@ -468,7 +468,7 @@ describe("notification reporting", () => {
           code: "window-load-failed",
           target: "folder:4",
           libraryId: "lib-a",
-          libraryName: "Artists",
+          libraryName: "Gallery",
           title: "Media load failed",
           message: "Core unavailable",
           detail: null
@@ -508,7 +508,7 @@ describe("notification reporting", () => {
       const results = await Promise.allSettled([
         reportLibraryErrorAndRethrow(
           createLibraryErrorReportAttempt(
-            { libraryId: "lib-a", libraryName: "Artists" },
+            { libraryId: "lib-a", libraryName: "Gallery" },
             "attempt-independent-a"
           ),
           input,
@@ -516,7 +516,7 @@ describe("notification reporting", () => {
         ),
         reportLibraryErrorAndRethrow(
           createLibraryErrorReportAttempt(
-            { libraryId: "lib-a", libraryName: "Artists" },
+            { libraryId: "lib-a", libraryName: "Gallery" },
             "attempt-independent-b"
           ),
           input,
@@ -575,7 +575,7 @@ describe("notification reporting", () => {
         return listLibraries();
       };
 
-      const library = { libraryId: "lib-a", libraryName: "Artists" };
+      const library = { libraryId: "lib-a", libraryName: "Gallery" };
       await reportLibraryError(
         createLibraryErrorReportAttempt(library, "attempt-library-a"),
         {
@@ -599,7 +599,7 @@ describe("notification reporting", () => {
             fileId: 42,
             folderId: 7,
             rootId: 3,
-            relativePath: "Artists\\Portraits\\a.jpg",
+            relativePath: "Gallery\\Portraits\\a.jpg",
             failureKind: "decode",
             error: "decode failed",
             updatedAt: 900
@@ -616,7 +616,7 @@ describe("notification reporting", () => {
       assert.deepEqual(summaries, [
         {
           libraryId: "lib-a",
-          libraryName: "Artists",
+          libraryName: "Gallery",
           observedAt: 1000,
           cachedCount: 80,
           totalCandidateCount: 100,
@@ -632,7 +632,7 @@ describe("notification reporting", () => {
             fileId: 42,
             folderId: 7,
             rootId: 3,
-            relativePath: "Artists\\Portraits\\a.jpg",
+            relativePath: "Gallery\\Portraits\\a.jpg",
             failureKind: "decode",
             error: "decode failed",
             updatedAt: 900
@@ -679,7 +679,7 @@ describe("notification reporting", () => {
           failureDetailsTruncated: false,
           failureDetailsUnavailable: false
         },
-        { libraryId: "lib-a", libraryName: "Artists" },
+        { libraryId: "lib-a", libraryName: "Gallery" },
         1000
       );
 
@@ -721,7 +721,7 @@ describe("notification reporting", () => {
         failureDetails: [],
         failureDetailsTruncated: false,
         failureDetailsUnavailable: false
-      }, { libraryId: "lib-a", libraryName: "Artists" });
+      }, { libraryId: "lib-a", libraryName: "Gallery" });
 
       assert.equal(accepted, false);
       assert.equal(publishCalls, 0);
@@ -762,14 +762,14 @@ describe("notification reporting", () => {
           fileId: 42,
           folderId: 7,
           rootId: 3,
-          relativePath: "Artists\\Portraits\\a.jpg",
+          relativePath: "Gallery\\Portraits\\a.jpg",
           failureKind: "decode",
           error: "decode failed",
           updatedAt: 900
         }],
         failureDetailsTruncated: false,
         failureDetailsUnavailable: false
-      }, { libraryId: "lib-a", libraryName: "Artists" });
+      }, { libraryId: "lib-a", libraryName: "Gallery" });
 
       assert.equal(accepted, false);
       assert.equal(publishCalls, 0);
@@ -879,7 +879,7 @@ describe("notification selectors", () => {
       "result:3",
       "result:2"
     ]);
-    assert.equal(model.active[0]?.libraryLabel, "Artists");
+    assert.equal(model.active[0]?.libraryLabel, "Gallery");
   });
 
   it("deduplicates operation revisions before sorting", () => {
@@ -1032,7 +1032,7 @@ describe("notification selectors", () => {
             completionPercent: 40
           }),
           thumbnail("library-a", {
-            libraryName: "Z Artists",
+            libraryName: "Z Gallery",
             cachedCount: 80,
             totalCandidateCount: 100,
             pendingCount: 5,
@@ -1065,7 +1065,7 @@ describe("notification selectors", () => {
       [
         {
           libraryId: "library-a",
-          libraryName: "Z Artists",
+          libraryName: "Z Gallery",
           cachedCount: 80,
           totalCandidateCount: 100,
           pendingCount: 5,
@@ -1130,7 +1130,7 @@ describe("notification history model", () => {
     const second: DesktopNotificationHistoryPage = {
       items: [
         terminal("same", 200, { revision: 2, summary: "new" }),
-        terminal("a", 300, { libraryId: "library-a", libraryName: "Artists" })
+        terminal("a", 300, { libraryId: "library-a", libraryName: "Gallery" })
       ],
       total: 3,
       nextOffset: null
@@ -1750,7 +1750,7 @@ describe("notification external store", () => {
             return { lines: [], hasMore: true, nextBeforeSequence: 12 };
           },
           getHistoryFacets: async () => ({
-            libraries: [{ id: "library-a", name: "Artists" }],
+            libraries: [{ id: "library-a", name: "Gallery" }],
             kinds: ["root_scan"]
           }),
           exportLogs: async () => ({
@@ -1777,7 +1777,7 @@ describe("notification external store", () => {
     assert.deepEqual(await store.getHistoryFacets(), {
       ok: true,
       value: {
-        libraries: [{ id: "library-a", name: "Artists" }],
+        libraries: [{ id: "library-a", name: "Gallery" }],
         kinds: ["root_scan"]
       }
     });

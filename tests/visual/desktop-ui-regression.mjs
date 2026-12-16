@@ -7892,9 +7892,9 @@ try {
     fullFixtureRoot.notification?.thumbnailCount !== 2 ||
     fullFixtureRoot.notification?.thumbnailLibraryCount !== 2 ||
     JSON.stringify(fullFixtureRoot.notification?.thumbnailSummaries?.map((item) => item.libraryId)) !==
-      JSON.stringify(["artists", "references"]) ||
+      JSON.stringify(["gallery", "references"]) ||
     JSON.stringify(fullFixtureRoot.notification?.thumbnailSummaries?.map((item) => item.libraryName)) !==
-      JSON.stringify(["Artists", "References"]) ||
+      JSON.stringify(["Gallery", "References"]) ||
     JSON.stringify(fullFixtureRoot.notification?.thumbnailSummaries?.map((item) => item.progress)) !==
       JSON.stringify(["82", "63"]) ||
     JSON.stringify(fullFixtureRoot.notification?.thumbnailSummaries?.map((item) => item.progressLabel)) !==

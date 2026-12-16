@@ -10,7 +10,7 @@ paint-ready form, ahead of time** — plus a shared need for pluggable format
 support:
 
 - **Issue 4 (preview perf).** Prev/next between large images is slow (~8s to walk
-  the 31-image `C:\Users\84460\Pictures\normal` folder; BandiView ~2s).
+  the 31-image `<media-fixture>` folder; BandiView ~2s).
   Proven by instrumentation: the preview renders each frame as a fresh
   `<img key={src}>`, so **every navigation re-decodes the full-resolution
   original on the main thread** (12 steps = 12 `Image.decode()` calls; a 16384px
@@ -23,7 +23,7 @@ support:
   avif/heic/psd/raw → permanent thumbnail failures. Browser preview covers only
   what Chromium renders (AVIF yes; HEIC/PSD/TIFF/RAW no).
 
-**Reference architecture (BandiView, inspected at `C:\Program Files\BandiView`):**
+**Reference architecture (BandiView, inspected at `%ProgramFiles%/BandiView`):**
 ships `skia.x64.dll` (GPU-composited decoded-bitmap surface — decode once, paint
 synchronously, no re-decode on navigate), `vcomp140.dll` (OpenMP parallel
 decode), and a plugin codec registry (`plugins/` + `dll/`: libheif, libavif,
@@ -263,7 +263,7 @@ pre-existing inconsistency where `.heif` is not indexed (only `.heic` is).
   pure function; canvas draw transforms (scale/fit/rotate matrix) as pure
   functions.
 - **Real-app verification:** continuous nav through
-  `C:\Users\84460\Pictures\normal` drops from ~8s toward BandiView's ~2s;
+  `<media-fixture>` drops from ~8s toward BandiView's ~2s;
   zoom past the preview tier pulls the original on demand; PSD/HEIC/TIFF previews
   are viewable; memory does not leak (ImageBitmap count stabilizes after
   hundreds of continuous nav steps).

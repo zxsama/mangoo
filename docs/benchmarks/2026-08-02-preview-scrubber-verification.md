@@ -12,7 +12,7 @@ Branch: `perf/million-thumbnail-hotloop`
 
 ## Real-app behaviour, driven over CDP
 
-Benchmark folder: `C:\Users\84460\Pictures\normal`, 31 images.
+Benchmark folder: `<media-fixture>`, 31 images.
 
 ```
 MOUNTED:                    {"present":true,"visible":"false","tooltip":"1/31",

@@ -16,26 +16,26 @@
 
 **Create:**
 
-- `D:/Mangoo/crates/core/src/watch/mod.rs`
+- `crates/core/src/watch/mod.rs`
 
 **Modify:**
 
-- `D:/Mangoo/crates/core/Cargo.toml`
-- `D:/Mangoo/crates/core/src/api/mod.rs`
-- `D:/Mangoo/crates/core/src/db/mod.rs`
-- `D:/Mangoo/crates/core/src/main.rs`
+- `crates/core/Cargo.toml`
+- `crates/core/src/api/mod.rs`
+- `crates/core/src/db/mod.rs`
+- `crates/core/src/main.rs`
 
 ## Task 1: Add watcher scaffolding and failing tests
 
 **Files:**
 
-- Create: `D:/Mangoo/crates/core/src/watch/mod.rs`
-- Modify: `D:/Mangoo/crates/core/Cargo.toml`
-- Modify: `D:/Mangoo/crates/core/src/db/mod.rs`
+- Create: `crates/core/src/watch/mod.rs`
+- Modify: `crates/core/Cargo.toml`
+- Modify: `crates/core/src/db/mod.rs`
 
 - [ ] **Step 1: Add the watcher dependency and the minimal DB helpers it needs**
 
-Update `D:/Mangoo/crates/core/Cargo.toml` so the core crate can build the watcher.
+Update `crates/core/Cargo.toml` so the core crate can build the watcher.
 
 ```toml
 [dependencies]
@@ -54,7 +54,7 @@ uuid.workspace = true
 walkdir.workspace = true
 ```
 
-Add the smallest DB helpers the watcher will call from `D:/Mangoo/crates/core/src/db/mod.rs`.
+Add the smallest DB helpers the watcher will call from `crates/core/src/db/mod.rs`.
 
 ```rust
 pub(crate) fn list_enabled_root_records(&self) -> anyhow::Result<Vec<RootRecord>>;
@@ -72,7 +72,7 @@ pub(crate) fn ensure_folder_chain_for_path(
 
 - [ ] **Step 2: Write the failing watcher tests**
 
-Create `D:/Mangoo/crates/core/src/watch/mod.rs` with tests that describe the required behavior before any implementation lands.
+Create `crates/core/src/watch/mod.rs` with tests that describe the required behavior before any implementation lands.
 
 ```rust
 #[tokio::test]
@@ -133,8 +133,8 @@ Expected:
 
 **Files:**
 
-- Create: `D:/Mangoo/crates/core/src/watch/mod.rs`
-- Modify: `D:/Mangoo/crates/core/src/db/mod.rs`
+- Create: `crates/core/src/watch/mod.rs`
+- Modify: `crates/core/src/db/mod.rs`
 
 - [ ] **Step 1: Add the directory/file reconciliation helpers**
 
@@ -168,7 +168,7 @@ match event.kind {
 
 - [ ] **Step 2: Reconcile folders and files with the existing scan semantics**
 
-Use the same extension/media-kind rules as `D:/Mangoo/crates/core/src/scan/mod.rs`, but only for the affected path or subtree.
+Use the same extension/media-kind rules as `crates/core/src/scan/mod.rs`, but only for the affected path or subtree.
 
 ```rust
 if let Some(kind) = media_kind(path) {
@@ -210,12 +210,12 @@ Expected:
 
 **Files:**
 
-- Modify: `D:/Mangoo/crates/core/src/api/mod.rs`
-- Modify: `D:/Mangoo/crates/core/src/main.rs`
+- Modify: `crates/core/src/api/mod.rs`
+- Modify: `crates/core/src/main.rs`
 
 - [ ] **Step 1: Start the watcher alongside the worker**
 
-Have `D:/Mangoo/crates/core/src/api/mod.rs` spawn the watcher from `AppState::new` and `AppState::new_with_worker` when the database can be reopened.
+Have `crates/core/src/api/mod.rs` spawn the watcher from `AppState::new` and `AppState::new_with_worker` when the database can be reopened.
 
 ```rust
 if let Some(watcher_database) = database.reopen().expect("reopen watcher database") {
@@ -226,7 +226,7 @@ if let Some(watcher_database) = database.reopen().expect("reopen watcher databas
 
 - [ ] **Step 2: Fall back to a queued rescan when the watcher overflows**
 
-Inside `D:/Mangoo/crates/core/src/watch/mod.rs`, treat notify overflow and unrecoverable root mismatches as a signal to enqueue a single `root_scan` task for the affected root, instead of trying to replay a huge burst of events.
+Inside `crates/core/src/watch/mod.rs`, treat notify overflow and unrecoverable root mismatches as a signal to enqueue a single `root_scan` task for the affected root, instead of trying to replay a huge burst of events.
 
 ```rust
 let task_id = database.create_root_scan_task(root_id)?;

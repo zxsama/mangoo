@@ -11,7 +11,7 @@ function library(id: string, active = true): LibrarySummary {
     name: `Library ${id.toUpperCase()}`,
     icon: null,
     color: null,
-    databasePath: `C:/Mangoo/${id}`,
+    databasePath: `X:/Fixtures/App/${id}`,
     active,
     availability: "available",
     lifecycleState: "ready",

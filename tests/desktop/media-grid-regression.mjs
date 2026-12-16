@@ -245,7 +245,7 @@ async function main() {
 
     // ---- 9. Childless folders show a leaf marker (no phantom chevron) --------
     // Expand a top-level folder and look for at least one leaf marker among its
-    // children (Billfish artist folders have leaf sub-collections at depth 2+).
+    // children (library folders can have leaf collections at depth 2+).
     await run(
       `(function(){var it=document.querySelector('[data-folder-id="2"] button.tree-disclosure'); if(it) it.click();})()`
     );

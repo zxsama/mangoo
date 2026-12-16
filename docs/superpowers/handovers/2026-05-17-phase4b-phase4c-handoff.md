@@ -1,7 +1,7 @@
 # Mangoo Phase 4B/4C Handoff
 
 Date: 2026-05-17
-Workspace: `D:/Mangoo`
+Workspace: `.`
 Branch: `codex/phase1-foundation`
 
 ## Status (updated 2026-05-17 by Claude Code)
@@ -11,11 +11,11 @@ Phase 4B and Phase 4C are now complete and committed. The three blockers below a
 ## Original Stop Condition
 
 The user explicitly asked to stop further implementation and write this handoff document.
-The backend implementer agent `019e3521-0631-7342-b8ea-4e2f13dcb016` was closed while running. Its previous status was `running`, so do not assume the last requested quality fixes were completed.
+The backend implementer agent was closed while running. Its previous status was `running`, so do not assume the last requested quality fixes were completed.
 
 ## Operating Rules To Preserve
 
-- Read `D:/Mangoo/.codex/memory.md` before continuing.
+- Read `.codex/memory.md` before continuing.
 - Main conversation/controller is for direction, decomposition, and review.
 - Code modifications and verification/test command execution should be delegated to subagents.
 - Keep concurrency low because repeated 429 errors occurred. Prefer one writer agent at a time until limits stabilize.
@@ -158,7 +158,7 @@ Expected fix direction:
 Dispatch one backend worker, no UI edits:
 
 ```text
-Continue Phase 4B from current dirty workspace in D:/Mangoo. Code quality review found three blockers after the last reported verification. Backend files only, no UI edits, no commit.
+Continue Phase 4B from current dirty workspace in the repository root. Code quality review found three blockers after the last reported verification. Backend files only, no UI edits, no commit.
 
 Fix:
 1. Running root_scan must not suppress a pending follow-up scan for directory create/move events. Coalesce duplicate pending scans, but allow one pending scan while a scan is running.
@@ -188,7 +188,7 @@ After worker returns DONE, run:
 
 Phase 4C task-center UI has not been completed.
 
-The first UI worker `019e3521-0686-7111-bb7e-75ad37989e4f` failed with 429 Too Many Requests before producing changes. Current UI files appear unchanged from pre-dispatch except existing Phase 2/3 task panel work.
+The first UI worker failed with 429 Too Many Requests before producing changes. Current UI files appear unchanged from pre-dispatch except existing Phase 2/3 task panel work.
 
 Known current UI surface:
 
@@ -202,7 +202,7 @@ Do not start Phase 4C until Phase 4B is approved, unless the user explicitly ask
 ## Phase 4C Suggested Agent Prompt
 
 ```text
-Implement Phase 4C Task Center UI in D:/Mangoo after Phase 4B backend is approved. Own only apps/web/src/app/App.tsx, apps/web/src/features/tasks/**, apps/web/src/core/useLibraryData.ts, apps/web/src/styles.css, and narrow web-only helpers.
+Implement Phase 4C Task Center UI in . after Phase 4B backend is approved. Own only apps/web/src/app/App.tsx, apps/web/src/features/tasks/**, apps/web/src/core/useLibraryData.ts, apps/web/src/styles.css, and narrow web-only helpers.
 
 Build a real task center and task drawer/panel:
 - render every TaskStatus explicitly: pending, running, succeeded, failed, cancelled
@@ -237,16 +237,3 @@ Do not commit Phase 4B/4C until all are true:
   - relevant web build/typecheck commands
   - `git diff --check`
 - Dirty/untracked files are reviewed, especially `CLAUDE.md`.
-
-## Useful Agent IDs
-
-- Backend implementer: `019e3521-0631-7342-b8ea-4e2f13dcb016` (closed while running at user stop request)
-- Failed UI implementer: `019e3521-0686-7111-bb7e-75ad37989e4f` (429)
-- Spec reviewers:
-  - `019e3553-9d80-79e3-ab6b-ceb73424f13e`
-  - `019e3564-91a7-7950-946e-e76dd237b317`
-  - `019e356e-28ea-76d1-9b19-a6f8c796d745`
-- Quality reviewers:
-  - `019e3572-de1a-74a2-a1fd-3a2e9661dc5d`
-  - `019e3580-bbca-77a1-b05a-610b93716e5b`
-

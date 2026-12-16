@@ -104,41 +104,41 @@ function operation(
     startedAt: Date.now() - 12_000,
     updatedAt: Date.now(),
     completedAt: null,
-    libraryId: "artists",
-    libraryName: "Artists",
-    libraryLabel: "Artists",
+    libraryId: "gallery",
+    libraryName: "Gallery",
+    libraryLabel: "Gallery",
     progress: { determinate: true, percent: 42, label: "42 / 100" },
     sourceOperations: [],
     scanPaths: [],
     ...overrides,
-    libraryUuid: overrides.libraryUuid ?? "artists",
+    libraryUuid: overrides.libraryUuid ?? "gallery",
     rootUuid: overrides.rootUuid ?? null
   };
 }
 
 function fullModel(): CompactNotificationModel {
   return {
-    activeLibraryId: "artists",
+    activeLibraryId: "gallery",
     active: [
-      operation("重新索引 Artists", {
+      operation("重新索引 Gallery", {
         scanPaths: [
           {
-            key: "artists:portraits",
-            libraryId: "artists",
+            key: "gallery:portraits",
+            libraryId: "gallery",
             operationId: "scan:portraits",
-            path: "Artists\\Portraits"
+            path: "Gallery\\Portraits"
           },
           {
-            key: "artists:editorial",
-            libraryId: "artists",
+            key: "gallery:editorial",
+            libraryId: "gallery",
             operationId: "scan:editorial",
-            path: "Artists\\Editorial"
+            path: "Gallery\\Editorial"
           },
           {
-            key: "artists:archive",
-            libraryId: "artists",
+            key: "gallery:archive",
+            libraryId: "gallery",
             operationId: "scan:archive",
-            path: "Artists\\Archive"
+            path: "Gallery\\Archive"
           }
         ]
       }),
@@ -156,8 +156,8 @@ function fullModel(): CompactNotificationModel {
     thumbnail: {
       summaries: [
         {
-          libraryId: "artists",
-          libraryName: "Artists",
+          libraryId: "gallery",
+          libraryName: "Gallery",
           observedAt: Date.now(),
           cachedCount: 820,
           totalCandidateCount: 1000,
@@ -168,7 +168,7 @@ function fullModel(): CompactNotificationModel {
           activeBulkTaskCount: 1,
           totalCacheBytes: 86 * 1024 * 1024,
           completionPercent: 82,
-          failureDetails: fixtureFailureDetails("artists", 4, 42),
+          failureDetails: fixtureFailureDetails("gallery", 4, 42),
           failureDetailsTruncated: false,
           failureDetailsUnavailable: false
         },
@@ -264,9 +264,9 @@ function modelFor(state: FixtureState): CompactNotificationModel {
   if (state !== "failure") return idle;
   return {
     ...idle,
-    activeLibraryId: "artists",
+    activeLibraryId: "gallery",
     results: [
-      operation("扫描 Artists", {
+      operation("扫描 Gallery", {
         status: "failed",
         phase: "扫描失败",
         summary: "fixture terminal detail must not render",

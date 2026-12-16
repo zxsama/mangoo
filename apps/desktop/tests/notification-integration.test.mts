@@ -128,7 +128,7 @@ test("notification launch intents and media focus requests are narrow and bounde
   assert.throws(
     () => ipcModule.parseThumbnailCacheSummary({
       libraryId: "library-a",
-      libraryName: "Artists",
+      libraryName: "Gallery",
       observedAt: 1,
       cachedCount: 1,
       totalCandidateCount: 2,

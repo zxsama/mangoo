@@ -20,32 +20,32 @@
 
 **Modify (backend):**
 
-- `D:/Mangoo/contracts/core-api/openapi.yaml`
-- `D:/Mangoo/contracts/plugins/manifest.schema.json` (already exists; extend if Phase 8 needs new fields)
-- `D:/Mangoo/packages/core-client/src/generated-contract.ts`, `client.ts`, `index.ts`
-- `D:/Mangoo/packages/core-client/scripts/check-contract.mjs`
-- `D:/Mangoo/crates/core/src/plugins/mod.rs` (currently almost empty)
-- `D:/Mangoo/crates/core/src/db/mod.rs` (the `plugins` table already exists; add CRUD helpers)
-- `D:/Mangoo/crates/core/src/api/routes.rs` and `mod.rs`
-- `D:/Mangoo/crates/core/src/main.rs` (kick off plugin discovery at startup)
-- `D:/Mangoo/tools/checks/validate-core-api.mjs`
+- `contracts/core-api/openapi.yaml`
+- `contracts/plugins/manifest.schema.json` (already exists; extend if Phase 8 needs new fields)
+- `packages/core-client/src/generated-contract.ts`, `client.ts`, `index.ts`
+- `packages/core-client/scripts/check-contract.mjs`
+- `crates/core/src/plugins/mod.rs` (currently almost empty)
+- `crates/core/src/db/mod.rs` (the `plugins` table already exists; add CRUD helpers)
+- `crates/core/src/api/routes.rs` and `mod.rs`
+- `crates/core/src/main.rs` (kick off plugin discovery at startup)
+- `tools/checks/validate-core-api.mjs`
 
 **Create (backend):**
 
-- `D:/Mangoo/crates/core/src/plugins/manifest.rs` (or inline) — manifest parsing + JSON-schema validation.
+- `crates/core/src/plugins/manifest.rs` (or inline) — manifest parsing + JSON-schema validation.
 - A small fixtures dir under `crates/core/src/plugins/test_fixtures/` for invalid/valid manifests in tests.
 
 **Modify (frontend):**
 
-- `D:/Mangoo/apps/web/src/app/App.tsx` (replace Plugins placeholder with PluginsView)
-- `D:/Mangoo/apps/web/src/core/useLibraryData.ts` (or split off a `usePluginsData.ts`)
-- `D:/Mangoo/apps/web/src/styles.css`
+- `apps/web/src/app/App.tsx` (replace Plugins placeholder with PluginsView)
+- `apps/web/src/core/useLibraryData.ts` (or split off a `usePluginsData.ts`)
+- `apps/web/src/styles.css`
 
 **Create (frontend):**
 
-- `D:/Mangoo/apps/web/src/features/plugins/PluginsView.tsx` (list, enable/disable, error surface, permissions)
-- `D:/Mangoo/apps/web/src/features/plugins/PluginCard.tsx`
-- `D:/Mangoo/apps/web/src/features/plugins/PluginDetail.tsx` (right-side inspector)
+- `apps/web/src/features/plugins/PluginsView.tsx` (list, enable/disable, error surface, permissions)
+- `apps/web/src/features/plugins/PluginCard.tsx`
+- `apps/web/src/features/plugins/PluginDetail.tsx` (right-side inspector)
 
 ---
 

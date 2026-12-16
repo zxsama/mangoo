@@ -269,11 +269,11 @@ Schema:
 
 ### Real Desktop Pressure Tests
 
-Use `D:\Mangoo\start-desktop.cmd` with `Y:\Repository\Billfish\Artists`.
+Use `start-desktop.cmd` with `<large-media-library>`.
 
 Cold-cache scenarios:
 
-- Open Artists root.
+- Open Gallery root.
 - Open several distant folder-tree branches, not only adjacent folders.
 - Switch layout modes: adaptive, waterfall, grid, list.
 - Deep scroll with scrollbar drag.

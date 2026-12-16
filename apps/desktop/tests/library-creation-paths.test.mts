@@ -9,8 +9,8 @@ test("creation paths use real Documents and pure path arithmetic even when ances
     databasePath: "R:\\Redirected Documents\\Mangoo\\Libraries\\设计\\Database",
     defaultContentPath: "R:\\Redirected Documents\\Mangoo\\Libraries\\设计\\Files"
   });
-  assert.deepEqual(resolveLibraryCreationPaths("/mnt/documents", { name: "Photos" }, "linux"), {
-    databasePath: "/mnt/documents/Mangoo/Libraries/Photos/Database", defaultContentPath: "/mnt/documents/Mangoo/Libraries/Photos/Files"
+  assert.deepEqual(resolveLibraryCreationPaths("/fixtures/volume", { name: "Photos" }, "linux"), {
+    databasePath: "/fixtures/volume/Mangoo/Libraries/Photos/Database", defaultContentPath: "/fixtures/volume/Mangoo/Libraries/Photos/Files"
   });
   const source = readFileSync(new URL("../src/library-creation-paths.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /node:fs|mkdir|accessSync|showOpenDialog/);
@@ -20,13 +20,13 @@ test("custom Database is exact and derives sibling Files without replacing Core 
   assert.deepEqual(resolveLibraryCreationPaths("", { name: "CON", databasePath: "D:\\Archive\\Catalog" }, "win32"), {
     databasePath: "D:\\Archive\\Catalog", defaultContentPath: "D:\\Archive\\Files"
   });
-  assert.throws(() => resolveLibraryCreationPaths("D:\\Documents", { name: "Photos", databasePath: "relative" }, "win32"), /完整路径/);
-  assert.throws(() => resolveLibraryCreationPaths("D:\\Documents", { name: "Photos", databasePath: "\\drive-relative" }, "win32"), /完整路径/);
+  assert.throws(() => resolveLibraryCreationPaths("X:\\Fixtures\\Documents", { name: "Photos", databasePath: "relative" }, "win32"), /完整路径/);
+  assert.throws(() => resolveLibraryCreationPaths("X:\\Fixtures\\Documents", { name: "Photos", databasePath: "\\drive-relative" }, "win32"), /完整路径/);
 });
 
 test("automatic invalid Windows names fail without substitutions or suffixes", () => {
   for (const name of ["", ".", "..", "CON", "nul.txt", "CONIN$", "COM1", "LPT9.png", "COM¹", "bad/name", "bad\\name", "bad.", "bad ", "bad:"]) {
-    assert.throws(() => resolveLibraryCreationPaths("D:\\Documents", { name }, "win32"), (error: unknown) => {
+    assert.throws(() => resolveLibraryCreationPaths("X:\\Fixtures\\Documents", { name }, "win32"), (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.equal(error.message, "名称不能用于自动目录，请修改名称。");
       return true;

@@ -21,7 +21,7 @@ let resetWizard: () => void = () => {};
 window.mangooDesktop = {
   coreUrl: "http://wizard-fixture.test/api", sessionToken: "wizard-fixture",
   resolveLibraryCreationPaths: async ({ name, databasePath }) => {
-    const base = databasePath ? databasePath.slice(0, Math.max(databasePath.lastIndexOf("/"), databasePath.lastIndexOf("\\"))) : `C:/Documents/Mangoo/Libraries/${name}`;
+    const base = databasePath ? databasePath.slice(0, Math.max(databasePath.lastIndexOf("/"), databasePath.lastIndexOf("\\"))) : `X:/Fixtures/Documents/Mangoo/Libraries/${name}`;
     const value = { databasePath: databasePath ?? `${base}/Database`, defaultContentPath: `${base}/Files` };
     return pauseResolution ? await new Promise<typeof value>((resolve, reject) => resolutions.push({ resolve, reject, value })) : value;
   },

@@ -204,7 +204,7 @@ This is a historical delivery record, not the current presentation contract. Cur
 
 ### Real GUI Integration (2026-05-17)
 
-End-to-end real-photo testing against `C:/Users/84460/Pictures/normal` (31 multi-MB illustrations) shipped three additional fixes that anyone running `npm run dev` against a real directory needs:
+End-to-end real-photo testing against `<media-fixture>` (31 multi-MB illustrations) shipped three additional fixes that anyone running `npm run dev` against a real directory needs:
 
 - `apps/desktop/src/preload.cjs` (CommonJS, hand-maintained) replaces the old `preload.ts`. Electron's sandboxed preload runtime requires CJS, but the workspace root is `"type": "module"`, so a `.ts → .js` build was loaded as ESM and crashed with "Cannot use import statement outside a module" — the renderer never received `window.mangooDesktop`. The `.cjs` is short enough that a static file beats forcing a separate tsconfig.
 - `apps/web/src/core/mediaResources.ts::isFreshThumbnailForMediaRecord` no longer requires `mediaRecord.thumbnailCacheKey`. `/api/media` listing intentionally omits per-row thumbnail metadata for performance, so the freshness check used to reject every `ready` thumbnail and tiles stayed in `loading` forever. Now it trusts `ThumbnailResponse.fileId` and the response state.

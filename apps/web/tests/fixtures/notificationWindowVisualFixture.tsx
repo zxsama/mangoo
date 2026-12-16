@@ -70,7 +70,7 @@ const fixtureState: FixtureState = parameters.get("state") === "degraded" ? "deg
 const now = Date.now();
 
 function operation(index: number, overrides: Partial<DesktopNotificationOperation> = {}): DesktopNotificationOperation {
-  const libraryId = index % 2 === 0 ? "artists" : "references";
+  const libraryId = index % 2 === 0 ? "gallery" : "references";
   return {
     operationId: `fixture-operation-${index}`,
     revision: 1,
@@ -92,14 +92,14 @@ function operation(index: number, overrides: Partial<DesktopNotificationOperatio
     errorCode: index % 7 === 0 ? "fixture_error" : null,
     errorDetail: index % 7 === 0 ? "Fixture action failed" : null,
     cancellable: false,
-    retryable: libraryId === "artists" && index % 7 === 0,
+    retryable: libraryId === "gallery" && index % 7 === 0,
     attempt: 1,
     occurrenceCount: 1,
     startedAt: now - index * 2_000 - 4_000,
     updatedAt: now - index * 2_000,
     completedAt: now - index * 2_000,
     libraryId,
-    libraryName: libraryId === "artists" ? "Artists" : "References",
+    libraryName: libraryId === "gallery" ? "Gallery" : "References",
     ...overrides,
     libraryUuid: overrides.libraryUuid ?? libraryId,
     rootUuid: overrides.rootUuid ?? null
@@ -111,7 +111,7 @@ const activeOperations = [
     operationId: "active-scan",
     status: "running",
     phase: "扫描媒体",
-    title: "重新索引 Artists",
+    title: "重新索引 Gallery",
     currentValue: 42,
     totalValue: 100,
     completedAt: null,
@@ -133,8 +133,8 @@ const compactSnapshot: DesktopNotificationCompactSnapshot = {
   active: activeOperations,
   thumbnailSummaries: [
     {
-      libraryId: "artists",
-      libraryName: "Artists",
+      libraryId: "gallery",
+      libraryName: "Gallery",
       observedAt: now,
       cachedCount: 820,
       totalCandidateCount: 1_000,
@@ -145,7 +145,7 @@ const compactSnapshot: DesktopNotificationCompactSnapshot = {
       activeBulkTaskCount: 1,
       totalCacheBytes: 86 * 1024 * 1024,
       completionPercent: 82,
-      failureDetails: fixtureFailureDetails("artists", 4, 42),
+      failureDetails: fixtureFailureDetails("gallery", 4, 42),
       failureDetailsTruncated: false,
       failureDetailsUnavailable: false
     },
@@ -175,7 +175,7 @@ const compactSnapshot: DesktopNotificationCompactSnapshot = {
   hasRetryableFailure: true,
   syncHealth: {
     state: fixtureState === "degraded" ? "degraded" : "healthy",
-    libraryId: "artists",
+    libraryId: "gallery",
     detail: fixtureState === "degraded" ? "测试同步连接已暂停" : null,
     updatedAt: now
   }
@@ -411,14 +411,14 @@ function NotificationWindowVisualFixture() {
               ) : null}
               {page === "history" ? (
                 <NotificationHistoryView
-                  activeLibraryId="artists"
+                  activeLibraryId="gallery"
                   cancel={cancel}
                   history={history}
                   getHistoryFacets={async () => ({
                     ok: true,
                     value: {
                       libraries: [
-                        { id: "artists", name: "Artists" },
+                        { id: "gallery", name: "Gallery" },
                         { id: "references", name: "References" }
                       ],
                       kinds: ["file_move", "root_scan"]

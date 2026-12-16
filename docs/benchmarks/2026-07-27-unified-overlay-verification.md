@@ -11,13 +11,13 @@ display session and is not marked passed.
 - Plan range: `28ade3c08157c14346179839f759b8f6965019ce..e2cbae835b3f551fe9ce735afea55ff665aff9af`.
 - Review-fix round 4 source range: `22a720496aebd504941f8ac64443406c1cb2a30a..4d2636b41dbf024c2982d809b6c7e4d8470dddfc`.
 - Review-fix round 4 exact visual source: `4d2636b41dbf024c2982d809b6c7e4d8470dddfc` (tree `44ec7deaee8fd67b70893bc43f835ee04d221ba9`).
-- Archive: `D:\Mangoo\.tmp\task8-exact-4d2636b-20260809-round4-final.tar`.
+- Archive: `.tmp/task8-exact-4d2636b-20260809-round4-final.tar`.
 - Archive SHA-256: `21957B33D7718FB2DD365903486B06FBF1D27E4A61819C8F419178E963185536`.
-- Extraction: `D:\Mangoo\.tmp\task8-exact-4d2636b-20260809-round4-final`; ordinary `git archive` directory, no `.git`, worktree, junction, symlink, or reparse dependency.
+- Extraction: `.tmp/task8-exact-4d2636b-20260809-round4-final`; ordinary `git archive` directory, no `.git`, worktree, junction, symlink, or reparse dependency.
 - Review-fix round 5 source range: `fbc604fe488bbcd413184f4417b8f698c9832ba8..e316c183e2f3cc505b17613d7ae093fdcd1ff506`.
 - Latest exact visual source: `e316c183e2f3cc505b17613d7ae093fdcd1ff506` (tree `67f1b74d5b519323752f96b6ff29b74b8c359757`).
-- Latest archive: `D:\Mangoo\.tmp\task8-exact-e316c18-20260809-round5-final.tar`; SHA-256 `916446077BEB984E2D9C8B0DA2A69FE00717C27BC278031A369A8589218AADAB`.
-- Latest extraction: `D:\Mangoo\.tmp\task8-exact-e316c18-20260809-round5-final`; ordinary directory, no `.git`, worktree, junction, symlink, or reparse point.
+- Latest archive: `.tmp/task8-exact-e316c18-20260809-round5-final.tar`; SHA-256 `916446077BEB984E2D9C8B0DA2A69FE00717C27BC278031A369A8589218AADAB`.
+- Latest extraction: `.tmp/task8-exact-e316c18-20260809-round5-final`; ordinary directory, no `.git`, worktree, junction, symlink, or reparse point.
 - Only `node_modules\.bin\electron.cmd` was added as an ordinary forwarding file, targeting the already-installed Electron executable. No install, reset, checkout, cleanup, or evidence deletion was used. Each visual run built and launched the archive-local Core binary rather than dirty live-tree output.
 
 The live-worktree guard returned to the protected 17 modified plus 12 untracked
@@ -28,7 +28,7 @@ and no Settings/Plugins production diff.
 ## Round 4 exact automated results
 
 Evidence directory:
-`D:\Mangoo\.tmp\task8-exact-4d2636b-20260809-round4-final\.tmp\visual-check\logs\task8-round4-4d2636b`.
+`.tmp/task8-exact-4d2636b-20260809-round4-final/.tmp/visual-check/logs/task8-round4-4d2636b`.
 
 | Command | Exit | Result |
 | --- | ---: | --- |
@@ -92,8 +92,8 @@ final visual runs above; no unrelated process or prior evidence was touched.
 
 ## Round 4 controlled coverage
 
-- Notification generated, validated, and auto-added 10 media files under `D:\Mangoo\.tmp\task8-exact-4d2636b-20260809-round4-final\.tmp\visual-check\runtime-media\mangoo-visual-msl55wkh-22300\outputs`.
-- Exhaustive generated and invoked `D:\Mangoo\.tmp\task8-exact-4d2636b-20260809-round4-final\.tmp\visual-check\runtime-media\mangoo-exhaustive-msl595vd-68720\outputs`; `invokedTree` records the archive harness, repository root, child cwd, controlled root, and `http://127.0.0.1:5178/`.
+- Notification generated, validated, and auto-added 10 media files under `.tmp/task8-exact-4d2636b-20260809-round4-final/.tmp/visual-check/runtime-media/mangoo-visual-msl55wkh-22300/outputs`.
+- Exhaustive generated and invoked `.tmp/task8-exact-4d2636b-20260809-round4-final/.tmp/visual-check/runtime-media/mangoo-exhaustive-msl595vd-68720/outputs`; `invokedTree` records the archive harness, repository root, child cwd, controlled root, and `http://127.0.0.1:5178/`.
 - Notification navigation waits for ready state, foreground focus, one explicit `open()`, matching requested/rendered IDs, `open=true`, and a mounted root. Navigation diagnostics contain zero console and network problems.
 - Required production surfaces: 18/18. Appearance controls: 14/14 at min/default/max/restored. Unexpected changed paths and unaffected leakage: 0; media grid and preview canvas remained stable.
 - The Settings range slider exposes exactly one production pointer owner. At screen `(592.6, 593)`, the owner recorded local `(75, 14)`, opacity 1, while the range input did not become a competing owner.
@@ -131,7 +131,7 @@ fetch plus un-aborted active/retired ownership at both hard boundaries. The same
 tests pass on `e316c18`.
 
 Evidence directory:
-`D:\Mangoo\.tmp\task8-exact-e316c18-20260809-round5-final\.tmp\visual-check\logs\task8-round5-e316c18`.
+`.tmp/task8-exact-e316c18-20260809-round5-final/.tmp/visual-check/logs/task8-round5-e316c18`.
 
 | Command | Exit | Result |
 | --- | ---: | --- |
@@ -179,7 +179,7 @@ then this verification remains `NEEDS_CONTEXT`.
 
 At each of 100%, 125%, and 150%:
 
-1. Set Scale through Windows Settings > System > Display. Do not edit the registry. Fully exit Mangoo, then relaunch from `D:\Mangoo\.tmp\task8-exact-e316c18-20260809-round5-final` with `$env:MANGOO_VISUAL_OS_BACKDROP='1'; node .tmp\visual-check\desktop-ui-regression.mjs; $code=$LASTEXITCODE; Remove-Item Env:\MANGOO_VISUAL_OS_BACKDROP; exit $code`.
+1. Set Scale through Windows Settings > System > Display. Do not edit the registry. Fully exit Mangoo, then relaunch from `.tmp/task8-exact-e316c18-20260809-round5-final` with `$env:MANGOO_VISUAL_OS_BACKDROP='1'; node .tmp\visual-check\desktop-ui-regression.mjs; $code=$LASTEXITCODE; Remove-Item Env:\MANGOO_VISUAL_OS_BACKDROP; exit $code`.
 2. Exercise titlebar filter/sort/layout/notification roots; nested library removal; file/folder/root context menus at all four corners; one keyboard-only dialog; compact and full notifications; and the narrow notification-window layout.
 3. Confirm 12 CSS-pixel overlay gutters, readable 32 px controls, no clipped text/action, no one-pixel divider gap, visible focus, correct anchor attachment, and successful close/return behavior.
 4. Record configured scale, Windows effective scale, monitor identifier, resolution, commit, timestamp, run ID, summary and raw paths, screenshot/video paths, pass/fail, and notes for each row.

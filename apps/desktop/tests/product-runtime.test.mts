@@ -23,16 +23,16 @@ describe("packaged desktop runtime", () => {
       MANGOO_WEB_URL: "http://127.0.0.1:4173"
     };
     configurePackagedRuntime(
-      { isPackaged: true, resourcesPath: "C:\\Mangoo\\resources", parentPid: 4242 },
+      { isPackaged: true, resourcesPath: "X:\\Fixtures\\App\\resources", parentPid: 4242 },
       env
     );
 
-    assert.equal(env.MANGOO_CORE_BINARY, path.join("C:\\Mangoo\\resources", "core", "mangoo-core.exe"));
+    assert.equal(env.MANGOO_CORE_BINARY, path.join("X:\\Fixtures\\App\\resources", "core", "mangoo-core.exe"));
     assert.equal(
       env.MANGOO_PLUGINS_DIR,
-      path.join("C:\\Mangoo\\resources", "core", "bundled-plugins")
+      path.join("X:\\Fixtures\\App\\resources", "core", "bundled-plugins")
     );
-    assert.equal(env.MANGOO_WEB_DIR, path.join("C:\\Mangoo\\resources", "web"));
+    assert.equal(env.MANGOO_WEB_DIR, path.join("X:\\Fixtures\\App\\resources", "web"));
     assert.equal(env.MANGOO_SERVE_WEB, "1");
     assert.equal(env.MANGOO_PARENT_PID, "4242");
     assert.equal(env.MANGOO_ALLOWED_ORIGIN, undefined);
@@ -45,14 +45,14 @@ describe("packaged desktop runtime", () => {
   it("leaves development and external-Core environments unchanged", () => {
     const developmentEnv: NodeJS.ProcessEnv = { MANGOO_WEB_URL: "http://127.0.0.1:5173" };
     configurePackagedRuntime(
-      { isPackaged: false, resourcesPath: "C:\\Mangoo\\resources", parentPid: 10 },
+      { isPackaged: false, resourcesPath: "X:\\Fixtures\\App\\resources", parentPid: 10 },
       developmentEnv
     );
     assert.deepEqual(developmentEnv, { MANGOO_WEB_URL: "http://127.0.0.1:5173" });
 
     const externalEnv: NodeJS.ProcessEnv = { MANGOO_CORE_EXTERNAL: "1", MANGOO_WEB_URL: "https://example.test" };
     configurePackagedRuntime(
-      { isPackaged: true, resourcesPath: "C:\\Mangoo\\resources", parentPid: 11 },
+      { isPackaged: true, resourcesPath: "X:\\Fixtures\\App\\resources", parentPid: 11 },
       externalEnv
     );
     assert.deepEqual(externalEnv, { MANGOO_CORE_EXTERNAL: "1", MANGOO_WEB_URL: "https://example.test" });
@@ -80,8 +80,8 @@ describe("packaged desktop runtime", () => {
 
   it("keeps the packaged icon in the resource directory", () => {
     assert.equal(
-      windowIconPath(true, "C:\\Mangoo\\resources", "unused-development-path"),
-      path.join("C:\\Mangoo\\resources", "icon.png")
+      windowIconPath(true, "X:\\Fixtures\\App\\resources", "unused-development-path"),
+      path.join("X:\\Fixtures\\App\\resources", "icon.png")
     );
   });
 
@@ -109,10 +109,10 @@ describe("packaged desktop runtime", () => {
       allowedOrigin: "http://127.0.0.1:49152"
     };
 
-    assert.deepEqual(withDefaultHostStorage(baseSession, "C:\\Users\\Mangoo"), {
+    assert.deepEqual(withDefaultHostStorage(baseSession, "X:\\Fixtures\\Profile"), {
       ...baseSession,
-      hostDbPath: path.join("C:\\Users\\Mangoo", "host", "host.sqlite"),
-      librariesDir: path.join("C:\\Users\\Mangoo", "host", "libraries")
+      hostDbPath: path.join("X:\\Fixtures\\Profile", "host", "host.sqlite"),
+      librariesDir: path.join("X:\\Fixtures\\Profile", "host", "libraries")
     });
 
     assert.deepEqual(
@@ -122,7 +122,7 @@ describe("packaged desktop runtime", () => {
           hostDbPath: "D:\\Custom Profile\\host.sqlite",
           librariesDir: "E:\\Custom Libraries"
         },
-        "C:\\Users\\Mangoo"
+        "X:\\Fixtures\\Profile"
       ),
       {
         ...baseSession,

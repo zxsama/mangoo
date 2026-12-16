@@ -306,7 +306,7 @@ fn probe_root_reachable_true_for_existing_dir_false_for_missing() {
     use super::probe_root_reachable;
     let dir = std::env::temp_dir();
     assert!(probe_root_reachable(dir.to_str().unwrap()));
-    assert!(!probe_root_reachable(r"\\?\UNC\10.255.255.1\nonexistent\share"));
+    assert!(!probe_root_reachable(r"\\?\UNC\storage.invalid\nonexistent\share"));
     assert!(!probe_root_reachable(""));
 }
 ```
@@ -535,7 +535,7 @@ git commit -m "feat(core): background transient-retry sweep gated by root reacha
 - [ ] **Step 2: typecheck + web/ui 检查**
 
 ```bash
-cd /d/Mangoo
+cd "$(git rev-parse --show-toplevel)"
 npm --workspace @mangoo/web run typecheck
 npm run check:web && npm run check:ui-design
 ```
