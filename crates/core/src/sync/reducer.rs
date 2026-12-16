@@ -390,13 +390,21 @@ pub fn legalize_locations(
     state: &ProtocolState,
     logical_root: EntityUuid,
 ) -> BTreeMap<EntityUuid, LegalLocation> {
+    legalize_locations_with_anchors(state, logical_root, std::iter::empty())
+}
+
+pub(crate) fn legalize_locations_with_anchors(
+    state: &ProtocolState,
+    logical_root: EntityUuid,
+    anchors: impl IntoIterator<Item = EntityUuid>,
+) -> BTreeMap<EntityUuid, LegalLocation> {
     let mut selected: BTreeMap<_, _> = state
         .entities
         .iter()
         .filter(|(_, e)| !e.is_deleted())
         .filter_map(|(id, e)| e.winning_location().map(|l| (*id, l.clone())))
         .collect();
-    let known_entities: BTreeSet<_> = selected.keys().copied().collect();
+    let known_entities: BTreeSet<_> = selected.keys().copied().chain(anchors).collect();
     for (entity_uuid, location) in &mut selected {
         if location.parent_uuid == Some(*entity_uuid)
             || location
@@ -474,28 +482,25 @@ pub fn legalize_locations(
             );
         }
     }
-    let by_parent = output
-        .iter()
-        .map(|(entity, location)| (location.parent_uuid, *entity))
-        .collect::<Vec<_>>();
-    for (parent, _) in by_parent {
-        let siblings = output
-            .iter()
-            .filter(|(_, location)| location.parent_uuid == parent)
-            .map(|(entity, location)| {
-                let winning = selected[entity].revision_uuid;
-                (*entity, winning, location.display_name.clone())
-            })
-            .collect::<Vec<_>>();
+    let mut by_parent = BTreeMap::<_, Vec<_>>::new();
+    for (&entity, location) in &output {
+        let winning = selected[&entity].revision_uuid;
+        by_parent.entry(location.parent_uuid).or_default().push((
+            entity,
+            winning,
+            location.display_name.clone(),
+        ));
+    }
+    for (parent, siblings) in by_parent {
         let fingerprint = sha256(
-            &canonical_bytes(&(MATERIALIZED_NAME_VERSION, parent, siblings))
+            &canonical_bytes(&(MATERIALIZED_NAME_VERSION, parent, &siblings))
                 .expect("materialized-name fingerprint serialization"),
         );
-        for location in output
-            .values_mut()
-            .filter(|location| location.parent_uuid == parent)
-        {
-            location.materialization_fingerprint = fingerprint;
+        for (entity, _, _) in siblings {
+            output
+                .get_mut(&entity)
+                .expect("grouped location")
+                .materialization_fingerprint = fingerprint;
         }
     }
     output

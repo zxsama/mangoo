@@ -547,6 +547,17 @@ const SYNC_PUBLICATION_INTENT_RECOVERY_COLUMNS: &[&str] = &[
     "updated_at",
 ];
 
+pub(super) fn checkpoint_dependencies_pending(connection: &Connection) -> anyhow::Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_file_seed_progress)
+             OR EXISTS(SELECT 1 FROM sync_publication_intents WHERE state IN ('pending-hash','pending-manifest','ready','failed'))
+             OR EXISTS(SELECT 1 FROM media_publication_jobs WHERE phase NOT IN ('event-published','cancelled','archived'))
+             OR EXISTS(SELECT 1 FROM media_manifests WHERE remote_index_pending=1)",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 fn capture_recovery_snapshot(connection: &Connection) -> anyhow::Result<CatalogRecoverySnapshot> {
     use rusqlite::types::ValueRef;
     let mut tables = Vec::new();
@@ -607,11 +618,7 @@ fn capture_recovery_snapshot(connection: &Connection) -> anyhow::Result<CatalogR
             rows,
         });
     }
-    let portable_complete: bool = connection.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM sync_file_seed_progress) AND NOT EXISTS(SELECT 1 FROM sync_publication_intents WHERE state IN ('pending-hash','pending-manifest','ready','failed')) AND NOT EXISTS(SELECT 1 FROM media_publication_jobs WHERE phase NOT IN ('event-published','cancelled','archived'))",
-        [],
-        |row| row.get(0),
-    )?;
+    let portable_complete = !checkpoint_dependencies_pending(connection)?;
     Ok(CatalogRecoverySnapshot {
         tables,
         portable_complete,
@@ -776,32 +783,7 @@ fn ingest_media_index_shards(
             anyhow::bail!("checkpoint media index shard kind mismatch");
         }
         for entry in shard.entries {
-            let object_hash = super::media::parse_hash(&entry.object_hash)?;
-            let identity_hash = super::media::parse_hash(&entry.hash)?;
-            let object_kind = if shard.kind == "chunk" {
-                "data-pack"
-            } else {
-                "manifest-pack"
-            };
-            transaction.execute(
-                "INSERT INTO media_remote_objects(object_hash,object_kind,object_key,byte_length,receipt_generation,state,updated_at) VALUES (?1,?2,?3,?4,0,'remote',?5) ON CONFLICT(object_hash) DO UPDATE SET object_key=excluded.object_key,byte_length=excluded.byte_length,state='remote',updated_at=excluded.updated_at",
-                params![object_hash.as_slice(), object_kind, entry.object_key, entry.object_length, now],
-            )?;
-            transaction.execute(
-                "INSERT INTO media_packs(pack_hash,object_key,byte_length,state,created_at,updated_at) VALUES (?1,?2,?3,'remote',?4,?4) ON CONFLICT(pack_hash) DO UPDATE SET object_key=excluded.object_key,byte_length=excluded.byte_length,local_relpath=NULL,state='remote',updated_at=excluded.updated_at",
-                params![object_hash.as_slice(), entry.object_key, entry.object_length, now],
-            )?;
-            if shard.kind == "chunk" {
-                transaction.execute(
-                    "INSERT INTO media_chunks(chunk_hash,byte_length,pack_hash,pack_offset,state,created_at,updated_at) VALUES (?1,?2,?3,?4,'remote',?5,?5) ON CONFLICT(chunk_hash) DO UPDATE SET pack_hash=excluded.pack_hash,pack_offset=excluded.pack_offset,state='remote',updated_at=excluded.updated_at WHERE media_chunks.byte_length=excluded.byte_length",
-                    params![identity_hash.as_slice(), entry.length, object_hash.as_slice(), entry.offset, now],
-                )?;
-            } else {
-                transaction.execute(
-                    "UPDATE media_manifests SET manifest_pack_hash=?1,pack_offset=?2,record_length=?3,state='remote',updated_at=?4 WHERE manifest_hash=?5",
-                    params![object_hash.as_slice(), entry.offset, entry.length, now, identity_hash.as_slice()],
-                )?;
-            }
+            super::media::remote_index::record_locator(&transaction, &shard.kind, &entry, now)?;
         }
     }
     transaction.commit()?;

@@ -2773,6 +2773,9 @@ impl LibraryManager {
                         match manager.registry.sync_bound_libraries() {
                             Ok(libraries) => {
                                 for library in libraries {
+                                    if library.availability != "available" {
+                                        continue;
+                                    }
                                     if let Err(error) = manager
                                         .refresh_sync_folder_inventory(&library.library_uuid)
                                         .await
@@ -8258,7 +8261,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(migration, 52);
+        assert_eq!(migration, 53);
         let required_tables: i64 = database
             .connection_for_fsops()
             .query_row(

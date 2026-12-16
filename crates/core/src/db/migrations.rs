@@ -98,3 +98,5 @@ pub const SMALL_IMAGE_INDEX_MIGRATION: &str =
 pub const FORMAT_FILTER_MIGRATION: &str = include_str!("../../migrations/0051_format_filter.sql");
 pub const CUSTOM_THUMBNAILS_MIGRATION: &str =
     include_str!("../../migrations/0052_custom_thumbnails.sql");
+pub const REMOTE_MEDIA_INDEX_MIGRATION: &str =
+    include_str!("../../migrations/0053_remote_media_index.sql");

@@ -84,6 +84,7 @@ MIGRATIONS = [
     ROOT / "crates" / "core" / "migrations" / "0050_small_image_index.sql",
     ROOT / "crates" / "core" / "migrations" / "0051_format_filter.sql",
     ROOT / "crates" / "core" / "migrations" / "0052_custom_thumbnails.sql",
+    ROOT / "crates" / "core" / "migrations" / "0053_remote_media_index.sql",
 ]
 
 TASK_PROGRESS_COLUMNS = {
@@ -222,6 +223,7 @@ REQUIRED_INDEXES = {
     "idx_thumb_blobs_profile_updated_at",
     "idx_thumb_blobs_metadata",
     "idx_custom_thumbnails_metadata",
+    "idx_media_remote_index_pending",
     "idx_media_grid_small",
     "idx_files_root_extension_mtime",
     "idx_preview_blobs_updated_at",
@@ -1639,9 +1641,21 @@ def verify_populated_catalog_v50_upgrade() -> None:
                     VALUES (1,x'1234',320,240,2,10,10);
             """)
             before = snapshot()
+            conn.executescript("""
+                INSERT INTO media_manifests(manifest_hash,content_hash,byte_length,manifest_pack_hash,pack_offset,record_length,state,created_at,updated_at)
+                    VALUES (randomblob(32),zeroblob(32),7,randomblob(32),2,4,'remote',1,1),
+                           (randomblob(32),randomblob(32),8,randomblob(32),2,4,'durable',1,1),
+                           (randomblob(32),zeroblob(32),9,zeroblob(32),2,4,'remote',1,1);
+                INSERT INTO media_packs(pack_hash,object_key,byte_length,state,created_at,updated_at)
+                    VALUES (zeroblob(32),'manifest-pack',128,'remote',1,1);
+            """)
             for migration in MIGRATIONS:
-                if migration.name.startswith(("0051_", "0052_")):
+                if migration.name.startswith(("0051_", "0052_", "0053_")):
                     apply_migration(conn, migration)
+            pending = "SELECT byte_length FROM media_manifests WHERE remote_index_pending=1 ORDER BY updated_at, manifest_hash LIMIT 1"
+            if conn.execute(pending).fetchall() != [(7,)]:
+                fail("only missing remote manifest dependencies require index recovery")
+            assert_query_plan_uses(conn, pending, (), "idx_media_remote_index_pending")
             if snapshot() != before or conn.execute("SELECT 1 FROM custom_thumbnails").fetchone():
                 fail("format and cover migrations changed an existing catalog row")
             conn.execute("""INSERT INTO custom_thumbnails(file_id,version,width,height,byte_size,updated_at,data)

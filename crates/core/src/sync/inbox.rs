@@ -129,7 +129,7 @@ pub(crate) fn materialize_truth(
             if !preserve_local_fork {
                 materialize_scalar_projection(transaction, entity, field, &winning_value)?;
             }
-            if field == "entity-kind" {
+            if field == "entity-kind" || field == super::reducer::ROOT_IDENTITY_FIELD {
                 rematerialize_location_projection(transaction, remote_apply)?;
             }
             if crate::db::plugin_records::is_plugin_record_field(field) {
@@ -269,7 +269,14 @@ pub(crate) fn materialize_truth(
             }
             if let Some((_, pack_hash, offset, length, bytes)) = manifest_location {
                 transaction.execute(
-                    "INSERT INTO media_manifests(manifest_hash,content_hash,byte_length,manifest_pack_hash,pack_offset,record_length,state,created_at,updated_at) VALUES (?1,zeroblob(32),?2,?3,?4,?5,'remote',?6,?6) ON CONFLICT(manifest_hash) DO UPDATE SET byte_length=excluded.byte_length,manifest_pack_hash=excluded.manifest_pack_hash,pack_offset=excluded.pack_offset,record_length=excluded.record_length,state='remote',updated_at=excluded.updated_at",
+                    "INSERT INTO media_manifests(manifest_hash,content_hash,byte_length,manifest_pack_hash,pack_offset,record_length,state,created_at,updated_at,remote_index_pending)
+                     VALUES (?1,zeroblob(32),?2,?3,?4,?5,'remote',?6,?6,1)
+                     ON CONFLICT(manifest_hash) DO UPDATE SET
+                        remote_index_pending=CASE WHEN media_manifests.manifest_pack_hash IS NOT excluded.manifest_pack_hash
+                          OR media_manifests.pack_offset IS NOT excluded.pack_offset OR media_manifests.record_length IS NOT excluded.record_length
+                          OR media_manifests.byte_length<>excluded.byte_length THEN 1 ELSE media_manifests.remote_index_pending END,
+                        byte_length=excluded.byte_length,manifest_pack_hash=excluded.manifest_pack_hash,pack_offset=excluded.pack_offset,
+                        record_length=excluded.record_length,state='remote',updated_at=excluded.updated_at",
                     params![manifest_hash.as_slice(),bytes,pack_hash.as_slice(),offset,length,unix_timestamp_millis()],
                 )?;
             } else {
@@ -532,7 +539,7 @@ fn rematerialize_location_projection(
     transaction: &Transaction<'_>,
     preserve_local_only_roots: bool,
 ) -> anyhow::Result<()> {
-    use super::reducer::{legalize_locations, LocationRevision, ProtocolState};
+    use super::reducer::{legalize_locations_with_anchors, LocationRevision, ProtocolState};
     use super::types::{ActorEpochUuid, DeviceUuid, EventUuid, Hlc, RevisionUuid, Version};
 
     let library_root: Option<Vec<u8>> = transaction
@@ -611,7 +618,20 @@ fn rematerialize_location_projection(
             truth.location_heads.insert(revision_uuid);
         }
     }
-    let locations = legalize_locations(&state, logical_root);
+    // A source catalog may know the folder from its initial scan before a
+    // location event exists. Keep its UUID as the parent without inventing a revision.
+    let mut anchors = transaction.prepare_cached(
+        "SELECT DISTINCT l.parent_uuid FROM sync_location_revisions l
+         JOIN folders f ON f.folder_uuid=l.parent_uuid AND f.status='active'
+         JOIN roots r ON r.id=f.root_id AND r.enabled=1
+         JOIN sync_root_descriptors d ON d.root_uuid=r.root_uuid AND d.lifecycle='active'
+         WHERE NOT EXISTS(SELECT 1 FROM sync_location_heads h WHERE h.entity_uuid=l.parent_uuid)",
+    )?;
+    let local_parents = anchors
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+        .map(|id| Ok(super::types::EntityUuid(uuid::Uuid::from_slice(&id?)?)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let locations = legalize_locations_with_anchors(&state, logical_root, local_parents);
     // Parent folders may have larger UUIDs than their children. Resolve only
     // entries whose parent is present, then retry deferred descendants.
     let mut pending = locations.into_iter().collect::<Vec<_>>();

@@ -2085,6 +2085,10 @@ impl Database {
             self.connection
                 .execute_batch(migrations::CUSTOM_THUMBNAILS_MIGRATION)?;
         }
+        if !self.migration_applied(53)? {
+            self.connection
+                .execute_batch(migrations::REMOTE_MEDIA_INDEX_MIGRATION)?;
+        }
         self.backfill_media_fts_if_empty()?;
         self.checkpoint_wal_if_larger_than(WAL_TRUNCATE_THRESHOLD_BYTES)?;
         Ok(())
@@ -7104,6 +7108,7 @@ impl Database {
             && sync_initialized
         {
             if result.new_asset.is_some() {
+                crate::sync::capture::capture_new_file_path(transaction, result.id)?;
                 insert_publication_intent(
                     transaction,
                     asset.as_bytes(),

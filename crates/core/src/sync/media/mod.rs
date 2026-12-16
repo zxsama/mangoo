@@ -10,6 +10,7 @@ pub mod materialize;
 pub mod packer;
 pub mod publication;
 pub mod recovery;
+pub(crate) mod remote_index;
 pub mod worker;
 
 pub const MEDIA_FORMAT_VERSION: u16 = 1;

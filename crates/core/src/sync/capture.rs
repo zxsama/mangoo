@@ -107,51 +107,119 @@ pub fn capture_enrolled_root_identities(connection: &rusqlite::Connection) -> an
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     for (entity, parent, name, kind, extension) in entities {
-        let entity = EntityUuid(Uuid::from_slice(&entity)?);
-        let mut heads = transaction
-            .prepare("SELECT h.revision_uuid FROM sync_location_heads h JOIN sync_location_revisions r ON r.revision_uuid=h.revision_uuid WHERE h.entity_uuid=?1 AND r.event_uuid IS NOT NULL")?;
-        let supersedes = heads
-            .query_map([entity.0.as_bytes().as_slice()], |row| {
-                row.get::<_, Vec<u8>>(0)
-            })?
-            .map(|row| Ok(super::types::RevisionUuid(Uuid::from_slice(&row?)?)))
-            .collect::<anyhow::Result<BTreeSet<_>>>()?;
-        drop(heads);
-        capture_catalog_mutation(
+        capture_entity_location(
             &transaction,
             MutationOrigin::LocalApi,
             entity,
-            Operation::SetField {
-                field: "entity-kind".into(),
-                value: serde_json::json!(kind),
-            },
+            parent,
+            name,
+            &kind,
+            extension,
         )?;
-        capture_catalog_mutation(
-            &transaction,
-            MutationOrigin::LocalApi,
-            entity,
-            Operation::SetLocation {
-                revision_uuid: super::types::RevisionUuid::new(),
-                parent_uuid: Some(EntityUuid(Uuid::from_slice(&parent)?)),
-                name,
-                supersedes,
-            },
-        )?;
-        if kind == "asset" {
-            capture_catalog_mutation(
-                &transaction,
-                MutationOrigin::LocalApi,
-                entity,
-                Operation::SetField {
-                    field: "extension".into(),
-                    value: serde_json::json!(extension),
-                },
-            )?;
-        }
     }
     // Plugin records written before this binding enabled capture.
     crate::db::plugin_records::capture_uncaptured_plugin_records(&transaction)?;
     transaction.commit()?;
+    Ok(())
+}
+
+// Library-wide bindings predate per-root enrollment. Persist the new path
+// while the scan still knows its parent, from the outermost folder down.
+pub(crate) fn capture_new_file_path(
+    transaction: &Transaction<'_>,
+    file_id: i64,
+) -> anyhow::Result<()> {
+    let mut statement = transaction.prepare_cached(
+        "WITH RECURSIVE ancestry(entity,parent_id,name,kind,ext,depth) AS (
+           SELECT f.asset_uuid,f.folder_id,f.name,'asset',f.ext,0
+           FROM files f JOIN roots r ON r.id=f.root_id JOIN sync_local_state s ON s.singleton=1
+           WHERE f.id=?1 AND r.enabled=1 AND r.root_folder_uuid IS NULL AND s.capture_enabled=1
+             AND NOT EXISTS (SELECT 1 FROM sync_root_local_bindings b WHERE b.root_id=r.id)
+           UNION ALL
+           SELECT p.folder_uuid,p.parent_id,p.name,'folder','',a.depth+1
+           FROM ancestry a JOIN folders p ON p.id=a.parent_id WHERE p.parent_id IS NOT NULL
+             AND NOT EXISTS(SELECT 1 FROM sync_location_heads h JOIN sync_location_revisions v
+                            ON v.revision_uuid=h.revision_uuid WHERE h.entity_uuid=p.folder_uuid AND v.event_uuid IS NOT NULL)
+         )
+         SELECT a.entity,p.folder_uuid,a.name,a.kind,a.ext FROM ancestry a
+         JOIN folders p ON p.id=a.parent_id ORDER BY a.depth DESC"
+    )?;
+    let locations = statement
+        .query_map([file_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get::<_, String>(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    for (entity, parent, name, kind, extension) in locations {
+        capture_entity_location(
+            transaction,
+            MutationOrigin::ExternalFs,
+            entity,
+            parent,
+            name,
+            &kind,
+            extension,
+        )?;
+    }
+    Ok(())
+}
+
+fn capture_entity_location(
+    transaction: &Transaction<'_>,
+    origin: MutationOrigin,
+    entity: Vec<u8>,
+    parent: Vec<u8>,
+    name: String,
+    kind: &str,
+    extension: String,
+) -> anyhow::Result<()> {
+    let entity = EntityUuid(Uuid::from_slice(&entity)?);
+    let mut heads = transaction
+            .prepare("SELECT h.revision_uuid FROM sync_location_heads h JOIN sync_location_revisions r ON r.revision_uuid=h.revision_uuid WHERE h.entity_uuid=?1 AND r.event_uuid IS NOT NULL")?;
+    let supersedes = heads
+        .query_map([entity.0.as_bytes().as_slice()], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })?
+        .map(|row| Ok(super::types::RevisionUuid(Uuid::from_slice(&row?)?)))
+        .collect::<anyhow::Result<BTreeSet<_>>>()?;
+    drop(heads);
+    capture_catalog_mutation(
+        transaction,
+        origin,
+        entity,
+        Operation::SetField {
+            field: "entity-kind".into(),
+            value: serde_json::json!(kind),
+        },
+    )?;
+    capture_catalog_mutation(
+        transaction,
+        origin,
+        entity,
+        Operation::SetLocation {
+            revision_uuid: super::types::RevisionUuid::new(),
+            parent_uuid: Some(EntityUuid(Uuid::from_slice(&parent)?)),
+            name,
+            supersedes,
+        },
+    )?;
+    if kind == "asset" {
+        capture_catalog_mutation(
+            transaction,
+            origin,
+            entity,
+            Operation::SetField {
+                field: "extension".into(),
+                value: serde_json::json!(extension),
+            },
+        )?;
+    }
     Ok(())
 }
 

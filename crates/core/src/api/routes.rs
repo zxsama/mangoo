@@ -6693,12 +6693,24 @@ async fn start_restore(
                         );
                         return Err(sync_folder_error(error));
                     }
-                    staged_markers.push((FilePath::new(&binding.local_path).to_path_buf(), marker));
-                    let marker_identity = match crate::library_path::local_file_identity(
-                        &FilePath::new(&binding.local_path)
-                            .join(crate::sync_folders::ROOT_MARKER_FILE_NAME),
-                    ) {
-                        Ok(identity) => identity,
+                    let path = FilePath::new(&binding.local_path);
+                    let evidence = crate::sync_folders::VerifiedRootMarker::open(path, &marker)
+                        .and_then(|verified| {
+                            if binding
+                                .filesystem_identity
+                                .as_deref()
+                                .is_some_and(|id| id != verified.directory_identity())
+                            {
+                                anyhow::bail!("path-changed");
+                            }
+                            Ok((
+                                verified.marker_identity().to_owned(),
+                                verified.directory_identity().to_owned(),
+                            ))
+                        });
+                    staged_markers.push((path.to_path_buf(), marker));
+                    let (marker_identity, directory_identity) = match evidence {
+                        Ok(identities) => identities,
                         Err(error) => {
                             for (path, owned_marker) in staged_markers.iter().rev() {
                                 let _ = crate::sync_folders::remove_root_marker_if_matches(
@@ -6725,9 +6737,10 @@ async fn start_restore(
                                 &request.preflight_token,
                                 &request.operation_uuid,
                             );
-                            return Err(map_library_error(error.into()));
+                            return Err(sync_folder_error(error));
                         }
                     };
+                    binding.filesystem_identity = Some(directory_identity);
                     binding.marker_identity = marker_identity;
                     binding.verification_json["restoreUuid"] =
                         serde_json::Value::String(plan.restore_uuid.clone());

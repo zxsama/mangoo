@@ -275,61 +275,68 @@ try {
   );
   console.log("published");
   const b = await start("b");
-  const accountB = await configure(b, targetShare);
-  const remote = await until(
-    "remote discovery",
-    () => b.client.listRemoteLibraries(),
-    (page) => page.items.some((r) => r.libraryUuid === id && r.accountUuid === accountB && r.compatible),
-    90000
-  );
-  assert.equal(remote.items.find((r) => r.libraryUuid === id).boundLocally, false);
-  const inventory = await b.client.listRemoteLibraryRoots(accountB, id);
-  const placementBase = path.join(b.dir, "restored");
-  await mkdir(placementBase);
-  const targetPath = path.join(placementBase, "originals");
-  const entries = inventory.items.map((item) => ({
-    rootUuid: item.rootUuid,
-    expectedLogicalRevision: item.logicalRevision,
-    expectedMaterializationFingerprint: item.materializationFingerprint,
-    selected: true,
-    targetPath
-  }));
-  console.log("discovered", entries.length, "roots");
-  const spec = { accountUuid: accountB, libraryUuid: id, placementBase };
-  const items = [
-    entries.length
-      ? { ...spec, restoreMode: "root-aware", inventoryFence: inventory.inventoryFence, roots: entries }
-      : { ...spec, restoreMode: "legacy-library", name: "共享素材" }
-  ];
-  const prep = await b.client.preflightSyncRestore({ items });
-  assert.equal(prep.ok, true, JSON.stringify(prep));
-  let restoreUuid;
-  if (desktop) {
-    const { restoreFromDesktop } = await import("./syncthing-restore-ui.mjs");
-    restoreUuid = await restoreFromDesktop({
-      root,
-      host: b,
-      libraryUuid: id,
-      placementBase,
-      debugPort: await port(),
-      launch,
-      until
-    });
-    summary.firstRunRestore = true;
-  } else {
-    const restored = await b.client.startSyncRestore({
-      items,
-      preflightToken: prep.preflightToken,
-      operationUuid: randomUUID()
-    });
-    restoreUuid = restored.items[0].restoreUuid;
+  async function restoreDevice(host, share, expected, useDesktop = false) {
+    const account = await configure(host, share);
+    const remote = await until(
+      "remote discovery",
+      () => host.client.listRemoteLibraries(),
+      (page) =>
+        page.items.some(
+          (r) => r.libraryUuid === id && r.accountUuid === account && r.compatible && r.mediaCount === expected
+        ),
+      90000
+    );
+    assert.equal(remote.items.find((r) => r.libraryUuid === id).boundLocally, false);
+    const inventory = await host.client.listRemoteLibraryRoots(account, id);
+    const placementBase = path.join(host.dir, "restored");
+    await mkdir(placementBase);
+    const targetPath = path.join(placementBase, "originals");
+    const entries = inventory.items.map((item) => ({
+      rootUuid: item.rootUuid,
+      expectedLogicalRevision: item.logicalRevision,
+      expectedMaterializationFingerprint: item.materializationFingerprint,
+      selected: true,
+      targetPath
+    }));
+    console.log("discovered", entries.length, "roots");
+    const spec = { accountUuid: account, libraryUuid: id, placementBase };
+    const items = [
+      entries.length
+        ? { ...spec, restoreMode: "root-aware", inventoryFence: inventory.inventoryFence, roots: entries }
+        : { ...spec, restoreMode: "legacy-library", name: "共享素材" }
+    ];
+    const prep = await host.client.preflightSyncRestore({ items });
+    assert.equal(prep.ok, true, JSON.stringify(prep));
+    let restoreUuid;
+    if (useDesktop) {
+      const { restoreFromDesktop } = await import("./syncthing-restore-ui.mjs");
+      restoreUuid = await restoreFromDesktop({
+        root,
+        host,
+        libraryUuid: id,
+        placementBase,
+        debugPort: await port(),
+        launch,
+        until
+      });
+      summary.firstRunRestore = true;
+    } else {
+      const restored = await host.client.startSyncRestore({
+        items,
+        preflightToken: prep.preflightToken,
+        operationUuid: randomUUID()
+      });
+      restoreUuid = restored.items[0].restoreUuid;
+    }
+    const plan = await until(
+      "catalog and media restore",
+      () => host.client.getSyncRestore(restoreUuid),
+      (p) => p.catalogReady && p.mediaItemsDone >= expected,
+      90000
+    );
+    return { plan, targetPath };
   }
-  const plan = await until(
-    "catalog and media restore",
-    () => b.client.getSyncRestore(restoreUuid),
-    (p) => p.catalogReady && p.mediaItemsDone >= 1,
-    90000
-  );
+  const { plan, targetPath } = await restoreDevice(b, targetShare, 1, desktop);
   const readback = await readFile(path.join(plan.contentPaths[0] ?? targetPath, filename), "utf8");
   assert.equal(readback, content);
   const context = await b.client.getActiveLibrary();
@@ -371,6 +378,72 @@ try {
   );
   summary.customCoverAndReset = true;
   summary.reverseChange = true;
+  const link = await b.client.createWebLink(
+    secondFile.folderId,
+    { name: "共享链接", address: "https://example.org/library?q=1" },
+    { contextRevision: receiverContext.contextRevision }
+  );
+  assert.equal(link.name, "共享链接.url");
+  const transferred = await until(
+    "new shortcut from restored device",
+    async () => (await client.searchMedia({ fileGroups: ["web"] })).items.find((item) => item.name === link.name),
+    Boolean,
+    90000
+  );
+  const saved = await readFile(path.join(plan.contentPaths[0] ?? targetPath, link.name), "utf8");
+  assert.match(saved, /^\[InternetShortcut\]\r?\nURL=https:\/\/example\.org\/library\?q=1/);
+  await until(
+    "shortcut materialized on source device",
+    () => readFile(path.join(source, link.name), "utf8").catch(() => null),
+    (text) => text === saved,
+    60000
+  );
+  assert.equal((await client.getTextPreview(transferred.id)).text, saved);
+  summary.reverseWebLink = true;
+  const nestedFolder = "子文件夹";
+  const codeName = "new-script.py";
+  const codeContents = "print('跨设备传输')\n".repeat(16);
+  await mkdir(path.join(source, nestedFolder));
+  await writeFile(path.join(source, nestedFolder, codeName), codeContents);
+  await client.enqueueScan(file.rootId);
+  await until(
+    "new nested source scanned",
+    async () => (await client.listMedia()).items.some((item) => item.name === codeName),
+    Boolean
+  );
+  const newCode = await until(
+    "new nested source on restored device",
+    async () =>
+      (await b.client.searchMedia({ fileGroups: ["code"] })).items.find((item) => item.name === codeName),
+    Boolean,
+    90000
+  );
+  await until(
+    "nested source materialized",
+    () =>
+      readFile(path.join(plan.contentPaths[0] ?? targetPath, nestedFolder, codeName), "utf8").catch(() => null),
+    (text) => text === codeContents,
+    60000
+  );
+  assert.equal((await b.client.getTextPreview(newCode.id)).text, codeContents);
+  summary.forwardNestedFile = true;
+  const c = await start("c");
+  const third = await restoreDevice(c, sourceShare, 3);
+  const restoredPath = third.plan.contentPaths[0] ?? third.targetPath;
+  assert.equal(await readFile(path.join(restoredPath, filename), "utf8"), content);
+  assert.equal(await readFile(path.join(restoredPath, link.name), "utf8"), saved);
+  assert.equal(await readFile(path.join(restoredPath, nestedFolder, codeName), "utf8"), codeContents);
+  const thirdContext = await c.client.getActiveLibrary();
+  if (thirdContext.library?.libraryUuid !== id) await c.client.activateLibrary(id, thirdContext.contextRevision);
+  const thirdItems = (await c.client.listMedia()).items;
+  assert.deepEqual(thirdItems.map((item) => item.name).sort(), [filename, link.name, codeName].sort());
+  const thirdFile = thirdItems.find((item) => item.name === filename);
+  const updated = await c.client.getUserMetadata(thirdFile.id);
+  assert.equal(updated.rating, 5);
+  assert.equal(updated.note, "另一台设备的备注");
+  assert.equal(updated.favorite, true);
+  assert.ok(!thirdFile.customThumbnailVersion);
+  summary.newDeviceRestore = third.plan.mediaItemsDone;
   const sharedFiles = await readdir(sourceShare, { recursive: true });
   assert.ok(!sharedFiles.some((name) => /\.sqlite(?:-|$)|\.db$|\.upload$/.test(name)));
   summary.objects = sharedFiles.filter((name) => name.endsWith(".mgo")).length;

@@ -1676,7 +1676,7 @@ impl SyncCoordinator {
             .run(async move {
                 worker.run_once().await?;
                 restore.run_once().await?;
-                Ok(())
+                restore.recover_index().await
             })
             .await
     }
@@ -2210,6 +2210,7 @@ impl SyncCoordinator {
             // Check every media dependency before advertising the checkpoint. The
             // publication worker owns uploads; this path verifies its remote receipts.
             let mut media_dependencies = std::collections::BTreeMap::new();
+            let mut manifests = std::collections::BTreeMap::new();
             for shard in &payload.media_index_shards {
                 let shard_bytes =
                     std::fs::read(spool.join("indexes").join(format!("{}.idx", shard.sha256)))?;
@@ -2219,9 +2220,36 @@ impl SyncCoordinator {
                 {
                     anyhow::bail!("checkpoint index shard identity mismatch");
                 }
-                for entry in super::media::format::IndexShardV1::decode(&shard_bytes)?.entries {
+                let index = super::media::format::IndexShardV1::decode(&shard_bytes)?;
+                if index.kind != shard.kind {
+                    anyhow::bail!("checkpoint index shard kind mismatch");
+                }
+                for entry in index.entries {
+                    if index.kind == "manifest" {
+                        manifests.insert(
+                            entry.hash,
+                            (entry.object_hash.clone(), entry.offset, entry.length),
+                        );
+                    }
                     media_dependencies
                         .insert(entry.object_key, (entry.object_hash, entry.object_length));
+                }
+            }
+            for content in payload
+                .state
+                .entities
+                .values()
+                .filter(|entity| !entity.is_deleted())
+                .filter_map(|entity| entity.winning_content())
+            {
+                let (hash, offset, length) = manifests
+                    .get(&content.manifest_id)
+                    .context("incomplete checkpoint manifest inventory")?;
+                if content.manifest_pack_id.as_ref() != Some(hash)
+                    || content.manifest_offset != Some(*offset)
+                    || content.manifest_length != Some(*length)
+                {
+                    anyhow::bail!("checkpoint content locator mismatch");
                 }
             }
             for (key, (hash, length)) in media_dependencies {
@@ -2509,7 +2537,7 @@ fn perform_turn(
     let apply_transaction_micros = apply_started.elapsed().as_micros() as u64;
     advance_bulk_turn(connection)?;
     let portable_checkpoint = latest_portable_checkpoint(connection)?;
-    let pending: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sync_file_seed_progress) OR EXISTS(SELECT 1 FROM sync_publication_intents WHERE state IN ('pending-hash','pending-manifest','ready','failed')) OR EXISTS(SELECT 1 FROM media_publication_jobs WHERE phase NOT IN ('event-published','cancelled','archived'))",[],|row|row.get(0))?;
+    let pending = super::persistence::checkpoint_dependencies_pending(connection)?;
     let current: Option<(Vec<u8>,i64)> = connection.query_row("SELECT checkpoint_uuid,capture_local_mutation_generation FROM sync_checkpoints WHERE state='ready' ORDER BY rowid DESC LIMIT 1",[],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
     let matches = if let Some((id, generation)) = &current {
         let local_generation: i64 = connection.query_row(

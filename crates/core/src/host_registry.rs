@@ -9013,6 +9013,39 @@ impl HostRegistry {
         Ok(())
     }
 
+    fn finish_restored_roots(
+        transaction: &rusqlite::Transaction<'_>,
+        library_uuid: Option<&str>,
+        now: i64,
+    ) -> anyhow::Result<()> {
+        transaction.execute(
+            "UPDATE local_root_bindings AS b
+             SET state='active',applied_materialized_name=desired_materialized_name,
+                 applied_materialized_name_key=desired_materialized_name_key,
+                 applied_materialization_fingerprint=desired_materialization_fingerprint,
+                 operation_revision=operation_revision+1,updated_at=?2
+             WHERE b.state='materializing' AND (?1 IS NULL OR b.library_uuid=?1)
+               AND EXISTS (
+                 SELECT 1 FROM sync_restore_plans p JOIN sync_restore_root_plans r USING(restore_uuid)
+                 WHERE p.library_uuid=b.library_uuid AND p.catalog_ready=1 AND p.state='complete'
+                   AND r.phase='catalog-ready' AND r.selected=1 AND r.root_uuid=b.root_uuid
+                   AND r.local_binding_uuid=b.local_binding_uuid AND r.binding_generation=b.binding_generation
+                   AND r.canonical_target_key=b.canonical_path_key
+                   AND r.materialization_fingerprint=b.desired_materialization_fingerprint
+               )",
+            params![library_uuid, now],
+        )?;
+        transaction.execute(
+            "UPDATE sync_restore_root_plans SET phase='completed',updated_at=?2
+             WHERE phase='catalog-ready' AND restore_uuid IN (
+                 SELECT restore_uuid FROM sync_restore_plans
+                 WHERE (?1 IS NULL OR library_uuid=?1) AND catalog_ready=1 AND state='complete'
+             )",
+            params![library_uuid, now],
+        )?;
+        Ok(())
+    }
+
     pub fn update_restore_progress(
         &self,
         library_uuid: &str,
@@ -9043,9 +9076,11 @@ impl HostRegistry {
             params![library_uuid, total.saturating_sub(done) as i64, bytes_total.saturating_sub(bytes_done) as i64, conflict_count as i64, unix_timestamp_millis()],
         )?;
         if state == "complete" {
+            let now = unix_timestamp_millis();
+            Self::finish_restored_roots(&transaction, Some(library_uuid), now)?;
             transaction.execute(
-                "UPDATE library_sync_bindings SET state='active',poll_after=?2,updated_at=?3 WHERE library_uuid=?1 AND state='restoring'",
-                params![library_uuid, unix_timestamp_millis() + 30_000, unix_timestamp_millis()],
+                "UPDATE library_sync_bindings SET state='active',poll_after=?2,updated_at=?2 WHERE library_uuid=?1 AND state='restoring'",
+                params![library_uuid, now],
             )?;
         }
         Self::bump_sync_status_revision(&transaction)?;
@@ -9196,6 +9231,7 @@ impl HostRegistry {
         let now = unix_timestamp_millis();
         let mut connection = self.connection.lock().unwrap_or_else(|p| p.into_inner());
         let transaction = connection.transaction()?;
+        Self::finish_restored_roots(&transaction, None, now)?;
         // A committed reconnect that crashed before Catalog capture stays
         // committed. The manager resumes the preparing binding idempotently;
         // reverting the plan would allow a duplicate epoch to be created.
@@ -13054,6 +13090,26 @@ mod tests {
                 selected_binding: None,
             },
         ];
+        register_test_plugin(&registry, "fake", "account");
+        {
+            let connection = registry.connection.lock().unwrap();
+            connection.execute(
+                "INSERT INTO sync_orchestration_operations(operation_uuid,kind,library_uuid,request_json,state,phase,created_at,updated_at)
+                 VALUES ('operation','restore',NULL,'{}','running','preparing',?1,?1)",[now]
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO sync_restore_plans(restore_uuid,operation_uuid,account_uuid,library_uuid,name,managed_root,descriptor_sha256,state,phase,catalog_ready,created_at,updated_at,restore_mode)
+                 VALUES ('restore','operation','account','library','Library','root',zeroblob(32),'restoring','restoring-metadata',0,?1,?1,'root-aware')",[now]
+            ).unwrap();
+            for root in &roots {
+                let binding = root.selected_binding.as_ref();
+                connection.execute(
+                    "INSERT INTO sync_restore_root_plans(restore_uuid,root_uuid,root_folder_uuid,requested_name,materialized_name,materialization_fingerprint,logical_revision,selected,target_path,canonical_target_key,local_binding_uuid,binding_generation,phase,created_at,updated_at)
+                     VALUES ('restore',?1,?2,?3,?4,?5,1,?6,?7,?8,?9,?10,'planned',?11,?11)",
+                    params![root.root_uuid,root.root_folder_uuid,root.requested_name,root.materialized_name,root.materialization_fingerprint,binding.is_some(),binding.map(|b|&b.local_path),binding.map(|b|&b.canonical_path_key),binding.map(|b|&b.local_binding_uuid),binding.map(|b|b.binding_generation),now]
+                ).unwrap();
+            }
+        }
         registry
             .import_restore_root_inventory("restore", "library", &roots)
             .unwrap();
@@ -13097,6 +13153,49 @@ mod tests {
             })
             .unwrap();
         assert_eq!(binding_count, 1);
+        registry.mark_restore_catalog_ready("library").unwrap();
+        let binding = || {
+            registry
+                .local_root_binding("library", &roots[0].root_uuid)
+                .unwrap()
+                .unwrap()
+        };
+        registry
+            .update_restore_progress("library", 0, 1, 3, 10, 0)
+            .unwrap();
+        assert_eq!(binding().state, "materializing");
+        registry
+            .update_restore_progress("library", 1, 1, 10, 10, 0)
+            .unwrap();
+        assert_eq!(binding().state, "active");
+        assert_eq!(
+            binding().applied_materialized_name.as_deref(),
+            Some("Selected")
+        );
+        assert!(registry
+            .local_root_binding("library", &roots[1].root_uuid)
+            .unwrap()
+            .is_none());
+        let revision = binding().operation_revision;
+        registry.recover_sync_orchestration_journals().unwrap();
+        assert_eq!(binding().operation_revision, revision);
+        for (state, generation, expected) in [
+            ("paused", 1, "paused"),
+            ("materializing", 1, "active"),
+            ("materializing", 2, "materializing"),
+        ] {
+            let connection = registry.connection.lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE sync_restore_root_plans SET phase='catalog-ready' WHERE selected=1",
+                    [],
+                )
+                .unwrap();
+            connection.execute("UPDATE local_root_bindings SET state=?1,binding_generation=?2 WHERE library_uuid='library'",params![state,generation]).unwrap();
+            drop(connection);
+            registry.recover_sync_orchestration_journals().unwrap();
+            assert_eq!(binding().state, expected);
+        }
         drop(registry);
         let _ = std::fs::remove_file(path);
     }

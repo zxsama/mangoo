@@ -340,6 +340,10 @@ pub struct MediaRestoreWorker {
 }
 
 impl MediaRestoreWorker {
+    pub(crate) async fn recover_index(&self) -> anyhow::Result<()> {
+        super::remote_index::recover_next(&self.writer, self.provider.as_ref(), &self.context).await
+    }
+
     pub fn new(
         writer: DbWriter,
         provider: Arc<dyn SyncProvider>,
@@ -1251,7 +1255,7 @@ fn root_binding_token(
     }
 }
 
-fn unix_timestamp_millis() -> i64 {
+pub(super) fn unix_timestamp_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
