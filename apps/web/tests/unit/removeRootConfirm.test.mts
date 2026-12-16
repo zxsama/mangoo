@@ -24,7 +24,10 @@ describe("REMOVE_ROOT_CONFIRM", () => {
   it("keeps cancellation inside the library root and initially focuses it", () => {
     assert.match(switcherSource, /<ModalSurface[^]*initialFocusRef=\{cancelRef\}/);
     assert.match(switcherSource, /busy=\{pending\}/);
-    assert.match(switcherSource, /removeTarget && \(\s*<RootRemovalDialog[^]*?pending=\{removePending\}/);
+    assert.match(switcherSource, /const dialogId = rootId === "library" \? "library-remove-confirm" : "folder-remove-confirm"/);
+    assert.match(switcherSource, /<ModalSurface[^]*?className="library-remove-confirm"[^]*?id=\{dialogId\}[^]*?open=\{name !== null\}/);
+    assert.match(switcherSource, /<RootRemovalDialog\s+name=\{removeTarget\?\.name \?\? null\}\s+pending=\{removePending\}/);
+    assert.doesNotMatch(switcherSource, /removeTarget && \(\s*<RootRemovalDialog/);
     assert.match(switcherSource, /<RootRemovalDialog[^]*?rootId="library"[^]*?if \(removePendingRef.current === null\) dispatch\(\{ type: "cancel-remove" \}\)/);
     assert.match(switcherSource, /restoreFocusRef=\{removeTriggerRef\}/);
 

@@ -161,7 +161,7 @@ describe("shared overlay source contract", () => {
       ".overlay-surface-popover",
       ".overlay-surface-nested",
       ".library-switcher",
-      "#library-remove-confirm",
+      ".library-remove-confirm",
       ".context-menu",
       ".file-operation-dialog"
     ]) {
