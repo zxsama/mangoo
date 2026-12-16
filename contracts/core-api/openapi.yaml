@@ -2337,6 +2337,33 @@ paths:
           schema:
             type: string
             enum: [image, video, other]
+        - name: extension
+          in: query
+          description: Match any of the specified extensions, case insensitive, with or without a leading dot.
+          style: form
+          explode: true
+          schema:
+            type: array
+            maxItems: 128
+            items: { type: string, pattern: '^\.?[A-Za-z0-9_+#-]{1,32}$' }
+        - name: minBytes
+          in: query
+          schema: { type: integer, format: int64, minimum: 0 }
+        - name: maxBytes
+          in: query
+          schema: { type: integer, format: int64, minimum: 0 }
+        - name: modifiedSince
+          in: query
+          description: Inclusive lower bound for file modification time in Unix seconds.
+          schema: { type: integer, format: int64, minimum: 0 }
+        - name: untagged
+          in: query
+          description: Restrict to files with no tags. Mutually exclusive with tagId.
+          schema: { type: boolean, default: false }
+        - name: unrated
+          in: query
+          description: Restrict to files with no star rating. Mutually exclusive with minRating.
+          schema: { type: boolean, default: false }
         - name: minRating
           in: query
           schema:

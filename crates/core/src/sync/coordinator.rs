@@ -4725,6 +4725,7 @@ mod tests {
             .unwrap();
         database
             .search_media_page(SearchQuery {
+                filters: Default::default(),
                 q: None,
                 root_id: None,
                 folder_id: None,
@@ -4766,6 +4767,7 @@ mod tests {
             let started = std::time::Instant::now();
             reader
                 .search_media_page(SearchQuery {
+                    filters: Default::default(),
                     q: None,
                     root_id: None,
                     folder_id: None,

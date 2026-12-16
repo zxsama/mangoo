@@ -8,7 +8,7 @@ interface SearchBarProps {
   placeholder?: string;
 }
 
-export function SearchBar({ value, onChange, placeholder = "Search library…" }: SearchBarProps) {
+export function SearchBar({ value, onChange, placeholder = "搜索文件名、标签和备注" }: SearchBarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const clearButton = value ? (
     <button

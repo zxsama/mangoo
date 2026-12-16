@@ -935,6 +935,12 @@ for (const value of [
   "mtime_desc",
   "name_asc",
   "minRating",
+  "name: extension",
+  "minBytes",
+  "maxBytes",
+  "modifiedSince",
+  "untagged",
+  "unrated",
   "tagId",
   "MediaListResponse"
 ]) {

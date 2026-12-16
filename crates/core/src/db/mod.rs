@@ -757,6 +757,7 @@ pub struct UserMetadataPatch {
 
 #[derive(Debug, Clone)]
 pub struct SearchQuery {
+    pub filters: FileFilters,
     pub q: Option<String>,
     pub root_id: Option<i64>,
     pub folder_id: Option<i64>,
@@ -769,6 +770,44 @@ pub struct SearchQuery {
     pub limit: i64,
     pub offset: Option<i64>,
     pub cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileFilters {
+    pub extensions: Vec<String>,
+    pub min_bytes: Option<i64>,
+    pub max_bytes: Option<i64>,
+    pub modified_since: Option<i64>,
+    pub untagged: bool,
+    pub unrated: bool,
+}
+
+impl FileFilters {
+    fn append_predicates(&self, predicates: &mut Vec<String>, parameters: &mut Vec<Value>) {
+        if !self.extensions.is_empty() {
+            let placeholders = std::iter::repeat_n("?", self.extensions.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            predicates.push(format!("lower(ltrim(files.ext, '.')) IN ({placeholders})"));
+            parameters.extend(self.extensions.iter().cloned().map(Value::Text));
+        }
+        for (value, predicate) in [
+            (self.min_bytes, "files.size >= ?"),
+            (self.max_bytes, "files.size <= ?"),
+            (self.modified_since, "files.mtime >= ?"),
+        ] {
+            if let Some(n) = value {
+                predicates.push(predicate.into());
+                parameters.push(Value::Integer(n));
+            }
+        }
+        if self.untagged {
+            predicates.push("NOT EXISTS (SELECT 1 FROM file_tags WHERE file_id = files.id)".into());
+        }
+        if self.unrated {
+            predicates.push("user_metadata.rating IS NULL".into());
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2056,6 +2095,10 @@ impl Database {
         if !self.migration_applied(50)? {
             self.connection
                 .execute_batch(migrations::SMALL_IMAGE_INDEX_MIGRATION)?;
+        }
+        if !self.migration_applied(51)? {
+            self.connection
+                .execute_batch(migrations::FORMAT_FILTER_MIGRATION)?;
         }
         self.backfill_media_fts_if_empty()?;
         self.checkpoint_wal_if_larger_than(WAL_TRUNCATE_THRESHOLD_BYTES)?;
@@ -8636,6 +8679,7 @@ impl Database {
             .map(str::to_string);
 
         if trimmed_query.is_none()
+            && query.filters == FileFilters::default()
             && query.tag_ids.is_empty()
             && query.favorite.is_none()
             && query.min_rating.is_none()
@@ -8695,6 +8739,9 @@ impl Database {
         if let Some(kind) = query.kind.as_deref() {
             append_media_kind_predicate(&mut predicates, &mut parameters, kind);
         }
+        query
+            .filters
+            .append_predicates(&mut predicates, &mut parameters);
         if let Some(min_rating) = query.min_rating {
             predicates
                 .push("user_metadata.rating IS NOT NULL AND user_metadata.rating >= ?".to_string());
@@ -8748,7 +8795,10 @@ impl Database {
         let count_predicates = predicates.clone();
         let count_parameters = parameters.clone();
         let total_count: i64 = {
-            let count_metadata_join = if query.min_rating.is_some() || query.favorite.is_some() {
+            let count_metadata_join = if query.min_rating.is_some()
+                || query.favorite.is_some()
+                || query.filters.unrated
+            {
                 " LEFT JOIN user_metadata ON user_metadata.file_id = files.id"
             } else {
                 ""
@@ -12540,6 +12590,7 @@ mod tests {
         for q in [Some("fixture".into()), None] {
             let page = database
                 .search_media_page(SearchQuery {
+                    filters: Default::default(),
                     q,
                     root_id: Some(root),
                     folder_id: Some(folder),
@@ -12650,6 +12701,7 @@ mod tests {
         for q in [Some("a.bin".into()), None] {
             let page = database
                 .search_media_page(SearchQuery {
+                    filters: Default::default(),
                     q,
                     root_id: Some(root),
                     folder_id: Some(folder),
@@ -23565,6 +23617,51 @@ mod tests {
     }
 
     #[test]
+    fn search_media_page_filters_before_paging_and_counts_unmarked_files() {
+        let db = migrated_database();
+        let (root, folder, files) = seed_search_fixture(&db);
+        let tag = db.create_tag("reviewed", None).unwrap().id;
+        db.connection
+            .execute(
+                "INSERT INTO file_tags(file_id, tag_id) VALUES(?1,?2)",
+                (files[1], tag),
+            )
+            .unwrap();
+        let mut query = SearchQuery {
+            filters: FileFilters {
+                extensions: vec!["jpg".into(), "mp4".into()],
+                min_bytes: Some(1001),
+                max_bytes: Some(1002),
+                modified_since: Some(200),
+                unrated: true,
+                untagged: false,
+            },
+            q: None,
+            root_id: Some(root),
+            folder_id: Some(folder),
+            include_descendants: true,
+            kind: None,
+            min_rating: None,
+            favorite: None,
+            tag_ids: vec![],
+            sort: "mtime_desc".into(),
+            limit: 1,
+            offset: Some(1),
+            cursor: None,
+        };
+        let page = db.search_media_page(query.clone()).unwrap();
+        assert_eq!(page.items[0].id, files[1]);
+        assert_eq!(page.total_count, Some(2));
+        query.offset = Some(0);
+        query.filters.untagged = true;
+        let page = db.search_media_page(query.clone()).unwrap();
+        assert_eq!(page.total_count, Some(1));
+        assert_eq!(page.items[0].id, files[2]);
+        query.filters.max_bytes = Some(1001);
+        assert_eq!(db.search_media_page(query).unwrap().total_count, Some(0));
+    }
+
+    #[test]
     fn search_media_page_matches_name_note_and_tag_via_fts() {
         let database = migrated_database();
         let (root_id, _folder, files) = seed_search_fixture(&database);
@@ -23590,6 +23687,7 @@ mod tests {
 
         let by_name = database
             .search_media_page(SearchQuery {
+                filters: Default::default(),
                 q: Some("alpha".to_string()),
                 root_id: Some(root_id),
                 folder_id: None,
@@ -23609,6 +23707,7 @@ mod tests {
 
         let by_note = database
             .search_media_page(SearchQuery {
+                filters: Default::default(),
                 q: Some("holiday".to_string()),
                 root_id: Some(root_id),
                 folder_id: None,
@@ -23647,6 +23746,7 @@ mod tests {
         )
         .unwrap();
         let query = SearchQuery {
+            filters: Default::default(),
             q: Some(" ".into()),
             root_id: Some(root),
             folder_id: Some(folder),
@@ -23736,6 +23836,7 @@ mod tests {
 
         let result = database
             .search_media_page(SearchQuery {
+                filters: Default::default(),
                 q: None,
                 root_id: Some(root_id),
                 folder_id: None,
@@ -23789,6 +23890,7 @@ mod tests {
 
         let result = database
             .search_media_page(SearchQuery {
+                filters: Default::default(),
                 q: None,
                 root_id: Some(root_id),
                 folder_id: None,
@@ -23822,6 +23924,7 @@ mod tests {
         let (root_id, _folder, files) = seed_search_fixture(&database);
         let result = database
             .search_media_page(SearchQuery {
+                filters: Default::default(),
                 q: None,
                 root_id: Some(root_id),
                 folder_id: None,
@@ -23863,6 +23966,7 @@ mod tests {
         // Sanity check: the tag name matches via FTS before deletion.
         let before = database
             .search_media_page(SearchQuery {
+                filters: Default::default(),
                 q: Some("ZebraTag".to_string()),
                 root_id: Some(root_id),
                 folder_id: None,
@@ -23889,6 +23993,7 @@ mod tests {
         // longer carry "ZebraTag", so the search returns no hits.
         let after = database
             .search_media_page(SearchQuery {
+                filters: Default::default(),
                 q: Some("ZebraTag".to_string()),
                 root_id: Some(root_id),
                 folder_id: None,
@@ -23960,6 +24065,7 @@ mod tests {
 
         let result = database
             .search_media_page(SearchQuery {
+                filters: Default::default(),
                 q: None,
                 root_id: Some(root_id),
                 folder_id: Some(folder_id),

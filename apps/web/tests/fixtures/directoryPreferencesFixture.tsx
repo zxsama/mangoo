@@ -21,6 +21,7 @@ const wide = Array.from({ length: 510 }, (_, i) => folder(100 + i, 3, `item-${St
 rows.push(...wide);
 const rules = new Map<string, DirectorySortRule>();
 const requests: Array<{ path: string; method: string; body: unknown }> = [];
+const searches: URLSearchParams[] = [];
 const focusEvents: string[] = [];
 document.addEventListener('focusin', (event) => focusEvents.push(`focus:${(event.target as HTMLElement).outerHTML.slice(0, 240)}`), true);
 window.addEventListener('blur', () => focusEvents.push('window-blur'));
@@ -48,6 +49,7 @@ globalThis.fetch = async (input, init) => {
   const url = new URL(String(input)), path = url.pathname, method = init?.method ?? "GET";
   const body = init?.body ? JSON.parse(String(init.body)) : null;
   requests.push({ path, method, body });
+  if (path === "/api/search") searches.push(url.searchParams);
   if (path === "/api/libraries/active") return json({ library: { libraryUuid: libraryId, name: libraryId }, contextRevision: revision, runtimeGeneration: revision });
   if (path === "/api/libraries") return json({ items: [{ libraryUuid: libraryId, name: libraryId, active: true }] });
   if (path === "/api/browse/status") {
@@ -237,6 +239,22 @@ async function run() {
     check(Math.abs(identityBounds.top + identityBounds.height / 2 - statusBounds.top - statusBounds.height / 2) < 1,
       'offline status shares the identity row instead of wrapping beneath the label');
     scenarios.push('actual-root-menu-offline-before-scan');
+
+    const filterStart = requests.length;
+    const openFilters = () => document.querySelector<HTMLButtonElement>('.filter-menu-trigger')!.click();
+    openFilters();
+    await button('视频'); await button('≥ 100 MB'); await button('无标签'); await button('近 7 天');
+    check(!searches.length, 'editing several filters does not query per click');
+    const filters = document.querySelector<HTMLElement>('.filter-menu-content')!;
+    check(filters.scrollWidth <= filters.clientWidth + 1, 'filters fit the compact popup');
+    await button('应用筛选');
+    await waitFor(() => searches.length === 1, 'apply runs one search');
+    check(searches[0].get("kind") === "video" && searches[0].get("untagged") === "true" &&
+      searches[0].get("minBytes") === "104857600" && !!searches[0].get("modifiedSince"), 'all filters reach Core');
+    check(!requests.slice(filterStart).some(r => r.path === '/api/roots' || r.path.endsWith('/children')), 'filter changes do not reload the tree');
+    await delay(200);
+    openFilters(); await button('重置'); await button('应用筛选');
+    await waitFor(() => requests.slice(filterStart).some(r => r.path === '/api/media'), 'reset restores browsing');
 
     await context('[data-root-id="1"]'); await button('排序');
     await waitFor(() => !!document.querySelector('#directory-sort-menu [role="menuitemradio"]:not(:disabled)'), 'sort state loaded');

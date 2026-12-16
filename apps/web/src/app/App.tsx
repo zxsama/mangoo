@@ -995,26 +995,20 @@ export function App() {
       <LibraryTitlebarToolbar
         canNavigateFolderBack={library.canNavigateFolderBack}
         canNavigateFolderForward={library.canNavigateFolderForward}
-        favorite={library.searchState.favorite}
+        filters={library.searchState}
+        onApplyFilters={library.applyFilters}
         filterOpen={filterMenuOpen}
-        kind={library.searchState.kind}
         layoutMode={layoutMode}
         layoutOpen={layoutMenuOpen}
         mediaCount={Math.max(library.mediaTotalCount, library.media.length, library.inventoryCount ?? 0)}
-        minRating={library.searchState.minRating}
-        onClearFilters={library.clearFilters}
         onFilterOpenChange={setFilterOpen}
         onLayoutModeChange={setLayoutMode}
         onLayoutOpenChange={setLayoutOpen}
         onNavigateFolderBack={library.navigateFolderBack}
         onNavigateFolderForward={library.navigateFolderForward}
-        onSetKind={library.setKind}
-        onSetMinRating={library.setMinRating}
         onSetQ={library.setQ}
         onSortOpenChange={setSortOpen}
         onSetSort={library.setSort}
-        onToggleFavorite={library.toggleFavoriteFilter}
-        onToggleTag={library.toggleTagFilter}
         primaryActions={primaryActions}
         q={library.searchState.q}
         scanActive={library.scanActive}
@@ -1023,7 +1017,6 @@ export function App() {
         sidebarsHidden={sidebarsHidden}
         sort={library.searchState.sort}
         sortOpen={sortMenuOpen}
-        tagIds={library.searchState.tagIds}
         tags={library.tags}
         title={selectedFolder?.name ?? selectedRoot?.displayName ?? "Library"}
       />

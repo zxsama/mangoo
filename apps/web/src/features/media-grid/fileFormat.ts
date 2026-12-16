@@ -1,17 +1,22 @@
 import type { MediaRecord } from "../../core/types";
 
-export type FileCategory = "image" | "video" | "document" | "archive" | "code" | "audio" | "font" | "model" | "file";
+export type FileCategory = "image" | "video" | "document" | "archive" | "code" | "audio" | "font" | "model" | "web" | "file";
 
 const categories: ReadonlyArray<readonly [FileCategory, readonly string[]]> = [
   ["image", ["jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "bmp", "avif", "heic", "heif", "svg", "psd", "ai", "ico", "ppm"]],
   ["video", ["mp4", "mov", "mkv", "webm", "avi", "m4v", "wmv"]],
   ["document", ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "odt", "epub"]],
   ["archive", ["zip", "7z", "rar", "tar", "gz", "bz2", "xz"]],
-  ["code", ["js", "jsx", "ts", "tsx", "rs", "py", "html", "css", "json", "yaml", "yml", "xml", "md", "sh", "toml", "c", "cpp", "h", "java", "cs"]],
+  ["web", ["html", "htm", "xhtml", "url", "webloc"]],
+  ["code", ["js", "jsx", "ts", "tsx", "rs", "py", "css", "json", "yaml", "yml", "xml", "md", "sh", "toml", "c", "cpp", "h", "java", "cs"]],
   ["audio", ["mp3", "wav", "flac", "aac", "ogg", "m4a", "opus", "aiff"]],
   ["font", ["ttf", "otf", "woff", "woff2"]],
   ["model", ["obj", "stl", "fbx", "gltf", "glb", "blend", "3ds"]]
 ];
+export function categoryExtensions(category: FileCategory | "other"): string[] {
+  return [...(categories.find(([key]) => key === category)?.[1] ?? [])];
+}
+
 const palette = ["#77b9fa", "#c5a0f5", "#f2919c", "#e8bb72", "#81c9b1", "#e99ed3", "#a8b8f4", "#a6c977"];
 
 /** Presentation only: these categories never decide decoder or original-read eligibility. */

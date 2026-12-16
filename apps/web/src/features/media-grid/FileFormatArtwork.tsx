@@ -3,7 +3,7 @@ import type { CSSProperties } from "react";
 import type { MediaRecord } from "../../core/types";
 import { resolveFileFormat } from "./fileFormat";
 
-const icons = { image: FileImage, video: FileVideo, document: FileText, archive: FileArchive, code: FileCode2, audio: FileAudio, font: FileType, model: Box, file: File };
+const icons = { image: FileImage, video: FileVideo, document: FileText, archive: FileArchive, web: FileCode2, code: FileCode2, audio: FileAudio, font: FileType, model: Box, file: File };
 type FormatFile = Pick<MediaRecord, "name" | "ext">;
 type FormatStyle = CSSProperties & { "--file-format-color": string };
 

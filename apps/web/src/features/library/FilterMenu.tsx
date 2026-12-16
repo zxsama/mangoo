@@ -1,189 +1,184 @@
-import { Heart, SlidersHorizontal, Star, X } from "../../design/icons";
-import { useRef } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import type { TagRecord } from "@mangoo/core-client";
-import {
-  AnchoredOverlay,
-  OverlayMenuItem,
-  OverlayMenuList
-} from "../../design/overlays";
+import type { LibraryFilters } from "../../core/useLibraryData";
+import { Check, Heart, SlidersHorizontal, Star } from "../../design/icons";
+import { AnchoredOverlay, OverlayMenuItem, OverlayMenuList, OverlayMenuSearchField } from "../../design/overlays";
 import { LiquidGlassButton } from "../../design/liquid-glass";
 import { titlebarIcon } from "../../design/tokens";
-
-type Kind = "image" | "video" | "other";
-type MinRating = 1 | 2 | 3 | 4 | 5;
+import { categoryExtensions } from "../media-grid/fileFormat";
 
 interface FilterMenuProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  kind?: Kind;
-  minRating?: MinRating;
-  favorite?: boolean;
-  tagIds: number[];
+  value: LibraryFilters;
   tags: TagRecord[];
-  onSetKind: (kind: Kind | undefined) => void;
-  onSetMinRating: (rating: MinRating | undefined) => void;
-  onToggleFavorite: () => void;
-  onToggleTag: (tagId: number) => void;
-  onClear: () => void;
+  onApply: (value: LibraryFilters) => void;
 }
 
-const KINDS: Array<{ value: Kind; label: string }> = [
-  { value: "image", label: "Images" },
-  { value: "video", label: "Videos" },
-  { value: "other", label: "Other" }
-];
+const TYPES = [
+  ["image", "图片"], ["video", "视频"], ["audio", "音频"], ["document", "文档"],
+  ["code", "代码"], ["web", "网页"], ["archive", "压缩包"], ["other", "其他"]
+] as const;
+const MB = 1024 * 1024;
+const SIZES = [
+  ["小于 1 MB", undefined, MB - 1],
+  ["1–100 MB", MB, 100 * MB - 1],
+  ["≥ 100 MB", 100 * MB, undefined],
+  ["≥ 1 GB", 1024 * MB, undefined]
+] as const;
+const DAYS = [[1, "今天"], [7, "近 7 天"], [30, "近 30 天"], [365, "近一年"]] as const;
 
-const RATINGS: MinRating[] = [1, 2, 3, 4, 5];
+function since(days: number) {
+  const date = new Date();
+  date.setHours(0, 0, 0, 0);
+  date.setDate(date.getDate() - days + 1);
+  return date.getTime() / 1000;
+}
 
-export function FilterMenu({
-  favorite,
-  kind,
-  minRating,
-  onClear,
-  onOpenChange,
-  onSetKind,
-  onSetMinRating,
-  onToggleFavorite,
-  onToggleTag,
-  open,
-  tagIds,
-  tags
-}: FilterMenuProps) {
-  const buttonRef = useRef<HTMLButtonElement | null>(null);
-  const hasFilters =
-    kind !== undefined ||
-    minRating !== undefined ||
-    favorite !== undefined ||
-    tagIds.length > 0;
+function FilterChoice({ active, children, onClick }: {
+  active: boolean; children: ReactNode; onClick: () => void;
+}) {
+  return <button aria-checked={active} className="filter-menu-item" data-overlay-menu-item="true"
+    role="menuitemcheckbox" onClick={onClick} type="button">{children}</button>;
+}
 
-  return (
-    <div className="filter-menu">
-      <LiquidGlassButton
-        ref={buttonRef}
-        active={open || hasFilters}
-        aria-controls="filter-root"
-        aria-expanded={open}
-        aria-haspopup="menu"
-        aria-label="Filters"
-        className="filter-menu-trigger"
-        data-titlebar-control="library-filter"
-        onClick={() => onOpenChange(!open)}
-        title="Filters"
-        tone="control"
-        type="button"
-      >
-        <SlidersHorizontal {...titlebarIcon.filter} />
-        {hasFilters ? <span className="filter-menu-dot" aria-hidden="true" /> : null}
-      </LiquidGlassButton>
+function filterCount(value: LibraryFilters) {
+  return [value.kind || value.extensions?.length, value.minRating || value.unrated, value.favorite !== undefined,
+    value.tagIds.length || value.untagged, value.minBytes !== undefined || value.maxBytes !== undefined, value.modifiedSince]
+    .filter(Boolean).length;
+}
 
-      <AnchoredOverlay
-        anchor={buttonRef.current}
-        ariaLabel="Filters"
-        className="overlay-titlebar-popover filter-menu-root"
-        id="filter-root"
-        onDismiss={() => onOpenChange(false)}
-        open={open}
-        placement="bottom-start"
-        preferredWidth={320}
-        restoreFocusTarget={buttonRef.current}
-        role="group"
-        rootId="filter"
-      >
-        <OverlayMenuList ariaLabel="Filters" className="filter-menu-content">
-          <div className="filter-menu-section" aria-label="Kind" role="group">
-            <div className="filter-menu-section-title">Kind</div>
-            <div className="filter-menu-options">
-              {KINDS.map((option) => (
-                <button
-                  aria-checked={kind === option.value}
-                  className="filter-menu-item"
-                  data-overlay-menu-item="true"
-                  key={option.value}
-                  onClick={() => onSetKind(kind === option.value ? undefined : option.value)}
-                  role="menuitemcheckbox"
-                  type="button"
-                >
-                  <span data-button-content>{option.label}</span>
-                </button>
-              ))}
-            </div>
-          </div>
+export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterMenuProps) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const count = filterCount(value);
+  return <div className="filter-menu">
+    <LiquidGlassButton ref={buttonRef} active={open || count > 0} aria-controls="filter-root"
+      aria-expanded={open} aria-haspopup="menu" aria-label="筛选文件" className="filter-menu-trigger"
+      data-titlebar-control="library-filter" onClick={() => onOpenChange(!open)}
+      title={count ? `已应用 ${count} 组筛选条件` : "筛选文件"} tone="control" type="button">
+      <SlidersHorizontal {...titlebarIcon.filter} />
+      {count > 0 && <span className="filter-menu-dot" aria-hidden="true" />}
+    </LiquidGlassButton>
+    <AnchoredOverlay anchor={buttonRef.current} ariaLabel="筛选文件" className="overlay-titlebar-popover filter-menu-root"
+      id="filter-root" onDismiss={() => onOpenChange(false)} open={open} placement="bottom-start"
+      preferredWidth={320} restoreFocusTarget={buttonRef.current} role="group" rootId="filter">
+      {open && <FilterEditor value={value} tags={tags} onApply={next => { onApply(next); onOpenChange(false); }} />}
+    </AnchoredOverlay>
+  </div>;
+}
 
-          <div className="filter-menu-section" aria-label="Rating" role="group">
-            <div className="filter-menu-section-title">Rating</div>
-            <div className="filter-menu-options filter-menu-rating">
-              {RATINGS.map((rating) => (
-                <button
-                  aria-checked={minRating === rating}
-                  aria-label={`Minimum ${rating} star${rating > 1 ? "s" : ""}`}
-                  className="filter-menu-item"
-                  data-overlay-menu-item="true"
-                  key={rating}
-                  onClick={() => onSetMinRating(minRating === rating ? undefined : rating)}
-                  role="menuitemcheckbox"
-                  type="button"
-                >
-                  <Star aria-hidden="true" size={12} weight={minRating === rating ? "fill" : "regular"} />
-                  <span>{rating}+</span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="filter-menu-section" aria-label="Favorite" role="group">
-            <button
-              aria-checked={favorite === true}
-              className="filter-menu-item"
-              data-overlay-menu-item="true"
-              onClick={onToggleFavorite}
-              role="menuitemcheckbox"
-              type="button"
-            >
-              <Heart aria-hidden="true" size={13} weight={favorite === true ? "fill" : "regular"} />
-              <span>Favorites</span>
-            </button>
-          </div>
-
-          <div className="filter-menu-section" aria-label="Tags" role="group">
-            <div className="filter-menu-section-title">Tags</div>
-            <div className="filter-menu-tags">
-              {tags.length > 0 ? (
-                tags.map((tag) => (
-                  <button
-                    aria-checked={tagIds.includes(tag.id)}
-                    className="filter-menu-item filter-menu-tag"
-                    data-overlay-menu-item="true"
-                    key={tag.id}
-                    onClick={() => onToggleTag(tag.id)}
-                    role="menuitemcheckbox"
-                    type="button"
-                  >
-                    {tag.color ? (
-                      <span
-                        aria-hidden="true"
-                        className="filter-menu-tag-swatch"
-                        style={{ background: tag.color }}
-                      />
-                    ) : null}
-                    <span>{tag.name}</span>
-                  </button>
-                ))
-              ) : (
-                <span className="filter-menu-empty">No tags</span>
-              )}
-            </div>
-          </div>
-
-          <OverlayMenuItem
-            className="filter-menu-clear"
-            disabled={!hasFilters}
-            icon={<X aria-hidden="true" size={13} />}
-            onClick={onClear}
-          >
-            Clear filters
-          </OverlayMenuItem>
-        </OverlayMenuList>
-      </AnchoredOverlay>
+function FilterEditor({ value, tags, onApply }: Pick<FilterMenuProps, "value" | "tags" | "onApply">) {
+  const [draft, setDraft] = useState(value);
+  const [tagText, setTagText] = useState("");
+  const [tagLimit, setTagLimit] = useState(20);
+  const [extensionText, setExtensionText] = useState(() => {
+    if (!value.extensions || TYPES.some(([key]) => categoryExtensions(key).join() === value.extensions?.join())) return "";
+    return value.extensions.join(", ");
+  });
+  const selectedTags = useMemo(() => new Set(draft.tagIds), [draft.tagIds]);
+  const filteredTags = useMemo(() => {
+    const q = tagText.trim().toLowerCase();
+    const matches = q ? tags.filter(tag => tag.name.toLowerCase().includes(q)) : tags;
+    if (!selectedTags.size) return matches;
+    return [...matches.filter(tag => selectedTags.has(tag.id)), ...matches.filter(tag => !selectedTags.has(tag.id))];
+  }, [tags, tagText, selectedTags]);
+  const patch = (next: Partial<LibraryFilters>) => setDraft(prev => ({ ...prev, ...next }));
+  const extensions = [...new Set(extensionText.toLowerCase().split(/[\s,，;；]+/).map(s => s.replace(/^\./, "")).filter(Boolean))];
+  const invalid = extensions.length > 128 || extensions.some(s => !/^[a-z0-9_+#-]{1,32}$/.test(s));
+  const apply = () => {
+    if (!invalid) onApply(extensionText.trim() ? { ...draft, extensions: extensions.length ? extensions : undefined } : draft);
+  };
+  const count = filterCount(draft);
+  return <OverlayMenuList ariaLabel="筛选文件" className="filter-menu-content">
+    <div className="filter-menu-heading"><strong>筛选文件</strong>
+      <span>{count ? `已选 ${count} 组` : "可组合条件"}</span></div>
+    <div className="filter-menu-section" aria-label="Kind" role="group">
+      <div className="filter-menu-section-title">文件类型</div>
+      <div className="filter-menu-options">
+        {TYPES.map(([key, label]) => {
+          const kind = key === "image" || key === "video" || key === "other" ? key : undefined;
+          const list = kind ? undefined : categoryExtensions(key);
+          const active = kind ? draft.kind === kind : !!list?.length && list.join() === draft.extensions?.join();
+          return <FilterChoice active={active} key={key} onClick={() => {
+            setExtensionText("");
+            patch({ kind: active ? undefined : kind, extensions: active ? undefined : list });
+          }}>{label}</FilterChoice>;
+        })}
+      </div>
+      <OverlayMenuSearchField aria-label="按扩展名筛选" placeholder="指定格式，如 png, webp" value={extensionText}
+        aria-invalid={invalid} onChange={event => {
+          const text = event.target.value;
+          setExtensionText(text);
+          patch({ kind: undefined, extensions: text.trim() ? [text] : undefined });
+        }} onKeyDown={event => {
+          if (event.key !== "Escape") event.stopPropagation();
+          if (event.key === "Enter" && !event.nativeEvent.isComposing) apply();
+        }} />
+      {invalid && <span role="alert" className="filter-menu-error">用空格或逗号分隔扩展名，最多 128 项。</span>}
     </div>
-  );
+    <div className="filter-menu-section" role="group" aria-label="修改时间">
+      <div className="filter-menu-section-title">修改时间</div>
+      <div className="filter-menu-options">
+        {DAYS.map(([days, label]) => {
+          const time = since(days);
+          const active = draft.modifiedSince === time;
+          return <FilterChoice active={active} key={days} onClick={() => patch({ modifiedSince: active ? undefined : time })}>{label}</FilterChoice>;
+        })}
+      </div>
+    </div>
+    <div className="filter-menu-section" role="group" aria-label="文件大小">
+      <div className="filter-menu-section-title">文件大小</div>
+      <div className="filter-menu-options filter-menu-sizes">
+        {SIZES.map(([label, minBytes, maxBytes]) => {
+          const active = draft.minBytes === minBytes && draft.maxBytes === maxBytes;
+          return <FilterChoice key={label} active={active} onClick={() => patch({
+            minBytes: active ? undefined : minBytes, maxBytes: active ? undefined : maxBytes
+          })}>{label}</FilterChoice>;
+        })}
+      </div>
+    </div>
+    <div className="filter-menu-section" aria-label="Rating" role="group">
+      <div className="filter-menu-section-title">最低评分</div>
+      <div className="filter-menu-options filter-menu-rating">
+        {([1, 2, 3, 4, 5] as const).map(rating => <FilterChoice key={rating} active={draft.minRating === rating}
+          onClick={() => patch({ minRating: draft.minRating === rating ? undefined : rating, unrated: undefined })}>
+          <Star aria-hidden="true" size={12} weight={draft.minRating === rating ? "fill" : "regular"} />{rating}+
+        </FilterChoice>)}
+      </div>
+    </div>
+    <div className="filter-menu-section" aria-label="Favorite" role="group">
+      <div className="filter-menu-options filter-menu-flags">
+        <FilterChoice active={draft.favorite === true} onClick={() => patch({ favorite: draft.favorite ? undefined : true })}>
+          <Heart size={13} aria-hidden="true" />已收藏
+        </FilterChoice>
+        <FilterChoice active={!!draft.unrated} onClick={() => patch({ unrated: draft.unrated ? undefined : true, minRating: undefined })}>未评分</FilterChoice>
+        <FilterChoice active={!!draft.untagged} onClick={() => patch({ untagged: draft.untagged ? undefined : true, tagIds: [] })}>无标签</FilterChoice>
+      </div>
+    </div>
+    {tags.length > 0 && <div className="filter-menu-section" aria-label="Tags" role="group">
+      <div className="filter-menu-section-title">同时具有标签{selectedTags.size ? ` · ${selectedTags.size}` : ""}</div>
+      {tags.length > 12 && <OverlayMenuSearchField aria-label="查找标签" placeholder="查找标签" value={tagText}
+        onKeyDown={event => { if (event.key !== "Escape") event.stopPropagation(); }}
+        onChange={event => { setTagText(event.target.value); setTagLimit(20); }} />}
+      <div className="filter-menu-tags">
+        {filteredTags.slice(0, tagLimit).map(tag => {
+          const active = selectedTags.has(tag.id);
+          return <button aria-checked={active} className="filter-menu-item filter-menu-tag" type="button"
+            data-overlay-menu-item="true" role="menuitemcheckbox" key={tag.id}
+            onClick={() => patch({ untagged: undefined, tagIds: active ? draft.tagIds.filter(id => id !== tag.id) : [...draft.tagIds, tag.id] })}>
+            {tag.color && <span aria-hidden="true" className="filter-menu-tag-swatch" style={{ background: tag.color }} />}
+            <span>{tag.name}</span>
+          </button>;
+        })}
+        {!filteredTags.length && <span className="filter-menu-empty">没有匹配的标签</span>}
+        {filteredTags.length > tagLimit && <OverlayMenuItem onClick={() => setTagLimit(tagLimit + 40)}>更多标签</OverlayMenuItem>}
+      </div>
+    </div>}
+    <div className="filter-menu-actions">
+      <OverlayMenuItem aria-label="Clear filters" className="filter-menu-clear" disabled={!count && !extensionText}
+        onClick={() => { setDraft({ tagIds: [] }); setExtensionText(""); setTagText(""); }}>重置</OverlayMenuItem>
+      <OverlayMenuItem className="filter-menu-apply" icon={<Check size={15} aria-hidden="true" />}
+        disabled={invalid} onClick={apply}>应用筛选</OverlayMenuItem>
+    </div>
+  </OverlayMenuList>;
 }

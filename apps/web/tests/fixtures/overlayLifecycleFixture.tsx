@@ -1333,9 +1333,7 @@ async function runNotificationRootLifecycleScenario() {
 
 function TitlebarControlsScenario() {
   const overlays = useOverlayStack();
-  const [kind, setKind] = useState<"image" | "video" | "other" | undefined>();
-  const [rating, setRating] = useState<1 | 2 | 3 | 4 | 5 | undefined>();
-  const [favorite, setFavorite] = useState<boolean | undefined>();
+  const [filters, setFilters] = useState<import("../../src/core/useLibraryData").LibraryFilters>({ tagIds: [] });
   const [sort, setSort] = useState<SortOption>("mtime_desc");
   const [layout, setLayout] = useState<LibraryLayoutMode>("adaptive");
   const [query, setQuery] = useState("");
@@ -1351,21 +1349,10 @@ function TitlebarControlsScenario() {
         style={{ alignItems: "flex-start", display: "flex", gap: 8 }}
       >
         <FilterMenu
-          favorite={favorite}
-          kind={kind}
-          minRating={rating}
-          onClear={() => {
-            setKind(undefined);
-            setRating(undefined);
-            setFavorite(undefined);
-          }}
+          value={filters}
+          onApply={setFilters}
           onOpenChange={(open) => setRootOpen("filter", open)}
-          onSetKind={setKind}
-          onSetMinRating={setRating}
-          onToggleFavorite={() => setFavorite((current) => current === true ? undefined : true)}
-          onToggleTag={() => undefined}
           open={overlays.isRootOpen("filter")}
-          tagIds={[]}
           tags={[]}
         />
         <SortMenu

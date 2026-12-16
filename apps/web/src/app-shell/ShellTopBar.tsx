@@ -32,27 +32,21 @@ type PreviewViewMode = "fit-long-edge" | "actual";
 interface LibraryTitlebarToolbarProps {
   canNavigateFolderBack: boolean;
   canNavigateFolderForward: boolean;
-  favorite: FilterMenuProps["favorite"];
+  filters: FilterMenuProps["value"];
+  onApplyFilters: FilterMenuProps["onApply"];
   filterOpen: boolean;
-  kind: FilterMenuProps["kind"];
   mediaCount: number;
-  minRating: FilterMenuProps["minRating"];
   layoutMode: LibraryLayoutMode;
   layoutOpen: boolean;
-  onClearFilters: FilterMenuProps["onClear"];
   onFilterOpenChange: (open: boolean) => void;
   onLayoutModeChange: (mode: LibraryLayoutMode) => void;
   onLayoutOpenChange: (open: boolean) => void;
   onNavigateFolderBack: () => void;
   onNavigateFolderForward: () => void;
   primaryActions?: ReactNode;
-  onSetKind: FilterMenuProps["onSetKind"];
-  onSetMinRating: FilterMenuProps["onSetMinRating"];
   onSetQ: SearchBarProps["onChange"];
   onSetSort: SortMenuProps["onChange"];
   onSortOpenChange: (open: boolean) => void;
-  onToggleFavorite: FilterMenuProps["onToggleFavorite"];
-  onToggleTag: FilterMenuProps["onToggleTag"];
   q: SearchBarProps["value"];
   scanActive: boolean;
   searchActive: boolean;
@@ -60,7 +54,6 @@ interface LibraryTitlebarToolbarProps {
   sortOpen: boolean;
   sidebarsHidden: boolean;
   shellActions?: ReactNode;
-  tagIds: FilterMenuProps["tagIds"];
   tags: FilterMenuProps["tags"];
   title: string;
 }
@@ -229,27 +222,21 @@ export function ShellTitlebarPrimaryActions({
 export function LibraryTitlebarToolbar({
   canNavigateFolderBack,
   canNavigateFolderForward,
-  favorite,
+  filters,
+  onApplyFilters,
   filterOpen,
-  kind,
   layoutMode,
   layoutOpen,
   mediaCount,
-  minRating,
-  onClearFilters,
   onFilterOpenChange,
   onLayoutModeChange,
   onLayoutOpenChange,
   onNavigateFolderBack,
   onNavigateFolderForward,
   primaryActions,
-  onSetKind,
-  onSetMinRating,
   onSetQ,
   onSetSort,
   onSortOpenChange,
-  onToggleFavorite,
-  onToggleTag,
   q,
   scanActive,
   searchActive,
@@ -257,7 +244,6 @@ export function LibraryTitlebarToolbar({
   sidebarsHidden,
   sort,
   sortOpen,
-  tagIds,
   tags,
   title
 }: LibraryTitlebarToolbarProps) {
@@ -296,20 +282,8 @@ export function LibraryTitlebarToolbar({
           <ChevronRight aria-hidden="true" size={16} />
         </LiquidGlassButton>
         <div className="titlebar-preview-divider" aria-hidden="true" />
-        <FilterMenu
-          open={filterOpen}
-          favorite={favorite}
-          kind={kind}
-          minRating={minRating}
-          onClear={onClearFilters}
-          onOpenChange={onFilterOpenChange}
-          onSetKind={onSetKind}
-          onSetMinRating={onSetMinRating}
-          onToggleFavorite={onToggleFavorite}
-          onToggleTag={onToggleTag}
-          tagIds={tagIds}
-          tags={tags}
-        />
+        <FilterMenu open={filterOpen} value={filters} onApply={onApplyFilters}
+          onOpenChange={onFilterOpenChange} tags={tags} />
         <div className="titlebar-tool-title" title="Sort media">
           <SortMenu
             iconOnly

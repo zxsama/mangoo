@@ -635,6 +635,18 @@ struct SetFileTagsRequestBody {
 
 #[derive(Debug, Deserialize)]
 struct SearchMediaQuery {
+    #[serde(default)]
+    extension: Vec<String>,
+    #[serde(rename = "minBytes")]
+    min_bytes: Option<i64>,
+    #[serde(rename = "maxBytes")]
+    max_bytes: Option<i64>,
+    #[serde(rename = "modifiedSince")]
+    modified_since: Option<i64>,
+    #[serde(default)]
+    untagged: bool,
+    #[serde(default)]
+    unrated: bool,
     q: Option<String>,
     #[serde(rename = "rootId")]
     root_id: Option<i64>,
@@ -10536,6 +10548,44 @@ async fn remove_file_tag(
     Ok(Json(FileTagsResponse { file_id, tag_ids }))
 }
 
+fn file_filters(query: &SearchMediaQuery) -> ApiResult<crate::db::FileFilters> {
+    if query.extension.len() > 128
+        || query.untagged && !query.tag_id.is_empty()
+        || query.unrated && query.min_rating.is_some()
+        || [query.min_bytes, query.max_bytes, query.modified_since]
+            .into_iter()
+            .flatten()
+            .any(|n| n < 0)
+        || matches!((query.min_bytes, query.max_bytes), (Some(min), Some(max)) if min > max)
+    {
+        return Err(CoreError::bad_request(
+            "Invalid file filter combination".into(),
+        ));
+    }
+    let mut extensions = Vec::with_capacity(query.extension.len());
+    for ext in &query.extension {
+        let ext = ext.strip_prefix('.').unwrap_or(ext);
+        if !(1..=32).contains(&ext.len())
+            || !ext
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_+#-".contains(&b))
+        {
+            return Err(CoreError::bad_request("Invalid file extension".into()));
+        }
+        extensions.push(ext.to_ascii_lowercase());
+    }
+    extensions.sort_unstable();
+    extensions.dedup();
+    Ok(crate::db::FileFilters {
+        extensions,
+        min_bytes: query.min_bytes,
+        max_bytes: query.max_bytes,
+        modified_since: query.modified_since,
+        untagged: query.untagged,
+        unrated: query.unrated,
+    })
+}
+
 async fn search_media(
     State(state): State<AppState>,
     ExtraQuery(query): ExtraQuery<SearchMediaQuery>,
@@ -10563,6 +10613,7 @@ async fn search_media(
         )));
     }
     let search_query = SearchQuery {
+        filters: file_filters(&query)?,
         q: query.q,
         root_id: query.root_id,
         folder_id: query.folder_id,

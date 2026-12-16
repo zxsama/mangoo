@@ -82,6 +82,7 @@ MIGRATIONS = [
     ROOT / "crates" / "core" / "migrations" / "0048_file_kind_browsing.sql",
     ROOT / "crates" / "core" / "migrations" / "0049_folder_kind_counts.sql",
     ROOT / "crates" / "core" / "migrations" / "0050_small_image_index.sql",
+    ROOT / "crates" / "core" / "migrations" / "0051_format_filter.sql",
 ]
 
 TASK_PROGRESS_COLUMNS = {
@@ -219,6 +220,7 @@ REQUIRED_INDEXES = {
     "idx_thumb_blobs_profile_updated_at",
     "idx_thumb_blobs_metadata",
     "idx_media_grid_small",
+    "idx_files_root_extension_mtime",
     "idx_preview_blobs_updated_at",
     "idx_roots_pending_delete",
     "idx_notification_heads_status_updated",
@@ -1603,6 +1605,11 @@ def verify_thumbnail_worker_queues(conn: sqlite3.Connection) -> None:
 
 
 def verify_thumbnail_metadata_index(conn: sqlite3.Connection) -> None:
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=51").fetchone():
+        fail("format filter migration was not recorded")
+    assert_query_plan_uses(conn, """SELECT id FROM files WHERE status='active' AND root_id=?
+        AND lower(ltrim(ext, '.')) IN (?) ORDER BY mtime DESC, id DESC LIMIT 100""",
+        (1, "mp4"), "idx_files_root_extension_mtime")
     if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=50").fetchone():
         fail("small original image index migration was not recorded")
     small = ("SELECT file_id FROM media INDEXED BY idx_media_grid_small "

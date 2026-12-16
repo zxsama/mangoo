@@ -129,12 +129,15 @@ export interface FileOpResult {
   operations?: FileOperationRecord[];
 }
 
-export interface SearchState {
-  q: string;
+export interface LibraryFilters extends Pick<SearchParams, "extensions" | "minBytes" | "maxBytes" | "modifiedSince" | "untagged" | "unrated"> {
   kind?: MediaKindFilter;
   minRating?: MinRatingFilter;
   favorite?: boolean;
   tagIds: number[];
+}
+
+export interface SearchState extends LibraryFilters {
+  q: string;
   sort: LibrarySort;
 }
 
@@ -232,12 +235,8 @@ export interface LibraryState {
   refresh: () => Promise<void>;
   addRoot: (path: string) => Promise<void>;
   setQ: (q: string) => void;
-  setKind: (kind: MediaKindFilter | undefined) => void;
-  setMinRating: (rating: MinRatingFilter | undefined) => void;
-  toggleFavoriteFilter: () => void;
-  toggleTagFilter: (tagId: number) => void;
+  applyFilters: (filters: LibraryFilters) => void;
   setSort: (sort: LibrarySort) => void;
-  clearFilters: () => void;
   updateMetadata: (fileId: number, patch: UserMetadataUpdate) => Promise<void>;
   setFileTags: (fileId: number, tagIds: number[]) => Promise<void>;
   addFileTag: (fileId: number, tagId: number) => Promise<void>;
@@ -599,15 +598,10 @@ export function useLibraryData(
   const scanActiveRootTask = selectedRootId !== null && scanningRootIds.has(selectedRootId);
   const tagsById = useMemo(() => new Map(tags.map((tag) => [tag.id, tag])), [tags]);
 
-  const searchActive = useMemo(
-    () =>
-      debouncedQ.trim() !== "" ||
-      searchState.kind !== undefined ||
-      searchState.minRating !== undefined ||
-      searchState.favorite !== undefined ||
-      searchState.tagIds.length > 0,
-    [debouncedQ, searchState.kind, searchState.minRating, searchState.favorite, searchState.tagIds]
-  );
+  const searchActive = Boolean(debouncedQ.trim() || searchState.kind || searchState.minRating ||
+    searchState.favorite !== undefined || searchState.tagIds.length || searchState.extensions?.length ||
+    searchState.minBytes !== undefined || searchState.maxBytes !== undefined || searchState.modifiedSince !== undefined ||
+    searchState.untagged || searchState.unrated);
   const searchActiveRef = useRef(searchActive);
   searchActiveRef.current = searchActive;
   const showChildFolderContentsRef = useRef(showChildFolderContents);
@@ -2873,10 +2867,20 @@ export function useLibraryData(
       skipNextFilterReloadRef.current = false;
       return;
     }
-    void loadLibrary();
+    if (!libraryAdmissionRef.current?.library || selectedRootIdRef.current === null) return;
+    const attempt = createReportingAttempt();
+    void reloadCurrentMedia({ setLoadingState: true }).catch(cause => {
+      if (!isAbortError(cause)) void reportLibraryFailure(cause, "library-load", "search", "load-failed", attempt);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     debouncedQ,
+    searchState.extensions?.join(","),
+    searchState.minBytes,
+    searchState.maxBytes,
+    searchState.modifiedSince,
+    searchState.unrated,
+    searchState.untagged,
     searchState.kind,
     searchState.minRating,
     searchState.favorite,
@@ -3647,45 +3651,12 @@ export function useLibraryData(
     setSearchState((current) => (current.q === q ? current : { ...current, q }));
   }, []);
 
-  const setKind = useCallback((kind: MediaKindFilter | undefined) => {
-    setSearchState((current) => ({ ...current, kind }));
-  }, []);
-
-  const setMinRating = useCallback((rating: MinRatingFilter | undefined) => {
-    setSearchState((current) => ({ ...current, minRating: rating }));
-  }, []);
-
-  const toggleFavoriteFilter = useCallback(() => {
-    setSearchState((current) => ({
-      ...current,
-      favorite: current.favorite === true ? undefined : true
-    }));
-  }, []);
-
-  const toggleTagFilter = useCallback((tagId: number) => {
-    setSearchState((current) => {
-      const has = current.tagIds.includes(tagId);
-      return {
-        ...current,
-        tagIds: has ? current.tagIds.filter((id) => id !== tagId) : [...current.tagIds, tagId]
-      };
-    });
+  const applyFilters = useCallback((filters: LibraryFilters) => {
+    setSearchState(current => ({ ...filters, q: current.q, sort: current.sort }));
   }, []);
 
   const setSort = useCallback((sort: LibrarySort) => {
     setSearchState((current) => (current.sort === sort ? current : { ...current, sort }));
-  }, []);
-
-  const clearFilters = useCallback(() => {
-    setSearchState((current) => ({
-      q: "",
-      kind: undefined,
-      minRating: undefined,
-      favorite: undefined,
-      tagIds: [],
-      sort: current.sort
-    }));
-    setDebouncedQ("");
   }, []);
 
   const reflectMetadataLocally = useCallback(
@@ -4398,12 +4369,8 @@ export function useLibraryData(
     refresh,
     addRoot,
     setQ,
-    setKind,
-    setMinRating,
-    toggleFavoriteFilter,
-    toggleTagFilter,
+    applyFilters,
     setSort,
-    clearFilters,
     updateMetadata,
     setFileTags,
     addFileTag,
@@ -4740,6 +4707,12 @@ function buildSearchParams(
   }
 ): SearchParams {
   const params: SearchParams = {
+    extensions: state.extensions,
+    minBytes: state.minBytes,
+    maxBytes: state.maxBytes,
+    modifiedSince: state.modifiedSince,
+    untagged: state.untagged,
+    unrated: state.unrated,
     rootId: scope.rootId,
     limit: scope.limit,
     sort: state.sort

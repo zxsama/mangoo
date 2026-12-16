@@ -679,6 +679,12 @@ export interface ListMediaParams {
 }
 
 export interface SearchParams {
+  extensions?: string[];
+  minBytes?: number;
+  maxBytes?: number;
+  modifiedSince?: number;
+  untagged?: boolean;
+  unrated?: boolean;
   q?: string;
   rootId?: number;
   folderId?: number;

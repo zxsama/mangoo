@@ -807,6 +807,17 @@ describe("createCoreClient", () => {
     assert.equal(url.searchParams.get("offset"), "250");
   });
 
+  test("searchMedia carries format, cleanup, size and time filters", async () => {
+    mockFetch({ items: [], nextCursor: null });
+    await client().searchMedia({
+      extensions: ["mp4", "mkv"], minBytes: 0, maxBytes: 4096, modifiedSince: 123, untagged: true, unrated: true
+    });
+    const params = new URL(recorded[0].url).searchParams;
+    assert.deepEqual(params.getAll("extension"), ["mp4", "mkv"]);
+    assert.deepEqual(["minBytes", "maxBytes", "modifiedSince", "untagged", "unrated"].map(key => params.get(key)),
+      ["0", "4096", "123", "true", "true"]);
+  });
+
   test("searchMedia wraps the caller signal with the bounded network lifetime", async () => {
     mockFetch({ items: [], nextCursor: null });
     const controller = new AbortController();
