@@ -61,7 +61,7 @@ import {
   LibrarySidebar,
   type LibrarySidebarLocateRequest
 } from "../features/library/LibrarySidebar";
-import { LibrarySwitcher } from "../features/library/LibrarySwitcher";
+import { LibrarySwitcher, RootRemovalDialog } from "../features/library/LibrarySwitcher";
 import { usePluginContributionViews, usePluginViewLauncher } from "../features/plugins/PluginContributionsSlot";
 import { useHostCapability } from "../features/plugins/hostPlugins";
 import { HostWorkspaceStage, useHostWorkspaces } from "../features/plugins/hostWorkspaces";
@@ -210,13 +210,18 @@ export function App() {
     useState<HTMLButtonElement | null>(null);
   const [librarySwitcherAutoFocus, setLibrarySwitcherAutoFocus] = useState(false);
   const { activeContextRevision, activeLibraryKind, activeLibraryId, activeLibraryName, activeLibraryIcon, activeLibraryColor } = useActiveLibraryIdentity(libraryPhase, notebookEnabled);
+  const [removalRoot, setRemovalRoot] = useState<RootRecord | null>(null);
+  const [removalBusy, setRemovalBusy] = useState(false);
   const [folderAppearance, setFolderAppearance] = useState<{
     kind: "folder" | "root"; folder: Pick<FolderRecord, "id" | "name" | "icon" | "color">; x: number; y: number; apply: LibraryState["updateFolderAppearance"];
   } | null>(null);
   const folderAppearanceFocusRef = useRef<HTMLElement | null>(null);
-  useEffect(() => { setFolderAppearance(null); }, [activeLibraryId]);
+  useEffect(() => { setFolderAppearance(null); setRemovalRoot(null); }, [activeLibraryId]);
   useEffect(() => {
-    if (libraryPhase === "starting-core" || libraryPhase === "opening-library") setFolderAppearance(null);
+    if (libraryPhase === "starting-core" || libraryPhase === "opening-library") {
+      setFolderAppearance(null);
+      setRemovalRoot(null);
+    }
   }, [libraryPhase]);
   const [pendingMediaFocus, setPendingMediaFocus] = useState<MediaFocusCommand | null>(null);
   const pendingMediaFocusRef = useRef<MediaFocusCommand | null>(null);
@@ -609,7 +614,7 @@ export function App() {
     [dismissContextMenuState, overlays],
   );
   const fileOperationOpen = Boolean(
-    fileOps.rename.target || fileOps.move.target || fileOps.remove.target,
+    fileOps.rename.target || fileOps.move.target || fileOps.remove.target || removalRoot,
   );
   const previousFileOperationOpenRef = useRef(false);
 
@@ -894,10 +899,7 @@ export function App() {
           onOpenFolder: (target) => {
             library.setSelectedFolder(target);
           },
-          onRefreshFolder: (target) => {
-            library.setSelectedFolder(target);
-            void library.refresh();
-          },
+          onRefreshFolder: (target) => void library.refreshFolder(target.rootId, target.id),
           onRescanRoot: (rootId) => {
             void library.rescanRoot(rootId);
           },
@@ -935,15 +937,17 @@ export function App() {
           onOpenRoot: (target) => {
             library.setSelectedRootId(target.id);
           },
-          onRefresh: () => void library.refresh(),
+          library,
+          onRemove: (target) => beginFileOperation(() => setRemovalRoot(target)),
+          onRefresh: () => void library.refreshFolder(root.id, root.rootFolderId),
           onRescanRoot: (rootId) => {
             void library.rescanRoot(rootId);
           },
           closeMenu: closeContextMenu,
-        }), ...rootContributions.map(({ plugin, view }) => ({ id: `plugin:${plugin.pluginId}:${view.id}`, label: view.title, onSelect: () => { pluginView.open({ plugin, viewId: view.id, libraryUuid: activeLibraryId, rootId: root.id, rootUuid: null }); } }))]
+        }), ...rootContributions.map(({ plugin, view }) => ({ id: `plugin:${plugin.pluginId}:${view.id}`, label: view.title, onSelect: () => { closeContextMenu(); pluginView.open({ plugin, viewId: view.id, libraryUuid: activeLibraryId, rootId: root.id, rootUuid: null }); } }))]
       });
     },
-    [closeContextMenu, library, openContextMenu, rootContributions, pluginView, activeLibraryId]
+    [beginFileOperation, closeContextMenu, library, openContextMenu, rootContributions, pluginView, activeLibraryId]
   );
 
   function renderCenterTitlebar() {
@@ -1138,6 +1142,24 @@ export function App() {
           onDismissContextMenu={dismissContextMenuState}
           onOpenNotificationCenter={handleOpenNotificationCenter}
         />
+        {removalRoot && (
+          <RootRemovalDialog
+            name={removalRoot.displayName}
+            rootId="file-operation"
+            pending={removalBusy}
+            restoreFocusRef={contextMenuReturnFocusRef}
+            onCancel={() => setRemovalRoot(null)}
+            onConfirm={async () => {
+              if (removalBusy) return;
+              setRemovalBusy(true);
+              try {
+                if (await library.removeRoot(removalRoot.id)) setRemovalRoot(current => current === removalRoot ? null : current);
+              } finally {
+                setRemovalBusy(false);
+              }
+            }}
+          />
+        )}
         <LibrarySwitcher
           workspaces={workspaces.map(item => ({ id: item.id, name: item.name, selected: workspaceId === item.id, enter: () => {
             returningToLibrary.current = false;
@@ -1289,6 +1311,8 @@ interface BuildFolderItemsArgs {
 
 interface BuildRootItemsArgs {
   root: RootRecord;
+  library: LibraryState;
+  onRemove: (root: RootRecord) => void;
   onEditAppearance: (root: RootRecord) => void;
   sortMenu: ContextMenuItem;
   onOpenRoot: (root: RootRecord) => void;
@@ -1307,16 +1331,16 @@ function buildFileItems({
   closeMenu,
   imageViewerAvailable = false
 }: BuildFileItemsArgs): ContextMenuItem[] {
-  const filePath = resolveMediaPath(library, file);
-  const canReveal = Boolean(filePath && getDesktopShellActions());
-  const viewerItems: ContextMenuItem[] = imageViewerAvailable && file.kind === "image" && filePath
+  const run = (action: (path: string) => Promise<boolean>) =>
+    void library.runPathAction({ rootId: file.rootId, folderId: file.folderId, fileName: file.name }, action);
+  const viewerItems: ContextMenuItem[] = imageViewerAvailable && file.kind === "image"
     ? [{
         id: "open-image-viewer",
         label: "Open in Mangoo 看图",
         icon: <ImageIcon size={14} />,
         onSelect: () => {
           closeMenu();
-          void openInImageViewer([filePath]);
+          run(path => openInImageViewer([path]));
         }
       }]
     : [];
@@ -1334,13 +1358,21 @@ function buildFileItems({
       id: "open",
       label: "Open",
       icon: <ExternalLink size={14} />,
-      disabled: !filePath || !getDesktopShellActions(),
+      disabled: !getDesktopShellActions(),
       onSelect: () => {
         closeMenu();
-        if (filePath) void openPath(filePath);
+        run(openPath);
       }
     },
     ...viewerItems,
+    {
+      id: "favorite",
+      label: file.favorite ? "取消收藏" : "添加到收藏",
+      onSelect: () => {
+        closeMenu();
+        void library.updateMetadata(file.id, { favorite: !file.favorite });
+      }
+    },
     { id: "file-primary-separator", separator: true },
     {
       id: "rename",
@@ -1375,27 +1407,7 @@ function buildFileItems({
         beginFileOperation(() => fileOps.openDelete({ kind: "file", file }, true));
       }
     },
-    { id: "file-shell-separator", separator: true },
-    {
-      id: "copy-path",
-      label: "Copy path",
-      icon: <Copy size={14} />,
-      disabled: !filePath,
-      onSelect: () => {
-        closeMenu();
-        if (filePath) void copyText(filePath);
-      }
-    },
-    {
-      id: "reveal",
-      label: "Reveal in Explorer",
-      icon: <FolderOpen size={14} />,
-      disabled: !canReveal,
-      onSelect: () => {
-        closeMenu();
-        if (filePath) void revealPath(filePath);
-      }
-    }
+    ...pathMenuItems(run, closeMenu, false)
   ];
 }
 
@@ -1412,8 +1424,8 @@ function buildFolderItems({
   beginFileOperation,
   closeMenu
 }: BuildFolderItemsArgs): ContextMenuItem[] {
-  const folderPath = resolveFolderPath(library, folder);
-  const canReveal = Boolean(folderPath && getDesktopShellActions());
+  const run = (action: (path: string) => Promise<boolean>) =>
+    void library.runPathAction({ rootId: folder.rootId, folderId: folder.id }, action);
   return [
     {
       id: "open-folder",
@@ -1486,32 +1498,14 @@ function buildFolderItems({
         beginFileOperation(() => fileOps.openDelete({ kind: "folder", folder }, true));
       }
     },
-    { id: "folder-shell-separator", separator: true },
-    {
-      id: "copy-path",
-      label: "Copy path",
-      icon: <Copy size={14} />,
-      disabled: !folderPath,
-      onSelect: () => {
-        closeMenu();
-        if (folderPath) void copyText(folderPath);
-      }
-    },
-    {
-      id: "reveal",
-      label: "Reveal in Explorer",
-      icon: <FolderOpen size={14} />,
-      disabled: !canReveal,
-      onSelect: () => {
-        closeMenu();
-        if (folderPath) void revealPath(folderPath);
-      }
-    }
+    ...pathMenuItems(run, closeMenu, true)
   ];
 }
 
 function buildRootItems({
   root,
+  library,
+  onRemove,
   onEditAppearance,
   sortMenu,
   onOpenRoot,
@@ -1519,7 +1513,8 @@ function buildRootItems({
   onRescanRoot,
   closeMenu
 }: BuildRootItemsArgs): ContextMenuItem[] {
-  const canReveal = Boolean(root.path && getDesktopShellActions());
+  const run = (action: (path: string) => Promise<boolean>) =>
+    void library.runPathAction({ rootId: root.id, folderId: null }, action);
   return [
     {
       id: "open-root",
@@ -1557,89 +1552,40 @@ function buildRootItems({
     },
     { id: "root-management-separator", separator: true },
     {
-      id: "rename-root",
-      label: "Rename root",
-      icon: <Pencil size={14} />,
-      disabled: true,
-      onSelect: () => {}
-    },
-    {
-      id: "move-root",
-      label: "Move root",
-      icon: <FolderInput size={14} />,
-      disabled: true,
-      onSelect: () => {}
-    },
-    {
       id: "delete-root",
-      label: "Remove root",
+      label: "Remove root…",
       icon: <Trash2 size={14} />,
-      disabled: true,
-      onSelect: () => {}
+      danger: true,
+      onSelect: () => onRemove(root)
     },
-    { id: "root-shell-separator", separator: true },
-    {
-      id: "copy-path",
-      label: "Copy path",
-      icon: <Copy size={14} />,
-      onSelect: () => {
-        closeMenu();
-        void copyText(root.path);
-      }
-    },
+    ...pathMenuItems(run, closeMenu, true)
+  ];
+}
+
+function pathMenuItems(
+  run: (action: (path: string) => Promise<boolean>) => void,
+  closeMenu: () => void,
+  directory: boolean
+): ContextMenuItem[] {
+  const execute = (action: (path: string) => Promise<boolean>) => () => {
+    closeMenu();
+    run(action);
+  };
+  const desktop = Boolean(getDesktopShellActions());
+  return [
+    { id: "shell-separator", separator: true },
+    { id: "copy-path", label: "Copy path", icon: <Copy size={14} />, onSelect: execute(copyText) },
+    ...(directory && desktop ? [{
+      id: "explore", label: "在资源管理器中打开", icon: <ExternalLink size={14} />, onSelect: execute(openPath)
+    }] : []),
     {
       id: "reveal",
       label: "Reveal in Explorer",
       icon: <FolderOpen size={14} />,
-      disabled: !canReveal,
-      onSelect: () => {
-        closeMenu();
-        void revealPath(root.path);
-      }
+      disabled: !desktop,
+      onSelect: execute(revealPath)
     }
   ];
-}
-
-function resolveMediaPath(library: LibraryState, file: MediaRecord): string | null {
-  const folderPath = resolveFolderPathById(library, file.rootId, file.folderId);
-  return folderPath ? joinPath(folderPath, file.name) : null;
-}
-
-function resolveFolderPath(library: LibraryState, folder: FolderRecord): string | null {
-  return resolveFolderPathById(library, folder.rootId, folder.id);
-}
-
-function resolveFolderPathById(
-  library: LibraryState,
-  rootId: number,
-  folderId: number
-): string | null {
-  const root = library.roots.find((item) => item.id === rootId);
-  if (!root) return null;
-  if (root.rootFolderId === folderId) return root.path;
-
-  const foldersById = new Map(library.folders.map((folder) => [folder.id, folder]));
-  const segments: string[] = [];
-  let current = foldersById.get(folderId) ?? null;
-  let depth = 0;
-
-  while (current && current.id !== root.rootFolderId && depth < 128) {
-    segments.unshift(current.name);
-    if (current.parentId === null || current.parentId === root.rootFolderId) break;
-    current = foldersById.get(current.parentId) ?? null;
-    depth += 1;
-  }
-
-  if (segments.length === 0 && folderId !== root.rootFolderId) {
-    return null;
-  }
-
-  return segments.reduce((path, segment) => joinPath(path, segment), root.path);
-}
-
-function joinPath(base: string, segment: string): string {
-  const separator = base.includes("\\") ? "\\" : "/";
-  return `${base.replace(/[\\/]+$/, "")}${separator}${segment.replace(/^[\\/]+/, "")}`;
 }
 
 export function PlaceholderView({ title, detail }: { title: string; detail: string }) {

@@ -649,12 +649,14 @@ ipcMain.handle("mangoo:window-end-drag", (event) => {
   return true;
 });
 
-ipcMain.handle("mangoo:shell-reveal-path", (event, targetPath: string) => {
+ipcMain.handle("mangoo:shell-reveal-path", async (event, targetPath: string) => {
   requireDesktopIpcAccess(event, "mangoo:shell-reveal-path");
   if (typeof targetPath !== "string" || targetPath.trim().length === 0) {
     return false;
   }
-  shell.showItemInFolder(targetPath);
+  const location = path.normalize(targetPath);
+  if (!path.isAbsolute(location) || !await fsp.stat(location).catch(() => null)) return false;
+  shell.showItemInFolder(location);
   return true;
 });
 
@@ -663,7 +665,9 @@ ipcMain.handle("mangoo:shell-open-path", async (event, targetPath: string) => {
   if (typeof targetPath !== "string" || targetPath.trim().length === 0) {
     return false;
   }
-  const error = await shell.openPath(targetPath);
+  const location = path.normalize(targetPath);
+  if (!path.isAbsolute(location)) return false;
+  const error = await shell.openPath(location);
   return error.length === 0;
 });
 

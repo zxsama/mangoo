@@ -1025,18 +1025,21 @@ async function runExhaustiveSweep(client) {
     "Open root",
     "Refresh folder",
     "Rescan root",
-    "Rename root",
-    "Move root",
+    "在资源管理器中打开",
     "Remove root",
     "Copy path",
     "Reveal in Explorer"
   ], "root");
-  const disabledLabels = rootItems.filter((item) => item.disabled).map((item) => item.label);
-  for (const label of ["Rename root", "Move root", "Remove root"]) {
-    if (!disabledLabels.some((value) => value.includes(label))) {
-      throw new Error(`root disabled item mismatch: missing ${label}; disabled=${JSON.stringify(disabledLabels)}`);
-    }
+  if (rootItems.some(item => ["Rename root", "Move root"].includes(item.label))) {
+    throw new Error("root menu still contains unsupported commands");
   }
+  assertMenuItemEnabled(rootItems, "在资源管理器中打开", "root");
+  assertMenuItemEnabled(rootItems, "Remove root", "root");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Remove root");
+  await expectDialog(client, "从库移除");
+  await clickContains(client, "#library-remove-confirm button", "取消");
+  await waitFor(client, `!document.getElementById('library-remove-confirm')`, 10_000, "cancel removing root");
+  await openContextMenuForTreeNode(client, "outputs");
   assertMenuItemEnabled(rootItems, "Open root", "root");
   assertMenuItemEnabled(rootItems, "Refresh folder", "root");
   assertMenuItemEnabled(rootItems, "Rescan root", "root");

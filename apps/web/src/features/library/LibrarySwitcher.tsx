@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState } from "react";
+import { type RefObject, useEffect, useReducer, useRef, useState } from "react";
 import { Check, FolderMinus, FolderOpen, FolderPlus, Library, Minus, MoreHorizontal, Notepad, Palette, X } from "../../design/icons";
 import { createCoreClient } from "../../core/client";
 import {
@@ -80,6 +80,46 @@ function ensureDesktopMutationSucceeded(
   if (!result.ok) throw new Error(result.error ?? fallbackMessage);
 }
 
+export function RootRemovalDialog({ name, pending, rootId, restoreFocusRef, onCancel, onConfirm }: {
+  name: string;
+  pending: boolean;
+  rootId: "library" | "file-operation";
+  restoreFocusRef: RefObject<HTMLElement | null>;
+  onCancel: () => void;
+  onConfirm: () => Promise<void>;
+}) {
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  return (
+    <ModalSurface
+      ariaDescribedBy="library-remove-confirm-description"
+      ariaLabelledBy="library-remove-confirm-title"
+      busy={pending}
+      id="library-remove-confirm"
+      initialFocusRef={cancelRef}
+      onDismiss={() => { if (!pending) onCancel(); }}
+      open
+      restoreFocusRef={restoreFocusRef}
+      role="alertdialog"
+      rootId={rootId}
+    >
+      <OverlayDialogHeader
+        description={REMOVE_ROOT_CONFIRM.body}
+        descriptionId="library-remove-confirm-description"
+        title={REMOVE_ROOT_CONFIRM.title(name)}
+        titleId="library-remove-confirm-title"
+      />
+      <OverlayDialogActions>
+        <LiquidGlassButton disabled={pending} onClick={onCancel} ref={cancelRef} type="button">
+          {REMOVE_ROOT_CONFIRM.cancelLabel}
+        </LiquidGlassButton>
+        <LiquidGlassButton disabled={pending} onClick={() => void onConfirm()} tone="danger" type="button">
+          {REMOVE_ROOT_CONFIRM.confirmLabel}
+        </LiquidGlassButton>
+      </OverlayDialogActions>
+    </ModalSurface>
+  );
+}
+
 export function LibrarySwitcher({
   workspaces = [],
   onReturnToLibrary,
@@ -111,7 +151,6 @@ export function LibrarySwitcher({
     librarySwitcherInteractionReducer,
     INITIAL_LIBRARY_SWITCHER_INTERACTION_STATE,
   );
-  const cancelRef = useRef<HTMLButtonElement>(null);
   const removeTriggerRef = useRef<HTMLButtonElement | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(false);
@@ -474,45 +513,18 @@ export function LibrarySwitcher({
         onClose={() => setAppearanceTarget(null)} onFailure={(cause) => reportFailure("library-set-icon", appearanceTarget.libraryUuid, cause)}
         open={open} restoreFocusRef={appearanceRestoreFocusRef} rootId="library"
       /> : null}
-      <ModalSurface
-        ariaDescribedBy="library-remove-confirm-description"
-        ariaLabelledBy="library-remove-confirm-title"
-        busy={removePending}
-        id="library-remove-confirm"
-        initialFocusRef={cancelRef}
-        onDismiss={() => {
-          if (removePendingRef.current === null) dispatch({ type: "cancel-remove" });
-        }}
-        open={removeTarget !== null}
-        restoreFocusRef={removeTriggerRef}
-        role="alertdialog"
-        rootId="library"
-      >
-        <OverlayDialogHeader
-          description={REMOVE_ROOT_CONFIRM.body}
-          descriptionId="library-remove-confirm-description"
-          title={removeTarget ? REMOVE_ROOT_CONFIRM.title(removeTarget.name) : ""}
-          titleId="library-remove-confirm-title"
+      {removeTarget && (
+        <RootRemovalDialog
+          name={removeTarget.name}
+          pending={removePending}
+          restoreFocusRef={removeTriggerRef}
+          rootId="library"
+          onCancel={() => {
+            if (removePendingRef.current === null) dispatch({ type: "cancel-remove" });
+          }}
+          onConfirm={confirmRootRemoval}
         />
-        <OverlayDialogActions>
-          <LiquidGlassButton
-            disabled={removePending}
-            onClick={() => dispatch({ type: "cancel-remove" })}
-            ref={cancelRef}
-            type="button"
-          >
-            取消
-          </LiquidGlassButton>
-          <LiquidGlassButton
-            disabled={removePending}
-            onClick={() => void confirmRootRemoval()}
-            tone="danger"
-            type="button"
-          >
-            移除
-          </LiquidGlassButton>
-        </OverlayDialogActions>
-      </ModalSurface>
+      )}
       <ModalSurface ariaDescribedBy="library-forget-description" ariaLabelledBy="library-forget-title" busy={forgetPending} className="library-operation-dialog library-forget-dialog" id="library-forget-confirm" initialFocusRef={forgetCancelRef} onDismiss={() => { if (!forgetPendingRef.current) setForgetTarget(null); }} open={forgetTarget !== null} restoreFocusRef={forgetTriggerRef} role="alertdialog" rootId="library">
         <OverlayDialogHeader title="从列表移除资源库？" titleId="library-forget-title" />
         <OverlayDialogBody data-overlay-scroll-container>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from "react";
+import { libraryItemPath, type PathTarget } from "./libraryPath";
 import type {
   ActiveLibraryResponse,
   FileOperationRecord,
@@ -233,6 +234,8 @@ export interface LibraryState {
   rescanRoot: (rootId: number) => Promise<void>;
   removeRoot: (rootId: number) => Promise<boolean>;
   refresh: () => Promise<void>;
+  refreshFolder: (rootId: number, folderId: number | null) => Promise<void>;
+  runPathAction: (target: PathTarget, action: (path: string) => Promise<boolean>) => Promise<void>;
   addRoot: (path: string) => Promise<void>;
   setQ: (q: string) => void;
   applyFilters: (filters: LibraryFilters) => void;
@@ -3409,6 +3412,43 @@ export function useLibraryData(
     await loadLibrary();
   }, [loadLibrary]);
 
+  const runPathAction = useCallback(async (target: PathTarget, action: (path: string) => Promise<boolean>) => {
+    const attempt = createReportingAttempt();
+    const generation = libraryRequestGenerationRef.current;
+    const root = rootsRef.current.find(row => row.id === target.rootId);
+    try {
+      if (!root) throw new Error("文件夹已不在当前资源库中。");
+      let path = libraryItemPath(root, folders, target);
+      if (!path && target.folderId !== null) {
+        const { items } = await client.listFolderAncestors(target.folderId, { requestPriority: "navigation" });
+        if (generation !== libraryRequestGenerationRef.current) return;
+        path = libraryItemPath(root, items, target);
+      }
+      if (!path) throw new Error("无法获取完整路径，请刷新目录后重试。");
+      if (!await action(path)) throw new Error("操作未完成，请检查文件位置、访问权限和系统默认应用。");
+    } catch (cause) {
+      await reportLibraryFailure(cause, "file-action", "path", "path-action-failed", attempt);
+    }
+  }, [client, folders, createReportingAttempt, reportLibraryFailure]);
+
+  const refreshFolder = useCallback(async (rootId: number, folderId: number | null) => {
+    const attempt = createReportingAttempt();
+    try {
+      if (folderId === null) {
+        await refreshRootsList();
+        return;
+      }
+      await loadFolderChildren(folderId, {
+        force: true, retainCount: folderChildrenByParentRef.current[folderId]?.length
+      });
+      if (selectedRootIdRef.current === rootId && selectedFolderIdRef.current === folderId) {
+        await reloadCurrentMedia({ rootId, folderId, incremental: true });
+      }
+    } catch (cause) {
+      if (!isAbortError(cause)) await reportLibraryFailure(cause, "folder-load", "folder", "refresh-failed", attempt);
+    }
+  }, [loadFolderChildren, refreshRootsList, reloadCurrentMedia, createReportingAttempt, reportLibraryFailure]);
+
   const prepareNavigationMediaReload = useCallback(() => {
     mediaPageGeneration.current += 1;
     requestedMediaWindowRef.current = { start: 0, end: INITIAL_MEDIA_WINDOW_LIMIT };
@@ -4339,6 +4379,8 @@ export function useLibraryData(
     requestThumbnailStates,
     requestMediaWindow,
     requestFolderChildren: loadFolderChildren,
+    runPathAction,
+    refreshFolder,
     revealFolderPath,
     locateMedia,
     toggleFolderExpanded: (folderId: number) => {

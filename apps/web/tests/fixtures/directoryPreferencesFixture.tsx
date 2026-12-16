@@ -43,7 +43,13 @@ function sortState(kind: string, id: number): DirectorySortState {
   }
   return { rootId: 1, folderId: root ? null : id, explicitRule, effectiveOrder: rule?.order ?? "name_asc", source, revision: String(preferenceRevision) };
 }
-window.mangooDesktop = { coreUrl: `${location.origin}/api`, onLibraryPhase: (listener) => { listeners.add(listener); return () => listeners.delete(listener); } };
+const pathActions: string[] = [];
+window.mangooDesktop = { shell: {
+  copyText: async path => { pathActions.push(path); return true; },
+  openPath: async path => { pathActions.push(path); return true; },
+  revealPath: async path => { pathActions.push(path); return true; },
+  openPluginExternalLink: async () => ({ ok: true })
+}, coreUrl: `${location.origin}/api`, onLibraryPhase: (listener) => { listeners.add(listener); return () => listeners.delete(listener); } };
 function json(body: unknown, status = 200) { return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "x-mangoo-context-revision": String(revision) } }); }
 globalThis.fetch = async (input, init) => {
   const url = new URL(String(input)), path = url.pathname, method = init?.method ?? "GET";
@@ -226,6 +232,14 @@ async function run() {
     await waitFor(() => document.querySelector('.shell-library-switcher-name')?.textContent === libraryId, 'production App identity settles');
     await delay(150);
     await context('[data-root-id="1"]');
+    await button('Copy path');
+    check(pathActions.at(-1) === 'D:\\fixture', 'root path uses native Windows separators');
+    await context('[data-root-id="1"]');
+    await button('Remove root…');
+    await waitFor(() => !!document.getElementById('library-remove-confirm'), 'root removal requires confirmation');
+    await button('取消', '#library-remove-confirm button');
+    check(!requests.some(item => item.method === 'DELETE' && item.path.endsWith('/roots/1')), 'cancel keeps root');
+    await context('[data-root-id="1"]');
     await button('图标与颜色…');
     await waitFor(() => !!document.querySelector('.library-appearance-editor'), 'actual root menu opens editor without sentinel');
     (document.querySelector('[data-icon="camera"]') as HTMLButtonElement).click();
@@ -286,6 +300,9 @@ async function run() {
     mounted.unmount(); await delay(); mounted = createRoot(document.getElementById('root')!);
     mounted.render(<QueryClientProvider client={queryClient}><OverlayProvider><App /></OverlayProvider></QueryClientProvider>);
     await waitFor(() => !!document.querySelector('[data-folder-id="2"]'), 'ordinary folder appears');
+    await context('[data-folder-id="2"]');
+    await button('Reveal in Explorer');
+    check(pathActions.at(-1) === 'D:\\fixture\\Alpha', 'folder reveal uses the physical directory');
     await context('[data-folder-id="2"]');
     check([...document.querySelectorAll('#context-menu-root button')].some((node) => node.textContent === '图标与颜色…'), 'ordinary folder retains appearance action');
     await button('排序'); await waitFor(() => !!document.querySelector('#directory-sort-menu [role="menuitemradio"]:not(:disabled)'), 'ordinary sort loaded');
