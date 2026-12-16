@@ -8258,16 +8258,25 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(migration, 50);
+        assert_eq!(migration, 52);
         let required_tables: i64 = database
             .connection_for_fsops()
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('file_browse_fts_progress','decoder_presentations','notebook_fts','notebook_search_parts')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('file_browse_fts_progress','decoder_presentations','notebook_fts','notebook_search_parts','custom_thumbnails')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(required_tables, 4);
+        assert_eq!(required_tables, 5);
+        let filter_index: bool = database
+            .connection_for_fsops()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_files_root_extension_mtime')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(filter_index);
         assert_eq!(
             Uuid::from_slice(&identity.0).unwrap().to_string(),
             created.library_uuid
