@@ -301,7 +301,7 @@ export interface SyncRestorePreflight { preflightToken: string | null; expiresAt
 export interface SyncRestoreStartRequest { operationUuid: string; preflightToken: string; items: SyncRestoreStartItem[]; }
 export interface SyncRestorePlan { restoreUuid: string; operationUuid: string; accountUuid: string; libraryUuid: string; name: string; databasePath: string; placementBase: string; contentPaths: string[]; state: string; phase: string; catalogReady: boolean; mediaItemsDone: number; mediaItemsTotal?: number | null; mediaBytesDone: number; mediaBytesTotal?: number | null; errorCode?: string | null; updatedAt: number; }
 export interface SyncRestoreListResponse { items: SyncRestorePlan[]; }
-export interface SyncConflictRecord { conflictUuid: string; entityUuid?: string | null; conflictKind: string; state: string; details?: unknown | null; createdAt: number; resolvedAt?: number | null; }
+export interface SyncConflictRecord { conflictUuid: string; entityUuid?: string | null; localFileId?: number; conflictKind: string; state: string; details?: unknown | null; createdAt: number; resolvedAt?: number | null; }
 export interface SyncConflictListResponse { items: SyncConflictRecord[]; nextCursor: string | null; }
 export interface SyncConflictResolutionRequest { operationUuid: string; resolution: "resolve" | "ignore"; }
 

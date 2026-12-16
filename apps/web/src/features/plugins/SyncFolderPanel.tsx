@@ -22,6 +22,7 @@ import { LiquidGlassButton } from "../../design/liquid-glass";
 import { OverlayInlineStatus } from "../../design/overlays";
 import { broadcastPluginChange } from "./pluginQuerySync";
 import { errorMessage, pluginConfigurationQueryKey } from "./usePluginAuth";
+import { SyncConflictDetails } from "./SyncConflictDetails";
 import { restoreFolders, restoreItem, syncPhaseText, syncProblem, type RestoreFolder } from "./syncFolderModel";
 
 type Props = {
@@ -270,7 +271,7 @@ export function SyncFolderPanel({ plugin, field, onRefresh }: Props) {
           {state.lastErrorCode && <span role="alert">{syncProblem(state.lastErrorCode)}</span>}
         </div>
         <div className="plugin-action-row">
-          {(restoredId === id || state.restoreUuid) &&
+          {(restoredId === id || state.restoreUuid || state.conflictCount > 0) &&
             (state.catalogReadiness === "ready" || state.catalogReadiness === "catalog-ready") && (
               <LiquidGlassButton
                 disabled={locked}
@@ -340,6 +341,7 @@ export function SyncFolderPanel({ plugin, field, onRefresh }: Props) {
             </LiquidGlassButton>
           )}
         </div>
+        {state.conflictCount > 0 && <SyncConflictDetails client={client} libraryUuid={id} locked={locked} />}
       </div>
     );
   }

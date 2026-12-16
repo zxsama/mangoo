@@ -640,6 +640,10 @@ paths:
       parameters:
         - $ref: "#/components/parameters/libraryUuid"
         - in: query
+          name: openOnly
+          required: false
+          schema: { type: boolean, default: false }
+        - in: query
           name: cursor
           required: false
           schema: { type: string }
@@ -4923,6 +4927,10 @@ components:
       properties:
         conflictUuid: { type: string, format: uuid }
         entityUuid: { anyOf: [{ type: string, format: uuid }, { type: "null" }] }
+        localFileId:
+          description: Local media identifier for an active Library, omitted outside its active context.
+          type: integer
+          minimum: 1
         conflictKind: { type: string }
         state: { type: string }
         details: { anyOf: [{ type: object, additionalProperties: true }, { type: "null" }] }

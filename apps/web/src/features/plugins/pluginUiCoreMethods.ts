@@ -61,7 +61,7 @@ export function pluginUiCoreMethods(c: PluginUiCoreClient, contextRevision: numb
     commitLibrarySyncUnbind: expose(c.commitLibrarySyncUnbind, [text, integer, object({ operationUuid: text, planUuid: text, choice: oneOf("drain-before-unbind", "keep-local-fork") })], 1),
     preflightLibrarySyncReconnect: expose(c.preflightLibrarySyncReconnect, [text, object({ accountUuid: text, remoteLibraryUuid: text })]),
     commitLibrarySyncReconnect: expose(c.commitLibrarySyncReconnect, [text, integer, object({ operationUuid: text, planUuid: text, choice: oneOf("merge-local-fork", "publish-new-remote") })], 1),
-    listLibrarySyncConflicts: expose(c.listLibrarySyncConflicts, [text, stringPage, options]),
+    listLibrarySyncConflicts: expose(c.listLibrarySyncConflicts, [text, optional(object({ cursor: optional(text), limit: optional(integer), openOnly: optional(boolean) })), options]),
     resolveLibrarySyncConflict: expose(c.resolveLibrarySyncConflict, [text, text, integer, object({ operationUuid: text, resolution: oneOf("resolve", "ignore") })], 2),
     getLibrarySyncDiagnostics: expose(c.getLibrarySyncDiagnostics, [text]),
     exportLibrarySyncDiagnostics: expose(c.exportLibrarySyncDiagnostics, [text]),

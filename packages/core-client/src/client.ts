@@ -589,8 +589,9 @@ export function createCoreClient(config: CoreClientConfig) {
     pauseSyncRestore: (restoreUuid: string) => request<SyncRestorePlan>(`/sync/restores/${encodeURIComponent(restoreUuid)}/pause`, { method: "POST", requestPriority: "interactive" }),
     resumeSyncRestore: (restoreUuid: string) => request<SyncRestorePlan>(`/sync/restores/${encodeURIComponent(restoreUuid)}/resume`, { method: "POST", requestPriority: "interactive" }),
     cancelSyncRestore: (restoreUuid: string) => request<SyncRestorePlan>(`/sync/restores/${encodeURIComponent(restoreUuid)}/cancel`, { method: "POST", requestPriority: "interactive" }),
-    listLibrarySyncConflicts: (libraryUuid: string, params: { cursor?: string; limit?: number } = {}, options: CoreRequestOptions = {}) => {
+    listLibrarySyncConflicts: (libraryUuid: string, params: { cursor?: string; limit?: number; openOnly?: boolean } = {}, options: CoreRequestOptions = {}) => {
       const search = new URLSearchParams();
+      if (params.openOnly) search.set("openOnly", "true");
       if (params.cursor) search.set("cursor", params.cursor);
       if (params.limit) search.set("limit", String(params.limit));
       const suffix = search.size ? `?${search.toString()}` : "";

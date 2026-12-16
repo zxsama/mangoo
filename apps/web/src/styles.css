@@ -5013,6 +5013,7 @@ button:disabled {
 
 .plugin-sync-panel { gap: 22px; }
 .plugin-sync-root { gap: 5px; }
+.plugin-sync-conflicts { flex: 1 0 100%; }
 
 .plugin-sync-root label {
   display: flex;

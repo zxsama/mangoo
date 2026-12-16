@@ -125,7 +125,26 @@ export async function restoreFromDesktop({ root, host, libraryUuid, placementBas
       false
     );
     assert.ok(desktop.exitCode === null);
-    return state.restoreUuid;
+    return {
+      restoreUuid: state.restoreUuid,
+      async inspectConflict(name) {
+        const manager = await windowFor("#/plugins");
+        try {
+          const scope = "document.querySelector('.plugin-sync-conflicts')";
+          await until("conflict disclosure", () => manager.evalJson(`Boolean(${scope})`), Boolean, 25000);
+          await manager.run(`${scope}.querySelector('summary').click()`);
+          await until(
+            "conflict identifies local file",
+            () => manager.evalJson(`${scope}?.innerText`),
+            (text) => text?.includes(name) && text.includes("定位文件") && text.includes("合并保存"),
+            10000
+          );
+          await screenshot(manager, "conflicting-edits");
+        } finally {
+          manager.close();
+        }
+      }
+    };
   } catch (cause) {
     for (const [index, tab] of tabs.entries()) {
       await tab.screenshot(path.join(host.dir, "restore-error-" + index + ".png")).catch(() => {});

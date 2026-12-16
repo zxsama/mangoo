@@ -1477,6 +1477,8 @@ struct RemoteRootListResponse {
 struct ConflictQuery {
     limit: Option<usize>,
     cursor: Option<String>,
+    #[serde(default)]
+    open_only: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1506,6 +1508,8 @@ struct SyncFolderComparisonItemsQuery {
 struct SyncConflictRecord {
     conflict_uuid: String,
     entity_uuid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_file_id: Option<i64>,
     conflict_kind: String,
     state: String,
     details: Option<serde_json::Value>,
@@ -6854,7 +6858,9 @@ async fn list_sync_conflicts(
     Path(library_uuid): Path<String>,
     Query(query): Query<ConflictQuery>,
 ) -> ApiResult<Json<SyncConflictListResponse>> {
-    let descriptor = library_manager(&state)?
+    let manager = library_manager(&state)?;
+    let active = manager.active_snapshot().library_uuid.as_deref() == Some(library_uuid.as_str());
+    let descriptor = manager
         .registry()
         .library(&library_uuid)?
         .ok_or_else(|| CoreError::not_found("library-not-found".into()))?;
@@ -6864,10 +6870,23 @@ async fn list_sync_conflicts(
         .cursor
         .as_deref()
         .and_then(|v| uuid::Uuid::parse_str(v).ok());
-    let mut statement=database.connection_for_fsops().prepare("SELECT conflict_uuid,entity_uuid,conflict_kind,state,details,created_at,resolved_at FROM sync_conflicts WHERE (?1 IS NULL OR conflict_uuid>?1) ORDER BY conflict_uuid LIMIT ?2").map_err(anyhow::Error::new)?;
+    let filter = if query.open_only {
+        "AND c.state='open'"
+    } else {
+        ""
+    };
+    let mut statement = database.connection_for_fsops().prepare(&format!(
+        "SELECT c.conflict_uuid,c.entity_uuid,c.conflict_kind,c.state,c.details,c.created_at,c.resolved_at,f.id
+         FROM sync_conflicts c LEFT JOIN files f ON ?3 AND f.asset_uuid=c.entity_uuid AND f.status='active'
+         WHERE (?1 IS NULL OR c.conflict_uuid>?1) {filter} ORDER BY c.conflict_uuid LIMIT ?2"
+    )).map_err(anyhow::Error::new)?;
     let items = statement
         .query_map(
-            params![after.map(|v| v.as_bytes().to_vec()), (limit + 1) as i64],
+            params![
+                after.map(|v| v.as_bytes().to_vec()),
+                (limit + 1) as i64,
+                active
+            ],
             |row| {
                 let id: Vec<u8> = row.get(0)?;
                 Ok(SyncConflictRecord {
@@ -6885,6 +6904,7 @@ async fn list_sync_conflicts(
                         .and_then(|value| uuid::Uuid::from_slice(&value).ok())
                         .map(|value| value.to_string()),
                     conflict_kind: row.get(2)?,
+                    local_file_id: row.get(7)?,
                     state: row.get(3)?,
                     details: row
                         .get::<_, Option<Vec<u8>>>(4)?

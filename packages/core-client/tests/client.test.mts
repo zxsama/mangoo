@@ -1648,6 +1648,13 @@ describe("createCoreClient", () => {
     assert.match(recorded[0].url, /\/relocations\/00000000-0000-7000-8000-000000000020\/retry$/);
   });
 
+  test("sync conflicts request only open items when paging the plugin panel", async () => {
+    mockFetch({ items: [], nextCursor: null });
+    await client().listLibrarySyncConflicts("library one", { openOnly: true, cursor: "head/1", limit: 5 });
+    assert.match(recorded[0].url, /\/libraries\/library%20one\/sync\/conflicts\?openOnly=true&cursor=head%2F1&limit=5$/);
+    assert.equal(recorded[0].method, "GET");
+  });
+
   test("sync status uses background scheduling and diagnostics never alter context", async () => {
     mockFetch({ revision: 1, generatedAt: 1, schedulerState: "running", providers: [], libraries: [] });
     const core = client();

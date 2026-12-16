@@ -275,6 +275,7 @@ try {
   );
   console.log("published");
   const b = await start("b");
+  let inspectConflict;
   async function restoreDevice(host, share, expected, useDesktop = false, logicalBytes) {
     const account = await configure(host, share);
     const remote = await until(
@@ -315,7 +316,7 @@ try {
     let restoreUuid;
     if (useDesktop) {
       const { restoreFromDesktop } = await import("./syncthing-restore-ui.mjs");
-      restoreUuid = await restoreFromDesktop({
+      const restored = await restoreFromDesktop({
         root,
         host,
         libraryUuid: id,
@@ -324,6 +325,8 @@ try {
         launch,
         until
       });
+      restoreUuid = restored.restoreUuid;
+      inspectConflict = restored.inspectConflict;
       summary.firstRunRestore = true;
     } else {
       const restored = await host.client.startSyncRestore({
@@ -495,7 +498,9 @@ try {
   );
   assert.equal(await readFile(localNote, "utf8"), localEdit);
   assert.equal(await readFile(path.join(source, filename), "utf8"), remoteEdit);
-  const conflicts = (await b.client.listLibrarySyncConflicts(id)).items.filter((item) => item.state === "open");
+  const conflicts = (await b.client.listLibrarySyncConflicts(id, { openOnly: true, limit: 5 })).items;
+  assert.equal(conflicts[0].localFileId, secondFile.id);
+  assert.ok(!JSON.stringify(conflicts).includes(filename));
   assert.deepEqual(
     conflicts.map((row) => row.conflictKind),
     ["content-heads"]
@@ -509,6 +514,10 @@ try {
       (s) => s.conflictCount === 1,
       60000
     );
+  }
+  if (inspectConflict) {
+    await inspectConflict(filename);
+    summary.conflictPanel = true;
   }
   const merged = localEdit + "export const revision = 3;\n";
   await writeFile(localNote, merged);
@@ -527,8 +536,8 @@ try {
       ({ textMatches, sync }) => textMatches && sync.conflictCount === 0 && sync.pendingDownloadItems === 0,
       90000
     );
-    const after = await host.client.listLibrarySyncConflicts(id);
-    assert.ok(!after.items.some((row) => row.state === "open"));
+    const after = await host.client.listLibrarySyncConflicts(id, { openOnly: true });
+    assert.deepEqual(after.items, []);
   }
   summary.resolvedOnThreeDevices = true;
   const sharedFiles = await readdir(sourceShare, { recursive: true });

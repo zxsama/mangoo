@@ -13,6 +13,7 @@ export function syncPhaseText(state: LibrarySyncStatus) {
   if (state.lifecycle === "error") return "同步中断";
   if (state.lifecycle === "unbinding") return "正在断开";
   if (state.lifecycle === "restoring") {
+    if (state.conflictCount) return "恢复中 · " + state.conflictCount + " 项冲突";
     if (state.restoreItemsTotal != null && state.restoreItemsTotal > 0) {
       return "正在恢复文件 · " + (state.restoreItemsDone ?? 0) + " / " + state.restoreItemsTotal;
     }

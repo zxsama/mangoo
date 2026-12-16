@@ -99,6 +99,7 @@ describe("folder sync presentation", () => {
   it("distinguishes restoring, paused and blocked status from idle", () => {
     const status = (patch: Partial<LibrarySyncStatus>) => syncPhaseText(patch as LibrarySyncStatus);
     assert.match(status({ lifecycle: "restoring", catalogReadiness: "restoring" }), /恢复目录/);
+    assert.equal(status({ lifecycle: "restoring", conflictCount: 2 }), "恢复中 · 2 项冲突");
     assert.match(status({ lifecycle: "restoring", restoreItemsTotal: 12, restoreItemsDone: 4 }), /4 \/ 12/);
     assert.equal(status({ lifecycle: "paused", pendingUploadItems: 3 }), "已暂停");
     assert.match(status({ lifecycle: "error", phase: "compatibility-locked" }), /更新/);
