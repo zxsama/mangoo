@@ -1175,8 +1175,10 @@ button:disabled {
 }
 
 .tree-list {
+  --tree-indent: 18px;
+  --tree-caret-width: 20px;
   display: grid;
-  gap: 3px;
+  gap: 4px;
   margin-top: 0;
   isolation: isolate;
   position: relative;
@@ -1189,11 +1191,11 @@ button:disabled {
 .tree-item {
   position: relative;
   display: grid;
-  grid-template-columns: 24px minmax(0, 1fr);
+  grid-template-columns: var(--tree-caret-width) minmax(0, 1fr);
   align-items: center;
   height: 32px;
   min-height: 32px;
-  padding-left: calc(var(--tree-depth, 0) * 16px);
+  padding-left: calc(var(--tree-depth, 0) * var(--tree-indent));
   background: transparent;
 }
 
@@ -1207,12 +1209,11 @@ button:disabled {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: calc(var(--tree-guide-depth) * 16px + 12px);
+  left: calc(var(--tree-guide-depth) * var(--tree-indent) + var(--tree-caret-width) / 2);
   width: 1px;
-  /* The owning parent's 24px caret slot is centered at 12px. */
   transform: translateX(-50%);
   background: currentColor;
-  opacity: 0.28;
+  opacity: 0.21;
   pointer-events: none;
 }
 
@@ -1222,9 +1223,9 @@ button:disabled {
 
 .tree-guide[data-tree-guide-last="true"]::after {
   position: absolute;
-  top: 15.5px;
+  top: calc(100% - 0.5px);
   left: 0;
-  width: 10px;
+  width: calc(var(--tree-indent) - 9px);
   height: 1px;
   background: currentColor;
   content: "";
@@ -1233,7 +1234,7 @@ button:disabled {
 .tree-page-row {
   position: relative;
   height: 32px;
-  padding-left: calc(var(--tree-depth, 1) * 16px + 24px);
+  padding-left: calc(var(--tree-depth, 1) * var(--tree-indent) + var(--tree-caret-width));
 }
 
 .tree-item[data-tree-locate-highlight="true"] > .tree-label {
@@ -1274,11 +1275,19 @@ button:disabled {
   z-index: var(--tree-sticky-z, 1);
 }
 
-.tree-list .tree-item[role="treeitem"][data-tree-sticky-pinned="true"] > .tree-label {
+.tree-list .tree-item[role="treeitem"][data-tree-sticky-pinned="true"]:not(.selected) > .tree-label {
   background: rgba(4, 10, 14, 0.2);
 }
 
-.tree-item.selected > .tree-label,
+.tree-item.selected > .tree-label {
+  background: rgb(var(--accent-rgb) / 0.18);
+  color: var(--text-primary);
+}
+
+.tree-item.selected .tree-media-count {
+  color: var(--text-soft);
+}
+
 .media-tile.selected {
   border-color: transparent;
   background: rgb(var(--accent-rgb) / 0.13);
@@ -1298,8 +1307,8 @@ button:disabled {
 
 .tree-disclosure {
   display: grid;
-  width: 24px;
-  height: 30px;
+  width: var(--tree-caret-width);
+  height: 32px;
   padding: 0;
   place-items: center;
   color: var(--tree-identity-color, #ffffff);
@@ -1313,12 +1322,12 @@ button:disabled {
 .tree-label {
   display: grid;
   grid-template-columns: 18px minmax(0, 1fr) auto;
-  column-gap: 8px;
+  column-gap: 7px;
   align-items: center;
   min-width: 0;
-  height: 32px;
-  padding: 0 8px 0 3px;
-  border-radius: 7px;
+  height: 30px;
+  padding: 0 9px 0 5px;
+  border-radius: 6px;
   color: var(--text-soft);
   text-align: left;
 }
@@ -1334,8 +1343,11 @@ button:disabled {
 }
 
 .tree-media-count {
-  min-width: 2ch;
-  padding: 0 0 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 14px;
+  height: 18px;
   color: var(--text-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -1344,6 +1356,24 @@ button:disabled {
   text-align: right;
   transition: color 140ms ease, var(--button-content-transition);
   white-space: nowrap;
+}
+
+.tree-count-progress {
+  display: block;
+  width: 14px;
+  height: 14px;
+  shape-rendering: geometricPrecision;
+  color: var(--text-soft);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tree-count-progress > circle:last-child {
+    animation: tree-count-progress 950ms linear infinite;
+  }
+}
+
+@keyframes tree-count-progress {
+  to { stroke-dashoffset: -37.7; }
 }
 
 .tree-label:hover,
@@ -5931,7 +5961,6 @@ details[open] > .section-disclosure > .section-disclosure-chevron {
   border: var(--library-thumbnail-hover-ring);
 }
 
-.tree-item.selected > .tree-label,
 .move-row-selected {
   border-color: transparent;
   background:

@@ -227,20 +227,31 @@ function folderIsKnownChildless(library: LibraryState, folderId: number, hasChil
   });
 }
 
-function TreeFileCount({ library, selected, stored }: {
+function TreeFileCount({ library, selected, stored, pending }: {
   library: LibraryState;
   selected: boolean;
   stored: number;
+  pending: boolean;
 }) {
-  const count = selected && library.showChildFolderContents && library.inventoryCount != null
-    ? Math.max(stored, library.inventoryCount)
-    : stored;
+  const useInventory = selected && library.showChildFolderContents && !library.searchActive;
+  const inventory = useInventory ? library.inventoryCount : undefined;
+  const count = inventory ?? stored;
+  const counting = useInventory && library.countingFiles;
+  const unconfirmed = count === 0 && (useInventory && library.loading || pending && inventory == null);
+  if (counting || unconfirmed || !Number.isFinite(count) || count < 0) {
+    return <span className="tree-media-count" aria-label="正在统计文件" title="正在统计文件">
+      <svg aria-hidden="true" className="tree-count-progress" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+        <circle cx="8" cy="8" r="6" opacity="0.22" />
+        <circle cx="8" cy="8" r="6" strokeLinecap="round" strokeDasharray="12 25.7" />
+      </svg>
+    </span>;
+  }
   const label = count.toLocaleString();
   return (
     <span data-button-content
       aria-label={`${count} files`}
       className="tree-media-count"
-      title={`${label} files including subfolders`}
+      title={`共 ${label} 个文件（含子文件夹）`}
     >
       {label}
     </span>
@@ -268,6 +279,8 @@ function RootNode({
   const selected = root.id === library.selectedRootId && library.selectedFolderId === rootFolderId;
   const color = root.color ?? DEFAULT_FOLDER_COLOR;
   const hasMore = rootFolderId !== null && Boolean(library.folderChildNextCursorByParent[rootFolderId]);
+  const pending = rootFolderId === null || root.lastScanAt == null ||
+    library.rescanningRootIds.has(root.id) || Boolean(library.scanningRootIds?.has(root.id));
 
   return (
     <div className="tree-branch">
@@ -296,6 +309,7 @@ function RootNode({
         </button> : <span className="tree-disclosure tree-disclosure--leaf" aria-hidden="true" />}
         <button
           className="tree-label"
+          title={root.displayName}
           onClick={() => library.setSelectedRootId(root.id)}
           onContextMenu={(event) => {
             if (!onRootContextMenu) return;
@@ -304,10 +318,10 @@ function RootNode({
           }}
           type="button"
         >
-          <FolderGlyph icon={root.icon} color={root.color} open={folderShowsOpenIcon({ expanded, knownChildless, selected })} />
+          <FolderGlyph icon={root.icon} color={root.color} open={folderShowsOpenIcon({ expanded, knownChildless, selected })} size={18} />
           <span data-button-content className="tree-name">{root.displayName}</span>
           {root.reachable === false ? <FolderX size={14} className="tree-root-offline" aria-label="资源库离线" /> : null}
-          <TreeFileCount library={library} selected={selected} stored={root.fileCount ?? root.mediaCount} />
+          <TreeFileCount library={library} selected={selected} pending={pending} stored={root.fileCount} />
         </button>
       </div>
       {expanded ? (
@@ -317,6 +331,7 @@ function RootNode({
               depth={1}
               guides={[{ color, continues: index < children.length - 1 || hasMore }]}
               folder={folder}
+              pending={pending}
               key={folder.id}
               library={library}
               highlightedFolderId={highlightedFolderId}
@@ -334,6 +349,7 @@ function FolderNode({
   depth,
   guides,
   folder,
+  pending,
   highlightedFolderId,
   library,
   onFolderContextMenu
@@ -341,6 +357,7 @@ function FolderNode({
   depth: number;
   guides: TreeGuide[];
   folder: FolderRecord;
+  pending: boolean;
   highlightedFolderId: number | null;
   library: LibraryState;
   onFolderContextMenu?: LibrarySidebarProps["onFolderContextMenu"];
@@ -383,6 +400,7 @@ function FolderNode({
         )}
         <button
           className="tree-label"
+          title={folder.name}
           onClick={() => library.setSelectedFolder(folder)}
           onContextMenu={(event) => {
             if (!onFolderContextMenu) return;
@@ -391,9 +409,9 @@ function FolderNode({
           }}
           type="button"
         >
-          <FolderGlyph icon={folder.icon} color={folder.color} open={showsOpenIcon} size={16} />
+          <FolderGlyph icon={folder.icon} color={folder.color} open={showsOpenIcon} size={18} />
           <span data-button-content className="tree-name">{folder.name}</span>
-          <TreeFileCount library={library} selected={selected} stored={folder.fileCount ?? folder.mediaCount} />
+          <TreeFileCount library={library} selected={selected} pending={pending} stored={folder.fileCount} />
         </button>
       </div>
       {expanded ? (
@@ -403,6 +421,7 @@ function FolderNode({
               depth={depth + 1}
               guides={[...guides, { color, continues: index < children.length - 1 || hasMore }]}
               folder={child}
+              pending={pending}
               key={child.id}
               library={library}
               highlightedFolderId={highlightedFolderId}

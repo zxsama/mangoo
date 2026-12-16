@@ -32,7 +32,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 globalThis.fetch = async (input, init) => {
   const url = new URL(String(input)), path = url.pathname;
   if (path === "/api/libraries/active") return json({ library: { libraryUuid: "tree-fixture", name: "Fixture" }, contextRevision: 1, runtimeGeneration: 1 });
-  if (path === "/api/roots") return json({ items: [rootRecord, { ...rootRecord, id: 2, rootFolderId: null, displayName: "Pre-scan" }, { ...rootRecord, id: 3, rootFolderId: 30, displayName: "Empty root" }], nextCursor: null });
+  if (path === "/api/roots") return json({ items: [rootRecord, { ...rootRecord, id: 2, rootFolderId: null, fileCount: 0, displayName: "Pre-scan" }, { ...rootRecord, id: 3, rootFolderId: 30, lastScanAt: 1, fileCount: 0, displayName: "Empty root" }], nextCursor: null });
   const appearance = path.match(/\/(roots|folders)\/(\d+)\/appearance$/);
   if (appearance) {
     const target = appearance[1] === "roots" ? rootRecord : rows.find(({ id }) => id === Number(appearance[2]))!;
@@ -121,6 +121,9 @@ async function run() {
     check(!toggle(3) && !row(3).hasAttribute("aria-expanded"), "known leaf has no toggle or expanded state");
     check(toggle(4), "unknown metadata remains expandable");
     const preScan = document.querySelector('[data-root-id="2"]')!;
+    const ring = preScan.querySelector(".tree-count-progress")?.getBoundingClientRect();
+    check(ring && ring.width === ring.height && ring.width === 14 && !preScan.querySelector('[aria-label="0 files"]'), "pending count has a square progress ring");
+    check(row(30).querySelector('[aria-label="0 files"]'), "confirmed empty count remains zero");
     check(!preScan.querySelector("button.tree-disclosure") && !preScan.hasAttribute("aria-expanded"), "pre-scan root keeps content without disabled expander");
     await expand(30); check(!toggle(30) && !row(30).hasAttribute("aria-expanded"), "completed empty root becomes leaf");
     holdId = 4; await expand(4); check(toggle(4) && library.loadingFolderIds.has(4), "loading unknown remains reachable");

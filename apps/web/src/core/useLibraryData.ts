@@ -173,6 +173,7 @@ export interface LibraryState {
   thumbnailStatesByMediaId: Record<number, ThumbnailResponse>;
   addingRoot: boolean;
   rescanningRootIds: Set<number>;
+  scanningRootIds?: ReadonlySet<number>;
   scanActive: boolean;
   tags: TagRecord[];
   tagsById: Map<number, TagRecord>;
@@ -592,14 +593,10 @@ export function useLibraryData(
     [folderChildrenByParent]
   );
   const scanActive = tasks.some((task) => task.status === "pending" || task.status === "running");
-  const scanActiveRootTask =
-    selectedRootId !== null &&
-    tasks.some(
-      (task) =>
-        task.kind === "root_scan" &&
-        task.rootId === selectedRootId &&
-        isTaskActive(task)
-    );
+  const scanningRootIds = useMemo(() => new Set(tasks.flatMap((task) =>
+    task.kind === "root_scan" && task.rootId !== null && isTaskActive(task) ? [task.rootId] : []
+  )), [tasks]);
+  const scanActiveRootTask = selectedRootId !== null && scanningRootIds.has(selectedRootId);
   const tagsById = useMemo(() => new Map(tags.map((tag) => [tag.id, tag])), [tags]);
 
   const searchActive = useMemo(
@@ -4307,6 +4304,7 @@ export function useLibraryData(
     thumbnailStatesByMediaId: freshThumbnailStatesByMediaId,
     addingRoot,
     rescanningRootIds,
+    scanningRootIds,
     scanActive,
     tags,
     tagsById,
