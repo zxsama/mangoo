@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import type { DesktopWebPreview, WebPreviewState } from "@mangoo/notification-contract";
 import { getDesktopBridge } from "../../core/desktop";
-import { ChevronLeft, Code, ExternalLink, RefreshCw } from "../../design/icons";
+import { Camera, Check, ChevronLeft, Code, ExternalLink, RefreshCw } from "../../design/icons";
 import { LiquidGlassButton } from "../../design/liquid-glass";
 import { useOverlayStack } from "../../design/overlays";
 
@@ -17,12 +17,13 @@ function localDocument(html: string) {
   return `<!doctype html><meta http-equiv="Content-Security-Policy" content="${policy}"><style>body{overflow-wrap:anywhere}</style>${clean}`;
 }
 
-type Props = { name: string; address: string | null; html: string | null; onSource: () => void; onClose: () => void };
+type CoverProps = { hasCover: boolean; saveCover?: (image: Blob) => Promise<boolean> };
+type Props = CoverProps & { name: string; address: string | null; html: string | null; onSource: () => void; onClose: () => void };
 
-export default function WebPreview({ name, address, html, onSource, onClose }: Props) {
+export default function WebPreview({ name, address, html, onSource, onClose, ...cover }: Props) {
   const source = useMemo(() => html === null ? undefined : localDocument(html), [html]);
   const bridge = getDesktopBridge()?.webPreview;
-  if (address && bridge) return <DesktopPage address={address} bridge={bridge} onSource={onSource} onClose={onClose} />;
+  if (address && bridge) return <DesktopPage {...cover} address={address} bridge={bridge} onSource={onSource} onClose={onClose} />;
   return <>
     <div className="document-preview-bar">
       <span className="document-address" title={address ?? name}>{address ?? "本地网页 · 静态预览"}</span>
@@ -38,7 +39,7 @@ export default function WebPreview({ name, address, html, onSource, onClose }: P
   </>;
 }
 
-function DesktopPage({ address, bridge, onSource, onClose }: {
+function DesktopPage({ address, bridge, onSource, onClose, hasCover, saveCover }: CoverProps & {
   address: string;
   bridge: DesktopWebPreview;
   onSource: () => void;
@@ -52,8 +53,31 @@ function DesktopPage({ address, bridge, onSource, onClose }: {
   const overlayOpen = !!useOverlayStack().activeRootId;
   const hidden = overlayOpen || state.status === "failed";
   const [externalFailed, setExternalFailed] = useState(false);
+  const [saving, setSaving] = useState<"saving" | "saved" | "failed" | null>(null);
+  const linked = useRef(false);
+  const coverLabel = saving === "saving" ? "正在保存" : saving === "saved" ? "已保存" : saving === "failed" ? "重试截图" :
+    hasCover ? "替换缩略图" : "设为缩略图";
+  useEffect(() => {
+    if (saving !== "saved") return;
+    const timeout = window.setTimeout(() => setSaving(null), 1800);
+    return () => window.clearTimeout(timeout);
+  }, [saving]);
+
+  async function capture() {
+    if (!saveCover || saving === "saving" || state.status !== "ready") return;
+    setSaving("saving");
+    try {
+      const bytes = await bridge.capture(id);
+      if (!linked.current) return;
+      const saved = bytes && await saveCover(new Blob([new Uint8Array(bytes)], { type: "image/jpeg" }));
+      setSaving(saved ? "saved" : "failed");
+    } catch {
+      setSaving("failed");
+    }
+  }
   useLayoutEffect(() => {
     let current = true;
+    linked.current = true;
     const unsubscribe = bridge.subscribe(next => {
       if (next.id !== id) return;
       if (next.status === "escape") close.current();
@@ -64,6 +88,7 @@ function DesktopPage({ address, bridge, onSource, onClose }: {
     });
     return () => {
       current = false;
+      linked.current = false;
       unsubscribe();
       void bridge.request({ id, action: "close" }).catch(() => undefined);
     };
@@ -96,7 +121,11 @@ function DesktopPage({ address, bridge, onSource, onClose }: {
         onClick={() => void bridge.request({ id, action: "reload" })}><RefreshCw size={15} /></LiquidGlassButton>
       <span className="document-address" title={state.url}>{state.url}</span>
       <div className="document-preview-actions">
-        <LiquidGlassButton tone="control" type="button" title="查看快捷方式" onClick={onSource}><Code size={15} /></LiquidGlassButton>
+        {saveCover && <LiquidGlassButton tone="control" type="button" disabled={state.status !== "ready" || saving === "saving"}
+          onClick={capture} aria-label={coverLabel} title={`将网页当前可见区域${hasCover ? "保存为新的缩略图" : "设为缩略图"}`}>
+          {saving === "saved" ? <Check size={15} /> : <Camera size={15} />}<span aria-live="polite">{coverLabel}</span>
+        </LiquidGlassButton>}
+        <LiquidGlassButton tone="control" type="button" title="查看快捷方式" aria-label="查看快捷方式" onClick={onSource}><Code size={15} /></LiquidGlassButton>
         <LiquidGlassButton tone="control" type="button" aria-label="在浏览器打开" onClick={async () => {
           setExternalFailed(!await bridge.request({ id, action: "external" }).catch(() => false));
         }}><ExternalLink size={15} /><span>{externalFailed ? "打开失败" : "浏览器打开"}</span></LiquidGlassButton>

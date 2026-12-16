@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -30,7 +31,16 @@ await writeFile(path.join(mediaRoot, "11-empty.bin"), "");
 await writeFile(path.join(mediaRoot, "06-code.ts"), "export function count(items: string[]) {\n  return items.length;\n}\n");
 await writeFile(path.join(mediaRoot, "12-page.html"), "<!doctype html><h1>Local page</h1><script>document.title = 'untrusted'</script>");
 await mkdir(path.join(mediaRoot,"nested","第一层","第二层"), { recursive:true });
-const expectedCount = 14;
+const webpage = createServer((_request, response) => {
+  response.setHeader("Content-Type", "text/html; charset=utf-8");
+  response.setHeader("X-Frame-Options", "DENY");
+  response.end("<body style='background:#197b67;color:white;font:22px sans-serif;padding:40px'><h1>Mangoo</h1>网页缩略图测试</body>");
+});
+webpage.unref();
+await new Promise(resolve => webpage.listen(0, "127.0.0.1", resolve));
+const address = "http://127.0.0.1:" + webpage.address().port + "/";
+await writeFile(path.join(mediaRoot, "13-website.url"), `[InternetShortcut]\r\nURL=${address}\r\n`);
+const expectedCount = 15;
 const freePort = () => new Promise((resolve, reject) => {
   const server = net.createServer(); server.on("error", reject);
   server.listen(0, "127.0.0.1", () => { const port = server.address().port; server.close(() => resolve(port)); });
@@ -154,6 +164,7 @@ try {
     6000
   );
   await delay(500);
+  assert.ok(await evaluate(main, `document.querySelector('${fixtureRootSelector}').closest('.tree-item').getAttribute('aria-selected') === 'true'`), "launch keeps the first explicit root selection");
   await main.screenshot(path.join(directory, "expanded-tree.png"));
   const folderFilter = async () => {
     await click(main, '[data-titlebar-control="library-filter"]');
@@ -233,6 +244,24 @@ try {
   await main.screenshot(path.join(directory, "html-preview.png"));
   await escape(main);
   await wait(() => evaluate(main, "!document.querySelector('.central-preview-overlay')"), "close page", 5000);
+  const link = media.find(item => item.name === "13-website.url");
+  await openDocument(link, ".document-preview button[aria-label='设为缩略图']:enabled");
+  assert.equal(await evaluate(main, "document.querySelector('.document-address').textContent"), address);
+  await click(main, ".document-preview button[aria-label='设为缩略图']");
+  const version = await wait(async () => (await api(`/media/${link.id}`)).customThumbnailVersion, "website capture", 6500);
+  const cover = await fetch(`${origin}/api/media/${link.id}/thumbnail/blob?v=${encodeURIComponent(version)}`, {
+    headers: { "x-mangoo-session": token }
+  });
+  assert.equal(cover.status, 200);
+  const bytes = Buffer.from(await cover.arrayBuffer());
+  const { width, height } = await sharp(bytes).metadata();
+  assert.ok(width > 128 && height > 128 && Math.max(width, height) <= 640);
+  const pixel = await sharp(bytes).resize(1, 1).removeAlpha().raw().toBuffer();
+  assert.ok(pixel[1] - pixel[0] > 60 && pixel[2] - pixel[0] > 40, "the cover contains the page background");
+  report.webpageCover = { width, height };
+  await escape(main);
+  await wait(() => evaluate(main, "!document.querySelector('.central-preview-overlay')"), "close shortcut", 5000);
+  await wait(() => evaluate(main, `!!document.querySelector('${tile(link.id)} img')`), "cover in library", 6000);
   await openDocument(
     media.find((item) => item.name === "01-image.png"),
     ".central-preview-stage"
@@ -531,6 +560,7 @@ try {
   for (const [index, cdp] of connections.entries()) { await cdp.screenshot(path.join(directory, `failure-${index}.png`)).catch(() => {}); await writeFile(path.join(directory, `failure-${index}.txt`), await evaluate(cdp, "document.body.innerText").catch(() => "unavailable")); }
   await writeFile(path.join(directory, "result.json"), JSON.stringify(report, null, 2)); console.error(`Evidence: ${directory}`); throw error;
 } finally {
+  webpage.close();
   for (const cdp of connections) cdp.close();
   if (desktop?.exitCode === null) spawnSync("taskkill", ["/PID", String(desktop.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
   if (core.exitCode === null) core.kill();

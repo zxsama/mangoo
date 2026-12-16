@@ -3,7 +3,7 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  margin: 8px 12px 46px;
+  margin: 8px 12px 56px;
   border-radius: var(--radius-content);
   background: #171e29;
   color: #e4eaf3;
@@ -86,6 +86,6 @@
 .source-preview-editor .cm-searchMatch-selected { background: #955a35; }
 
 @container (max-width: 420px) {
-  .source-encoding, .document-preview-bar > svg, .document-preview-actions button > span { display: none; }
+  .source-encoding, .document-preview-bar > svg, .document-preview-actions .liquid-glass-content > span { display: none; }
   .document-preview-bar { gap: 5px; padding-inline: 8px; }
 }

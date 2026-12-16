@@ -48,18 +48,29 @@ async function main() {
     await until(() => !contents.isLoading() && contents.getURL() === url);
     assert.deepEqual(await contents.executeJavaScript("[document.querySelector('h1').textContent, typeof window.mangooDesktop, typeof require, typeof process]"),
       ["Test page", "undefined", "undefined", "undefined"]);
+    assert.equal(await host.capture("stale"), null);
+    const throttling = contents.getBackgroundThrottling();
+    const cover = await host.capture("test");
+    assert.equal(contents.getBackgroundThrottling(), throttling);
+    assert.ok(cover && cover.byteLength > 1024 && cover.byteLength < 1024 * 1024);
+    assert.deepEqual(Array.from(cover.subarray(0, 2)), [255, 216]);
     await contents.executeJavaScript("document.querySelector('a').click()", true);
     await until(() => contents.getURL() === url + "two" && !contents.isLoading());
     assert.equal(request("back"), true);
     await until(() => contents.getURL() === url && !contents.isLoading());
     assert.equal(request("layout", { bounds: null }), true);
     assert.equal(view.getVisible(), false);
+    assert.equal(await host.capture("test"), null);
     assert.equal(request("close", { id: "stale" }), false);
+    assert.equal(request("layout", { bounds: { x: 12, y: 91, width: 570, height: 280 } }), true);
+    const pending = host.capture("test");
     assert.equal(request("close"), true);
+    assert.equal(await pending, null);
+    assert.equal(await host.capture("test"), null);
     await until(() => contents.isDestroyed());
     assert.equal(window.contentView.children.length, before.size);
     window.destroy();
-    console.log("PASS isolated web preview, real page navigation, overlay visibility, close and ownership");
+    console.log("PASS isolated web preview, real page navigation, page-only JPEG cover, overlay visibility, close and ownership");
     app.exit(0);
   } catch (error) {
     console.error(error);

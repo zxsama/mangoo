@@ -302,6 +302,7 @@ const fullBridge = {
     chooseCatalog: () => ipcRenderer.invoke("mangoo:choose-catalog"),
     webPreview: {
       request: (request) => ipcRenderer.invoke("mangoo:web-preview", request),
+    capture: (id) => ipcRenderer.invoke("mangoo:web-preview-cover", id),
       subscribe: (listener) => subscribe("mangoo:web-preview-state", listener)
     }
   } : {}),

@@ -40,6 +40,7 @@ const DocumentPreview = lazy(() => import("./DocumentPreview"));
 
 interface CentralPreviewStageProps {
   selectedMedia: MediaRecord;
+  onSetCover?: (fileId: number, image: Blob) => Promise<boolean>;
   thumbnail?: ThumbnailResponse;
   onClosePreview: () => void;
   onPreviewPrevious: () => void;
@@ -72,6 +73,7 @@ type VideoPress = {
 
 export function CentralPreviewStage({
   selectedMedia,
+  onSetCover,
   thumbnail,
   onClosePreview,
   onPreviewMediaSettled,
@@ -716,7 +718,7 @@ export function CentralPreviewStage({
         {documentType ? (
           <Suspense fallback={<MediaLoadingRing />}>
             <DocumentPreview key={`${selectedMedia.id}:${selectedMedia.contentVersion}`} file={selectedMedia}
-              onReady={handleMediaReady} onClose={onClosePreview} />
+              onReady={handleMediaReady} onClose={onClosePreview} onSetCover={onSetCover} />
           </Suspense>
         ) : (
         <div

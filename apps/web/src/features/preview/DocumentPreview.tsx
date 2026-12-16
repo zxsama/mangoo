@@ -10,8 +10,9 @@ import "./documentPreview.css";
 const SourcePreview = lazy(() => import("./SourcePreview"));
 const WebPreview = lazy(() => import("./WebPreview"));
 
-export default function DocumentPreview({ file, onReady, onClose }: {
+export default function DocumentPreview({ file, onReady, onClose, onSetCover }: {
   file: MediaRecord;
+  onSetCover?: (fileId: number, image: Blob) => Promise<boolean>;
   onReady: () => void;
   onClose: () => void;
 }) {
@@ -61,6 +62,7 @@ export default function DocumentPreview({ file, onReady, onClose }: {
         </>
       ) : (
         <WebPreview name={file.name} address={address} html={page ? content.text : null}
+          hasCover={!!file.customThumbnailVersion} saveCover={onSetCover ? image => onSetCover(file.id, image) : undefined}
           onSource={() => setSource(true)} onClose={onClose} />
       )}
     </Suspense>

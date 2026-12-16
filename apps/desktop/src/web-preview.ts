@@ -13,6 +13,7 @@ function pageUrl(raw: unknown): string | null {
 export class WebPreviewHost {
   private active?: { id: string; view: WebContentsView; url: string };
   private partition?: Session;
+  private capturing = false;
   private readonly owner: BrowserWindow;
   private readonly corePort: string;
 
@@ -126,6 +127,40 @@ export class WebPreviewHost {
         return true;
       }
       default: return false;
+    }
+  }
+
+  async capture(id: unknown): Promise<Uint8Array | null> {
+    const active = this.active;
+    if (this.capturing || !active || active.id !== id || !active.view.getVisible()) return null;
+    const contents = active.view.webContents;
+    if (contents.isDestroyed() || contents.isLoadingMainFrame() || !pageUrl(contents.getURL())) return null;
+    const address = contents.getURL();
+    const throttled = contents.getBackgroundThrottling();
+    this.capturing = true;
+    try {
+      if (throttled) contents.setBackgroundThrottling(false);
+      const current = () => active === this.active && active.view.getVisible() && !contents.isDestroyed() &&
+        !contents.isLoadingMainFrame() && contents.getURL() === address;
+      const snapshot = () => contents.capturePage().catch(() => null);
+      let image = await snapshot();
+      // A completed load can precede the first painted frame, especially in a background window.
+      for (const delay of [80, 180, 320]) {
+        if (image && !image.isEmpty()) break;
+        await new Promise(resolve => setTimeout(resolve, delay));
+        if (!current()) return null;
+        image = await snapshot();
+      }
+      if (!image || image.isEmpty() || !current()) return null;
+      const { width, height } = image.getSize();
+      const cover = Math.max(width, height) > 640
+        ? image.resize(width > height ? { width: 640 } : { height: 640 }) : image;
+      return new Uint8Array(cover.toJPEG(90));
+    } catch {
+      return null;
+    } finally {
+      this.capturing = false;
+      if (throttled && !contents.isDestroyed()) contents.setBackgroundThrottling(true);
     }
   }
 

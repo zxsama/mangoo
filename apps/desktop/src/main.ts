@@ -657,6 +657,12 @@ ipcMain.handle("mangoo:web-preview", (event, request: unknown) => {
   return webPreview?.handle(request) ?? false;
 });
 
+ipcMain.handle("mangoo:web-preview-cover", (event, id: unknown) => {
+  requireDesktopIpcAccess(event, "mangoo:web-preview-cover");
+  if (event.senderFrame !== event.sender.mainFrame) return null;
+  return webPreview?.capture(id) ?? null;
+});
+
 ipcMain.handle("mangoo:shell-reveal-path", async (event, targetPath: string) => {
   requireDesktopIpcAccess(event, "mangoo:shell-reveal-path");
   if (typeof targetPath !== "string" || targetPath.trim().length === 0) {

@@ -482,6 +482,7 @@ export function LibraryCenterPane({
             <CentralPreviewStage
               selectedMedia={previewMedia}
               scrubberSource={library}
+              onSetCover={library.setCustomThumbnail}
               thumbnail={library.thumbnailStatesByMediaId[previewMedia.id]}
               onClosePreview={onClosePreview}
               onCommandChange={onPreviewCommandChange}

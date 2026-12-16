@@ -235,6 +235,7 @@ export interface WebPreviewState {
 
 export interface DesktopWebPreview {
   request: (action: WebPreviewRequest) => Promise<boolean>;
+  capture: (id: string) => Promise<Uint8Array | null>;
   subscribe: (listener: (state: WebPreviewState) => void) => () => void;
 }
 
