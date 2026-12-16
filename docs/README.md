@@ -18,6 +18,7 @@ The current plan is component-based. We are not forking an existing image-manage
 ## 使用指南
 
 - [浏览文件、筛选与预览](library-browsing.md)
+- [文件筛选与资源库存储检查](benchmarks/2026-12-17-library-catalog.md)
 - [Syncthing 共享目录与跨设备恢复](sync-operations.md#syncthing-文件夹同步)
 - [插件面板设计规范](plugin-panels.md)
 

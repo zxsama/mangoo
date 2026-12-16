@@ -142,3 +142,75 @@ impl FileFilters {
         format!("({})", clauses.join(" OR "))
     }
 }
+
+#[test]
+#[ignore = "manual filtered catalog measurement"]
+fn filtered_catalog_measurement() {
+    use super::{Database, SearchQuery};
+    use std::time::Instant;
+
+    let db = Database::open_in_memory().unwrap();
+    db.apply_migrations().unwrap();
+    db.connection
+        .execute_batch(
+            "INSERT INTO roots(id,path,display_name,created_at) VALUES(1,'sample','Sample',1);
+         INSERT INTO folders(id,root_id,name,path_hash) VALUES(1,1,'','root');
+         WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<30000)
+         INSERT INTO files(id,root_id,folder_id,name,ext,size,mtime,status,browse_kind)
+         SELECT x,1,1,CASE WHEN x=16 THEN 'Dockerfile' ELSE 'asset-'||(x*31847%70019) END,
+           CASE WHEN x=16 THEN '' WHEN x%100=1 THEN '.ts' WHEN x%50=0 THEN '.zip'
+             WHEN x%9=0 THEN '.txt' WHEN x%3=0 THEN '.jpg' ELSE '.pdf' END,
+           x*14927%10000000,x,'active',0 FROM n;
+         INSERT INTO media(file_id,kind) SELECT id,'image' FROM files WHERE ext='.jpg';
+         INSERT INTO user_metadata(file_id,rating,favorite,updated_at)
+           SELECT id,id%5+1,1,1 FROM files WHERE id%4=0;
+         ANALYZE;",
+        )
+        .unwrap();
+    for (group, count, offset, sort) in [
+        (FileGroup::Code, 301, 0, "name_asc"),
+        (FileGroup::Code, 301, 201, "name_asc"),
+        (FileGroup::Archive, 600, 0, "name_asc"),
+        (FileGroup::Archive, 600, 500, "name_asc"),
+        (FileGroup::Document, 22633, 6000, "size_desc"),
+        (FileGroup::Web, 0, 0, "mtime_desc"),
+    ] {
+        let query = SearchQuery {
+            filters: FileFilters {
+                file_groups: vec![group],
+                ..Default::default()
+            },
+            q: None,
+            root_id: Some(1),
+            folder_id: Some(1),
+            include_descendants: true,
+            kind: None,
+            min_rating: None,
+            favorite: None,
+            tag_ids: vec![],
+            sort: sort.to_string(),
+            limit: 100,
+            offset: Some(offset),
+            cursor: None,
+        };
+        let warmup = db.search_media_page(query.clone()).unwrap();
+        assert_eq!(warmup.total_count, Some(count));
+        assert_eq!(warmup.items.len(), if count == 0 { 0 } else { 100 });
+        let mut samples = Vec::new();
+        for _ in 0..11 {
+            let start = Instant::now();
+            let page = db.search_media_page(query.clone()).unwrap();
+            samples.push(start.elapsed());
+            assert!(warmup
+                .items
+                .iter()
+                .map(|row| row.id)
+                .eq(page.items.iter().map(|row| row.id)));
+        }
+        samples.sort_unstable();
+        println!(
+            "{group:?} {sort} offset={offset} count={count} median={:?}",
+            samples[5]
+        );
+    }
+}
