@@ -524,7 +524,7 @@ export function LibraryInspectorPane({
 
   return (
     <PreviewPanel
-      selectedFolder={selectedFolder}
+      selectedFolder={library.selectedFolderInfo}
       parentFolderName={parentFolderName}
       selectedFolderCoverMedia={selectedFolderCoverMedia}
       selectedMedia={selectedMedia}

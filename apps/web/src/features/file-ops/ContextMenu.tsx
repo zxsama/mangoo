@@ -33,7 +33,7 @@ export function ContextMenu({
   items,
   onDismiss,
   restoreFocusTarget,
-  ariaLabel = "Item actions",
+  ariaLabel = "文件与目录操作",
 }: ContextMenuProps) {
   const anchor = useMemo(() => pointOverlayAnchor(x, y), [x, y]);
   const [submenu, setSubmenu] = useState<{ item: ContextMenuItem; anchor: HTMLElement } | null>(null);
@@ -47,7 +47,7 @@ export function ContextMenu({
       onDismiss={onDismiss}
       open
       placement="bottom-start"
-      preferredWidth={180}
+      preferredWidth={212}
       restoreFocusTarget={restoreFocusTarget}
       role="group"
       rootId="context-menu"

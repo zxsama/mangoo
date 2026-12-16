@@ -4,6 +4,7 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, u
 import { MediaDrag } from "./mediaDrag";
 import type { CSSProperties } from "react";
 import type { MediaRecord, ThumbnailResponse } from "@mangoo/core-client";
+import { fileTypeLabel, formatByteSize } from "./fileFormat";
 import { FileFormatArtwork, FileFormatBadge } from "./FileFormatArtwork";
 import { VideoThumbnailHover } from "./VideoThumbnailHover";
 import { stopVideoHover } from "./videoHoverModel";
@@ -2199,34 +2200,10 @@ export function MediaGridRefreshIndicator({
 }
 
 function mediaMetadataSummary(item: MediaRecord) {
-  const parts: string[] = [];
-  if (item.kind) {
-    parts.push(item.kind);
-  } else if (item.ext) {
-    parts.push(item.ext.toUpperCase());
-  }
-  if (item.width && item.height) {
-    parts.push(`${item.width}×${item.height}`);
-  }
-  if (item.size > 0) {
-    parts.push(formatByteSize(item.size));
-  }
-  return parts.join(" • ");
-}
-
-function formatByteSize(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return "0 B";
-  }
-
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let size = bytes;
-  let unitIndex = 0;
-  while (size >= 1024 && unitIndex < units.length - 1) {
-    size /= 1024;
-    unitIndex += 1;
-  }
-  return `${size.toFixed(unitIndex === 0 ? 0 : size >= 10 ? 1 : 2)} ${units[unitIndex]}`;
+  const parts = [fileTypeLabel(item)];
+  if (item.width && item.height) parts.push(`${item.width} × ${item.height}`);
+  parts.push(formatByteSize(item.size));
+  return parts.join(" · ");
 }
 
 function PlaceholderThumbnail({

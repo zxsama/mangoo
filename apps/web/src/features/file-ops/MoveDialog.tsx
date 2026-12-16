@@ -27,6 +27,8 @@ export interface MoveDialogProps {
   fileIds: number[];
   /** Folder ids being moved */
   folderIds: number[];
+  sourceRootId?: number;
+  sourceParentId?: number | null;
   busy?: boolean;
   serverError?: string | null;
   serverErrorCode?: string | null;
@@ -37,6 +39,8 @@ export interface MoveDialogProps {
 
 interface MoveBranchSharedProps {
   excludedFolderIds: Set<number>;
+  sourceParentId?: number | null;
+  requestChildren: (folderId: number) => void;
   focusedItemKey: string;
   library: LibraryState;
   loadingFolderIds: Set<number>;
@@ -174,6 +178,8 @@ export function MoveDialog({
   library,
   fileIds,
   folderIds,
+  sourceRootId,
+  sourceParentId,
   busy = false,
   serverError = null,
   serverErrorCode = null,
@@ -181,7 +187,9 @@ export function MoveDialog({
   onSubmit,
   restoreFocusRef,
 }: MoveDialogProps) {
-  const firstRootFolderId = library.roots.find((root) => root.rootFolderId !== null)?.rootFolderId;
+  const roots = library.roots.filter(root => root.rootFolderId != null &&
+    (sourceRootId == null || root.id === sourceRootId));
+  const firstRootFolderId = roots[0]?.rootFolderId;
   const [target, setTarget] = useState<number | null>(null);
   const [focusedItemKey, setFocusedItemKey] = useState("");
   const [loadingFolderIds, setLoadingFolderIds] = useState<Set<number>>(() => new Set());
@@ -228,8 +236,9 @@ export function MoveDialog({
         }
       }
     }
+    if (sourceParentId != null) blocked.add(sourceParentId);
     return blocked;
-  }, [folderIds, library.folderChildrenByParent]);
+  }, [folderIds, library.folderChildrenByParent, sourceParentId]);
 
   function releasePageLoadOwner(folderId: number, owner: symbol): boolean {
     if (pageLoadOwnersRef.current.get(folderId) !== owner) return false;
@@ -256,7 +265,7 @@ export function MoveDialog({
       librarySnapshotRef.current.folderChildNextCursorByParent?.[folderId] ?? null;
     if (!releasePageRequestOwnership(folderId, owner)) return;
     if (currentCursor === requestedCursor) {
-      setPageError("Could not load more folders. Try again.");
+      setPageError("加载失败，请重试。");
     }
   }
 
@@ -295,7 +304,7 @@ export function MoveDialog({
       ]);
     } catch {
       if (releasePageRequestOwnership(folderId, owner)) {
-        setPageError("Could not load more folders. Try again.");
+        setPageError("加载失败，请重试。");
       }
     }
   }
@@ -317,7 +326,7 @@ export function MoveDialog({
 
   const itemCount = fileIds.length + folderIds.length;
   const isCrossRoot = serverErrorCode === "cross_root";
-  const canSubmit = !busy && target !== null;
+  const canSubmit = !busy && target !== null && !excludedFolderIds.has(target) && roots.length > 0;
   const focusHandoff = pageFocusHandoffRef.current;
   let renderedFocusedItemKey = focusedItemKey;
   if (
@@ -349,6 +358,11 @@ export function MoveDialog({
 
   const branchProps: Omit<MoveBranchSharedProps, "library"> = {
     excludedFolderIds,
+    sourceParentId,
+    requestChildren: folderId => {
+      setPageError(null);
+      void library.requestFolderChildren(folderId).catch(() => setPageError("加载失败，请收起文件夹后重新展开。"));
+    },
     focusedItemKey: renderedFocusedItemKey,
     loadingFolderIds,
     onFocusItem: setFocusedItemKey,
@@ -377,18 +391,18 @@ export function MoveDialog({
       rootId="file-operation"
     >
       <OverlayDialogHeader
-        description="Pick a destination folder"
-        title={`Move ${itemCount} item${itemCount === 1 ? "" : "s"}`}
+        description="请在同一根目录下选择目标文件夹"
+        title={`移动 ${itemCount} 个项目`}
         titleId="move-dialog-title"
       />
       <OverlayDialogBody>
         <div
-          aria-label="Destination folder"
+          aria-label="目标文件夹"
           className="move-tree"
           ref={treeRef}
           role="tree"
         >
-          {library.roots.map((root) => (
+          {roots.map((root) => (
             <RootBranch
               {...branchProps}
               key={root.id}
@@ -396,8 +410,8 @@ export function MoveDialog({
               root={root}
             />
           ))}
-          {library.roots.length === 0 ? (
-            <div className="empty-panel">No roots available</div>
+          {roots.length === 0 ? (
+            <div className="empty-panel">没有可用的目标目录</div>
           ) : null}
         </div>
 
@@ -407,7 +421,7 @@ export function MoveDialog({
 
         {isCrossRoot ? (
           <OverlayInlineStatus tone="error">
-            {serverError ?? "Cross-root moves are not supported yet. Pick a destination inside the same root."}
+            {serverError ?? "请在原根目录下选择目标文件夹。"}
           </OverlayInlineStatus>
         ) : serverError ? (
           <OverlayInlineStatus tone="error">{serverError}</OverlayInlineStatus>
@@ -420,7 +434,7 @@ export function MoveDialog({
             onClick={onCancel}
             type="button"
           >
-            Cancel
+            取消
           </LiquidGlassButton>
           <LiquidGlassButton
             className="overlay-dialog-button overlay-dialog-button-primary"
@@ -431,7 +445,7 @@ export function MoveDialog({
             tone="primary"
             type="button"
           >
-            {busy ? "Moving…" : "Move here"}
+            {busy ? "正在移动…" : "移动到这里"}
           </LiquidGlassButton>
         </OverlayDialogActions>
       </OverlayDialogBody>
@@ -451,12 +465,7 @@ function RootBranch({
 
   useEffect(() => {
     if (!folderId) return;
-    if (!library.folderChildrenByParent[folderId]) {
-      // Trigger lazy load through the library owner so its cursor state stays authoritative.
-      if (!library.expandedFolderIds.has(folderId)) {
-        library.toggleFolderExpanded(folderId);
-      }
-    }
+    if (!library.folderChildrenByParent[folderId]) shared.requestChildren(folderId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [folderId]);
 
@@ -474,8 +483,11 @@ function RootBranch({
         expandable
         folderId={folderId}
         focusedItemKey={shared.focusedItemKey}
-        label={root.displayName}
-        onExpandedChange={setExpanded}
+        label={shared.sourceParentId === folderId ? `${root.displayName}（当前位置）` : root.displayName}
+        onExpandedChange={next => {
+          if (next && !library.folderChildrenByParent[folderId]) shared.requestChildren(folderId);
+          setExpanded(next);
+        }}
         onFocusItem={shared.onFocusItem}
         onSelect={shared.onSelect}
         selected={shared.selectedTarget === folderId}
@@ -524,7 +536,7 @@ function FolderBranch({
 
   function handleExpandedChange(next: boolean) {
     if (next && !library.folderChildrenByParent[folder.id]) {
-      library.toggleFolderExpanded(folder.id);
+      shared.requestChildren(folder.id);
     }
     setExpanded(next);
   }
@@ -538,7 +550,7 @@ function FolderBranch({
         expandable={expandable}
         folderId={folder.id}
         focusedItemKey={shared.focusedItemKey}
-        label={folder.name}
+        label={shared.sourceParentId === folder.id ? `${folder.name}（当前位置）` : folder.name}
         onExpandedChange={handleExpandedChange}
         onFocusItem={shared.onFocusItem}
         onSelect={shared.onSelect}
@@ -676,7 +688,7 @@ function MoveLoadMoreItem({
     >
       <span aria-hidden="true" className="move-disclosure" />
       <span data-button-content className="move-label">
-        <span>{loading ? "Loading more…" : "Load more children"}</span>
+        <span>{loading ? "正在加载…" : "加载更多子文件夹"}</span>
       </span>
     </button>
   );

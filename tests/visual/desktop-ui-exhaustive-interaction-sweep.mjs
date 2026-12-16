@@ -679,7 +679,7 @@ async function expectDialog(client, titleText) {
 }
 
 async function closeDialog(client) {
-  await clickContains(client, ".overlay-dialog-button", "Cancel");
+  await clickContains(client, ".overlay-dialog-button", "取消");
   await waitFor(
     client,
     `!document.querySelector('.overlay-modal-backdrop:not([aria-hidden="true"])')`,
@@ -944,121 +944,121 @@ async function runExhaustiveSweep(client) {
 
   await openContextMenuForMedia(client);
   assertMenuLabels(await contextMenuItems(client), [
-    "Preview",
-    "Open",
-    "Rename",
-    "Move to",
-    "Move to recycle bin",
-    "Delete permanently",
-    "Copy path",
-    "Reveal in Explorer"
+    "预览",
+    "用默认应用打开",
+    "重命名",
+    "移动到",
+    "移入回收站",
+    "永久删除",
+    "复制路径",
+    "在资源管理器中定位"
   ], "media");
   const mediaItems = await contextMenuItems(client);
-  assertMenuItemEnabled(mediaItems, "Open", "media");
-  assertMenuItemEnabled(mediaItems, "Copy path", "media");
-  assertMenuItemEnabled(mediaItems, "Reveal in Explorer", "media");
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Preview");
+  assertMenuItemEnabled(mediaItems, "用默认应用打开", "media");
+  assertMenuItemEnabled(mediaItems, "复制路径", "media");
+  assertMenuItemEnabled(mediaItems, "在资源管理器中定位", "media");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "预览");
   await waitFor(client, `Boolean(document.querySelector('.central-preview-stage'))`, 10_000, "media context preview");
   await clickSelector(client, '[aria-label="Back to library"]');
   await waitFor(client, `!document.querySelector('.central-preview-stage')`, 10_000, "close preview after media context");
   await openContextMenuForMedia(client);
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Rename");
-  await expectDialog(client, "Rename file");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "重命名");
+  await expectDialog(client, "重命名文件");
   await closeDialog(client);
   await openContextMenuForMedia(client);
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Move to");
-  await expectDialog(client, "Move");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "移动到");
+  await expectDialog(client, "移动");
   await closeDialog(client);
   await openContextMenuForMedia(client);
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Move to recycle bin");
-  await expectDialog(client, "Move to recycle bin");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "移入回收站");
+  await expectDialog(client, "移入回收站");
   await closeDialog(client);
   await openContextMenuForMedia(client);
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Delete permanently");
-  await expectDialog(client, "Delete permanently");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "永久删除");
+  await expectDialog(client, "永久删除");
   await closeDialog(client);
   results.push("media context menu sweep");
 
   await openContextMenuForTreeNode(client, "img2img-images");
   const folderItems = await contextMenuItems(client);
   assertMenuLabels(folderItems, [
-    "Open folder",
-    "Refresh folder",
-    "Rescan root",
-    "Rename",
-    "Move to",
-    "Move to recycle bin",
-    "Delete permanently",
-    "Copy path",
-    "Reveal in Explorer"
+    "打开文件夹",
+    "刷新文件夹",
+    "重新扫描根目录",
+    "重命名",
+    "移动到",
+    "移入回收站",
+    "永久删除",
+    "复制路径",
+    "在资源管理器中定位"
   ], "folder");
-  assertMenuItemEnabled(folderItems, "Open folder", "folder");
-  assertMenuItemEnabled(folderItems, "Refresh folder", "folder");
-  assertMenuItemEnabled(folderItems, "Rescan root", "folder");
-  assertMenuItemEnabled(folderItems, "Copy path", "folder");
-  assertMenuItemEnabled(folderItems, "Reveal in Explorer", "folder");
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Open folder");
+  assertMenuItemEnabled(folderItems, "打开文件夹", "folder");
+  assertMenuItemEnabled(folderItems, "刷新文件夹", "folder");
+  assertMenuItemEnabled(folderItems, "重新扫描根目录", "folder");
+  assertMenuItemEnabled(folderItems, "复制路径", "folder");
+  assertMenuItemEnabled(folderItems, "在资源管理器中定位", "folder");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "打开文件夹");
   await delay(500);
   await openContextMenuForTreeNode(client, "img2img-images");
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Refresh folder");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "刷新文件夹");
   await delay(1500);
   await waitForNetworkIdle("folder refresh settle", 30_000, 1000);
   await openContextMenuForTreeNode(client, "img2img-images");
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Rescan root");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "重新扫描根目录");
   await delay(3000);
   await waitForNetworkIdle("folder rescan settle", 30_000, 1000);
   await openContextMenuForTreeNode(client, "img2img-images");
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Rename");
-  await expectDialog(client, "Rename folder");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "重命名");
+  await expectDialog(client, "重命名文件夹");
   await closeDialog(client);
   await openContextMenuForTreeNode(client, "img2img-images");
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Move to");
-  await expectDialog(client, "Move");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "移动到");
+  await expectDialog(client, "移动");
   await closeDialog(client);
   await openContextMenuForTreeNode(client, "img2img-images");
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Move to recycle bin");
-  await expectDialog(client, "Move to recycle bin");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "移入回收站");
+  await expectDialog(client, "移入回收站");
   await closeDialog(client);
   await openContextMenuForTreeNode(client, "img2img-images");
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Delete permanently");
-  await expectDialog(client, "Delete permanently");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "永久删除");
+  await expectDialog(client, "永久删除");
   await closeDialog(client);
   results.push("folder context menu sweep");
 
   await openContextMenuForTreeNode(client, "outputs");
   const rootItems = await contextMenuItems(client);
   assertMenuLabels(rootItems, [
-    "Open root",
-    "Refresh folder",
-    "Rescan root",
+    "打开根目录",
+    "刷新文件夹",
+    "重新扫描根目录",
     "在资源管理器中打开",
-    "Remove root",
-    "Copy path",
-    "Reveal in Explorer"
+    "从资源库移除",
+    "复制路径",
+    "在资源管理器中定位"
   ], "root");
-  if (rootItems.some(item => ["Rename root", "Move root"].includes(item.label))) {
+  if (rootItems.some(item => /^(重命名|移动到)/.test(item.label))) {
     throw new Error("root menu still contains unsupported commands");
   }
   assertMenuItemEnabled(rootItems, "在资源管理器中打开", "root");
-  assertMenuItemEnabled(rootItems, "Remove root", "root");
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Remove root");
+  assertMenuItemEnabled(rootItems, "从资源库移除", "root");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "从资源库移除");
   await expectDialog(client, "从库移除");
   await clickContains(client, "#library-remove-confirm button", "取消");
   await waitFor(client, `!document.getElementById('library-remove-confirm')`, 10_000, "cancel removing root");
   await openContextMenuForTreeNode(client, "outputs");
-  assertMenuItemEnabled(rootItems, "Open root", "root");
-  assertMenuItemEnabled(rootItems, "Refresh folder", "root");
-  assertMenuItemEnabled(rootItems, "Rescan root", "root");
-  assertMenuItemEnabled(rootItems, "Copy path", "root");
-  assertMenuItemEnabled(rootItems, "Reveal in Explorer", "root");
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Open root");
+  assertMenuItemEnabled(rootItems, "打开根目录", "root");
+  assertMenuItemEnabled(rootItems, "刷新文件夹", "root");
+  assertMenuItemEnabled(rootItems, "重新扫描根目录", "root");
+  assertMenuItemEnabled(rootItems, "复制路径", "root");
+  assertMenuItemEnabled(rootItems, "在资源管理器中定位", "root");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "打开根目录");
   await delay(500);
   await openContextMenuForTreeNode(client, "outputs");
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Refresh folder");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "刷新文件夹");
   await delay(1500);
   await waitForNetworkIdle("root refresh settle", 30_000, 1000);
   await openContextMenuForTreeNode(client, "outputs");
-  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "Rescan root");
+  await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "重新扫描根目录");
   await delay(3000);
   await waitForNetworkIdle("root rescan settle", 30_000, 1000);
   await openContextMenuForTreeNode(client, "outputs");

@@ -51,6 +51,21 @@ export function fileTypeLabel(file: FormatFile) {
   return extension ? `${description} · ${label}` : description;
 }
 
+export function formatByteSize(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let size = bytes;
+  let unitIndex = 0;
+  while (size >= 1024 && unitIndex < units.length - 1) {
+    size /= 1024;
+    unitIndex += 1;
+  }
+  return `${size.toFixed(unitIndex === 0 ? 0 : size >= 10 ? 1 : 2)} ${units[unitIndex]}`;
+}
+
 const palette = ["#77b9fa", "#c5a0f5", "#f2919c", "#e8bb72", "#81c9b1", "#e99ed3", "#a8b8f4", "#a6c977"];
 
 /** Presentation only: these categories never decide decoder or original-read eligibility. */

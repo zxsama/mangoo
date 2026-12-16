@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -421,6 +421,105 @@ try {
   const capture = await evaluate(main, "window.mangooDesktop.visual.capturePage()");
   const captureBytes = Buffer.from(capture, "base64"); assert.ok(captureBytes.length > 1000);
   await writeFile(path.join(directory, "native-capture.png"), captureBytes);
+  const contextAction = async (selector, label, shot) => {
+    await wait(
+      () =>
+        evaluate(
+          main,
+          `(() => {
+      const item=document.querySelector(${JSON.stringify(selector)});
+      if (!item) return false;
+      item.scrollIntoView({block:"nearest"});
+      const box=item.getBoundingClientRect();
+      item.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,clientX:box.left+15,clientY:box.top+5}));
+      return true;
+    })()`
+        ),
+      "right-click target " + label,
+      8000
+    );
+    await wait(
+      () => evaluate(main, "!!document.querySelector('#context-menu-root [role=menuitem]')"),
+      "menu " + label,
+      4000
+    );
+    await delay(250);
+    if (shot) await main.screenshot(path.join(directory, shot + ".png"));
+    await evaluate(
+      main,
+      `(() => {
+      const action=[...document.querySelectorAll('#context-menu-root [role=menuitem]')].find(item=>item.textContent.trim()===${JSON.stringify(label)});
+      if(!action || action.disabled) throw Error("Action unavailable: "+${JSON.stringify(label)});
+      action.click();
+    })()`
+    );
+  };
+  const renameTo = async (selector, name, shot) => {
+    await contextAction(selector, "重命名…", shot);
+    await wait(() => evaluate(main, "!!document.querySelector('#rename-dialog input')"), "rename input", 4000);
+    await evaluate(
+      main,
+      `(() => {
+      const input=document.querySelector('#rename-dialog input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(name)});
+      input.dispatchEvent(new Event("input",{bubbles:true}));
+    })()`
+    );
+    await wait(
+      () => evaluate(main, "!!document.querySelector('#rename-dialog button[type=submit]:enabled')"),
+      "valid name",
+      4000
+    );
+    await click(main, "#rename-dialog button[type=submit]");
+    await wait(() => evaluate(main, "!document.getElementById('rename-dialog')"), "rename " + name, 8000);
+  };
+  const renamed = "样本 14.ppm";
+  await renameTo(tile(newFile.id), renamed, "file-actions");
+  assert.equal((await api(`/media/${newFile.id}`)).name, renamed);
+  assert.deepEqual(await readFile(path.join(mediaRoot, renamed)), ppm);
+  await wait(
+    () =>
+      evaluate(
+        main,
+        `document.querySelector(${JSON.stringify(tile(newFile.id))})?.getAttribute("aria-label")?.includes(${JSON.stringify(renamed)})`
+      ),
+    "file renamed in grid",
+    7000
+  );
+  await contextAction(tile(newFile.id), "移动到…");
+  await wait(
+    () => evaluate(main, "!!document.querySelector('#move-dialog .move-row:not([aria-disabled=true])')"),
+    "valid destination",
+    6000
+  );
+  await delay(320);
+  await main.screenshot(path.join(directory, "move-destination.png"));
+  await evaluate(
+    main,
+    `(() => {
+    const list = [...document.querySelectorAll('#move-dialog .move-row')];
+    if(list.some(item=>item.textContent.includes('Files')) || !list.some(item=>item.textContent.includes('当前位置')&&item.getAttribute('aria-disabled')==='true')) throw Error("Invalid move destination");
+    list.find(item=>item.textContent.trim()==='nested').click();
+  })()`
+  );
+  await click(main, "#move-dialog .overlay-dialog-button-primary");
+  await wait(() => evaluate(main, "!document.getElementById('move-dialog')"), "move completed", 8000);
+  assert.deepEqual(await readFile(path.join(mediaRoot, "nested", renamed)), ppm);
+  await assert.rejects(access(path.join(mediaRoot, renamed)), { code: "ENOENT" });
+  assert.equal((await api(`/media/${newFile.id}`)).folderId, nested.folderId);
+  const nestedSelector = `.tree-item[data-folder-id="${nested.folderId}"] .tree-label`;
+  await renameTo(nestedSelector, "资料 目录", "directory-actions");
+  assert.deepEqual(await readFile(path.join(mediaRoot, "资料 目录", renamed)), ppm);
+  await wait(
+    () =>
+      evaluate(
+        main,
+        `document.querySelector(${JSON.stringify(nestedSelector)})?.textContent.includes('资料 目录')`
+      ),
+    "directory renamed in tree",
+    6500
+  );
+  report.windowsFileActions = { renameFile: true, moveFile: true, renameFolder: true, identityPreserved: true };
   report.fileCount = expectedCount; report.root = added; report.searchVisible = true; report.decoder = { enabledFromUi: true, preview: true, previewDimensions, cachedImageSurvivesDisable: true, newFileFallsBack: true, newFileGridArtwork: true, identityPreserved: true };
   report.nativeCaptureBytes = captureBytes.length; report.passed = true;
   await writeFile(path.join(directory, "result.json"), JSON.stringify(report, null, 2));

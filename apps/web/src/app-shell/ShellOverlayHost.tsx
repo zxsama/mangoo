@@ -120,6 +120,10 @@ export function ShellOverlayHost({
         busy={fileOps.move.busy}
         fileIds={moveTarget ? collectFileIds(moveTarget) : []}
         folderIds={moveTarget ? collectFolderIds(moveTarget) : []}
+        sourceRootId={moveTarget?.kind === "file" ? moveTarget.file.rootId :
+          moveTarget?.kind === "folder" ? moveTarget.folder.rootId : undefined}
+        sourceParentId={moveTarget?.kind === "file" ? moveTarget.file.folderId :
+          moveTarget?.kind === "folder" ? moveTarget.folder.parentId : undefined}
         library={library}
         onCancel={fileOps.closeAll}
         onSubmit={(folderId) => void fileOps.submitMove(folderId)}

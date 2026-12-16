@@ -650,7 +650,7 @@ function createLibrary(control: OperationControl) {
     },
     expandedFolderIds: new Set<number>([1]),
     folderChildrenByParent: {
-      1: [movedFolder],
+      1: [movedFolder, { ...movedFolder, id: 4, childCount: 0, name: "Destination" }],
       2: [movedDescendant],
       3: [],
     },
@@ -668,7 +668,7 @@ function createLibrary(control: OperationControl) {
       return pending.promise;
     },
     renameFolder: async () => ({ ok: true }),
-    roots: [{ displayName: "Library root", id: 1, rootFolderId: 1 }],
+    roots: [{ displayName: "Library root", id: 1, rootFolderId: 1 }, { displayName: "Other root", id: 2, rootFolderId: 5 }],
     toggleFolderExpanded: () => undefined,
   };
 }
@@ -771,18 +771,18 @@ async function runRenameScenario() {
     document.activeElement === input && input.selectionStart === 0 && input.selectionEnd === 5;
   await act(async () => setInputValue(input, "CON"));
   await settle();
-  const renameButton = await findButton("Rename", dialog);
+  const renameButton = await findButton("重命名", dialog);
   const invalidBlocked = renameButton.disabled && dialog.querySelector('[role="alert"]') !== null;
   const errorId = input.getAttribute("aria-describedby");
   const fieldErrorLinked =
     input.getAttribute("aria-invalid") === "true" &&
-    Boolean(errorId && document.getElementById(errorId)?.textContent?.includes("reserved"));
+    Boolean(errorId && document.getElementById(errorId)?.textContent?.includes("保留名称"));
   await act(async () => setInputValue(input, "renamed.jpg"));
   await requestNativeClick(renameButton);
   await settle(20);
   const sharedModal =
     dialog.dataset.overlayLayerKind === "modal" && control.activeRootId() === "file-operation";
-  const cancel = await findButton("Cancel", dialog);
+  const cancel = await findButton("取消", dialog);
   await requestNativeKey("Escape");
   await requestNativePoint(4, 4);
   await act(async () => cancel.click());
@@ -794,7 +794,7 @@ async function runRenameScenario() {
     currentDialog("rename-dialog", "rename-dialog-title")
       ?.querySelector('[role="alert"]')?.textContent === "Rename denied";
   await requestNativeClick(await findButton(
-    "Cancel",
+    "取消",
     currentDialog("rename-dialog", "rename-dialog-title") ?? document,
   ));
   await waitForDialogRemoval("rename-dialog", "rename-dialog-title");
@@ -822,7 +822,10 @@ async function runMoveScenario() {
   const treeItems = () => Array.from(tree.querySelectorAll<HTMLElement>('[role="treeitem"]'));
   const itemNamed = (name: string) =>
     treeItems().find((item) => item.textContent?.trim() === name) ?? null;
-  const rootItem = itemNamed("Library root");
+  const rootItem = itemNamed("Library root（当前位置）");
+  if (itemNamed("Other root") || rootItem?.getAttribute("aria-disabled") !== "true") {
+    throw new Error("Move must exclude other roots and prevent selecting the source parent");
+  }
   const selfItem = itemNamed("Moved folder");
   if (!rootItem || !selfItem) throw new Error("Move tree rows are unavailable");
   const accessibleTreeModel =
@@ -857,7 +860,7 @@ async function runMoveScenario() {
     await requestNativeKey("Home");
     const homeFocused = document.activeElement === rootItem;
     await requestNativeKey("End");
-    const endFocused = document.activeElement === itemNamed("Moved folder");
+    const endFocused = document.activeElement === itemNamed("Destination");
     keyboardNavigation = Boolean(
       movedFocused &&
       descendantFocused &&
@@ -866,7 +869,6 @@ async function runMoveScenario() {
       homeFocused &&
       endFocused
     );
-    await requestNativeKey("Home");
     await requestNativeKey("Enter");
   } else {
     const self = await findButton("Moved folder", dialog);
@@ -876,9 +878,9 @@ async function runMoveScenario() {
     ));
     const descendant = await findButton("Moved descendant", dialog);
     descendantExcluded = descendant.disabled;
-    await requestNativeClick(await findButton("Library root", dialog));
+    await requestNativeClick(await findButton("Destination", dialog));
   }
-  await requestNativeClick(await findButton("Move here", dialog));
+  await requestNativeClick(await findButton("移动到这里", dialog));
   await settle(20);
   control.moveRequests[0]?.resolve({ ok: false, code: "cross_root", message: "Choose the original root" });
   await settle(40);
@@ -895,7 +897,7 @@ async function runMoveScenario() {
     selfExcluded,
     sharedModal,
   };
-  await requestNativeClick(await findButton("Cancel", activeMoveDialog ?? document));
+  await requestNativeClick(await findButton("取消", activeMoveDialog ?? document));
   await waitForDialogRemoval("move-dialog", "move-dialog-title");
   await unmountScenario(mounted);
   return result;
@@ -1109,7 +1111,7 @@ async function runOwnershipPaginationScenario(
   ).find((item) => item.textContent?.trim() === "Paged folder 1");
   const loadMore = Array.from(
     tree.querySelectorAll<HTMLButtonElement>('[role="treeitem"]'),
-  ).find((item) => item.textContent?.includes("Load more children"));
+  ).find((item) => item.textContent?.includes("加载更多子文件夹"));
   if (!existingItem || !loadMore) {
     await unmountScenario(mounted);
     return {
@@ -1146,7 +1148,7 @@ async function runOwnershipPaginationScenario(
     resolvedFailureVisible:
       mode === "resolved-failure" &&
       dialog.querySelector<HTMLElement>('[role="alert"]')?.textContent?.includes(
-        "Could not load",
+        "加载失败",
       ) === true,
     uniqueTabStop: tabStops.length === 1 && tabStops[0] === existingItem,
   };
@@ -1167,7 +1169,7 @@ async function runEmptyPaginationScenario() {
     (item) => item.textContent?.trim() === "Empty page root",
   );
   const loadMore = Array.from(tree.querySelectorAll<HTMLButtonElement>('[role="treeitem"]')).find(
-    (item) => item.textContent?.includes("Load more children"),
+    (item) => item.textContent?.includes("加载更多子文件夹"),
   );
   if (!parent || !loadMore) {
     await unmountScenario(mounted);
@@ -1181,7 +1183,7 @@ async function runEmptyPaginationScenario() {
 
   await requestNativeClick(loadMore);
   await settle(20);
-  const cancel = await findButton("Cancel", dialog);
+  const cancel = await findButton("取消", dialog);
   await requestNativeKey("Tab");
   const emptyPageCancelFocusedWhilePending = document.activeElement === cancel;
   control.requests[0]?.resolve();
@@ -1214,7 +1216,7 @@ async function runMovePaginationScenario() {
   await settle(40);
   const tree = await findElement('[role="tree"]', dialog);
   const loadMore = Array.from(tree.querySelectorAll<HTMLElement>('[role="treeitem"]')).find(
-    (item) => item.textContent?.includes("Load more children"),
+    (item) => item.textContent?.includes("加载更多子文件夹"),
   );
   if (!(loadMore instanceof HTMLButtonElement)) {
     const result = {
@@ -1249,14 +1251,14 @@ async function runMovePaginationScenario() {
   const busyVisible =
     loadMoreKeyboardFocused &&
     loadMore.getAttribute("aria-disabled") === "true" &&
-    loadMore.textContent?.includes("Loading") === true;
+    loadMore.textContent?.includes("正在加载") === true;
   const duplicateBlocked = control.calls === 1;
   control.requests[0]?.reject(new Error("Page denied"));
   await settle(40);
   const failureVisible =
-    dialog.querySelector<HTMLElement>('[role="alert"]')?.textContent?.includes("Could not load") === true;
+    dialog.querySelector<HTMLElement>('[role="alert"]')?.textContent?.includes("加载失败") === true;
   const retry = Array.from(tree.querySelectorAll<HTMLButtonElement>('[role="treeitem"]')).find(
-    (item) => item.textContent?.includes("Load more children"),
+    (item) => item.textContent?.includes("加载更多子文件夹"),
   );
   retry?.focus();
   await requestNativeKey("Enter");
@@ -1278,7 +1280,7 @@ async function runMovePaginationScenario() {
     finalPageTabStops.length === 1 && finalPageTabStops[0] === pageItem;
   await requestNativeKey("Enter");
   await settle(20);
-  await requestNativeClick(await findButton("Move here", dialog));
+  await requestNativeClick(await findButton("移动到这里", dialog));
   const result = {
     busyVisible,
     duplicateBlocked,
@@ -1311,7 +1313,7 @@ async function runDeleteScenario() {
   await settle(30);
   const input = await findElement("input", dialog) as HTMLInputElement;
   const permanentInputFocused = document.activeElement === input;
-  const deleteButton = await findButton("Delete permanently", dialog);
+  const deleteButton = await findButton("永久删除", dialog);
   const disabledBefore = deleteButton.disabled;
   await act(async () => setInputValue(input, " 1 "));
   await settle();
@@ -1321,7 +1323,7 @@ async function runDeleteScenario() {
   await settle(20);
   const sharedAlertDialog =
     dialog.dataset.overlayLayerKind === "modal" && dialog.getAttribute("role") === "alertdialog";
-  const cancel = await findButton("Cancel", dialog);
+  const cancel = await findButton("取消", dialog);
   await requestNativeKey("Escape");
   await requestNativePoint(4, 4);
   await act(async () => cancel.click());
@@ -1334,7 +1336,7 @@ async function runDeleteScenario() {
     currentDialog("delete-dialog", "delete-dialog-title")
       ?.querySelector('[role="alert"]')?.textContent === "Delete denied";
   await requestNativeClick(await findButton(
-    "Cancel",
+    "取消",
     currentDialog("delete-dialog", "delete-dialog-title") ?? document,
   ));
   await waitForDialogRemoval("delete-dialog", "delete-dialog-title");
@@ -1344,9 +1346,9 @@ async function runDeleteScenario() {
   await requestNativeClick(recycleTrigger);
   const recycleDialog = await waitForDialog("delete-dialog", "delete-dialog-title");
   await settle(30);
-  const recycleCancel = await findButton("Cancel", recycleDialog);
+  const recycleCancel = await findButton("取消", recycleDialog);
   const recycleCancelFocused = document.activeElement === recycleCancel;
-  await requestNativeClick(await findButton("Move to recycle bin", recycleDialog));
+  await requestNativeClick(await findButton("移入回收站", recycleDialog));
   await settle(20);
   control.deleteRequests[1]?.resolve({ ok: true });
   await waitForDialogRemoval("delete-dialog", "delete-dialog-title");
@@ -1591,7 +1593,7 @@ describe("mounted file-operation overlays", () => {
       descendantExcluded: true,
       keyboardNavigation: true,
       rovingTabStop: true,
-      selectedTarget: 1,
+      selectedTarget: 4,
       selfExcluded: true,
       sharedModal: true,
     });

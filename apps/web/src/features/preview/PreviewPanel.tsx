@@ -3,7 +3,7 @@ import { type ReactNode } from "react";
 import type { FolderRecord, MediaRecord, ThumbnailResponse } from "@mangoo/core-client";
 import { MediaLoadingRing } from "../loading/MediaLoadingRing";
 import { MediaPreview } from "./MediaPreview";
-import { fileTypeLabel } from "../media-grid/fileFormat";
+import { fileTypeLabel, formatByteSize } from "../media-grid/fileFormat";
 import { FileFormatBadge } from "../media-grid/FileFormatArtwork";
 import { isThumbnailUnavailable } from "../../core/mediaResources";
 
@@ -60,7 +60,7 @@ export function PreviewPanel({
             <dt>类型</dt>
             <dd>{fileTypeLabel(selectedMedia)}</dd>
             <dt>大小</dt>
-            <dd>{formatBytes(selectedMedia.size)}</dd>
+            <dd>{formatByteSize(selectedMedia.size)}</dd>
             {selectedMedia.width && selectedMedia.height ? (
               <><dt>尺寸</dt><dd>{selectedMedia.width} × {selectedMedia.height}</dd></>
             ) : null}
@@ -139,11 +139,4 @@ function formatDuration(ms: number) {
   const minutes = Math.floor(seconds / 60) % 60;
   return [hours || null, minutes, seconds % 60].filter(value => value !== null)
     .map((value, index) => index ? String(value).padStart(2, "0") : value).join(":");
-}
-
-function formatBytes(value: number): string {
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MB`;
-  return `${(value / 1024 ** 3).toFixed(2)} GB`;
 }

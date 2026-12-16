@@ -47,7 +47,7 @@ export function DeleteConfirm({
   const matches = confirmText.trim() === expected;
   const canConfirm = !busy && total > 0 && (!permanent || matches);
   const description = permanent
-    ? `${summarize(fileCount, folderCount)}. This cannot be undone.`
+    ? `${summarize(fileCount, folderCount)}，此操作无法撤销。`
     : summarize(fileCount, folderCount);
 
   return (
@@ -67,21 +67,21 @@ export function DeleteConfirm({
       <OverlayDialogHeader
         description={description}
         descriptionId="delete-dialog-description"
-        title={permanent ? "Delete permanently" : "Move to recycle bin"}
+        title={permanent ? "永久删除" : "移入回收站"}
         titleId="delete-dialog-title"
       />
       <OverlayDialogBody>
         {permanent ? (
           <>
             <p className="overlay-dialog-text">
-              This permanently removes the selected items from disk. To confirm, type{" "}
-              <code className="overlay-dialog-code">{expected}</code> below.
+              选中的内容将从磁盘永久删除。请输入
+              <code className="overlay-dialog-code">{expected}</code> 确认。
             </p>
             <OverlayField
               autoComplete="off"
               disabled={busy}
               inputRef={confirmInputRef}
-              label="Type item count to confirm"
+              label="输入项目数量"
               onChange={(event) => setConfirmText(event.target.value)}
               type="text"
               value={confirmText}
@@ -89,8 +89,7 @@ export function DeleteConfirm({
           </>
         ) : (
           <p className="overlay-dialog-text">
-            The selected items will be moved to the Windows recycle bin. You can restore them from
-            there.
+            选中的内容将移入 Windows 回收站，可在回收站中还原。
           </p>
         )}
 
@@ -106,7 +105,7 @@ export function DeleteConfirm({
             ref={cancelButtonRef}
             type="button"
           >
-            Cancel
+            取消
           </LiquidGlassButton>
           <LiquidGlassButton
             className={`overlay-dialog-button ${
@@ -121,11 +120,11 @@ export function DeleteConfirm({
           >
             {busy
               ? permanent
-                ? "Deleting…"
-                : "Recycling…"
+                ? "正在删除…"
+                : "正在移入回收站…"
               : permanent
-                ? "Delete permanently"
-                : "Move to recycle bin"}
+                ? "永久删除"
+                : "移入回收站"}
           </LiquidGlassButton>
         </OverlayDialogActions>
       </OverlayDialogBody>
@@ -135,7 +134,7 @@ export function DeleteConfirm({
 
 function summarize(fileCount: number, folderCount: number): string {
   const parts: string[] = [];
-  if (fileCount > 0) parts.push(`${fileCount} file${fileCount === 1 ? "" : "s"}`);
-  if (folderCount > 0) parts.push(`${folderCount} folder${folderCount === 1 ? "" : "s"}`);
-  return parts.length > 0 ? parts.join(" and ") : "No items";
+  if (fileCount > 0) parts.push(`${fileCount} 个文件`);
+  if (folderCount > 0) parts.push(`${folderCount} 个文件夹`);
+  return parts.length > 0 ? parts.join("、") : "未选择项目";
 }

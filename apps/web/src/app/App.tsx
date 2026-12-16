@@ -1,12 +1,17 @@
 import { useActiveLibraryIdentity } from "../core/useActiveLibraryIdentity";
 import {
+  ArrowDownUp,
   Copy,
   ExternalLink,
   Eye,
   FolderInput,
   FolderOpen,
+  Heart,
+  Palette,
   Pencil,
+  RotateCcw,
   RefreshCw,
+  Search,
   Trash2
 } from "../design/icons";
 import { Image as ImageIcon } from "../design/icons";
@@ -895,7 +900,7 @@ export function App() {
             closeContextMenu();
             setFolderAppearance({ kind: "folder", folder: target, x, y, apply: library.updateFolderAppearance });
           },
-          sortMenu: { id: "folder-sort", label: "排序", renderSubmenu: (anchor, onClose) =>
+          sortMenu: { id: "folder-sort", label: "排序", icon: <ArrowDownUp size={14} />, renderSubmenu: (anchor, onClose) =>
             <DirectorySortMenu anchor={anchor} onClose={onClose} library={library} target={{ kind: "folder", id: folder.id }} /> },
           onOpenFolder: (target) => {
             library.setSelectedFolder(target);
@@ -933,7 +938,7 @@ export function App() {
             closeContextMenu();
             setFolderAppearance({ kind: "root", folder: { id: target.id, name: target.displayName, icon: target.icon, color: target.color }, x, y, apply: library.updateRootAppearance });
           },
-          sortMenu: { id: "root-sort", label: "排序", renderSubmenu: (anchor, onClose) =>
+          sortMenu: { id: "root-sort", label: "排序", icon: <ArrowDownUp size={14} />, renderSubmenu: (anchor, onClose) =>
             <DirectorySortMenu anchor={anchor} onClose={onClose} library={library} target={{ kind: "root", id: root.id }} /> },
           onOpenRoot: (target) => {
             library.setSelectedRootId(target.id);
@@ -1359,6 +1364,7 @@ function buildFileItems({
     coverItems.push({
       id: "reset-cover",
       label: "恢复自动缩略图",
+      icon: <RotateCcw size={14} />,
       onSelect: () => {
         closeMenu();
         void library.setCustomThumbnail(file.id, null);
@@ -1368,7 +1374,7 @@ function buildFileItems({
   const viewerItems: ContextMenuItem[] = imageViewerAvailable && file.kind === "image"
     ? [{
         id: "open-image-viewer",
-        label: "Open in Mangoo 看图",
+        label: "用 Mangoo 看图打开",
         icon: <ImageIcon size={14} />,
         onSelect: () => {
           closeMenu();
@@ -1379,7 +1385,7 @@ function buildFileItems({
   return [
     {
       id: "preview",
-      label: "Preview",
+      label: "预览",
       icon: <Eye size={14} />,
       onSelect: () => {
         closeMenu();
@@ -1388,7 +1394,7 @@ function buildFileItems({
     },
     {
       id: "open",
-      label: "Open",
+      label: "用默认应用打开",
       icon: <ExternalLink size={14} />,
       disabled: !getDesktopShellActions(),
       onSelect: () => {
@@ -1401,6 +1407,7 @@ function buildFileItems({
     {
       id: "favorite",
       label: file.favorite ? "取消收藏" : "添加到收藏",
+      icon: <Heart size={14} weight={file.favorite ? "fill" : "regular"} />,
       onSelect: () => {
         closeMenu();
         void library.updateMetadata(file.id, { favorite: !file.favorite });
@@ -1409,7 +1416,7 @@ function buildFileItems({
     { id: "file-primary-separator", separator: true },
     {
       id: "rename",
-      label: "Rename…",
+      label: "重命名…",
       icon: <Pencil size={14} />,
       onSelect: () => {
         beginFileOperation(() => fileOps.openRename({ kind: "file", file }));
@@ -1417,7 +1424,7 @@ function buildFileItems({
     },
     {
       id: "move",
-      label: "Move to…",
+      label: "移动到…",
       icon: <FolderInput size={14} />,
       onSelect: () => {
         beginFileOperation(() => fileOps.openMove({ kind: "file", file }));
@@ -1425,7 +1432,7 @@ function buildFileItems({
     },
     {
       id: "delete-recycle",
-      label: "Move to recycle bin",
+      label: "移入回收站",
       icon: <Trash2 size={14} />,
       onSelect: () => {
         beginFileOperation(() => fileOps.openDelete({ kind: "file", file }, false));
@@ -1433,7 +1440,7 @@ function buildFileItems({
     },
     {
       id: "delete-permanent",
-      label: shiftKey ? "Delete permanently" : "Delete permanently…",
+      label: shiftKey ? "永久删除" : "永久删除…",
       danger: true,
       icon: <Trash2 size={14} />,
       onSelect: () => {
@@ -1462,7 +1469,7 @@ function buildFolderItems({
   return [
     {
       id: "open-folder",
-      label: "Open folder",
+      label: "打开文件夹",
       icon: <FolderOpen size={14} />,
       onSelect: () => {
         closeMenu();
@@ -1472,7 +1479,7 @@ function buildFolderItems({
     {
       id: "folder-appearance",
       label: "图标与颜色…",
-      icon: <Pencil size={14} />,
+      icon: <Palette size={14} />,
       disabled: folder.parentId === null,
       onSelect: () => onEditAppearance(folder)
     },
@@ -1481,7 +1488,7 @@ function buildFolderItems({
     },
     {
       id: "refresh-folder",
-      label: "Refresh folder",
+      label: "刷新文件夹",
       icon: <RefreshCw size={14} />,
       onSelect: () => {
         closeMenu();
@@ -1490,8 +1497,8 @@ function buildFolderItems({
     },
     {
       id: "rescan-root",
-      label: "Rescan root",
-      icon: <RefreshCw size={14} />,
+      label: "重新扫描根目录",
+      icon: <Search size={14} />,
       onSelect: () => {
         closeMenu();
         onRescanRoot(folder.rootId);
@@ -1500,7 +1507,7 @@ function buildFolderItems({
     { id: "folder-primary-separator", separator: true },
     {
       id: "rename",
-      label: "Rename…",
+      label: "重命名…",
       icon: <Pencil size={14} />,
       onSelect: () => {
         beginFileOperation(() => fileOps.openRename({ kind: "folder", folder }));
@@ -1508,7 +1515,7 @@ function buildFolderItems({
     },
     {
       id: "move",
-      label: "Move to…",
+      label: "移动到…",
       icon: <FolderInput size={14} />,
       onSelect: () => {
         beginFileOperation(() => fileOps.openMove({ kind: "folder", folder }));
@@ -1516,7 +1523,7 @@ function buildFolderItems({
     },
     {
       id: "delete-recycle",
-      label: "Move to recycle bin",
+      label: "移入回收站",
       icon: <Trash2 size={14} />,
       onSelect: () => {
         beginFileOperation(() => fileOps.openDelete({ kind: "folder", folder }, false));
@@ -1524,7 +1531,7 @@ function buildFolderItems({
     },
     {
       id: "delete-permanent",
-      label: shiftKey ? "Delete permanently" : "Delete permanently…",
+      label: shiftKey ? "永久删除" : "永久删除…",
       danger: true,
       icon: <Trash2 size={14} />,
       onSelect: () => {
@@ -1551,7 +1558,7 @@ function buildRootItems({
   return [
     {
       id: "open-root",
-      label: "Open root",
+      label: "打开根目录",
       icon: <FolderOpen size={14} />,
       onSelect: () => {
         closeMenu();
@@ -1561,13 +1568,13 @@ function buildRootItems({
     {
       id: "root-appearance",
       label: "图标与颜色…",
-      icon: <Pencil size={14} />,
+      icon: <Palette size={14} />,
       onSelect: () => onEditAppearance(root)
     },
     sortMenu,
     {
       id: "refresh-root",
-      label: "Refresh folder",
+      label: "刷新文件夹",
       icon: <RefreshCw size={14} />,
       onSelect: () => {
         closeMenu();
@@ -1576,8 +1583,8 @@ function buildRootItems({
     },
     {
       id: "rescan-root",
-      label: "Rescan root",
-      icon: <RefreshCw size={14} />,
+      label: "重新扫描根目录",
+      icon: <Search size={14} />,
       onSelect: () => {
         closeMenu();
         onRescanRoot(root.id);
@@ -1586,7 +1593,7 @@ function buildRootItems({
     { id: "root-management-separator", separator: true },
     {
       id: "delete-root",
-      label: "Remove root…",
+      label: "从资源库移除…",
       icon: <Trash2 size={14} />,
       danger: true,
       onSelect: () => onRemove(root)
@@ -1607,13 +1614,13 @@ function pathMenuItems(
   const desktop = Boolean(getDesktopShellActions());
   return [
     { id: "shell-separator", separator: true },
-    { id: "copy-path", label: "Copy path", icon: <Copy size={14} />, onSelect: execute(copyText) },
+    { id: "copy-path", label: "复制路径", icon: <Copy size={14} />, onSelect: execute(copyText) },
     ...(directory && desktop ? [{
       id: "explore", label: "在资源管理器中打开", icon: <ExternalLink size={14} />, onSelect: execute(openPath)
     }] : []),
     {
       id: "reveal",
-      label: "Reveal in Explorer",
+      label: "在资源管理器中定位",
       icon: <FolderOpen size={14} />,
       disabled: !desktop,
       onSelect: execute(revealPath)

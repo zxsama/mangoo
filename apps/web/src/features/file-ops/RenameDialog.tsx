@@ -19,23 +19,14 @@ export interface RenameDialogProps {
   restoreFocusRef?: RefObject<HTMLElement | null>;
 }
 
-const RESERVED_WIN_NAMES = new Set([
-  "CON",
-  "PRN",
-  "AUX",
-  "NUL",
-  ...Array.from({ length: 9 }, (_, i) => `COM${i + 1}`),
-  ...Array.from({ length: 9 }, (_, i) => `LPT${i + 1}`),
-]);
-
 function validate(name: string): string | null {
-  if (name.length === 0) return "Name cannot be empty";
-  if (name.length > 255) return "Name must be 255 characters or fewer";
-  if (name === "." || name === "..") return "Name cannot be . or ..";
-  if (/[\\/]/.test(name)) return "Name cannot contain '/' or '\\\\'";
-  const stem = name.includes(".") ? name.slice(0, name.indexOf(".")) : name;
-  if (RESERVED_WIN_NAMES.has(stem.toUpperCase())) {
-    return `'${stem}' is reserved on Windows`;
+  if (name.length === 0) return "名称不能为空";
+  if (name.length > 255) return "名称过长，请缩短到 255 个字符以内";
+  if (name.endsWith(".")) return "名称不能以句点结尾";
+  if (/[<>:"/\\|?*\u0000-\u001f]/.test(name)) return '名称不能包含 \\ / : * ? " < > | 或控制字符';
+  const stem = name.split(".", 1)[0].trimEnd();
+  if (/^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³])$/i.test(stem)) {
+    return `“${stem}”是 Windows 保留名称`;
   }
   return null;
 }
@@ -99,7 +90,7 @@ export function RenameDialog({
       rootId="file-operation"
     >
       <OverlayDialogHeader
-        title={`Rename ${kind}`}
+        title={kind === "folder" ? "重命名文件夹" : "重命名文件"}
         titleId="rename-dialog-title"
       />
       <form
@@ -115,7 +106,7 @@ export function RenameDialog({
             disabled={busy}
             error={displayedError}
             inputRef={inputRef}
-            label="New name"
+            label="新名称"
             onChange={(event) => setValue(event.target.value)}
             onFocus={selectInitialValue}
             type="text"
@@ -128,7 +119,7 @@ export function RenameDialog({
               onClick={onCancel}
               type="button"
             >
-              Cancel
+              取消
             </LiquidGlassButton>
             <LiquidGlassButton
               className="overlay-dialog-button overlay-dialog-button-primary"
@@ -136,7 +127,7 @@ export function RenameDialog({
               tone="primary"
               type="submit"
             >
-              {busy ? "Renaming…" : "Rename"}
+              {busy ? "正在重命名…" : "重命名"}
             </LiquidGlassButton>
           </OverlayDialogActions>
         </OverlayDialogBody>

@@ -591,7 +591,7 @@ fn validate_name(name: &str) -> FsOpsResult<()> {
             "name must not be empty",
         ));
     }
-    if name.chars().count() > 255 {
+    if name.encode_utf16().count() > 255 {
         return Err(FsOpsError::new(
             FsOpsErrorCode::InvalidName,
             "name must be 255 characters or fewer",
@@ -609,6 +609,12 @@ fn validate_name(name: &str) -> FsOpsResult<()> {
             "name must not contain path separators",
         ));
     }
+    if name.ends_with('.') || name.chars().any(|ch| ch < ' ' || "<>:\"|?*".contains(ch)) {
+        return Err(FsOpsError::new(
+            FsOpsErrorCode::InvalidName,
+            "name contains characters not supported by Windows",
+        ));
+    }
     if is_windows_reserved(name) {
         return Err(FsOpsError::new(
             FsOpsErrorCode::InvalidName,
@@ -619,7 +625,12 @@ fn validate_name(name: &str) -> FsOpsResult<()> {
 }
 
 fn is_windows_reserved(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
     matches!(
         stem.as_str(),
         "CON"
@@ -644,6 +655,12 @@ fn is_windows_reserved(name: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
     )
 }
 
@@ -982,6 +999,12 @@ mod tests {
             "with\\back.jpg",
             "CON",
             "Prn.txt",
+            "LPT².log",
+            "aux .txt",
+            "path:stream",
+            "clip?.mp4",
+            "frame.",
+            "bad\nline.txt",
         ] {
             let error = rename(
                 &env.database,

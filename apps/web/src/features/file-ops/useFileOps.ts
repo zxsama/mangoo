@@ -100,7 +100,7 @@ export function useFileOpsController(library: LibraryState): FileOpsController {
         setRename((current) => ({
           ...current,
           busy: false,
-          serverError: result.message ?? "Rename failed"
+          serverError: result.message ?? "重命名失败"
         }));
       }
     },
@@ -130,7 +130,7 @@ export function useFileOpsController(library: LibraryState): FileOpsController {
         setMove((current) => ({
           ...current,
           busy: false,
-          serverError: result.message ?? "Move failed",
+          serverError: result.message ?? "移动失败",
           serverErrorCode: result.code ?? null
         }));
       }
@@ -155,7 +155,7 @@ export function useFileOpsController(library: LibraryState): FileOpsController {
       setRemove((current) => ({
         ...current,
         busy: false,
-        serverError: result.message ?? "Delete failed"
+        serverError: result.message ?? "删除失败"
       }));
     }
   }, [library, remove.permanent, remove.target]);

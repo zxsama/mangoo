@@ -3544,14 +3544,18 @@ for (const value of [
   "Copy",
   "FolderOpen",
   "overlay-menu-separator",
-  "Preview",
-  "Rename",
-  "Move to",
-  "Move to recycle bin",
-  "Delete permanently",
-  "Refresh folder",
-  "Copy path",
-  "Reveal in Explorer"
+  'label: "预览"',
+  'label: "用默认应用打开"',
+  'label: "重命名…"',
+  'label: "移动到…"',
+  'label: "移入回收站"',
+  'label: shiftKey ? "永久删除"',
+  'label: "刷新文件夹"',
+  'label: "重新扫描根目录"',
+  'label: "从资源库移除…"',
+  'label: "复制路径"',
+  'label: "在资源管理器中打开"',
+  'label: "在资源管理器中定位"'
 ]) {
   if (!app.includes(value) && !contextMenu.includes(value)) {
     fail(`context menu must expose Explorer-style management coverage: missing ${value}`);
