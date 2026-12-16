@@ -298,7 +298,13 @@ const fullBridge = {
   sessionToken: readArg("--mangoo-session-token="),
   notifyShellReady: () => ipcRenderer.invoke("mangoo:shell-ready"),
   pickFolder: (request) => ipcRenderer.invoke("mangoo:pick-folder", request),
-  ...(windowRole === "main" ? { chooseCatalog: () => ipcRenderer.invoke("mangoo:choose-catalog") } : {}),
+  ...(windowRole === "main" ? {
+    chooseCatalog: () => ipcRenderer.invoke("mangoo:choose-catalog"),
+    webPreview: {
+      request: (request) => ipcRenderer.invoke("mangoo:web-preview", request),
+      subscribe: (listener) => subscribe("mangoo:web-preview-state", listener)
+    }
+  } : {}),
   diagnostics: () => ipcRenderer.invoke("mangoo:diagnostics"),
   openSettingsWindow: () => ipcRenderer.invoke("mangoo:open-settings-window"),
   closeSettingsWindow: () => ipcRenderer.invoke("mangoo:close-settings-window"),

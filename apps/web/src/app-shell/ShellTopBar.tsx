@@ -59,6 +59,7 @@ interface LibraryTitlebarToolbarProps {
 }
 
 interface PreviewTitlebarToolbarProps {
+  supportsZoom?: boolean;
   canGoNext: boolean;
   canGoPrevious: boolean;
   mode: PreviewViewMode;
@@ -316,6 +317,7 @@ export function LibraryTitlebarToolbar({
 }
 
 export function PreviewTitlebarToolbar({
+  supportsZoom = true,
   canGoNext,
   canGoPrevious,
   mode,
@@ -380,7 +382,7 @@ export function PreviewTitlebarToolbar({
         >
           <ChevronRight aria-hidden="true" size={16} />
         </LiquidGlassButton>
-        <LiquidGlassButton
+        {supportsZoom && <LiquidGlassButton
           aria-label={modeAction}
           aria-pressed={mode === "actual"}
           active={mode === "actual"}
@@ -392,10 +394,10 @@ export function PreviewTitlebarToolbar({
           type="button"
         >
           <ModeIcon aria-hidden="true" size={15} />
-        </LiquidGlassButton>
+        </LiquidGlassButton>}
       </div>
       <div
-        aria-label={`${selectedName}, ${previewScale}`}
+        aria-label={supportsZoom ? `${selectedName}, ${previewScale}` : selectedName}
         className="titlebar-workspace-summary titlebar-preview-summary titlebar-preview-title"
         title={selectedName}
       >

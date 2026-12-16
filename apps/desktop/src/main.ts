@@ -1,4 +1,5 @@
 import { resolveLibraryCreationPaths } from "./library-creation-paths.js";
+import { WebPreviewHost } from "./web-preview.js";
 import type { ResolveLibraryCreationPathsRequest } from "@mangoo/notification-contract";
 import {
   app,
@@ -106,6 +107,7 @@ import {
 } from "./startup-logging.js";
 
 let mainWindow: BrowserWindow | null = null;
+let webPreview: WebPreviewHost | null = null;
 const oauthReturnFocusEntitlements = new OAuthReturnFocusEntitlements();
 const oauthReturnFocusNavigationEpochs = new Map<number, number>();
 const oauthReturnFocusTrackedSenders = new Set<number>();
@@ -647,6 +649,12 @@ ipcMain.handle("mangoo:window-end-drag", (event) => {
   if (!window || activeWindowDrag?.windowId !== window.id) return false;
   activeWindowDrag = null;
   return true;
+});
+
+ipcMain.handle("mangoo:web-preview", (event, request: unknown) => {
+  requireDesktopIpcAccess(event, "mangoo:web-preview");
+  if (event.senderFrame !== event.sender.mainFrame) return false;
+  return webPreview?.handle(request) ?? false;
 });
 
 ipcMain.handle("mangoo:shell-reveal-path", async (event, targetPath: string) => {
@@ -1233,6 +1241,16 @@ async function createWindow(): Promise<void> {
     }
   });
   const window = mainWindow;
+  const preview = new WebPreviewHost(window, session.baseUrl);
+  webPreview = preview;
+  window.webContents.on("render-process-gone", () => preview.close());
+  window.webContents.on("did-start-navigation", (_event, _url, inPlace, isMainFrame) => {
+    if (!inPlace && isMainFrame) preview.close();
+  });
+  window.on("closed", () => {
+    preview.close();
+    if (webPreview === preview) webPreview = null;
+  });
   window.webContents.on("will-frame-navigate", (event) => {
     // Notebook pages may run their own inline scripts in an opaque iframe.
     // Keep user-authored documents inside the local preview on navigation.

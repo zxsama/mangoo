@@ -1,0 +1,91 @@
+.document-preview {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  margin: 8px 12px 46px;
+  border-radius: var(--radius-content);
+  background: #171e29;
+  color: #e4eaf3;
+  overflow: hidden;
+  user-select: text;
+  container-type: inline-size;
+}
+
+.document-preview-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  gap: 10px;
+  flex: 1;
+  color: #bac6d4;
+  font-size: 13px;
+}
+
+.document-preview-bar,
+.document-preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.document-preview-bar {
+  min-height: 42px;
+  padding: 0 10px 0 14px;
+  gap: 10px;
+  font-size: 12px;
+  color: #b3c1d3;
+  background: #212b39;
+  user-select: none;
+}
+
+.document-preview-bar strong { color: #e3ecf8; font-weight: 600; }
+.document-preview-actions { flex: none; margin-left: auto; gap: 3px; }
+.document-preview-bar button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 7px;
+  gap: 5px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+.document-preview-bar button[aria-pressed="true"] { color: var(--accent-fill); background: var(--accent-muted); }
+.document-address { min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; user-select: text; }
+.web-preview-external { display: inline-flex; align-items: center; gap: 5px; color: #a2dce8; text-decoration: none; padding: 6px; border-radius: 6px; }
+.document-web-frame { flex: 1; width: 100%; border: 0; min-height: 0; background: #fff; }
+.source-truncated { color: #f4c38c; }
+.source-preview { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.source-preview-editor { min-height: 0; flex: 1; }
+.source-preview-editor .cm-editor { height: 100%; font-size: 14px; outline: none; }
+.source-preview-editor .cm-editor.cm-focused { outline: none; }
+.source-preview-editor .cm-scroller {
+  font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+  line-height: 1.65;
+  overscroll-behavior: contain;
+  scrollbar-color: #526177 transparent;
+  scrollbar-width: thin;
+}
+.source-preview-editor .cm-content { padding: 14px 0 30px; }
+.source-preview-editor .cm-line { padding: 0 18px; }
+.source-preview-editor .cm-gutters { background: #171e29; color: #8190a4; border-right: 1px solid #2b3544; }
+.source-preview-editor .cm-lineNumbers .cm-gutterElement { min-width: 44px; padding: 0 10px; }
+.source-preview-editor .cm-selectionBackground,
+.source-preview-editor ::selection { background: #375478; }
+.source-preview-editor .cm-panels { background: #202938; color: #dce6f3; }
+.source-preview-editor .cm-search { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; }
+.source-preview-editor .cm-search button, .source-preview-editor .cm-textfield {
+  color: inherit;
+  font: inherit;
+  background: #313f54;
+  border: 0;
+  border-radius: 5px;
+  padding: 3px 7px;
+}
+.source-preview-editor .cm-searchMatch { background: #77592e; }
+.source-preview-editor .cm-searchMatch-selected { background: #955a35; }
+
+@container (max-width: 420px) {
+  .source-encoding, .document-preview-bar > svg, .document-preview-actions button > span { display: none; }
+  .document-preview-bar { gap: 5px; padding-inline: 8px; }
+}

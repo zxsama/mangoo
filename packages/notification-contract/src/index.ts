@@ -221,6 +221,23 @@ export interface ManagedRootSettingsIntent {
 
 export type NotificationWindowIntent = NotificationLogWindowIntent | ManagedRootSettingsIntent;
 
+export type WebPreviewRequest =
+  | { id: string; action: "open"; url: string }
+  | { id: string; action: "layout"; bounds: { x: number; y: number; width: number; height: number } | null }
+  | { id: string; action: "close" | "back" | "reload" | "external" };
+
+export interface WebPreviewState {
+  id: string;
+  url: string;
+  canGoBack: boolean;
+  status: "loading" | "ready" | "failed" | "escape";
+}
+
+export interface DesktopWebPreview {
+  request: (action: WebPreviewRequest) => Promise<boolean>;
+  subscribe: (listener: (state: WebPreviewState) => void) => () => void;
+}
+
 export interface DesktopFolderPickerRequest {
   readonly libraryUuid: string;
   readonly rootUuid: string | null;

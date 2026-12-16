@@ -11,6 +11,7 @@ import type {
   LibraryCreationPaths,
   ResolveLibraryCreationPathsRequest,
   DesktopNotificationsBridge,
+  DesktopWebPreview,
   DesktopFolderPickerRequest,
   MediaFocusCommand,
   MediaFocusCancellation,
@@ -117,6 +118,7 @@ export interface MangooDesktopBridge {
   ) => Promise<DesktopSecondaryWindowRevealResult | false>;
   pickFolder?: (request?: DesktopFolderPickerRequest) => Promise<string | null>;
   chooseCatalog?: () => Promise<string | null>;
+  webPreview?: DesktopWebPreview;
   diagnostics?: () => Promise<DesktopDiagnostics>;
   openSettingsWindow?: () => Promise<boolean>;
   closeSettingsWindow?: () => Promise<boolean>;

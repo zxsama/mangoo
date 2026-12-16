@@ -30,7 +30,7 @@ const COMMON_WINDOW_CHANNELS = new Set([
   "mangoo:window-drag-move",
   "mangoo:window-end-drag"
 ]);
-const MAIN_ONLY_CHANNELS = new Set(["mangoo:shell-ready", "mangoo:choose-catalog"]);
+const MAIN_ONLY_CHANNELS = new Set(["mangoo:shell-ready", "mangoo:choose-catalog", "mangoo:web-preview"]);
 const SETTINGS_ONLY_CHANNELS = new Set(["mangoo:get-keep-acrylic-when-inactive", "mangoo:set-keep-acrylic-when-inactive"]);
 const LIBRARY_MANAGEMENT_CHANNELS = new Set(["mangoo:resolve-library-creation-paths", "mangoo:library-context-settled"]);
 const PRIVILEGED_CHANNELS = new Set([

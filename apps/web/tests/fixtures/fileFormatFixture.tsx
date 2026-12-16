@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import type { MediaRecord, ThumbnailResponse } from "../../src/core/types";
 import { MediaGrid } from "../../src/features/media-grid/MediaGrid";
 import { MediaPreview } from "../../src/features/preview/MediaPreview";
+import { CentralPreviewStage } from "../../src/features/preview/CentralPreviewStage";
 import { PreviewScrubberBar } from "../../src/features/preview/PreviewScrubberBar";
 import { PreviewTitlebarToolbar } from "../../src/app-shell/ShellTopBar";
 import { PreviewPanel } from "../../src/features/preview/PreviewPanel";
@@ -280,6 +281,57 @@ async function verifyPreviewControls() {
   ensure(visits.join() === "100,0,10,1", "scrubber keyboard positions use absolute indices");
 }
 
+async function verifyDocuments() {
+  const priorFetch = window.fetch;
+  const data = [
+    { name: "example.ts", text: 'const title: string = "中文";' },
+    { name: "index.html", text: '<h1>你好</h1><script>parent.alert(1)</script><form><input></form><img onerror="alert(2)">' },
+    { name: "invalid.url", text: "[InternetShortcut]\nURL=file:///invalid" }
+  ];
+  let settled = 0, closed = 0;
+  const waitFor = async (check: () => boolean, message: string) => {
+    for (let i = 0; i < 300 && !check(); i++) await act(async () => { await delay(20); });
+    ensure(check(), message);
+  };
+  window.fetch = async input => {
+    const match = /media\/(\d+)\/text-preview$/.exec(String(input));
+    ensure(match, "documents only use the bounded text endpoint");
+    return Response.json({ text: data[Number(match[1]) - 100].text, encoding: "UTF-8", truncated: false });
+  };
+  const show = async (index: number) => {
+    const item = { ...file, id: index + 100, name: data[index].name, ext: "." + data[index].name.split(".").at(-1) };
+    await act(async () => root.render(<div style={{ width: 610, height: 420 }}>
+      <CentralPreviewStage selectedMedia={item} onClosePreview={() => closed++} onPreviewMediaSettled={id => { settled = id; }}
+        onPreviewPrevious={() => {}} onPreviewNext={() => {}} initialViewState={{ scale: 1, mode: "actual" }}
+        onViewStateChange={() => {}} onCommandChange={() => {}} onScrubTo={() => {}} onToggleScrubberPinned={() => {}}
+        scrubberCurrent={index + 1} scrubberSource={{ mediaSlots: new Map(), thumbnailStatesByMediaId: {}, requestMediaWindow: () => {} }}
+        scrubberPinned={false} scrubberTotal={data.length} />
+    </div>));
+    await waitFor(() => settled === item.id, "document navigation settled");
+  };
+  try {
+    await show(0);
+    await waitFor(() => document.querySelector(".source-preview strong")?.textContent === "TypeScript"
+      && !!document.querySelector(".cm-line span"), "TypeScript grammar highlights syntax");
+    ensure(document.querySelector(".cm-content")?.getAttribute("contenteditable") === "false", "read-only source");
+    ensure(document.querySelector(".cm-line")?.textContent === data[0].text, "source preserves Unicode");
+    await act(async () => document.querySelector<HTMLButtonElement>('.document-preview button[aria-label="查找"]')!.click());
+    ensure(document.querySelector(".cm-search input"), "search panel opens");
+    await show(1);
+    await waitFor(() => !!document.querySelector(".document-web-frame"), "local HTML renders");
+    const frame = document.querySelector<HTMLIFrameElement>(".document-web-frame")!;
+    ensure(frame.getAttribute("sandbox") === "" && frame.srcdoc.includes("你好") &&
+      !/<script|onerror|<form/i.test(frame.srcdoc) && frame.srcdoc.includes("default-src 'none'"), "local page is inert");
+    await act(async () => document.querySelector<HTMLButtonElement>(".document-preview-actions button")!.click());
+    await waitFor(() => !!document.querySelector(".cm-line"), "local page can toggle source");
+    await show(2);
+    await waitFor(() => !!document.querySelector(".cm-line"), "unusable shortcut falls back to source");
+    ensure(!document.querySelector("iframe"), "unsupported protocols never navigate");
+    await act(async () => { document.querySelector(".cm-content")!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" })); });
+    ensure(closed === 1, "Escape closes document preview");
+  } finally { window.fetch = priorFetch; }
+}
+
 async function run() {
   const modes: string[] = [];
   try {
@@ -339,6 +391,7 @@ async function run() {
     ensure(requested.filter((url) => url.includes("/preview")).length === previewRequests, "thumbnail polling retains decoded preview bytes");
     await requestOriginalPreviewBlob({ ...changed, presentation: { ...changed.presentation, generation: 3 } });
     ensure(requested.filter((url) => url.includes("/preview")).length === previewRequests + 1, "decoder generation changes invalidate decoded preview bytes");
+    await verifyDocuments();
     await verifyInspectorBadgeGeometry();
     await verifyPresentationInvalidation();
     Reflect.set(state, "__overlayLifecycleResult", { ok: true, modes, selected, opened, located, requests: requested.length, presentationInvalidation: true, badgeGeometry: true });

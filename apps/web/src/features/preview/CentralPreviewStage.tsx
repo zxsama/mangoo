@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -14,6 +16,7 @@ import {
   useShortcutBindings
 } from "../shortcuts/shortcutBindings";
 import { MediaPreview } from "./MediaPreview";
+import { documentKind } from "../media-grid/fileFormat";
 import { PreviewScrubberBar, type ScrubberSource } from "./PreviewScrubberBar";
 import { SCRUBBER_REVEAL_BAND_PX } from "./previewScrubber";
 import { MediaLoadingIndicator, MediaLoadingRing } from "../loading/MediaLoadingRing";
@@ -32,6 +35,8 @@ import {
   pointerDisplacement,
   pointerDistance
 } from "./previewPointerGesture";
+
+const DocumentPreview = lazy(() => import("./DocumentPreview"));
 
 interface CentralPreviewStageProps {
   selectedMedia: MediaRecord;
@@ -83,6 +88,7 @@ export function CentralPreviewStage({
   scrubberTotal
 }: CentralPreviewStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const documentType = documentKind(selectedMedia);
   // Drives the scrubber's auto-reveal: true while the pointer is within the
   // reveal band across the bottom of the stage.
   const [pointerNearBottom, setPointerNearBottom] = useState(false);
@@ -511,7 +517,7 @@ export function CentralPreviewStage({
     if (!stage) return undefined;
     stage.addEventListener("wheel", onPreviewWheel, { passive: false });
     return () => stage.removeEventListener("wheel", onPreviewWheel);
-  }, [onPreviewWheel]);
+  }, [onPreviewWheel, documentType]);
 
   useEffect(() => {
     return () => {
@@ -707,6 +713,12 @@ export function CentralPreviewStage({
           const rect = event.currentTarget.getBoundingClientRect();
           setPointerNearBottom(event.clientY >= rect.bottom - SCRUBBER_REVEAL_BAND_PX);
         }}>
+        {documentType ? (
+          <Suspense fallback={<MediaLoadingRing />}>
+            <DocumentPreview key={`${selectedMedia.id}:${selectedMedia.contentVersion}`} file={selectedMedia}
+              onReady={handleMediaReady} onClose={onClosePreview} />
+          </Suspense>
+        ) : (
         <div
           aria-label={`Preview media for ${selectedMedia.name}`}
           className="central-preview-viewport"
@@ -748,6 +760,7 @@ export function CentralPreviewStage({
             <MediaLoadingRing />
           </MediaLoadingIndicator>
         </div>
+        )}
         {isVideo ? (
           <VideoPlaybackControls
             disabled={!videoElement}

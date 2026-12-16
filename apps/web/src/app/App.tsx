@@ -14,6 +14,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import type { FolderRecord, MediaRecord, RootRecord } from "@mangoo/core-client";
 import type { MediaFocusCommand, NotificationWindowIntent } from "@mangoo/notification-contract";
 import { AppShell } from "../app-shell/AppShell";
+import { documentKind } from "../features/media-grid/fileFormat";
 import { useOverlayScrollbars } from "../app-shell/useOverlayScrollbars";
 import { useShellNotificationOverlay } from "../app-shell/useShellNotificationOverlay";
 import {
@@ -958,8 +959,10 @@ export function App() {
       />
     ) : undefined;
     if (previewOpen && library.selectedMedia) {
+      const supportsZoom = !documentKind(library.selectedMedia);
       return (
         <PreviewTitlebarToolbar
+          supportsZoom={supportsZoom}
           canGoNext={canPreviewNext}
           canGoPrevious={canPreviewPrevious}
           mode={previewViewState.mode}
@@ -972,7 +975,7 @@ export function App() {
           onGoPrevious={handlePreviewPrevious}
           primaryActions={primaryActions}
           onToggleActualSize={() => previewViewCommands?.toggleActualSize()}
-          renderActions={
+          renderActions={supportsZoom &&
             <PreviewRenderMenu
               channel={previewPreferences.previewChannel}
               filter={previewPreferences.previewRenderFilter}
