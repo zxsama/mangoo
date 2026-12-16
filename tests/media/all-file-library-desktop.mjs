@@ -27,7 +27,10 @@ for (const name of ["05-notes.txt", "06-code.ts", "07-archive.zip", "08-document
   await writeFile(path.join(mediaRoot, name), "Local all-file acceptance fixture\n");
 }
 await writeFile(path.join(mediaRoot, "11-empty.bin"), "");
-const expectedCount = 13;
+await writeFile(path.join(mediaRoot, "06-code.ts"), "export function count(items: string[]) {\n  return items.length;\n}\n");
+await writeFile(path.join(mediaRoot, "12-page.html"), "<!doctype html><h1>Local page</h1><script>document.title = 'untrusted'</script>");
+await mkdir(path.join(mediaRoot,"nested","第一层","第二层"), { recursive:true });
+const expectedCount = 14;
 const freePort = () => new Promise((resolve, reject) => {
   const server = net.createServer(); server.on("error", reject);
   server.listen(0, "127.0.0.1", () => { const port = server.address().port; server.close(() => resolve(port)); });
@@ -65,12 +68,13 @@ const connect = async (hash = "") => {
   const cdp = connectCdp(target.webSocketDebuggerUrl); await cdp.ready; connections.push(cdp);
   await cdp.send("Runtime.enable"); await cdp.send("Page.enable"); await cdp.send("Log.enable");
   // Observe product requests without introducing requests or changing timing.
-  await evaluate(cdp, `(() => {
+  const observeRequests = `(() => {
+    if (window.__allFileRequests) return;
     window.__allFileRequests = [];
     const original = window.fetch;
     window.fetch = function(input, init) {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, location.href);
-      const tracked = /\\/api\\/(media|plugins|roots)(\\/|$)/.test(url.pathname);
+      const tracked = /\\/api\\/(media|plugins|roots|search)(\\/|$)/.test(url.pathname);
       const entry = { at: Date.now(), path: url.pathname + url.search, method: init?.method ?? 'GET' };
       if (tracked) window.__allFileRequests.push(entry);
       return original.call(this, input, init).then(response => {
@@ -83,7 +87,8 @@ const connect = async (hash = "") => {
         return response;
       }, error => { if (tracked) entry.error = error.name; throw error; });
     };
-  })()`);
+  })()`;
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {source: observeRequests,runImmediately: true});
   return cdp;
 };
 const click = (cdp, selector) => evaluate(cdp, `(() => {const e=document.querySelector(${JSON.stringify(selector)}); if(!e || e.disabled) throw Error('Unavailable: '+${JSON.stringify(selector)}); e.click(); return true;})()`);
@@ -117,31 +122,260 @@ try {
   await wait(() => evaluate(main, `Boolean(document.querySelector(${JSON.stringify(fixtureRootSelector)}))`), "fixture root in sidebar");
   await click(main, fixtureRootSelector);
   await wait(() => evaluate(main, `Boolean(document.querySelector(${JSON.stringify(tile(unknown.id))}))`), "unknown file tile");
-  for (const [mode, label] of [["adaptive", "Adaptive"], ["waterfall", "Waterfall"], ["grid", "Grid"], ["list", "List"]]) {
-    await click(main, '.layout-menu-trigger');
-    await wait(() => evaluate(main, "Boolean(document.querySelector('#layout-root [role=option]'))"), "layout menu");
-    await evaluate(main, `([...document.querySelectorAll('#layout-root [role=option]')].find(e=>e.textContent.trim()===${JSON.stringify(label)})).click()`);
+  const rootControl = `.tree-item[data-root-id="${fixtureRoot.id}"] button.tree-disclosure`;
+  if (
+    await evaluate(
+      main,
+      `document.querySelector(${JSON.stringify(rootControl)})?.getAttribute("aria-label") === "Expand root"`
+    )
+  )
+    await click(main, rootControl);
+  for (const name of ["nested", "第一层"]) {
+    await wait(
+      () =>
+        evaluate(
+          main,
+          `[...document.querySelectorAll('.tree-name')].some(el=>el.textContent===${JSON.stringify(name)})`
+        ),
+      "visible tree row " + name,
+      6000
+    );
+    await evaluate(
+      main,
+      `(() => {
+      const row=[...document.querySelectorAll('.tree-name')].find(el=>el.textContent===${JSON.stringify(name)}).closest('.tree-item');
+      row.querySelector("button[aria-label='Expand folder']")?.click();
+    })()`
+    );
+  }
+  await wait(
+    () => evaluate(main, "[...document.querySelectorAll('.tree-name')].some(el=>el.textContent==='第二层')"),
+    "expanded tree",
+    6000
+  );
+  await delay(500);
+  await main.screenshot(path.join(directory, "expanded-tree.png"));
+  const folderFilter = async () => {
+    await click(main, '[data-titlebar-control="library-filter"]');
+    await wait(
+      () => evaluate(main, "Boolean(document.querySelector('#filter-root .filter-menu-apply'))"),
+      "filter open",
+      5000
+    );
+  };
+  const choose = async (label) =>
+    evaluate(
+      main,
+      `[...document.querySelectorAll('#filter-root .filter-menu-item')].find(el=>el.textContent.trim()===${JSON.stringify(label)}).click()`
+    );
+  const submitFilter = async () => {
+    await click(main, ".filter-menu-apply");
+    await wait(() => evaluate(main, "!document.querySelector('#filter-root')"), "filter closed", 5000);
+  };
+  const searches = () =>
+    evaluate(main, "window.__allFileRequests.filter(r=>r.path.startsWith('/api/search')).length");
+  const beforeFilter = await searches();
+  await folderFilter();
+  await choose("代码");
+  await choose("近 7 天");
+  await choose("小于 1 MB");
+  await choose("未评分");
+  await delay(380);
+  await main.screenshot(path.join(directory, "combined-filter.png"));
+  assert.equal(await searches(), beforeFilter);
+  await submitFilter();
+  const code = media.find((item) => item.name === "06-code.ts");
+  await wait(
+    () =>
+      evaluate(
+        main,
+        `document.querySelectorAll('.media-tile').length===1 && !!document.querySelector(${JSON.stringify(tile(code.id))})`
+      ),
+    "filtered TypeScript file",
+    8000
+  );
+  assert.equal(await searches(), beforeFilter + 1);
+  report.singleFilterQuery = true;
+  await folderFilter();
+  await click(main, ".filter-menu-clear");
+  await submitFilter();
+  await wait(
+    () => evaluate(main, `!!document.querySelector(${JSON.stringify(tile(unknown.id))})`),
+    "restored after filtering",
+    8000
+  );
+  const openDocument = async (file, selector) => {
+    await evaluate(
+      main,
+      `document.querySelector(${JSON.stringify(tile(file.id))}).dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))`
+    );
+    await wait(
+      () => evaluate(main, `!!document.querySelector(${JSON.stringify(selector)})`),
+      "document " + file.name,
+      8000
+    );
+    await delay(300);
+  };
+  await openDocument(code, ".source-preview .cm-line span");
+  assert.ok(await evaluate(main, "document.querySelector('.source-preview').textContent.includes('TypeScript')"));
+  await main.screenshot(path.join(directory, "code-preview.png"));
+  await escape(main);
+  await wait(() => evaluate(main, "!document.querySelector('.central-preview-overlay')"), "close code", 5000);
+  await openDocument(
+    media.find((item) => item.name === "12-page.html"),
+    ".document-preview iframe"
+  );
+  assert.ok(
+    await evaluate(main, "!document.querySelector('.document-preview iframe').srcdoc.includes('<script>')")
+  );
+  await main.screenshot(path.join(directory, "html-preview.png"));
+  await escape(main);
+  await wait(() => evaluate(main, "!document.querySelector('.central-preview-overlay')"), "close page", 5000);
+  await openDocument(
+    media.find((item) => item.name === "01-image.png"),
+    ".central-preview-stage"
+  );
+  await delay(400);
+  const stage = await evaluate(
+    main,
+    "document.querySelector('.central-preview-stage').getBoundingClientRect().toJSON()"
+  );
+  const pointer = (x, y, type = "mouseMoved", buttons = 0) =>
+    main.send("Input.dispatchMouseEvent", {
+      type,
+      x,
+      y,
+      buttons,
+      ...(type === "mouseMoved" ? { button: buttons ? "left" : "none" } : { button: "left", clickCount: 1 })
+    });
+  await pointer(stage.x + stage.width / 2, stage.bottom - 12);
+  await wait(
+    () =>
+      evaluate(main, "!!document.querySelector('[data-preview-scrubber-visible=true] .preview-scrubber-track')"),
+    "scrubber visible",
+    6000
+  );
+  await delay(400);
+  const track = await evaluate(
+    main,
+    "document.querySelector('.preview-scrubber-track').getBoundingClientRect().toJSON()"
+  );
+  const y = track.y + track.height / 2;
+  const x = track.x + track.width * 0.57;
+  await pointer(x, y);
+  await delay(450);
+  assert.ok(await evaluate(main, "Boolean(document.querySelector('.preview-scrubber-bubble'))"));
+  await main.screenshot(path.join(directory, "hover-scrubber.png"));
+  await pointer(x, y, "mousePressed", 1);
+  await pointer(track.x + track.width * 0.22, y, "mouseMoved", 1);
+  await pointer(track.x + track.width * 0.22, y, "mouseReleased");
+  await wait(
+    () =>
+      evaluate(
+        main,
+        "document.querySelector('.central-preview')?.getAttribute('aria-label')==='Preview for 03-image.webp' && document.querySelector('.preview-scrubber-track')?.getAttribute('aria-valuenow')==='4' && document.querySelector('.preview-scrubber-track')?.dataset.dragging==='false'"
+      ),
+    "scrubber settled",
+    7000
+  );
+  await delay(250);
+  await main.screenshot(path.join(directory, "scrubbed.png"));
+  await escape(main);
+  await wait(() => evaluate(main, "!document.querySelector('.central-preview-overlay')"), "close preview", 5000);
+  report.documents = ["TypeScript", "HTML"];
+  report.scrubbedTo = "03-image.webp";
+  for (const [mode, label] of [
+    ["adaptive", "Adaptive"],
+    ["waterfall", "Waterfall"],
+    ["grid", "Grid"],
+    ["list", "List"]
+  ]) {
+    await click(main, ".layout-menu-trigger");
+    await wait(
+      () => evaluate(main, "Boolean(document.querySelector('#layout-root [role=option]'))"),
+      "layout menu"
+    );
+    await evaluate(
+      main,
+      `([...document.querySelectorAll('#layout-root [role=option]')].find(e=>e.textContent.trim()===${JSON.stringify(label)})).click()`
+    );
     await wait(() => evaluate(main, `Boolean(document.querySelector('.media-tile--${mode}'))`), mode);
-    const badges = await evaluate(main, `([...document.querySelectorAll('.media-tile')].map(e=>({name:e.getAttribute('aria-label'),badge:e.querySelector('.file-format-badge')?.textContent??null})))`);
+    const thumbWidth = () =>
+      evaluate(
+        main,
+        "document.querySelector('.media-tile .media-tile-thumb-shell').getBoundingClientRect().width"
+      );
+    const bounds = await evaluate(
+      main,
+      "document.querySelector('.media-tile .media-tile-thumb-shell').getBoundingClientRect().toJSON()"
+    );
+    const wheel = (deltaY) =>
+      main.send("Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        modifiers: 2,
+        deltaX: 0,
+        deltaY,
+        x: bounds.x + bounds.width / 2,
+        y: bounds.y + bounds.height / 2
+      });
+    const startWidth = await thumbWidth();
+    await wheel(-100);
+    await wait(async () => (await thumbWidth()) > startWidth, mode + " zoom in", 3000);
+    await wheel(100);
+    await wait(async () => Math.abs((await thumbWidth()) - startWidth) < 1, mode + " zoom out", 3000);
+    const badges = await evaluate(
+      main,
+      `([...document.querySelectorAll('.media-tile')].map(e=>({name:e.getAttribute('aria-label'),badge:e.querySelector('.file-format-badge')?.textContent??null})))`
+    );
     for (const entry of badges) {
       if (/0[12]-image\./.test(entry.name)) assert.equal(entry.badge, null);
       if (entry.name.includes("09-unknown.exampletype")) assert.equal(entry.badge, "EXAMPLETYPE");
     }
     await openPreview(main, unknown.id);
-    assert.ok(await evaluate(main, "Boolean(document.querySelector('.central-preview-overlay .preview-placeholder.file-fallback .file-format-artwork'))"));
+    assert.ok(
+      await evaluate(
+        main,
+        "Boolean(document.querySelector('.central-preview-overlay .preview-placeholder.file-fallback .file-format-artwork'))"
+      )
+    );
     await main.screenshot(path.join(directory, `${mode}-unknown-preview.png`));
-    await escape(main); await wait(() => evaluate(main, `!document.querySelector('.central-preview-overlay') && Boolean(document.querySelector(${JSON.stringify(tile(unknown.id))}))`), "preview return");
-    await main.screenshot(path.join(directory, `${mode}-library.png`)); report.layouts.push(mode);
+    await escape(main);
+    await wait(
+      () =>
+        evaluate(
+          main,
+          `!document.querySelector('.central-preview-overlay') && Boolean(document.querySelector(${JSON.stringify(tile(unknown.id))}))`
+        ),
+      "preview return"
+    );
+    await main.screenshot(path.join(directory, `${mode}-library.png`));
+    report.layouts.push(mode);
   }
   await click(main, `.tree-item[data-root-id="${fixtureRoot.id}"] .tree-label`);
-  await wait(() => evaluate(main, "Boolean(document.querySelector('.subfolder-card-main[aria-label^=\"Select nested;\"]'))"), "nested folder strip");
-  await wait(() => evaluate(main, "Boolean(document.querySelector('.subfolder-card .file-format-artwork'))"), "generic folder cover");
-  await evaluate(main, "document.querySelector('.subfolder-card-main[aria-label^=\"Select nested;\"]').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))");
+  await wait(
+    () =>
+      evaluate(main, "Boolean(document.querySelector('.subfolder-card-main[aria-label^=\"Select nested;\"]'))"),
+    "nested folder strip"
+  );
+  await wait(
+    () => evaluate(main, "Boolean(document.querySelector('.subfolder-card .file-format-artwork'))"),
+    "generic folder cover"
+  );
+  await evaluate(
+    main,
+    "document.querySelector('.subfolder-card-main[aria-label^=\"Select nested;\"]').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))"
+  );
   const nested = media.find((item) => item.name === "nested-note.txt");
-  await wait(() => evaluate(main, `Boolean(document.querySelector(${JSON.stringify(tile(nested.id))}))`), "nested folder contents");
+  await wait(
+    () => evaluate(main, `Boolean(document.querySelector(${JSON.stringify(tile(nested.id))}))`),
+    "nested folder contents"
+  );
   await main.screenshot(path.join(directory, "nested-folder.png"));
   await click(main, `.tree-item[data-root-id="${fixtureRoot.id}"] .tree-label`);
-  await wait(() => evaluate(main, `Boolean(document.querySelector(${JSON.stringify(tile(decoded.id))}))`), "root return");
+  await wait(
+    () => evaluate(main, `Boolean(document.querySelector(${JSON.stringify(tile(decoded.id))}))`),
+    "root return"
+  );
   report.folderCoverAndNavigation = true;
   // Enable through the actual plugin manager, exercising cross-window invalidation.
   await evaluate(main, "window.mangooDesktop.openPluginsWindow()");
@@ -151,8 +385,8 @@ try {
   await click(manager, '[aria-label="启用插件"]');
   await wait(async () => (await api("/plugins/com.mangoo.ppm-decoder")).enabledIntent, "decoder enabled intent");
   if ((await api("/plugins/com.mangoo.ppm-decoder")).permissionRequired) {
-    await wait(() => evaluate(manager, "[...document.querySelectorAll('button')].some(e=>e.textContent.trim()==='Approve permissions'&&!e.disabled)"), "decoder permissions");
-    await evaluate(manager, "[...document.querySelectorAll('button')].find(e=>e.textContent.trim()==='Approve permissions').click()");
+    await wait(() => evaluate(manager, "[...document.querySelectorAll('button')].some(e=>e.textContent.trim()==='允许所列权限'&&!e.disabled)"), "decoder permissions");
+    await evaluate(manager, "[...document.querySelectorAll('button')].find(e=>e.textContent.trim()==='允许所列权限').click()");
   }
   await main.send("Page.bringToFront");
   await wait(() => evaluate(main, `document.querySelector(${JSON.stringify(tile(decoded.id))})?.getAttribute('data-thumb-state') === 'ready'`), "plugin content appears in existing grid", 60000);

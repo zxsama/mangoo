@@ -790,16 +790,18 @@ async function runExhaustiveSweep(client) {
   await waitFor(client, `!document.querySelector('#notifications-root')`, 10_000, "notifications popover close");
   results.push("notifications popover");
 
-  for (const label of ["Images", "Videos", "Other", "1+", "2+", "3+", "4+", "5+", "Favorites"]) {
+  for (const label of ["图片", "视频", "音频", "文档", "代码", "网页", "压缩包", "其他", "1+", "2+", "3+", "4+", "5+", "已收藏"]) {
     await ensureCompactPopoverClosed(client, "filter");
     await invokeSelector(client, '[data-titlebar-control="library-filter"]');
     await waitFor(client, `Boolean(document.querySelector('#filter-root'))`, 10_000, `filter popover ${label}`);
     await invokeContains(client, ".filter-menu-item", label);
+    await invokeSelector(client, ".filter-menu-apply");
   }
   await ensureCompactPopoverClosed(client, "filter");
   await invokeSelector(client, '[data-titlebar-control="library-filter"]');
   await waitFor(client, `Boolean(document.querySelector('#filter-root'))`, 10_000, "filter popover clear");
-  await invokeContains(client, ".filter-menu-clear", "Clear filters");
+  await invokeContains(client, ".filter-menu-clear", "重置");
+  await invokeSelector(client, ".filter-menu-apply");
   if (await evaluate(client, `Boolean(document.querySelector('#filter-root'))`)) {
     await pressKey(client, "Escape");
   }
@@ -864,14 +866,18 @@ async function runExhaustiveSweep(client) {
   await waitFor(client, `document.querySelectorAll('.media-gridcell').length > 0`, 30_000, "img2img-grids media");
   await clickSelector(client, '[data-titlebar-control="library-filter"]');
   await waitFor(client, `Boolean(document.querySelector('#filter-root'))`, 10_000, "filter open for zero-result regression");
-  await invokeContains(client, ".filter-menu-item", "Videos");
+  await invokeContains(client, ".filter-menu-item", "视频");
+  await invokeSelector(client, ".filter-menu-apply");
   await waitFor(
     client,
     `Boolean(document.querySelector('.grid-empty')) || document.querySelectorAll('.media-gridcell').length === 0`,
     10_000,
     "empty after videos filter"
   );
-  await invokeContains(client, ".filter-menu-item", "Videos");
+  await clickSelector(client, '[data-titlebar-control="library-filter"]');
+  await waitFor(client, `Boolean(document.querySelector('#filter-root'))`, 10_000, "filter open to restore results");
+  await invokeContains(client, ".filter-menu-item", "视频");
+  await invokeSelector(client, ".filter-menu-apply");
   await waitFor(client, `document.querySelectorAll('.media-gridcell').length > 0`, 20_000, "restored cells after videos filter");
   const restoredRowLefts = await evaluate(
     client,
