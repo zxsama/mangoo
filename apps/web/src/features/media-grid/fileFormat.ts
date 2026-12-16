@@ -40,6 +40,17 @@ export function documentKind(file: FormatFile): "source" | "page" | "link" | nul
   return sourceFormats.has(ext) || namedSources.has(file.name.toLowerCase()) ? "source" : null;
 }
 
+const categoryLabels: Record<FileCategory, string> = {
+  image: "图片", video: "视频", document: "文档", archive: "压缩包", code: "代码",
+  audio: "音频", font: "字体", model: "三维模型", web: "网页", file: "文件"
+};
+
+export function fileTypeLabel(file: FormatFile) {
+  const { category, extension, label } = resolveFileFormat(file);
+  const description = category === "web" && formats.links.includes(extension) ? "网页链接" : categoryLabels[category];
+  return extension ? `${description} · ${label}` : description;
+}
+
 const palette = ["#77b9fa", "#c5a0f5", "#f2919c", "#e8bb72", "#81c9b1", "#e99ed3", "#a8b8f4", "#a6c977"];
 
 /** Presentation only: these categories never decide decoder or original-read eligibility. */
@@ -49,7 +60,8 @@ export function resolveFileFormat(file: FormatFile) {
   const suffix = file.ext?.trim().replace(/^\.+/, "") || (dot > 0 ? name.slice(dot + 1) : "");
   // Control and directional formatting characters must not leak into an overlay label.
   const extension = suffix.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim().toLowerCase();
-  const category: FileCategory = file.kind === "video" ? "video" : namedSources.has(name.toLowerCase()) ? "code"
+  const category: FileCategory = file.kind === "video" || file.kind === "image" ? file.kind
+    : namedSources.has(name.toLowerCase()) ? "code"
     : byExtension.get(extension) ?? "file";
   let hash = 0;
   for (const character of extension) hash = (hash * 31 + character.codePointAt(0)!) >>> 0;

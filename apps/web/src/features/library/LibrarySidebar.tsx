@@ -234,12 +234,11 @@ function TreeFileCount({ library, selected, stored, pending }: {
   pending: boolean;
 }) {
   const useInventory = selected && library.showChildFolderContents && !library.searchActive;
-  const inventory = useInventory ? library.inventoryCount : undefined;
   const count = selected && library.showChildFolderContents && library.inventoryCount != null
     ? Math.max(stored, library.inventoryCount)
     : stored;
   const counting = useInventory && library.countingFiles;
-  const unconfirmed = count === 0 && (useInventory && library.loading || pending && inventory == null);
+  const unconfirmed = count === 0 && (pending || (useInventory && library.loading));
   if (counting || unconfirmed || !Number.isFinite(count) || count < 0) {
     return <span className="tree-media-count" aria-label="正在统计文件" title="正在统计文件">
       <svg aria-hidden="true" className="tree-count-progress" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">

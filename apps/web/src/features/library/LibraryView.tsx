@@ -517,10 +517,15 @@ export function LibraryInspectorPane({
     ? selectedFolderCoverMediaByFolderId.get(selectedFolder.id) ?? []
     : [];
   const selectedFolderCover = selectedFolderCoverMedia[0] ?? null;
+  const parentId = selectedFolder?.parentId;
+  const parentFolderName = useMemo(() => parentId == null ? undefined :
+    library.roots.find(root => root.rootFolderId === parentId)?.displayName ??
+    library.folders.find(folder => folder.id === parentId)?.name, [parentId, library.roots, library.folders]);
 
   return (
     <PreviewPanel
-      selectedFolder={library.selectedFolderInfo}
+      selectedFolder={selectedFolder}
+      parentFolderName={parentFolderName}
       selectedFolderCoverMedia={selectedFolderCoverMedia}
       selectedMedia={selectedMedia}
       showPreviewImage={!previewOpen}

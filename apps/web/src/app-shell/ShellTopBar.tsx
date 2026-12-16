@@ -304,9 +304,9 @@ export function LibraryTitlebarToolbar({
         />
       </div>
       <div className="titlebar-workspace-summary titlebar-library-summary" title={title}>
-        {mediaCount} files
-        {searchActive ? " / filtered" : ""}
-        {scanActive ? " / scanning" : ""}
+        {mediaCount.toLocaleString()} 个文件
+        {searchActive ? " · 已筛选" : ""}
+        {scanActive ? " · 扫描中" : ""}
       </div>
       <div className="titlebar-library-search no-drag" data-no-drag="true">
         <SearchBar value={q} onChange={onSetQ} />

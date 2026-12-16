@@ -160,13 +160,13 @@ export function InspectorMetadata({
       : undefined;
 
   return (
-    <section className="inspector-metadata" aria-label="Metadata editor">
+    <section className="inspector-metadata" aria-label="编辑文件信息">
       <div className="inspector-metadata-row">
-        <div className="inspector-label">Rating</div>
+        <div className="inspector-label">评分</div>
         <div
           className="rating-stars"
           role="radiogroup"
-          aria-label="Rating"
+          aria-label="评分"
           aria-busy={saving || undefined}
         >
           {STARS.map((value) => {
@@ -174,7 +174,7 @@ export function InspectorMetadata({
             return (
               <button
                 aria-checked={rating === value}
-                aria-label={`${value} star${value > 1 ? "s" : ""}${rating === value ? " (clear)" : ""}`}
+                aria-label={`${value} 星${rating === value ? "，再次点击清除评分" : ""}`}
                 className={`rating-star${active ? " rating-star-active" : ""}`}
                 key={value}
                 onClick={() => handleStarClick(value)}
@@ -191,14 +191,14 @@ export function InspectorMetadata({
               onClick={() => void onUpdate(fileId, { rating: null })}
               type="button"
             >
-              <span data-button-content>clear</span>
+              <span data-button-content>清除</span>
             </button>
           ) : null}
         </div>
       </div>
 
       <div className="inspector-metadata-row">
-        <div className="inspector-label">Favorite</div>
+        <div className="inspector-label">收藏</div>
         <button
           aria-pressed={favorite}
           className={`favorite-toggle${favorite ? " favorite-toggle-active" : ""}`}
@@ -206,15 +206,15 @@ export function InspectorMetadata({
           type="button"
         >
           <Heart size={14} weight={favorite ? "fill" : "regular"} />
-          <span>{favorite ? "Favorited" : "Favorite"}</span>
+          <span>{favorite ? "已收藏" : "收藏"}</span>
         </button>
       </div>
 
       <div className="inspector-metadata-row inspector-metadata-row-tags">
-        <div className="inspector-label">Tags</div>
+        <div className="inspector-label">标签</div>
         <div className="inspector-tag-stack">
           <div className="inspector-tag-chips">
-            {tagIds.length === 0 ? <span className="empty-hint">No tags</span> : null}
+            {tagIds.length === 0 ? <span className="empty-hint">暂无标签</span> : null}
             {tagIds.map((tagId) => {
               const tag = tagsById.get(tagId);
               if (!tag) return null;
@@ -234,7 +234,7 @@ export function InspectorMetadata({
               aria-autocomplete="list"
               aria-controls={showSuggestions ? suggestionsListId : undefined}
               aria-expanded={showSuggestions}
-              aria-label="Add tag"
+              aria-label="添加标签"
               autoComplete="off"
               className="inspector-tag-input"
               onChange={(e) => {
@@ -242,7 +242,7 @@ export function InspectorMetadata({
                 setActiveSuggestionIndex(-1);
               }}
               onKeyDown={handleTagInputKeyDown}
-              placeholder={exactMatch ? "Add tag" : "Add or create tag"}
+              placeholder={exactMatch ? "添加标签" : "添加或新建标签"}
               role="combobox"
               type="text"
               value={tagInput}
@@ -253,13 +253,13 @@ export function InspectorMetadata({
               tone="primary"
               type="button"
             >
-              {exactMatch ? "Add" : "Create"}
+              {exactMatch ? "添加" : "新建"}
             </LiquidGlassButton>
           </div>
           {showSuggestions ? (
             <LiquidGlassSurface
               as="div"
-              aria-label="Tag suggestions"
+              aria-label="建议标签"
               className="inspector-tag-suggestions"
               id={suggestionsListId}
               interactive
@@ -297,15 +297,15 @@ export function InspectorMetadata({
       </div>
 
       <div className="inspector-metadata-row inspector-metadata-row-note">
-        <div className="inspector-label">Note</div>
+        <div className="inspector-label">备注</div>
         <div className="inspector-note-stack">
           <textarea
-            aria-label="Note"
+            aria-label="备注"
             className="inspector-note"
             maxLength={2048}
             onBlur={commitNote}
             onChange={(e) => setNoteDraft(e.target.value)}
-            placeholder="Add a note about this item"
+            placeholder="添加备注"
             rows={3}
             value={noteDraft}
           />

@@ -218,6 +218,7 @@ try {
   };
   await openDocument(code, ".source-preview .cm-line span");
   assert.ok(await evaluate(main, "document.querySelector('.source-preview').textContent.includes('TypeScript')"));
+  assert.ok(await evaluate(main, "document.querySelector('.metadata-list').textContent.includes('代码 · TS')"));
   await main.screenshot(path.join(directory, "code-preview.png"));
   await escape(main);
   await wait(() => evaluate(main, "!document.querySelector('.central-preview-overlay')"), "close code", 5000);
@@ -228,6 +229,7 @@ try {
   assert.ok(
     await evaluate(main, "!document.querySelector('.document-preview iframe').srcdoc.includes('<script>')")
   );
+  assert.ok(await evaluate(main, "document.querySelector('.metadata-list').textContent.includes('网页 · HTML')"));
   await main.screenshot(path.join(directory, "html-preview.png"));
   await escape(main);
   await wait(() => evaluate(main, "!document.querySelector('.central-preview-overlay')"), "close page", 5000);

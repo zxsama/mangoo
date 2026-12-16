@@ -3528,7 +3528,7 @@ button:disabled {
 
 .metadata-list {
   display: grid;
-  grid-template-columns: 78px minmax(0, 1fr);
+  grid-template-columns: 4.5em minmax(0, 1fr);
   min-width: 0;
   max-width: 100%;
   gap: 10px 12px;
@@ -3541,9 +3541,14 @@ button:disabled {
   margin: 0;
 }
 
+.metadata-list dt {
+  color: var(--text-muted);
+}
+
 .metadata-list dd {
   overflow-wrap: anywhere;
   color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
 }
 
 .metadata-inline-spinner {
@@ -3822,10 +3827,8 @@ button:disabled {
 }
 
 .inspector-label {
-  font-size: 10.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: rgba(255, 255, 255, 0.5);
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .rating-stars {
@@ -3915,6 +3918,10 @@ button:disabled {
   min-width: 0;
   max-width: 100%;
   gap: 6px;
+}
+
+.inspector-tag-input-row .liquid-glass-button {
+  font-size: 12px;
 }
 
 .inspector-tag-input {
