@@ -295,14 +295,17 @@ pub(crate) fn materialize_truth(
                     params![revision_uuid.0.as_bytes().as_slice(),observed.0.as_bytes().as_slice()],
                 )?;
             }
-            transaction.execute(
+            let prior_heads = transaction.execute(
                 "DELETE FROM asset_content_heads WHERE asset_uuid=?1",
                 [entity],
             )?;
-            transaction.execute(
+            let current_heads = transaction.execute(
                 "INSERT INTO asset_content_heads(asset_uuid,content_revision_uuid,is_display_winner) SELECT r.asset_uuid,r.content_revision_uuid,CASE WHEN r.content_revision_uuid=(SELECT rr.content_revision_uuid FROM asset_content_revisions rr JOIN sync_events e ON e.event_uuid=rr.event_uuid WHERE rr.asset_uuid=?1 AND NOT EXISTS (SELECT 1 FROM asset_content_supersedes s WHERE s.observed_content_revision_uuid=rr.content_revision_uuid) ORDER BY e.hlc_wall_ms DESC,e.hlc_logical DESC,e.device_uuid DESC,e.actor_epoch DESC,e.actor_seq DESC,e.event_uuid DESC LIMIT 1) THEN 1 ELSE 0 END FROM asset_content_revisions r WHERE r.asset_uuid=?1 AND NOT EXISTS (SELECT 1 FROM asset_content_supersedes s WHERE s.observed_content_revision_uuid=r.content_revision_uuid)",
                 [entity],
             )?;
+            if current_heads > 1 || prior_heads > 1 || supersedes.len() > 1 {
+                persist_content_conflict(transaction, entity)?;
+            }
             rematerialize_location_projection(transaction, remote_apply)?;
         }
     }
@@ -529,8 +532,12 @@ fn rebuild_location_heads(transaction: &Transaction<'_>, entity: &[u8]) -> anyho
         [entity],
     )?;
     transaction.execute(
-        &format!("INSERT INTO sync_location_heads(entity_uuid,revision_uuid,is_display_winner) SELECT r.entity_uuid,r.revision_uuid,CASE WHEN r.revision_uuid=(SELECT rr.revision_uuid FROM sync_location_revisions rr JOIN sync_events e ON e.event_uuid=rr.event_uuid WHERE rr.entity_uuid=?1 AND NOT EXISTS (SELECT 1 FROM sync_location_supersedes s WHERE s.observed_revision_uuid=rr.revision_uuid) ORDER BY e.hlc_wall_ms DESC,e.hlc_logical DESC,e.device_uuid DESC,e.actor_epoch DESC,e.actor_seq DESC,e.event_uuid DESC LIMIT 1) THEN 1 ELSE 0 END FROM sync_location_revisions r WHERE r.entity_uuid=?1 AND NOT EXISTS (SELECT 1 FROM sync_location_supersedes s WHERE s.observed_revision_uuid=r.revision_uuid) AND NOT ({REDUNDANT_BOOTSTRAP_LOCATION})"),
-        [entity],
+        &format!("INSERT INTO sync_location_heads(entity_uuid,revision_uuid,is_display_winner) SELECT r.entity_uuid,r.revision_uuid,CASE WHEN r.revision_uuid=(SELECT rr.revision_uuid FROM sync_location_revisions rr JOIN sync_events e ON e.event_uuid=rr.event_uuid WHERE rr.entity_uuid=?1 AND NOT EXISTS (SELECT 1 FROM sync_location_supersedes s WHERE s.observed_revision_uuid=rr.revision_uuid) ORDER BY e.hlc_wall_ms DESC,e.hlc_logical DESC,e.device_uuid DESC,e.actor_epoch DESC,e.actor_seq DESC,e.event_uuid DESC LIMIT 1) THEN 1 ELSE 0 END FROM sync_location_revisions r WHERE r.entity_uuid=?1 AND NOT EXISTS (SELECT 1 FROM sync_location_supersedes s WHERE s.observed_revision_uuid=r.revision_uuid) AND NOT ({REDUNDANT_BOOTSTRAP_LOCATION})
+          AND NOT (r.revision_uuid=?2
+            AND EXISTS (SELECT 1 FROM sync_events seed WHERE seed.event_uuid=r.event_uuid AND seed.hlc_wall_ms=0 AND seed.hlc_logical=seed.actor_seq)
+            AND EXISTS (SELECT 1 FROM sync_location_revisions v WHERE v.entity_uuid=r.entity_uuid AND v.parent_uuid IS r.parent_uuid
+                         AND v.name=r.name AND v.event_uuid IS NOT NULL AND v.revision_uuid<>r.revision_uuid))"),
+        params![entity,super::persistence::deterministic_uuid(entity,b"bootstrap-location").as_bytes().as_slice()],
     )?;
     Ok(())
 }
@@ -870,6 +877,44 @@ fn materialize_legacy_location_projection(transaction: &Transaction<'_>) -> anyh
     Ok(())
 }
 
+fn persist_content_conflict(transaction: &Transaction<'_>, entity: &[u8]) -> anyhow::Result<()> {
+    let mut statement = transaction.prepare_cached(
+        "SELECT h.content_revision_uuid,r.manifest_hash FROM asset_content_heads h
+         JOIN asset_content_revisions r ON r.content_revision_uuid=h.content_revision_uuid
+         WHERE h.asset_uuid=?1 AND r.event_uuid IS NOT NULL ORDER BY h.content_revision_uuid",
+    )?;
+    let mut heads = Vec::new();
+    let mut versions = std::collections::BTreeSet::new();
+    let mut rows = statement.query([entity])?;
+    while let Some(row) = rows.next()? {
+        heads.push(uuid::Uuid::from_slice(&row.get::<_, Vec<u8>>(0)?)?);
+        versions.insert(row.get::<_, Option<Vec<u8>>>(1)?);
+    }
+    let mut key = b"content-heads".to_vec();
+    for id in &heads {
+        key.extend_from_slice(id.as_bytes());
+    }
+    let id = super::persistence::deterministic_uuid(entity, &key);
+    transaction.execute(
+        "UPDATE sync_conflicts SET state='resolved',resolved_at=?1
+         WHERE entity_uuid=?2 AND conflict_kind='content-heads' AND state='open' AND conflict_uuid<>?3",
+        params![unix_timestamp_millis(),entity,id.as_bytes().as_slice()],
+    )?;
+    if versions.len() > 1 {
+        transaction.execute(
+            "UPDATE sync_conflicts SET state='resolved',resolved_at=?1 WHERE entity_uuid=?2 AND conflict_kind='path-conflict' AND state='open'",
+            params![unix_timestamp_millis(),entity],
+        )?;
+        let details = serde_json::to_vec(&serde_json::json!({ "contentHeads": heads }))?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO sync_conflicts(conflict_uuid,entity_uuid,conflict_kind,state,details,created_at)
+             VALUES (?1,?2,'content-heads','open',?3,?4)",
+            params![id.as_bytes().as_slice(),entity,details,unix_timestamp_millis()],
+        )?;
+    }
+    Ok(())
+}
+
 fn persist_location_conflict(
     transaction: &Transaction<'_>,
     entity_uuid: super::types::EntityUuid,
@@ -1143,6 +1188,55 @@ mod tests {
         assert!(inbox.intake(a).unwrap());
         inbox.blocks.remove(&a_actor);
         assert_eq!(inbox.next_batch(&a_actor).unwrap()[0].actor_seq, 1);
+    }
+
+    #[test]
+    fn concurrent_content_is_reported_once_until_a_version_observes_both() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        db.apply_migrations().unwrap();
+        let first = RevisionUuid::new();
+        let second = RevisionUuid::new();
+        let version = |seq, revision_uuid, supersedes| {
+            event(
+                seq,
+                10,
+                Operation::SetContent {
+                    revision_uuid,
+                    manifest_id: format!("version-{seq}"),
+                    supersedes,
+                    manifest_pack_id: None,
+                    manifest_offset: None,
+                    manifest_length: None,
+                    byte_length: None,
+                    source_mtime_ms: None,
+                },
+            )
+        };
+        let one = version(1, first, Default::default());
+        db.initialize_sync_identity(
+            one.library_uuid.0,
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+        let tx = db.connection_for_fsops().unchecked_transaction().unwrap();
+        let count = || {
+            tx.query_row("SELECT count(*) FROM sync_conflicts WHERE conflict_kind='content-heads' AND state='open'",[],|row| row.get::<_,i64>(0)).unwrap()
+        };
+        apply_remote_batch(&tx, &[one]).unwrap();
+        assert_eq!(count(), 0);
+        apply_remote_batch(&tx, &[version(2, second, Default::default())]).unwrap();
+        assert_eq!(count(), 1);
+        apply_remote_batch(
+            &tx,
+            &[version(
+                3,
+                RevisionUuid::new(),
+                [first, second].into_iter().collect(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(count(), 0);
     }
 
     #[test]

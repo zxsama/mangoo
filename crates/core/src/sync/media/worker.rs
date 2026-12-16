@@ -570,7 +570,8 @@ impl MediaRestoreWorker {
             .await?;
             return Ok(true);
         }
-        if target.exists()
+        if job.content_hash == [0; 32]
+            && target.exists()
             && super::materialize::verified_matches(
                 &target,
                 manifest.byte_length,
@@ -601,6 +602,34 @@ impl MediaRestoreWorker {
                 .await?;
             return Ok(true);
         }
+        let predecessor = if target.try_exists()? {
+            let previous = policy_database
+                .as_ref()
+                .map(|db| {
+                    super::inventory::verified_predecessor(
+                        db.connection_for_fsops(),
+                        revision,
+                        &owner,
+                        &target,
+                    )
+                })
+                .transpose()?
+                .flatten();
+            if previous.is_none() {
+                self.fail(
+                    &owner,
+                    revision,
+                    "path-conflict",
+                    "target_exists",
+                    now + 60_000,
+                )
+                .await?;
+                return Ok(true);
+            }
+            previous
+        } else {
+            None
+        };
         let ranges = super::recovery::plan_ranges(&manifest)?;
         let mut additional_cache = 0u64;
         for range in &ranges {
@@ -757,15 +786,32 @@ impl MediaRestoreWorker {
                     &verified_chunks,
                     source_mtime_ms,
                     Some(staging),
+                    predecessor.as_ref(),
                     || {
                         anyhow::ensure!(!cancelled.load(Ordering::Acquire), "media work cancelled");
                         Ok(())
                     },
-                    move || {
+                    || {
+                        anyhow::ensure!(!cancelled.load(Ordering::Acquire), "media work cancelled");
                         if let (Some(database), Some(token)) =
                             (root_binding_database.as_ref(), root_binding_guard)
                         {
                             database.require_sync_root_binding_token_for_materialization(&token)?;
+                        }
+                        if let Some(previous) = predecessor.as_ref() {
+                            let database = root_binding_database
+                                .as_ref()
+                                .ok_or_else(|| anyhow::anyhow!("missing predecessor catalog"))?;
+                            let latest = super::inventory::verified_predecessor(
+                                database.connection_for_fsops(),
+                                revision,
+                                &staging_owner,
+                                &target,
+                            )?;
+                            anyhow::ensure!(
+                                latest.as_ref() == Some(previous),
+                                "stale materialization predecessor"
+                            );
                         }
                         Ok(())
                     },
@@ -798,8 +844,14 @@ impl MediaRestoreWorker {
                     .await?;
             }
             Ok(super::materialize::MaterializationResult::PathConflict(_)) => {
-                self.fail(&owner, revision, "path-conflict", "target_exists", i64::MAX)
-                    .await?;
+                self.fail(
+                    &owner,
+                    revision,
+                    "path-conflict",
+                    "target_exists",
+                    unix_timestamp_millis() + 60_000,
+                )
+                .await?;
             }
             Err(error) => {
                 if error.to_string().contains("stale root binding generation") {

@@ -698,6 +698,21 @@ impl MarkerDirectoryGuard {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn delete_pinned_child(
+        &self,
+        leaf: &std::ffi::OsStr,
+        file: &fs::File,
+    ) -> io::Result<()> {
+        self.verify_unchanged()?;
+        let current = self.open_marker(leaf, true)?;
+        if identity_from_handle(&current)? != identity_from_handle(file)? {
+            return Err(io::Error::other("path-changed"));
+        }
+        drop(current);
+        delete_handle(file)
+    }
+
     pub fn open_temporary(&self, leaf: &std::ffi::OsStr, create: bool) -> io::Result<fs::File> {
         validate_marker_leaf(leaf)?;
         #[cfg(windows)]

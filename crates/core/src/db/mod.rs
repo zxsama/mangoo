@@ -10666,7 +10666,10 @@ fn invalidate_legacy_thumbnail_import_candidate(
     Ok(())
 }
 
-fn discard_file_cache(transaction: &rusqlite::Transaction<'_>, id: i64) -> anyhow::Result<()> {
+pub(crate) fn discard_file_cache(
+    transaction: &rusqlite::Transaction<'_>,
+    id: i64,
+) -> anyhow::Result<()> {
     for sql in [
         "DELETE FROM thumb_blobs WHERE file_id=?1",
         "DELETE FROM thumbs WHERE file_id=?1",

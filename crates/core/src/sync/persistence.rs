@@ -1001,7 +1001,7 @@ fn bootstrap_projection_events(
     }
     Ok(output)
 }
-fn deterministic_uuid(namespace: &[u8], label: &[u8]) -> uuid::Uuid {
+pub(super) fn deterministic_uuid(namespace: &[u8], label: &[u8]) -> uuid::Uuid {
     let mut bytes = sha256(&[namespace, label].concat());
     bytes[6] = (bytes[6] & 0x0f) | 0x50;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;

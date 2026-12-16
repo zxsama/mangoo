@@ -1,9 +1,11 @@
 use super::format::ContentManifestV1;
+use super::inventory::VerifiedPredecessor;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::fs;
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -146,6 +148,8 @@ pub fn materialize_from_chunks(
         &output,
         manifest,
         source_mtime_ms,
+        None,
+        || Ok(()),
     )
 }
 
@@ -184,6 +188,7 @@ pub fn materialize_from_verified_ranges_with_pre_publish(
         manifest,
         chunks,
         source_mtime_ms,
+        None,
         None,
         || Ok(()),
         pre_publish,
@@ -243,7 +248,7 @@ fn create_unregistered_staging(
     })
 }
 
-pub fn materialize_from_verified_ranges_with_checks(
+pub(super) fn materialize_from_verified_ranges_with_checks(
     managed_root: &Path,
     destination_relative: &Path,
     job_id: uuid::Uuid,
@@ -251,6 +256,7 @@ pub fn materialize_from_verified_ranges_with_checks(
     chunks: &BTreeMap<[u8; 32], super::recovery::VerifiedChunkSource>,
     source_mtime_ms: Option<i64>,
     owned_staging: Option<OwnedMaterializationStaging>,
+    predecessor: Option<&VerifiedPredecessor>,
     mut check_progress: impl FnMut() -> anyhow::Result<()>,
     pre_publish: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<MaterializationResult> {
@@ -319,7 +325,6 @@ pub fn materialize_from_verified_ranges_with_checks(
     output.sync_all()?;
     crate::sync::fault::hit("media.after-materialization-sync");
     check_progress()?;
-    pre_publish()?;
     finish_materialization(
         managed_root,
         destination_relative,
@@ -327,6 +332,8 @@ pub fn materialize_from_verified_ranges_with_checks(
         &output,
         manifest,
         source_mtime_ms,
+        predecessor,
+        pre_publish,
     )
 }
 
@@ -381,6 +388,8 @@ fn finish_materialization(
     output: &File,
     manifest: &ContentManifestV1,
     source_mtime_ms: Option<i64>,
+    predecessor: Option<&VerifiedPredecessor>,
+    pre_publish: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<MaterializationResult> {
     let target = managed_root.join(destination_relative);
     let _parents = crate::sync::file_policy::pin_destination_parents(managed_root, &target)?;
@@ -398,6 +407,43 @@ fn finish_materialization(
         );
         let _ = filetime::set_file_handle_times(output, None, Some(timestamp));
     }
+    let parent =
+        crate::library_path::MarkerDirectoryGuard::open(target.parent().expect("target parent"))?;
+    let leaf = target.file_name().expect("target leaf");
+    let payload = OsStr::new("payload.partial");
+    if let Some(previous) = predecessor {
+        let mut installed = parent.open_temporary(leaf, false)?;
+        if parent.file_identity(&installed)? != previous.file_key
+            || !matches_handle(&mut installed, previous.length, previous.hash)?
+        {
+            return Ok(MaterializationResult::PathConflict(target));
+        }
+        pre_publish()?;
+        // Pin the verified old file through both no-replace renames. If a competing
+        // file wins the gap, preserve it and leave the original beside it for recovery.
+        let backup_name = format!("mangoo-recovered-{}", uuid::Uuid::now_v7().simple());
+        let backup = OsStr::new(&backup_name);
+        parent.publish(&installed, leaf, backup)?;
+        if let Err(error) = source_guard.publish_to(output, payload, &parent, leaf) {
+            if parent.publish(&installed, backup, leaf).is_err()
+                || error.kind() == std::io::ErrorKind::AlreadyExists
+            {
+                return Ok(MaterializationResult::PathConflict(target));
+            }
+            return Err(error.into());
+        }
+        #[cfg(windows)]
+        let _ = parent.delete_pinned_child(backup, &installed);
+        #[cfg(not(windows))]
+        {
+            installed.rewind()?;
+            if matches_handle(&mut installed, previous.length, previous.hash)? {
+                let _ = parent.delete_file_child_expected(backup, &previous.file_key);
+            }
+        }
+        return Ok(MaterializationResult::Published(target));
+    }
+    pre_publish()?;
     if target.exists() {
         return Ok(
             if verified_matches(
@@ -411,14 +457,7 @@ fn finish_materialization(
             },
         );
     }
-    let parent =
-        crate::library_path::MarkerDirectoryGuard::open(target.parent().expect("target parent"))?;
-    match source_guard.publish_to(
-        output,
-        std::ffi::OsStr::new("payload.partial"),
-        &parent,
-        target.file_name().expect("target leaf"),
-    ) {
+    match source_guard.publish_to(output, payload, &parent, leaf) {
         Ok(()) => Ok(MaterializationResult::Published(target)),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(
             if verified_matches(
@@ -441,6 +480,14 @@ pub(crate) fn verified_matches(
     expected_hash: [u8; 32],
 ) -> anyhow::Result<bool> {
     let (mut file, _guard) = crate::sync::file_policy::open_source(path)?;
+    matches_handle(&mut file, expected_length, expected_hash)
+}
+
+fn matches_handle(
+    file: &mut File,
+    expected_length: u64,
+    expected_hash: [u8; 32],
+) -> anyhow::Result<bool> {
     if file.metadata()?.len() != expected_length {
         return Ok(false);
     }
@@ -562,6 +609,74 @@ mod tests {
     }
 
     #[test]
+    fn remote_edit_requires_matching_bytes_identity_and_current_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("script.py");
+        fs::write(&target, b"first").unwrap();
+        let previous = VerifiedPredecessor {
+            file_key: crate::library_path::local_file_identity(&target).unwrap(),
+            length: 5,
+            hash: Sha256::digest(b"first").into(),
+        };
+        let (manifest, chunks) = manifest();
+        let range = root.path().join("verified.range");
+        fs::write(&range, b"hello").unwrap();
+        let sources = BTreeMap::from([(
+            *chunks.keys().next().unwrap(),
+            super::super::recovery::VerifiedChunkSource {
+                path: range,
+                offset: 0,
+                length: 5,
+            },
+        )]);
+        let install = |valid: bool| {
+            materialize_from_verified_ranges_with_checks(
+                root.path(),
+                Path::new("script.py"),
+                uuid::Uuid::now_v7(),
+                &manifest,
+                &sources,
+                None,
+                None,
+                Some(&previous),
+                || Ok(()),
+                || {
+                    anyhow::ensure!(valid, "stale lease");
+                    Ok(())
+                },
+            )
+        };
+        fs::write(&target, b"local").unwrap();
+        assert_eq!(
+            install(true).unwrap(),
+            MaterializationResult::PathConflict(target.clone())
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"local");
+        let moved = root.path().join("moved");
+        fs::rename(&target, &moved).unwrap();
+        fs::write(&target, b"first").unwrap();
+        assert_eq!(
+            install(true).unwrap(),
+            MaterializationResult::PathConflict(target.clone())
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        fs::remove_file(&target).unwrap();
+        fs::rename(&moved, &target).unwrap();
+        fs::write(&target, b"first").unwrap();
+        assert!(install(false)
+            .unwrap_err()
+            .to_string()
+            .contains("stale lease"));
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        assert_eq!(
+            install(true).unwrap(),
+            MaterializationResult::Published(target.clone())
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn verified_ranges_stream_into_materialization() {
         let root =
             std::env::temp_dir().join(format!("mangoo-range-materialize-{}", uuid::Uuid::now_v7()));
@@ -658,6 +773,7 @@ mod tests {
             job,
             &manifest,
             &sources,
+            None,
             None,
             None,
             || {

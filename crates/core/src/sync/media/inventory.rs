@@ -491,7 +491,7 @@ pub fn claim_materialization_job(
     );
     let transaction = connection.unchecked_transaction()?;
     let row: Option<Row> = transaction.query_row(
-        "SELECT j.content_revision_uuid,j.asset_uuid,j.destination_relpath,root.path,j.expected_length,r.source_mtime_ms,l.manifest_hash,m.content_hash,m.manifest_pack_hash,m.pack_offset,m.record_length,j.binding_epoch,j.transport_generation,j.root_uuid,j.local_binding_uuid,j.binding_generation FROM media_materialization_jobs j JOIN asset_content_revisions r ON r.content_revision_uuid=j.content_revision_uuid JOIN media_content_manifest_links l ON l.content_revision_uuid=j.content_revision_uuid JOIN media_manifests m ON m.manifest_hash=l.manifest_hash JOIN files f ON f.asset_uuid=j.asset_uuid JOIN roots root ON root.id=f.root_id WHERE j.binding_epoch=?1 AND j.transport_generation=?2 AND j.phase NOT IN ('complete','cancelled') AND COALESCE(j.next_attempt_at,0)<=?3 AND (j.owner_token IS NULL OR j.lease_expires_at<?3) AND root.path<>'sync-bootstrap' AND (j.root_uuid IS NULL OR EXISTS (SELECT 1 FROM sync_root_local_bindings b WHERE b.root_uuid=j.root_uuid AND b.local_binding_uuid=j.local_binding_uuid AND b.binding_generation=j.binding_generation AND b.state IN ('materializing','active','reconcile-required'))) ORDER BY j.priority DESC,j.updated_at,j.content_revision_uuid LIMIT 1",
+        "SELECT j.content_revision_uuid,j.asset_uuid,j.destination_relpath,root.path,j.expected_length,r.source_mtime_ms,l.manifest_hash,m.content_hash,m.manifest_pack_hash,m.pack_offset,m.record_length,j.binding_epoch,j.transport_generation,j.root_uuid,j.local_binding_uuid,j.binding_generation FROM media_materialization_jobs j JOIN asset_content_heads h ON h.asset_uuid=j.asset_uuid AND h.content_revision_uuid=j.content_revision_uuid AND h.is_display_winner=1 JOIN asset_content_revisions r ON r.content_revision_uuid=j.content_revision_uuid JOIN media_content_manifest_links l ON l.content_revision_uuid=j.content_revision_uuid JOIN media_manifests m ON m.manifest_hash=l.manifest_hash JOIN files f ON f.asset_uuid=j.asset_uuid JOIN roots root ON root.id=f.root_id WHERE j.binding_epoch=?1 AND j.transport_generation=?2 AND j.phase NOT IN ('complete','cancelled') AND COALESCE(j.next_attempt_at,0)<=?3 AND (j.owner_token IS NULL OR j.lease_expires_at<?3) AND root.path<>'sync-bootstrap' AND (j.root_uuid IS NULL OR EXISTS (SELECT 1 FROM sync_root_local_bindings b WHERE b.root_uuid=j.root_uuid AND b.local_binding_uuid=j.local_binding_uuid AND b.binding_generation=j.binding_generation AND b.state IN ('materializing','active','reconcile-required'))) ORDER BY j.priority DESC,j.updated_at,j.content_revision_uuid LIMIT 1",
         params![binding_epoch.as_bytes().as_slice(),transport_generation,now],
         |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?,row.get(12)?,row.get(13)?,row.get(14)?,row.get(15)?)),
     ).optional()?;
@@ -597,13 +597,30 @@ pub fn fail_materialization_job(
     {
         anyhow::bail!("invalid materialization failure state");
     }
-    let changed = connection.execute(
+    let transaction = connection.unchecked_transaction()?;
+    let changed = transaction.execute(
         "UPDATE media_materialization_jobs SET phase=?1,owner_token=NULL,lease_expires_at=NULL,error_code=?2,next_attempt_at=?3,updated_at=?4 WHERE content_revision_uuid=?5 AND owner_token=?6 AND (root_uuid IS NULL OR EXISTS (SELECT 1 FROM sync_root_local_bindings b WHERE b.root_uuid=media_materialization_jobs.root_uuid AND b.local_binding_uuid=media_materialization_jobs.local_binding_uuid AND b.binding_generation=media_materialization_jobs.binding_generation AND b.state IN ('materializing','active','reconcile-required')))",
         params![phase,error_code,next_attempt_at,now,revision.as_bytes().as_slice(),owner_token],
     )?;
     if changed == 0 {
-        release_materialization_job(connection, revision, owner_token)?;
+        release_materialization_job(&transaction, revision, owner_token)?;
+    } else if phase == "path-conflict" {
+        let conflict =
+            crate::sync::persistence::deterministic_uuid(revision.as_bytes(), b"local-destination");
+        transaction.execute(
+            "UPDATE sync_conflicts SET state='resolved',resolved_at=?1 WHERE state='open' AND conflict_kind='path-conflict'
+             AND entity_uuid=(SELECT asset_uuid FROM media_materialization_jobs WHERE content_revision_uuid=?2) AND conflict_uuid<>?3",
+            params![now,revision.as_bytes().as_slice(),conflict.as_bytes().as_slice()],
+        )?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO sync_conflicts(conflict_uuid,entity_uuid,conflict_kind,state,details,created_at)
+             SELECT ?1,h.asset_uuid,'path-conflict','open',?2,?3 FROM asset_content_heads h
+             WHERE h.content_revision_uuid=?4 AND h.is_display_winner=1
+             AND NOT EXISTS (SELECT 1 FROM sync_conflicts c WHERE c.state='open' AND c.entity_uuid=h.asset_uuid AND c.conflict_kind='content-heads')",
+            params![conflict.as_bytes().as_slice(),serde_json::to_vec(&serde_json::json!({"code":error_code}))?,now,revision.as_bytes().as_slice()],
+        )?;
     }
+    transaction.commit()?;
     Ok(())
 }
 
@@ -617,6 +634,63 @@ pub fn release_materialization_job(
         params![revision.as_bytes().as_slice(), owner_token],
     )?;
     Ok(())
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct VerifiedPredecessor {
+    pub file_key: String,
+    pub length: u64,
+    pub hash: [u8; 32],
+}
+
+pub(super) fn verified_predecessor(
+    connection: &Connection,
+    revision: uuid::Uuid,
+    owner: &str,
+    target: &Path,
+) -> anyhow::Result<Option<VerifiedPredecessor>> {
+    // A device may have missed intermediate edits. Only a successfully installed
+    // ancestor of the sole current version can authorize updating an existing file.
+    let row: Option<(String, String, u64, Vec<u8>)> = connection.query_row(
+        "WITH RECURSIVE ancestors(id) AS (
+           SELECT observed_content_revision_uuid FROM asset_content_supersedes WHERE content_revision_uuid=?1
+           UNION
+           SELECT s.observed_content_revision_uuid FROM asset_content_supersedes s JOIN ancestors a ON a.id=s.content_revision_uuid
+         )
+         SELECT f.file_key,i.last_path,m.byte_length,m.content_hash
+           FROM media_materialization_jobs j
+           JOIN sync_local_state state ON state.singleton=1 AND state.active_binding_epoch=j.binding_epoch
+           JOIN asset_content_heads h ON h.asset_uuid=j.asset_uuid AND h.content_revision_uuid=j.content_revision_uuid
+           JOIN files f ON f.asset_uuid=j.asset_uuid AND f.status='active'
+           JOIN sync_local_file_identities i ON i.asset_uuid=f.asset_uuid AND i.file_identity=CAST(f.file_key AS BLOB)
+           JOIN media_materialization_jobs old ON old.asset_uuid=j.asset_uuid AND old.content_revision_uuid IN ancestors
+           JOIN media_content_manifest_links l ON l.content_revision_uuid=old.content_revision_uuid
+           JOIN media_manifests m ON m.manifest_hash=l.manifest_hash
+          WHERE j.content_revision_uuid=?1 AND j.owner_token=?2 AND h.is_display_winner=1
+            AND old.phase='complete' AND old.destination_relpath=j.destination_relpath
+            AND old.binding_epoch=j.binding_epoch AND old.transport_generation=j.transport_generation
+            AND old.root_uuid IS j.root_uuid AND old.local_binding_uuid IS j.local_binding_uuid
+            AND old.binding_generation IS j.binding_generation
+            AND m.content_hash=i.content_fingerprint AND m.content_hash<>zeroblob(32) AND m.byte_length=old.expected_length
+            AND NOT EXISTS (SELECT 1 FROM asset_content_heads other WHERE other.asset_uuid=j.asset_uuid AND other.content_revision_uuid<>?1)
+            AND NOT EXISTS (SELECT 1 FROM sync_publication_intents p WHERE p.asset_uuid=j.asset_uuid AND p.state IN ('pending-hash','pending-manifest','ready','failed'))
+          LIMIT 1",
+        params![revision.as_bytes().as_slice(), owner],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+    ).optional()?;
+    let Some((file_key, path, length, bytes)) = row else {
+        return Ok(None);
+    };
+    if Path::new(&path) != target {
+        return Ok(None);
+    }
+    Ok(Some(VerifiedPredecessor {
+        file_key,
+        length,
+        hash: bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid predecessor digest"))?,
+    }))
 }
 
 pub(super) struct MaterializedIdentity {
@@ -647,6 +721,23 @@ pub(super) fn complete_materialization_job(
     )?;
     if changed != 1 {
         anyhow::bail!("materialization job lease is stale");
+    }
+    transaction.prepare_cached(
+        "UPDATE sync_conflicts SET state='resolved',resolved_at=?1 WHERE entity_uuid=?2 AND conflict_kind='path-conflict' AND state='open'"
+    )?.execute(params![now,asset_uuid.as_bytes().as_slice()])?;
+    transaction.execute(
+        "UPDATE media_manifests SET content_hash=?1 WHERE content_hash=zeroblob(32) AND manifest_hash=(SELECT manifest_hash FROM media_content_manifest_links WHERE content_revision_uuid=?2)",
+        params![content_hash.as_slice(), revision.as_bytes().as_slice()],
+    )?;
+    let changed_file: Option<i64> = transaction.query_row(
+        "UPDATE files SET cache_revision=cache_revision+1 WHERE asset_uuid=?1 AND EXISTS (
+            SELECT 1 FROM sync_local_file_identities i WHERE i.asset_uuid=?1 AND i.content_fingerprint IS NOT ?2
+         ) RETURNING id",
+        params![asset_uuid.as_bytes().as_slice(), content_hash.as_slice()],
+        |row| row.get(0),
+    ).optional()?;
+    if let Some(id) = changed_file {
+        crate::db::discard_file_cache(&transaction, id)?;
     }
     transaction.execute(
         "UPDATE files SET status='active',size=?1,mtime=COALESCE(?2,mtime),file_key=?3 WHERE asset_uuid=?4",
@@ -848,6 +939,150 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    #[test]
+    fn path_conflicts_are_idempotent_and_close_after_successful_retry() {
+        let (database, epoch) = materialization_database();
+        let (_, revision) = materialization_candidate(&database, "Collision");
+        let conn = database.connection_for_fsops();
+        enqueue_missing_materializations(conn, epoch, 1, 1).unwrap();
+        let claim = |now| {
+            claim_materialization_job(conn, "worker", epoch, 1, now, 100)
+                .unwrap()
+                .unwrap()
+        };
+        for now in [10, 20] {
+            let _ = claim(now);
+            fail_materialization_job(
+                conn,
+                revision,
+                "worker",
+                "path-conflict",
+                "target_exists",
+                now + 10,
+                now,
+            )
+            .unwrap();
+            let open:usize = conn.query_row("SELECT count(*) FROM sync_conflicts WHERE state='open' AND conflict_kind='path-conflict'",[],|row|row.get(0)).unwrap();
+            assert_eq!(open, 1);
+        }
+        let job = claim(30);
+        complete_materialization_job(
+            conn,
+            revision,
+            job.asset_uuid,
+            "worker",
+            epoch,
+            1,
+            None,
+            3,
+            MaterializedIdentity {
+                volume_identity: vec![1],
+                file_identity: vec![2],
+                file_key: None,
+                local_path: "photo.jpg".into(),
+                transport_stream: None,
+            },
+            [8; 32],
+            31,
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row("SELECT state FROM sync_conflicts", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            "resolved"
+        );
+    }
+
+    #[test]
+    fn remote_update_requires_a_verified_ancestor_and_excludes_superseded_work() {
+        let (database, epoch) = materialization_database();
+        let (_, first) = materialization_candidate(&database, "Versions");
+        let connection = database.connection_for_fsops();
+        let enqueue = || enqueue_missing_materializations(connection, epoch, 1, 10).unwrap();
+        let claim = || {
+            claim_materialization_job(connection, "worker", epoch, 1, 20, 100)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(enqueue(), 1);
+        let initial = claim();
+        let path = Path::new("D:/Library/Versions/photo.jpg");
+        connection
+            .execute("UPDATE media_manifests SET content_hash=zeroblob(32)", [])
+            .unwrap();
+        complete_materialization_job(
+            connection,
+            first,
+            initial.asset_uuid,
+            "worker",
+            epoch,
+            1,
+            None,
+            3,
+            MaterializedIdentity {
+                volume_identity: vec![1],
+                file_identity: b"photo-id".to_vec(),
+                file_key: Some("photo-id".into()),
+                local_path: path.to_str().unwrap().to_string(),
+                transport_stream: None,
+            },
+            [8; 32],
+            21,
+        )
+        .unwrap();
+        let advance = |from: uuid::Uuid| {
+            let next = uuid::Uuid::now_v7();
+            let id = next.as_bytes().as_slice();
+            let prior = from.as_bytes().as_slice();
+            connection.execute(
+                "INSERT INTO asset_content_revisions(content_revision_uuid,asset_uuid,manifest_hash,byte_size,local_mutation_generation,created_at)
+                 SELECT ?1,asset_uuid,manifest_hash,byte_size,local_mutation_generation+1,created_at+1 FROM asset_content_revisions WHERE content_revision_uuid=?2",
+                params![id,prior],
+            ).unwrap();
+            connection.execute("INSERT INTO media_content_manifest_links(content_revision_uuid,manifest_hash,linked_at) VALUES (?1,?2,2)",params![id,[7u8;32].as_slice()]).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO asset_content_supersedes VALUES (?1,?2)",
+                    params![id, prior],
+                )
+                .unwrap();
+            connection.execute("UPDATE asset_content_heads SET content_revision_uuid=?1 WHERE content_revision_uuid=?2",params![id,prior]).unwrap();
+            assert_eq!(enqueue(), 1);
+            next
+        };
+        let middle = advance(first);
+        let latest = advance(middle);
+        assert_eq!(claim().content_revision_uuid, latest);
+        let proof =
+            |owner, target: &Path| verified_predecessor(connection, latest, owner, target).unwrap();
+        assert!(proof("other", path).is_none());
+        assert!(proof("worker", Path::new("D:/Elsewhere/photo.jpg")).is_none());
+        assert_eq!(
+            proof("worker", path).unwrap(),
+            VerifiedPredecessor {
+                file_key: "photo-id".to_owned(),
+                length: 3,
+                hash: [8; 32]
+            }
+        );
+        connection.execute("INSERT INTO asset_content_heads SELECT asset_uuid,?1,0 FROM files WHERE asset_uuid=?2",params![middle.as_bytes().as_slice(),initial.asset_uuid.as_bytes().as_slice()]).unwrap();
+        assert!(proof("worker", path).is_none());
+        connection
+            .execute(
+                "DELETE FROM asset_content_heads WHERE is_display_winner=0",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE sync_local_file_identities SET content_fingerprint=?1",
+                [[9u8; 32].as_slice()],
+            )
+            .unwrap();
+        assert!(proof("worker", path).is_none());
     }
 
     #[test]

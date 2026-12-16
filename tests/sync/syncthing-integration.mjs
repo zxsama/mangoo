@@ -275,14 +275,19 @@ try {
   );
   console.log("published");
   const b = await start("b");
-  async function restoreDevice(host, share, expected, useDesktop = false) {
+  async function restoreDevice(host, share, expected, useDesktop = false, logicalBytes) {
     const account = await configure(host, share);
     const remote = await until(
       "remote discovery",
       () => host.client.listRemoteLibraries(),
       (page) =>
         page.items.some(
-          (r) => r.libraryUuid === id && r.accountUuid === account && r.compatible && r.mediaCount === expected
+          (r) =>
+            r.libraryUuid === id &&
+            r.accountUuid === account &&
+            r.compatible &&
+            r.mediaCount === expected &&
+            (logicalBytes == null || r.logicalBytes === logicalBytes)
         ),
       90000
     );
@@ -427,12 +432,30 @@ try {
   );
   assert.equal((await b.client.getTextPreview(newCode.id)).text, codeContents);
   summary.forwardNestedFile = true;
+  const revisedCode = "print('第二次编辑')\n".repeat(21);
+  await writeFile(path.join(source, nestedFolder, codeName), revisedCode);
+  await client.enqueueScan(file.rootId);
+  await until(
+    "updated source scanned",
+    async () => (await client.listMedia()).items.find((item) => item.name === codeName),
+    (item) => item?.size === Buffer.byteLength(revisedCode)
+  );
+  await until(
+    "updated contents on receiver",
+    () =>
+      readFile(path.join(plan.contentPaths[0] ?? targetPath, nestedFolder, codeName), "utf8").catch(() => null),
+    (text) => text === revisedCode,
+    60000
+  );
+  assert.equal((await b.client.getTextPreview(newCode.id)).text, revisedCode);
+  assert.deepEqual(await readdir(path.join(plan.contentPaths[0] ?? targetPath, nestedFolder)), [codeName]);
+  summary.forwardEditedFile = true;
   const c = await start("c");
-  const third = await restoreDevice(c, sourceShare, 3);
+  const third = await restoreDevice(c, sourceShare, 3, false, Buffer.byteLength(content + saved + revisedCode));
   const restoredPath = third.plan.contentPaths[0] ?? third.targetPath;
   assert.equal(await readFile(path.join(restoredPath, filename), "utf8"), content);
   assert.equal(await readFile(path.join(restoredPath, link.name), "utf8"), saved);
-  assert.equal(await readFile(path.join(restoredPath, nestedFolder, codeName), "utf8"), codeContents);
+  assert.equal(await readFile(path.join(restoredPath, nestedFolder, codeName), "utf8"), revisedCode);
   const thirdContext = await c.client.getActiveLibrary();
   if (thirdContext.library?.libraryUuid !== id) await c.client.activateLibrary(id, thirdContext.contextRevision);
   const thirdItems = (await c.client.listMedia()).items;
@@ -443,7 +466,71 @@ try {
   assert.equal(updated.note, "另一台设备的备注");
   assert.equal(updated.favorite, true);
   assert.ok(!thirdFile.customThumbnailVersion);
+  assert.equal((await state(c)).conflictCount, 0);
+  assert.deepEqual(
+    (await c.client.listLibrarySyncConflicts(id)).items.filter((item) => item.state === "open"),
+    []
+  );
   summary.newDeviceRestore = third.plan.mediaItemsDone;
+  const localNote = path.join(plan.contentPaths[0] ?? targetPath, filename);
+  const localEdit = content.replace("Syncthing", "LocalEdit");
+  const remoteEdit = content + "export const revision = 2;\n";
+  await b.client.pauseLibrarySync(id, receiverContext.contextRevision, { operationUuid: randomUUID() });
+  await writeFile(localNote, localEdit);
+  await b.client.enqueueScan(secondFile.rootId);
+  await writeFile(path.join(source, filename), remoteEdit);
+  await client.enqueueScan(file.rootId);
+  await until(
+    "edited checkpoint file on third device",
+    () => readFile(path.join(restoredPath, filename), "utf8").catch(() => null),
+    (text) => text === remoteEdit,
+    90000
+  );
+  await b.client.resumeLibrarySync(id, receiverContext.contextRevision, { operationUuid: randomUUID() });
+  await until(
+    "receiver reports conflicting edit",
+    () => state(b),
+    (s) => s.conflictCount > 0,
+    90000
+  );
+  assert.equal(await readFile(localNote, "utf8"), localEdit);
+  assert.equal(await readFile(path.join(source, filename), "utf8"), remoteEdit);
+  const conflicts = (await b.client.listLibrarySyncConflicts(id)).items.filter((item) => item.state === "open");
+  assert.deepEqual(
+    conflicts.map((row) => row.conflictKind),
+    ["content-heads"]
+  );
+  assert.equal(conflicts[0].details.contentHeads.length, 2);
+  summary.localEditPreserved = true;
+  for (const host of [a, b, c]) {
+    await until(
+      "single conflict on " + host.tag,
+      () => state(host),
+      (s) => s.conflictCount === 1,
+      60000
+    );
+  }
+  const merged = localEdit + "export const revision = 3;\n";
+  await writeFile(localNote, merged);
+  await b.client.enqueueScan(secondFile.rootId);
+  for (const [host, folder] of [
+    [b, plan.contentPaths[0] ?? targetPath],
+    [a, source],
+    [c, restoredPath]
+  ]) {
+    await until(
+      "merged version on " + host.tag,
+      async () => ({
+        textMatches: (await readFile(path.join(folder, filename), "utf8").catch(() => null)) === merged,
+        sync: await state(host)
+      }),
+      ({ textMatches, sync }) => textMatches && sync.conflictCount === 0 && sync.pendingDownloadItems === 0,
+      90000
+    );
+    const after = await host.client.listLibrarySyncConflicts(id);
+    assert.ok(!after.items.some((row) => row.state === "open"));
+  }
+  summary.resolvedOnThreeDevices = true;
   const sharedFiles = await readdir(sourceShare, { recursive: true });
   assert.ok(!sharedFiles.some((name) => /\.sqlite(?:-|$)|\.db$|\.upload$/.test(name)));
   summary.objects = sharedFiles.filter((name) => name.endsWith(".mgo")).length;

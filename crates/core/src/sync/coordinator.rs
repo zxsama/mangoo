@@ -1468,11 +1468,14 @@ impl SyncCoordinator {
         let (metadata,metadata_bytes): (u64,u64) = connection.query_row("SELECT COUNT(*),COALESCE(SUM(length(e.payload)),0) FROM sync_outbox o JOIN sync_events e ON e.event_uuid=o.event_uuid WHERE o.state IN ('pending','sealed')",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
         let (objects,object_bytes): (u64,u64) = connection.query_row("SELECT COUNT(*),COALESCE(SUM(o.byte_length),0) FROM media_publication_objects o JOIN media_publication_jobs j ON j.intent_uuid=o.intent_uuid WHERE o.state IN ('sealed','uploading','failed') AND j.phase NOT IN ('event-published','cancelled','archived')",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
         let (capture,capture_bytes): (u64,u64) = connection.query_row("SELECT COUNT(*),COALESCE(SUM(MAX(0,COALESCE(r.byte_size,0))),0) FROM sync_publication_intents i JOIN asset_content_revisions r ON r.content_revision_uuid=i.content_revision_uuid WHERE i.state IN ('pending-hash','pending-manifest','ready','failed') AND NOT EXISTS(SELECT 1 FROM media_publication_objects o WHERE o.intent_uuid=i.intent_uuid)",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
-        let (download,download_bytes): (u64,u64) = connection.query_row("SELECT COUNT(*),COALESCE(SUM(MAX(0,expected_length-downloaded_bytes)),0) FROM media_materialization_jobs WHERE phase<>'complete'",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
-        let conflicts: u64 = connection.query_row(
-            "SELECT COUNT(*) FROM sync_conflicts WHERE state='open'",
+        let (download,download_bytes,conflicts): (u64,u64,u64) = connection.query_row(
+            "SELECT COUNT(*),COALESCE(SUM(MAX(0,j.expected_length-j.downloaded_bytes)),0),
+                    (SELECT COUNT(*) FROM sync_conflicts WHERE state='open')
+               FROM media_materialization_jobs j
+               JOIN asset_content_heads h ON h.asset_uuid=j.asset_uuid AND h.content_revision_uuid=j.content_revision_uuid AND h.is_display_winner=1
+              WHERE j.phase NOT IN ('complete','cancelled')",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         )?;
         self.registry.update_sync_pending_metrics(
             library_uuid,
@@ -1503,24 +1506,23 @@ impl SyncCoordinator {
         }
         let database = crate::db::Database::open(catalog_path)?;
         let connection = database.connection_for_fsops();
-        let (total, done, bytes_total, bytes_done): (i64, i64, i64, i64) = connection
+        let (total, done, bytes_total, bytes_done, conflicts): (u64, u64, u64, u64, u64) = connection
             .query_row(
-                "SELECT COUNT(*),COALESCE(SUM(CASE WHEN phase='complete' THEN 1 ELSE 0 END),0),COALESCE(SUM(expected_length),0),COALESCE(SUM(downloaded_bytes),0) FROM media_materialization_jobs",
+                "SELECT COUNT(*),COUNT(*) FILTER (WHERE j.phase='complete'),COALESCE(SUM(j.expected_length),0),COALESCE(SUM(j.downloaded_bytes),0),
+                        (SELECT COUNT(*) FROM sync_conflicts WHERE state='open')
+                   FROM media_materialization_jobs j
+                   JOIN asset_content_heads h ON h.asset_uuid=j.asset_uuid AND h.content_revision_uuid=j.content_revision_uuid AND h.is_display_winner=1
+                  WHERE j.phase<>'cancelled'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )?;
-        let conflicts: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM sync_conflicts WHERE state='open'",
-            [],
-            |row| row.get(0),
-        )?;
         self.registry.update_restore_progress(
             library_uuid,
-            done.max(0) as u64,
-            total.max(0) as u64,
-            bytes_done.max(0) as u64,
-            bytes_total.max(0) as u64,
-            conflicts.max(0) as u64,
+            done,
+            total,
+            bytes_done,
+            bytes_total,
+            conflicts,
         )?;
         if let Some(plan) = self.registry.restore_plan_for_library(library_uuid)? {
             let terminal = matches!(plan.state.as_str(), "complete" | "failed" | "cancelled");
