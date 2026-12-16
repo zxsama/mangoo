@@ -876,7 +876,7 @@
   font-size: 12px;
 }
 
-#library-remove-confirm {
+.library-remove-confirm {
   width: 340px;
   max-width: calc(100vw - 32px);
   padding: 16px;
@@ -884,37 +884,37 @@
   color: var(--text-soft);
 }
 
-#library-remove-confirm .overlay-dialog-header {
+.library-remove-confirm .overlay-dialog-header {
   display: grid;
   gap: 8px;
 }
 
-#library-remove-confirm .overlay-dialog-header h2,
-#library-remove-confirm .overlay-dialog-header p {
+.library-remove-confirm .overlay-dialog-header h2,
+.library-remove-confirm .overlay-dialog-header p {
   margin: 0;
 }
 
-#library-remove-confirm .overlay-dialog-header h2 {
+.library-remove-confirm .overlay-dialog-header h2 {
   color: var(--text-primary);
   font-size: 14px;
   font-weight: 600;
 }
 
-#library-remove-confirm .overlay-dialog-header p {
+.library-remove-confirm .overlay-dialog-header p {
   color: var(--text-muted);
   font-size: 12px;
   line-height: 1.5;
   white-space: pre-line;
 }
 
-#library-remove-confirm .overlay-dialog-actions {
+.library-remove-confirm .overlay-dialog-actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 14px;
 }
 
-#library-remove-confirm .overlay-dialog-actions > button:not(.liquid-glass) {
+.library-remove-confirm .overlay-dialog-actions > button:not(.liquid-glass) {
   min-height: 30px;
   padding: 6px 14px;
   border: 0;

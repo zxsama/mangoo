@@ -2301,7 +2301,7 @@ for (const selector of [
   ".overlay-surface-popover",
   ".overlay-surface-nested",
   ".library-switcher",
-  "#library-remove-confirm",
+  ".library-remove-confirm",
   ".context-menu",
   ".file-operation-dialog"
 ]) {

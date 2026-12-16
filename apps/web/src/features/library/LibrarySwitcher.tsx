@@ -81,7 +81,7 @@ function ensureDesktopMutationSucceeded(
 }
 
 export function RootRemovalDialog({ name, pending, rootId, restoreFocusRef, onCancel, onConfirm }: {
-  name: string;
+  name: string | null;
   pending: boolean;
   rootId: "library" | "file-operation";
   restoreFocusRef: RefObject<HTMLElement | null>;
@@ -89,24 +89,26 @@ export function RootRemovalDialog({ name, pending, rootId, restoreFocusRef, onCa
   onConfirm: () => Promise<void>;
 }) {
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const dialogId = rootId === "library" ? "library-remove-confirm" : "folder-remove-confirm";
   return (
     <ModalSurface
-      ariaDescribedBy="library-remove-confirm-description"
-      ariaLabelledBy="library-remove-confirm-title"
+      ariaDescribedBy={dialogId + "-description"}
+      ariaLabelledBy={dialogId + "-title"}
       busy={pending}
-      id="library-remove-confirm"
+      className="library-remove-confirm"
+      id={dialogId}
       initialFocusRef={cancelRef}
       onDismiss={() => { if (!pending) onCancel(); }}
-      open
+      open={name !== null}
       restoreFocusRef={restoreFocusRef}
       role="alertdialog"
       rootId={rootId}
     >
       <OverlayDialogHeader
         description={REMOVE_ROOT_CONFIRM.body}
-        descriptionId="library-remove-confirm-description"
-        title={REMOVE_ROOT_CONFIRM.title(name)}
-        titleId="library-remove-confirm-title"
+        descriptionId={dialogId + "-description"}
+        title={name === null ? "" : REMOVE_ROOT_CONFIRM.title(name)}
+        titleId={dialogId + "-title"}
       />
       <OverlayDialogActions>
         <LiquidGlassButton disabled={pending} onClick={onCancel} ref={cancelRef} type="button">
@@ -513,18 +515,16 @@ export function LibrarySwitcher({
         onClose={() => setAppearanceTarget(null)} onFailure={(cause) => reportFailure("library-set-icon", appearanceTarget.libraryUuid, cause)}
         open={open} restoreFocusRef={appearanceRestoreFocusRef} rootId="library"
       /> : null}
-      {removeTarget && (
-        <RootRemovalDialog
-          name={removeTarget.name}
-          pending={removePending}
-          restoreFocusRef={removeTriggerRef}
-          rootId="library"
-          onCancel={() => {
-            if (removePendingRef.current === null) dispatch({ type: "cancel-remove" });
-          }}
-          onConfirm={confirmRootRemoval}
-        />
-      )}
+      <RootRemovalDialog
+        name={removeTarget?.name ?? null}
+        pending={removePending}
+        restoreFocusRef={removeTriggerRef}
+        rootId="library"
+        onCancel={() => {
+          if (removePendingRef.current === null) dispatch({ type: "cancel-remove" });
+        }}
+        onConfirm={confirmRootRemoval}
+      />
       <ModalSurface ariaDescribedBy="library-forget-description" ariaLabelledBy="library-forget-title" busy={forgetPending} className="library-operation-dialog library-forget-dialog" id="library-forget-confirm" initialFocusRef={forgetCancelRef} onDismiss={() => { if (!forgetPendingRef.current) setForgetTarget(null); }} open={forgetTarget !== null} restoreFocusRef={forgetTriggerRef} role="alertdialog" rootId="library">
         <OverlayDialogHeader title="从列表移除资源库？" titleId="library-forget-title" />
         <OverlayDialogBody data-overlay-scroll-container>

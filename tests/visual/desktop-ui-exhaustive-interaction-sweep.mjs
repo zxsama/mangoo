@@ -1043,8 +1043,8 @@ async function runExhaustiveSweep(client) {
   assertMenuItemEnabled(rootItems, "从资源库移除", "root");
   await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "从资源库移除");
   await expectDialog(client, "从库移除");
-  await clickContains(client, "#library-remove-confirm button", "取消");
-  await waitFor(client, `!document.getElementById('library-remove-confirm')`, 10_000, "cancel removing root");
+  await clickContains(client, "#folder-remove-confirm button", "取消");
+  await waitFor(client, `!document.getElementById('folder-remove-confirm')`, 10_000, "cancel removing root");
   await openContextMenuForTreeNode(client, "outputs");
   assertMenuItemEnabled(rootItems, "打开根目录", "root");
   assertMenuItemEnabled(rootItems, "刷新文件夹", "root");

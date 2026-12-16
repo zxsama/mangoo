@@ -264,8 +264,9 @@ async function run() {
     check(pathActions.at(-1) === 'D:\\fixture', 'root path uses native Windows separators');
     await context('[data-root-id="1"]');
     await button('从资源库移除…');
-    await waitFor(() => !!document.getElementById('library-remove-confirm'), 'root removal requires confirmation');
-    await button('取消', '#library-remove-confirm button');
+    await waitFor(() => !!document.getElementById('folder-remove-confirm'), 'root removal requires confirmation');
+    await button('取消', '#folder-remove-confirm button');
+    await waitFor(() => !document.getElementById('folder-remove-confirm'), 'root removal exits after cancel');
     check(!requests.some(item => item.method === 'DELETE' && item.path.endsWith('/roots/1')), 'cancel keeps root');
     await context('[data-root-id="1"]');
     await button('图标与颜色…');

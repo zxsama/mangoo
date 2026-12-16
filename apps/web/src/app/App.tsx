@@ -218,6 +218,7 @@ export function App() {
   const { activeContextRevision, activeLibraryKind, activeLibraryId, activeLibraryName, activeLibraryIcon, activeLibraryColor } = useActiveLibraryIdentity(libraryPhase, notebookEnabled);
   const [removalRoot, setRemovalRoot] = useState<RootRecord | null>(null);
   const [removalBusy, setRemovalBusy] = useState(false);
+  const removalPendingRef = useRef(false);
   const [folderAppearance, setFolderAppearance] = useState<{
     kind: "folder" | "root"; folder: Pick<FolderRecord, "id" | "name" | "icon" | "color">; x: number; y: number; apply: LibraryState["updateFolderAppearance"];
   } | null>(null);
@@ -1150,24 +1151,26 @@ export function App() {
           onDismissContextMenu={dismissContextMenuState}
           onOpenNotificationCenter={handleOpenNotificationCenter}
         />
-        {removalRoot && (
-          <RootRemovalDialog
-            name={removalRoot.displayName}
-            rootId="file-operation"
-            pending={removalBusy}
-            restoreFocusRef={contextMenuReturnFocusRef}
-            onCancel={() => setRemovalRoot(null)}
-            onConfirm={async () => {
-              if (removalBusy) return;
-              setRemovalBusy(true);
-              try {
-                if (await library.removeRoot(removalRoot.id)) setRemovalRoot(current => current === removalRoot ? null : current);
-              } finally {
-                setRemovalBusy(false);
-              }
-            }}
-          />
-        )}
+        <RootRemovalDialog
+          name={removalRoot?.displayName ?? null}
+          rootId="file-operation"
+          pending={removalBusy}
+          restoreFocusRef={contextMenuReturnFocusRef}
+          onCancel={() => {
+            if (!removalPendingRef.current) setRemovalRoot(null);
+          }}
+          onConfirm={async () => {
+            if (!removalRoot || removalPendingRef.current) return;
+            removalPendingRef.current = true;
+            setRemovalBusy(true);
+            try {
+              if (await library.removeRoot(removalRoot.id)) setRemovalRoot(current => current === removalRoot ? null : current);
+            } finally {
+              removalPendingRef.current = false;
+              setRemovalBusy(false);
+            }
+          }}
+        />
         <LibrarySwitcher
           workspaces={workspaces.map(item => ({ id: item.id, name: item.name, selected: workspaceId === item.id, enter: () => {
             returningToLibrary.current = false;
