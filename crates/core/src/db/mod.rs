@@ -17580,10 +17580,7 @@ mod tests {
         }
         for (file, size) in files.iter().zip([256_i64, 8, 256, 4294967297]) {
             db.connection_for_fsops()
-                .execute(
-                    "UPDATE files SET size=?1 WHERE id=?2",
-                    (size, file.id),
-                )
+                .execute("UPDATE files SET size=?1 WHERE id=?2", (size, file.id))
                 .unwrap();
         }
         for (sort, expected) in [
