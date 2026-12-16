@@ -1336,6 +1336,35 @@ function buildFileItems({
 }: BuildFileItemsArgs): ContextMenuItem[] {
   const run = (action: (path: string) => Promise<boolean>) =>
     void library.runPathAction({ rootId: file.rootId, folderId: file.folderId, fileName: file.name }, action);
+  const coverItems: ContextMenuItem[] = [];
+  if (file.kind !== "image" || /\.(gif|a?png|webp|avif|jxl)$/i.test(file.name) || file.customThumbnailVersion) {
+    coverItems.push({
+      id: "choose-cover",
+      label: file.customThumbnailVersion ? "更换自定义缩略图…" : "设置自定义缩略图…",
+      icon: <ImageIcon size={14} />,
+      onSelect: () => {
+        closeMenu();
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = "image/jpeg,image/png,image/webp";
+        input.onchange = () => {
+          const image = input.files?.[0];
+          if (image) void library.setCustomThumbnail(file.id, image);
+        };
+        input.click();
+      }
+    });
+  }
+  if (file.customThumbnailVersion) {
+    coverItems.push({
+      id: "reset-cover",
+      label: "恢复自动缩略图",
+      onSelect: () => {
+        closeMenu();
+        void library.setCustomThumbnail(file.id, null);
+      }
+    });
+  }
   const viewerItems: ContextMenuItem[] = imageViewerAvailable && file.kind === "image"
     ? [{
         id: "open-image-viewer",
@@ -1368,6 +1397,7 @@ function buildFileItems({
       }
     },
     ...viewerItems,
+    ...coverItems,
     {
       id: "favorite",
       label: file.favorite ? "取消收藏" : "添加到收藏",

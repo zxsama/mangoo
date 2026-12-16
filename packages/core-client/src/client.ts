@@ -877,14 +877,16 @@ export function createCoreClient(config: CoreClientConfig) {
       requestNoContent(`/playback-sessions/${encodeURIComponent(sessionId)}`, {
         ...options, method: "DELETE", requestPriority: options.requestPriority ?? "interactive"
       }),
-    setCustomThumbnail: (fileId: number, image: Blob, options: CoreRequestOptions = {}) =>
+    setCustomThumbnail: (fileId: number, image: Blob, options: CoreRequestOptions & { contextRevision: number }) =>
       request<MediaRecord>(`/media/${fileId}/custom-thumbnail`, {
-        ...options, method: "PUT", headers: { "content-type": image.type || "application/octet-stream" },
+        method: "PUT", signal: options.signal,
+        headers: { "content-type": image.type || "application/octet-stream", "x-mangoo-context-revision": String(options.contextRevision) },
         body: image, requestPriority: options.requestPriority ?? "interactive"
       }),
-    resetCustomThumbnail: (fileId: number, options: CoreRequestOptions = {}) =>
+    resetCustomThumbnail: (fileId: number, options: CoreRequestOptions & { contextRevision: number }) =>
       request<MediaRecord>(`/media/${fileId}/custom-thumbnail`, {
-        ...options, method: "DELETE", requestPriority: options.requestPriority ?? "interactive"
+        method: "DELETE", signal: options.signal, requestPriority: options.requestPriority ?? "interactive",
+        headers: { "x-mangoo-context-revision": String(options.contextRevision) }
       }),
     getTextPreview: (fileId: number, options: CoreRequestOptions = {}) =>
       request<TextPreviewResponse>(`/media/${fileId}/text-preview`, {

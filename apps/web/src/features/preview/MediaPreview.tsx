@@ -80,7 +80,7 @@ export function MediaPreview({
   const fallbackThumbnail = useThumbnailFallbackUrl(
     source === "original" && hasLiveReadyThumbnail ? media.id : null,
     mediaContentSignature(media),
-    media.contentVersion,
+    media.customThumbnailVersion ?? media.contentVersion,
     hasLiveReadyThumbnail ? thumbnail.updatedAt : null
   );
   const fallbackUrl = fallbackThumbnail ?? previewPlaceholderUrl;
@@ -430,7 +430,7 @@ function ReadyPreviewMedia({
           signal: controller.signal
         })
       : requestThumbnailBlob(media.id, typeof versionKey === "number" ? versionKey : null, {
-          contentVersion: media.contentVersion,
+          contentVersion: media.customThumbnailVersion ?? media.contentVersion,
           requestPriority: "interactive",
           resourcePriority: "preview",
           signal: controller.signal
@@ -513,6 +513,7 @@ function ReadyPreviewMedia({
     };
   }, [
     media.contentVersion,
+    media.customThumbnailVersion,
     media.height,
     media.id,
     media.width,

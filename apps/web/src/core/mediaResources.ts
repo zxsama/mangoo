@@ -435,7 +435,7 @@ export function prefetchThumbnailBlob(
   pendingThumbnailPrefetches.add(cacheKey);
   const resourcePriority = options.resourcePriority ?? "ahead";
   void requestThumbnailBlob(mediaRecord.id, null, {
-    contentVersion: mediaRecord.contentVersion,
+    contentVersion: mediaRecord.customThumbnailVersion ?? mediaRecord.contentVersion,
     requestPriority: "resource",
     resourcePriority,
     signal: options.signal
@@ -1123,7 +1123,7 @@ async function loadSessionThumbnail(
   if (!readCachedThumbnailObjectUrl(key)) {
     try {
       const blob = await requestThumbnailBlob(media.id, null, {
-        contentVersion: media.contentVersion, resourcePriority: priority, signal
+        contentVersion: media.customThumbnailVersion ?? media.contentVersion, resourcePriority: priority, signal
       });
       if (signal.aborted || !adoptThumbnailObjectUrl(key, URL.createObjectURL(blob), blob.size)) {
         throw createAbortError();
@@ -1278,16 +1278,21 @@ export function mediaContentSignature(mediaRecord: MediaRecord): string {
   return createMediaContentSignature(mediaRecord);
 }
 
-export function mediaFileContentSignature(mediaRecord: MediaRecord): string {
+function originalFileSignature(mediaRecord: MediaRecord): string {
   const signature = [mediaRecord.id, mediaRecord.mtime, mediaRecord.size].join(":");
   return mediaRecord.contentVersion ? `${signature}:${mediaRecord.contentVersion}` : signature;
+}
+
+export function mediaFileContentSignature(mediaRecord: MediaRecord): string {
+  const source = originalFileSignature(mediaRecord);
+  return mediaRecord.customThumbnailVersion ? `${source}:${mediaRecord.customThumbnailVersion}` : source;
 }
 
 export function mediaPreviewContentSignature(mediaRecord: MediaRecord): string {
   // Decoder output may change with capabilities even when source bytes do not.
   return mediaPreviewKind(mediaRecord) === "static-thumbnail"
     ? [mediaFileContentSignature(mediaRecord), mediaRecord.presentation?.generation ?? "legacy"].join(":")
-    : mediaFileContentSignature(mediaRecord);
+    : originalFileSignature(mediaRecord);
 }
 
 function thumbnailStateRank(state: ThumbnailResponse["state"]): number {

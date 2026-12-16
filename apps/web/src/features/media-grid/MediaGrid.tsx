@@ -2498,7 +2498,7 @@ function ReadyThumbnail({
     setError(false);
 
     requestThumbnailBlob(fileId, thumbnailUpdatedAt, {
-      contentVersion: file.contentVersion,
+      contentVersion: file.customThumbnailVersion ?? file.contentVersion,
       requestPriority,
       resourcePriority
     })

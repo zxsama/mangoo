@@ -13,6 +13,7 @@ describe("REMOVE_ROOT_CONFIRM", () => {
     assert.match(REMOVE_ROOT_CONFIRM.body, /评分/);
     assert.match(REMOVE_ROOT_CONFIRM.body, /标签/);
     assert.match(REMOVE_ROOT_CONFIRM.body, /备注/);
+    assert.match(REMOVE_ROOT_CONFIRM.body, /自定义缩略图/);
     assert.match(REMOVE_ROOT_CONFIRM.body, /永久丢失|无法恢复/);
     assert.match(REMOVE_ROOT_CONFIRM.body, /磁盘.*不受影响|原文件不受影响/);
     assert.equal(REMOVE_ROOT_CONFIRM.confirmLabel, "移除");
@@ -22,8 +23,9 @@ describe("REMOVE_ROOT_CONFIRM", () => {
 
   it("keeps cancellation inside the library root and initially focuses it", () => {
     assert.match(switcherSource, /<ModalSurface[^]*initialFocusRef=\{cancelRef\}/);
-    assert.match(switcherSource, /busy=\{removePending\}/);
-    assert.match(switcherSource, /open=\{removeTarget !== null\}/);
+    assert.match(switcherSource, /busy=\{pending\}/);
+    assert.match(switcherSource, /removeTarget && \(\s*<RootRemovalDialog[^]*?pending=\{removePending\}/);
+    assert.match(switcherSource, /<RootRemovalDialog[^]*?rootId="library"[^]*?if \(removePendingRef.current === null\) dispatch\(\{ type: "cancel-remove" \}\)/);
     assert.match(switcherSource, /restoreFocusRef=\{removeTriggerRef\}/);
 
     const dialogActions = switcherSource.match(
@@ -32,7 +34,7 @@ describe("REMOVE_ROOT_CONFIRM", () => {
     assert.ok(dialogActions);
     assert.match(
       dialogActions,
-      /<LiquidGlassButton[^]*?disabled=\{removePending\}[^]*?onClick=\{\(\) => dispatch\(\{ type: "cancel-remove" \}\)\}[^]*?ref=\{cancelRef\}/,
+      /<LiquidGlassButton[^]*?disabled=\{pending\}[^]*?onClick=\{onCancel\}[^]*?ref=\{cancelRef\}/,
     );
     assert.doesNotMatch(dialogActions, /onClose/);
   });

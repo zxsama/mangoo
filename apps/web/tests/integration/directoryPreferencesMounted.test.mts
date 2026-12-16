@@ -29,6 +29,6 @@ it("directory preferences use actual App menus, ordered pages and Library fences
       });
     });
     assert.equal(result.ok, true, result.error);
-    assert.deepEqual(result.scenarios, ["paged-order-stale-load-selection", "cursor-recovery-recursion-reload-retry", "root-read-and-library-fences", "inventory-window-and-removed-selection", "actual-root-menu-offline-before-scan", "actual-sort-menu-pending-error-retry-reset", "actual-ordinary-folder-menu"]);
+    assert.deepEqual(result.scenarios, ["paged-order-stale-load-selection", "cursor-recovery-recursion-reload-retry", "root-read-and-library-fences", "inventory-window-and-removed-selection", "actual-root-menu-offline-before-scan", "actual-sort-menu-pending-error-retry-reset", "actual-ordinary-folder-menu", "actual-file-favorite-and-cover"]);
   } finally { await server.close(); }
 });

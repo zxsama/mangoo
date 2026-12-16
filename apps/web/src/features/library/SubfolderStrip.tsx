@@ -268,7 +268,7 @@ function FolderCoverPreview({
             return null;
           }
           return requestThumbnailBlob(coverMediaItem.id, thumbnail.updatedAt, {
-            contentVersion: coverMediaItem.contentVersion,
+            contentVersion: coverMediaItem.customThumbnailVersion ?? coverMediaItem.contentVersion,
             requestPriority: "resource",
             resourcePriority: "visible",
             signal: controller.signal

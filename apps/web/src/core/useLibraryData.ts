@@ -241,6 +241,7 @@ export interface LibraryState {
   applyFilters: (filters: LibraryFilters) => void;
   setSort: (sort: LibrarySort) => void;
   updateMetadata: (fileId: number, patch: UserMetadataUpdate) => Promise<void>;
+  setCustomThumbnail: (fileId: number, image: Blob | null) => Promise<boolean>;
   setFileTags: (fileId: number, tagIds: number[]) => Promise<void>;
   addFileTag: (fileId: number, tagId: number) => Promise<void>;
   removeFileTag: (fileId: number, tagId: number) => Promise<void>;
@@ -3699,6 +3700,54 @@ export function useLibraryData(
     setSearchState((current) => (current.sort === sort ? current : { ...current, sort }));
   }, []);
 
+  const patchLoadedMedia = useCallback((fileId: number, patch: Partial<MediaRecord>) => {
+    const selected = selectedMediaSnapshotRef.current;
+    if (selected?.id === fileId) selectedMediaSnapshotRef.current = { ...selected, ...patch };
+    setMedia(current => current.map(item => item.id === fileId ? { ...item, ...patch } : item));
+    setMediaSlots(current => {
+      let next: Map<number, MediaRecord> | undefined;
+      for (const [index, item] of current) {
+        if (item.id !== fileId) continue;
+        next ??= new Map(current);
+        next.set(index, { ...item, ...patch });
+      }
+      return next ?? current;
+    });
+  }, []);
+
+  const setCustomThumbnail = useCallback(async (fileId: number, image: Blob | null) => {
+    const context = libraryAdmission;
+    if (!context?.library || libraryAdmissionRef.current !== context) return false;
+    const generation = libraryRequestGenerationRef.current;
+    const attempt = createReportingAttempt();
+    try {
+      if (image && image.size > 12 * 1024 * 1024) throw new Error("缩略图不能超过 12 MB，请选择较小的图片。");
+      const options = { contextRevision: context.contextRevision };
+      const saved = image
+        ? await client.setCustomThumbnail(fileId, image, options)
+        : await client.resetCustomThumbnail(fileId, options);
+      if (generation !== libraryRequestGenerationRef.current || libraryAdmissionRef.current !== context) return false;
+      patchLoadedMedia(fileId, {
+        customThumbnailVersion: saved.customThumbnailVersion,
+        thumbnailState: saved.thumbnailState,
+        thumbnailCacheKey: saved.thumbnailCacheKey,
+        presentation: saved.presentation
+      });
+      delete thumbnailStateSignaturesByMediaIdRef.current[fileId];
+      setThumbnailStatesByMediaId(current => {
+        if (!current[fileId]) return current;
+        const next = { ...current };
+        delete next[fileId];
+        return next;
+      });
+      setPresentationRevision(revision => revision + 1);
+      return true;
+    } catch (cause) {
+      reportLibraryFailure(cause, "thumbnail-save", `file:${fileId}`, "custom-thumbnail-failed", attempt);
+      return false;
+    }
+  }, [client, createReportingAttempt, libraryAdmission, patchLoadedMedia, reportLibraryFailure]);
+
   const reflectMetadataLocally = useCallback(
     (fileId: number, patch: UserMetadataUpdate) => {
       setSelectedMetadata((current) => {
@@ -3712,20 +3761,12 @@ export function useLibraryData(
         next.updatedAt = Date.now();
         return next;
       });
-      if ("favorite" in patch && patch.favorite !== undefined) {
-        const favorite = patch.favorite;
-        setMedia((current) =>
-          current.map((item) => (item.id === fileId ? { ...item, favorite } : item))
-        );
-      }
-      if ("rating" in patch) {
-        const rating = patch.rating ?? null;
-        setMedia((current) =>
-          current.map((item) => (item.id === fileId ? { ...item, rating } : item))
-        );
-      }
+      if (patch.favorite !== undefined || "rating" in patch) patchLoadedMedia(fileId, {
+        ...(patch.favorite !== undefined ? { favorite: patch.favorite } : {}),
+        ...("rating" in patch ? { rating: patch.rating ?? null } : {})
+      });
     },
-    []
+    [patchLoadedMedia]
   );
 
   const updateMetadata = useCallback(
@@ -3733,23 +3774,27 @@ export function useLibraryData(
       const reportingAttempt = createReportingAttempt();
       const previousMetadata =
         selectedMetadata && selectedMetadata.fileId === fileId ? selectedMetadata : null;
-      const previousMediaRow = media.find((item) => item.id === fileId) ?? null;
+      const previousMediaRow = mediaByIdRef.current.get(fileId);
+      const generation = libraryRequestGenerationRef.current;
       metadataEditGenerationRef.current += 1;
       reflectMetadataLocally(fileId, patch);
       setMetadataSaving(true);
       try {
         const record = await client.updateUserMetadata(fileId, patch);
+        if (generation !== libraryRequestGenerationRef.current) return;
         reflectMetadataLocally(fileId, confirmedMetadataPatch(patch, record));
       } catch (cause) {
+        if (generation !== libraryRequestGenerationRef.current) return;
         if (previousMetadata) {
           setSelectedMetadata((current) =>
             current && current.fileId === fileId ? previousMetadata : current
           );
         }
         if (previousMediaRow) {
-          setMedia((current) =>
-            current.map((item) => (item.id === fileId ? previousMediaRow : item))
-          );
+          patchLoadedMedia(fileId, {
+            ...(patch.favorite !== undefined ? { favorite: previousMediaRow.favorite } : {}),
+            ...("rating" in patch ? { rating: previousMediaRow.rating } : {})
+          });
         }
         reportLibraryFailure(
           cause,
@@ -3765,7 +3810,7 @@ export function useLibraryData(
     [
       client,
       createReportingAttempt,
-      media,
+      patchLoadedMedia,
       reflectMetadataLocally,
       reportLibraryFailure,
       selectedMetadata
@@ -3779,23 +3824,21 @@ export function useLibraryData(
       const base = current ?? emptyUserMetadataRecord(fileId);
       return { ...base, tagIds, updatedAt: Date.now() };
     });
-    setMedia((current) =>
-      current.map((item) => (item.id === fileId ? { ...item, tagIds } : item))
-    );
-  }, []);
+    patchLoadedMedia(fileId, { tagIds });
+  }, [patchLoadedMedia]);
 
   const capturePreviousTagIds = useCallback(
     (fileId: number): number[] | null => {
       if (selectedMetadata && selectedMetadata.fileId === fileId) {
         return selectedMetadata.tagIds;
       }
-      const mediaRow = media.find((item) => item.id === fileId);
+      const mediaRow = mediaByIdRef.current.get(fileId);
       if (mediaRow && mediaRow.tagIds) {
         return [...mediaRow.tagIds];
       }
       return null;
     },
-    [media, selectedMetadata]
+    [selectedMetadata]
   );
 
   const setFileTags = useCallback(
@@ -4414,6 +4457,7 @@ export function useLibraryData(
     applyFilters,
     setSort,
     updateMetadata,
+    setCustomThumbnail,
     setFileTags,
     addFileTag,
     removeFileTag,

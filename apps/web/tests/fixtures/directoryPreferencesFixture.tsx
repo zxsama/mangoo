@@ -22,6 +22,16 @@ rows.push(...wide);
 const rules = new Map<string, DirectorySortRule>();
 const requests: Array<{ path: string; method: string; body: unknown }> = [];
 const searches: URLSearchParams[] = [];
+let showBook = false, favorite = true;
+let customVersion: string | null = null;
+const coverVersion = "a".repeat(64);
+const book = () => ({
+  id: 77, rootId: 1, folderId: 1, name: "Book.epub", ext: ".epub", kind: null, size: 435, mtime: 47,
+  contentVersion: "b".repeat(64), customThumbnailVersion: customVersion, favorite,
+  presentation: { generation: "v1", previewKind: "static-thumbnail", thumbnail: customVersion ? "available" : "unavailable" },
+  thumbnailState: customVersion ? "ready" : "unavailable"
+});
+const pixel = new Uint8Array([...atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4z8DwHwAFAAH/VscvDQAAAABJRU5ErkJggg==")].map(c => c.charCodeAt(0)));
 const focusEvents: string[] = [];
 document.addEventListener('focusin', (event) => focusEvents.push(`focus:${(event.target as HTMLElement).outerHTML.slice(0, 240)}`), true);
 window.addEventListener('blur', () => focusEvents.push('window-blur'));
@@ -53,8 +63,26 @@ window.mangooDesktop = { shell: {
 function json(body: unknown, status = 200) { return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "x-mangoo-context-revision": String(revision) } }); }
 globalThis.fetch = async (input, init) => {
   const url = new URL(String(input)), path = url.pathname, method = init?.method ?? "GET";
-  const body = init?.body ? JSON.parse(String(init.body)) : null;
+  const body = init?.body instanceof Blob ? init.body : init?.body ? JSON.parse(String(init.body)) : null;
   requests.push({ path, method, body });
+  if (showBook && path === "/api/media") return json({ items: [book()], nextCursor: null, totalCount: 1 });
+  if (path === "/api/media/77/metadata") {
+    if (method !== "GET") favorite = body.favorite;
+    return json({ fileId: 77, favorite, rating: null, tagIds: [], note: null, updatedAt: 23 });
+  }
+  if (path === "/api/media/77/custom-thumbnail") {
+    check(new Headers(init?.headers).get("x-mangoo-context-revision") === String(revision), "cover targets correct library");
+    if (method === "PUT") check(body instanceof Blob && body.type === "image/png" && body.size === pixel.length, "picked cover uploaded intact");
+    customVersion = method === "PUT" ? coverVersion : null;
+    return json(book());
+  }
+  if (path === "/api/media/77/thumbnail/blob") {
+    check(url.searchParams.get("v") === coverVersion, "thumbnail addressed by custom version");
+    return new Response(pixel, { headers: { "content-type": "image/png" } });
+  }
+  if (path === "/api/media/77/thumbnail") return json({
+    fileId: 77, state: book().thumbnailState, updatedAt: customVersion ? 10 : null, target: "grid_320"
+  });
   if (path === "/api/search") searches.push(url.searchParams);
   if (path === "/api/libraries/active") return json({ library: { libraryUuid: libraryId, name: libraryId }, contextRevision: revision, runtimeGeneration: revision });
   if (path === "/api/libraries") return json({ items: [{ libraryUuid: libraryId, name: libraryId, active: true }] });
@@ -296,7 +324,8 @@ async function run() {
     await closeMenus();
     scenarios.push('actual-sort-menu-pending-error-retry-reset');
 
-    rootRecord = { ...rootRecord, rootFolderId: 1 };
+    showBook = true;
+    rootRecord = { ...rootRecord, rootFolderId: 1, fileCount: 1 };
     mounted.unmount(); await delay(); mounted = createRoot(document.getElementById('root')!);
     mounted.render(<QueryClientProvider client={queryClient}><OverlayProvider><App /></OverlayProvider></QueryClientProvider>);
     await waitFor(() => !!document.querySelector('[data-folder-id="2"]'), 'ordinary folder appears');
@@ -309,6 +338,30 @@ async function run() {
     await button('名称降序'); await waitFor(() => rules.get('folder:2')?.order === 'name_desc', 'ordinary independent sort');
     check(!rules.has('root:1'), 'ordinary rule leaves root default');
     scenarios.push('actual-ordinary-folder-menu');
+    await closeMenus();
+    const tile = '[data-media-id="77"]';
+    await waitFor(() => !!document.querySelector(tile), 'book appears');
+    await context(tile);
+    await button('取消收藏');
+    await waitFor(() => !favorite, 'book favorite cleared');
+    await context(tile);
+    check(document.getElementById("context-menu-root")?.textContent?.includes("添加到收藏"), "windowed item reflects saved favorite");
+    const click = HTMLInputElement.prototype.click;
+    HTMLInputElement.prototype.click = function () {
+      if (this.type !== "file") return click.call(this);
+      const files = new DataTransfer();
+      files.items.add(new File([pixel], "cover.png", { type: "image/png" }));
+      this.files = files.files;
+      this.dispatchEvent(new Event("change"));
+    };
+    try { await button("设置自定义缩略图…"); }
+    finally { HTMLInputElement.prototype.click = click; }
+    const hasCover = () => !!document.querySelector<HTMLImageElement>(tile + ' img.tile-thumb-image')?.naturalWidth;
+    await waitFor(hasCover, "custom image displayed without navigating");
+    await context(tile);
+    await button("恢复自动缩略图");
+    await waitFor(() => !customVersion && !hasCover(), "fallback restored without stale cover");
+    scenarios.push('actual-file-favorite-and-cover');
     fixtureWindow.__overlayLifecycleResult = { ok: true, scenarios };
   } catch (error) {
     fixtureWindow.__overlayLifecycleResult = { ok: false, error: `${error instanceof Error ? error.stack : String(error)}\n${JSON.stringify(requests.slice(-12))}\nMenus: ${document.getElementById('directory-sort-menu')?.outerHTML ?? 'absent'}\nRootMenu: ${document.getElementById('context-menu-root')?.textContent ?? 'absent'}\n${focusEvents.slice(-12).join('\n')}` };

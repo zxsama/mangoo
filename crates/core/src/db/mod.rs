@@ -4511,11 +4511,12 @@ impl Database {
                 ) {
                     let mut items = Vec::with_capacity(ids.len());
                     if !ids.is_empty() {
-                        let sql = format!("SELECT {MEDIA_WINDOW_FIELDS}
+                        let sql = format!("SELECT {MEDIA_WINDOW_FIELDS}, user_metadata.rating, user_metadata.favorite, NULL
                             FROM json_each(?1) slots CROSS JOIN files ON files.id=slots.value
                             JOIN roots ON roots.id=files.root_id AND roots.enabled=1
                             LEFT JOIN media ON media.file_id=files.id
                             LEFT JOIN thumbs ON thumbs.file_id=files.id AND thumbs.profile='grid_320'
+                            LEFT JOIN user_metadata ON user_metadata.file_id=files.id
                             WHERE files.root_id=?2 AND files.status='active' ORDER BY slots.key");
                         let mut statement = self.connection.prepare_cached(&sql)?;
                         let rows = statement
@@ -4674,13 +4675,11 @@ impl Database {
             ""
         };
         let fields = MEDIA_WINDOW_FIELDS;
-        let (extra, metadata_join) = if search {
-            (
-                ", user_metadata.rating, user_metadata.favorite, user_metadata.note",
-                "LEFT JOIN user_metadata ON user_metadata.file_id = files.id",
-            )
+        let metadata_join = "LEFT JOIN user_metadata ON user_metadata.file_id = files.id";
+        let extra = if search {
+            ", user_metadata.rating, user_metadata.favorite, user_metadata.note"
         } else {
-            ("", "")
+            ", user_metadata.rating, user_metadata.favorite, NULL"
         };
         let thumbs_join =
             "LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'";
@@ -4699,12 +4698,7 @@ impl Database {
         };
 
         let mut statement = self.connection.prepare_cached(&sql)?;
-        let project = if search {
-            search_media_from_row
-        } else {
-            media_from_row
-        };
-        let rows = statement.query_map(params_from_iter(parameters), project)?;
+        let rows = statement.query_map(params_from_iter(parameters), media_from_row)?;
         let mut items = Vec::new();
         for row in rows {
             let mut item = row?;
@@ -4849,10 +4843,7 @@ impl Database {
              JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
              WHERE files.id = ?1 AND files.status = 'active'"
         ))?;
-        let Some(mut media) = statement
-            .query_row([file_id], search_media_from_row)
-            .optional()?
-        else {
+        let Some(mut media) = statement.query_row([file_id], media_from_row).optional()? else {
             return Ok(None);
         };
         media.tag_ids = self.list_file_tag_ids(file_id)?;
@@ -8965,7 +8956,7 @@ impl Database {
         );
 
         let mut statement = self.connection.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(parameters), search_media_from_row)?;
+        let rows = statement.query_map(params_from_iter(parameters), media_from_row)?;
         let mut items: Vec<MediaRecord> = Vec::new();
         for row in rows {
             let mut item = row?;
@@ -10239,14 +10230,6 @@ const MEDIA_WINDOW_FIELDS: &str = r#"
             thumbs.served_by, thumbs.updated_at,
             (SELECT version FROM custom_thumbnails INDEXED BY idx_custom_thumbnails_metadata WHERE file_id=files.id)"#;
 
-fn search_media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
-    let mut media = media_from_row(row)?;
-    media.rating = row.get(29)?;
-    media.favorite = row.get::<_, Option<bool>>(30)?.unwrap_or(false);
-    media.note = row.get(31)?;
-    Ok(media)
-}
-
 fn media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
     let id: i64 = row.get(0)?;
     let root_id: i64 = row.get(1)?;
@@ -10297,9 +10280,9 @@ fn media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
         preview_placeholder_format,
         thumbnail_state,
         thumbnail_cache_key,
-        rating: None,
-        favorite: false,
-        note: None,
+        rating: row.get(29)?,
+        favorite: row.get::<_, Option<bool>>(30)?.unwrap_or(false),
+        note: row.get(31)?,
         tag_ids: Vec::new(),
     })
 }
@@ -12626,6 +12609,22 @@ mod tests {
             }
         }
         database.connection.execute("INSERT INTO user_metadata(file_id,rating,favorite,note,updated_at) VALUES (?1,5,1,'fixture searchable',1)", [ids[0]]).unwrap();
+        let regular = database
+            .list_media_page(MediaPageQuery {
+                root_id: Some(root),
+                folder_id: Some(folder),
+                include_descendants: true,
+                limit: 10,
+                offset: Some(0),
+                cursor: None,
+                sort: "name_asc".into(),
+                kind: None,
+            })
+            .unwrap();
+        let favorite = regular.items.iter().find(|item| item.id == ids[0]).unwrap();
+        assert!(favorite.favorite);
+        assert_eq!(favorite.rating, Some(5));
+        assert!(favorite.note.is_none());
         database
             .connection
             .execute("INSERT INTO tags(id,name) VALUES (1,'fixture-tag')", [])
