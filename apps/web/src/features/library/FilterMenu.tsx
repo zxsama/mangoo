@@ -98,10 +98,10 @@ function FilterEditor({ value, tags, onApply }: Pick<FilterMenuProps, "value" | 
         {TYPES.map(([key, label]) => {
           const kind = key === "image" || key === "video" || key === "other" ? key : undefined;
           const list = kind ? undefined : categoryExtensions(key);
-          const active = kind ? draft.kind === kind : !!list?.length && list.join() === draft.extensions?.join();
+          const active = kind ? draft.kind === kind && !draft.extensions?.length : !!list?.length && list.join() === draft.extensions?.join();
           return <FilterChoice active={active} key={key} onClick={() => {
             setExtensionText("");
-            patch({ kind: active ? undefined : kind, extensions: active ? undefined : list });
+            patch({ kind: active ? undefined : key === "code" ? "other" : kind, extensions: active ? undefined : list });
           }}>{label}</FilterChoice>;
         })}
       </div>

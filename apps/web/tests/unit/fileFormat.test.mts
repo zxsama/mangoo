@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { resolveFileFormat } from "../../src/features/media-grid/fileFormat.ts";
+import { documentKind, resolveFileFormat, categoryExtensions } from "../../src/features/media-grid/fileFormat.ts";
 
 describe("file format presentation", () => {
   it("hides only JPG/JPEG/PNG case-insensitively", () => {
@@ -17,6 +17,19 @@ describe("file format presentation", () => {
     for (const [ext, category] of [["psd", "image"], ["mov", "video"], ["pdf", "document"], ["7z", "archive"], ["rs", "code"], ["flac", "audio"], ["woff2", "font"], ["glb", "model"], ["odd", "file"]]) {
       assert.equal(resolveFileFormat({ name: "file", ext }).category, category);
     }
+  });
+  it("shares the code and web allowlists and keeps transport streams in video", () => {
+    for (const ext of ["cpp", "ps1", "vue", "py", "rs", "go", "mts", "lua", "ts"]) {
+      assert.equal(documentKind({ name: "src." + ext, ext: "." + ext }), "source");
+      assert.equal(resolveFileFormat({ name: "src." + ext, ext }).category, "code");
+    }
+    assert.ok(categoryExtensions("code").length <= 128);
+    assert.equal(documentKind({ name: "Dockerfile", ext: "" }), "source");
+    assert.equal(documentKind({ name: "index.html", ext: ".html" }), "page");
+    assert.equal(documentKind({ name: "site.url", ext: "url" }), "link");
+    assert.equal(documentKind({ name: "clip.ts", ext: "ts", kind: "video" }), null);
+    assert.equal(resolveFileFormat({ name: "clip.mts", ext: "mts", kind: "video" }).category, "video");
+    assert.equal(documentKind({ name: "blob.bin", ext: "bin" }), null);
   });
   it("handles names, dots, control characters, Unicode and long suffixes deterministically", () => {
     for (const name of ["README", ".gitignore", "file."]) assert.equal(resolveFileFormat({ name, ext: null }).label, "FILE");

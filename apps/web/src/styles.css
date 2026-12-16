@@ -2627,20 +2627,23 @@ button:disabled {
   justify-content: center;
   gap: 6px;
   overflow: hidden;
-  background: color-mix(in srgb, var(--file-format-color) 8%, var(--surface-2));
+  background: color-mix(in srgb, var(--file-format-color) 7%, var(--surface-2));
   color: var(--file-format-color);
   pointer-events: none;
 }
 
 .file-format-artwork > svg {
-  width: 42%;
-  height: 42%;
-  max-width: 100px;
-  max-height: 100px;
+  width: 58%;
+  height: 56%;
+  max-width: 116px;
+  max-height: 122px;
   flex-shrink: 1;
 }
 
 .file-format-artwork-label {
+  color: var(--text-soft);
+  font-weight: 650;
+  letter-spacing: 0.06em;
   max-width: 80%;
   overflow: hidden;
   font-size: 11px;
@@ -2658,6 +2661,7 @@ button:disabled {
 }
 
 .media-tile--list .file-format-artwork-label { display: none; }
+.media-tile--list .file-format-artwork > svg { width: 74%; height: 74%; }
 .preview-stage, .subfolder-card-cover-image-frame { position: relative; }
 .preview-placeholder.file-fallback { min-width: 100px; min-height: 100px; }
 .preview-placeholder.file-fallback > .file-format-artwork { min-height: 100px; }
