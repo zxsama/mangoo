@@ -15758,15 +15758,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn media_route_returns_bad_request_for_unknown_sort_or_kind() {
+    async fn media_route_accepts_size_orders_and_rejects_unknown_sort_or_kind() {
         let app = router(AppState::new(test_database()));
+
+        for sort in ["size_asc", "size_desc"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/media?sort={sort}"))
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("list media by size");
+            assert_eq!(response.status(), StatusCode::OK);
+        }
 
         let response = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
-                    .uri("/api/media?sort=size_asc")
+                    .uri("/api/media?sort=size_unknown")
                     .body(Body::empty())
                     .expect("build request"),
             )
