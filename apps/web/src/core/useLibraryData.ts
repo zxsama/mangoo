@@ -3730,7 +3730,6 @@ export function useLibraryData(
       patchLoadedMedia(fileId, {
         customThumbnailVersion: saved.customThumbnailVersion,
         thumbnailState: saved.thumbnailState,
-        thumbnailCacheKey: saved.thumbnailCacheKey,
         presentation: saved.presentation
       });
       delete thumbnailStateSignaturesByMediaIdRef.current[fileId];

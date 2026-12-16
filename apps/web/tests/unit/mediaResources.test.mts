@@ -20,6 +20,7 @@ const {
   originalPreviewBlobCache,
   mediaContentSignature,
   mediaFileContentSignature,
+  mediaThumbnailContentSignature,
   mediaPreviewContentSignature,
   requestThumbnailBlob,
   requestThumbnailState,
@@ -302,6 +303,20 @@ describe("viewport thumbnail state loading", () => {
 });
 
 describe("media resource library isolation", () => {
+  it("refreshes custom covers separately from source bytes and ordinary previews", () => {
+    const original = { ...media(8), ext: "gif", contentVersion: "source" };
+    const covered = { ...original, customThumbnailVersion: "custom-a" };
+    const replaced = { ...original, customThumbnailVersion: "custom-b" };
+    assert.equal(mediaFileContentSignature(original), mediaFileContentSignature(covered));
+    assert.equal(mediaPreviewContentSignature(original), mediaPreviewContentSignature(covered));
+    assert.deepEqual(captureOriginalFallbackObjectUrlToken(original), captureOriginalFallbackObjectUrlToken(replaced));
+    assert.notEqual(mediaThumbnailContentSignature(original), mediaThumbnailContentSignature(covered));
+    assert.notEqual(mediaThumbnailContentSignature(covered), mediaThumbnailContentSignature(replaced));
+    assert.notEqual(mediaContentSignature(covered), mediaContentSignature(replaced));
+    assert.equal(mediaThumbnailContentSignature(covered), mediaThumbnailContentSignature({ ...covered, thumbnailState: "ready" }));
+    assert.notEqual(mediaPreviewContentSignature({ ...original, kind: null }), mediaPreviewContentSignature({ ...covered, kind: null }));
+  });
+
   it("isolates same-size replacements across thumbnail, preview and immutable HTTP caches", async () => {
     const before = { ...media(7), contentVersion: "a" };
     const after = { ...before, contentVersion: "b" };

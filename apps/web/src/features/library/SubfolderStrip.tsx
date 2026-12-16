@@ -5,6 +5,7 @@ import { FolderGlyph } from "./FolderGlyph";
 import type { FolderRecord, MediaRecord } from "@mangoo/core-client";
 import {
   mediaFileContentSignature,
+  mediaThumbnailContentSignature,
   mediaPreviewKind,
   previewPlaceholderDataUrl,
   readCachedThumbnailObjectUrl,
@@ -213,7 +214,7 @@ function FolderCoverPreview({
     ? thumbnailObjectUrlCacheKey(
         coverMediaItem.id,
         `folder-cover:${mediaFileContentSignature(coverMediaItem)}`,
-        null
+        coverMediaItem.customThumbnailVersion ?? null
       )
     : null;
   const [src, setSrc] = useState<string | null>(() =>
@@ -259,7 +260,7 @@ function FolderCoverPreview({
         if (thumbnail.state === "ready" && thumbnail.updatedAt !== null) {
           if (revoked) return null;
           const shared = readCachedThumbnailObjectUrl(
-            thumbnailObjectUrlCacheKey(coverMediaItem.id, mediaFileContentSignature(coverMediaItem), null)
+            thumbnailObjectUrlCacheKey(coverMediaItem.id, mediaThumbnailContentSignature(coverMediaItem), null)
           );
           if (shared) {
             objectUrlRef.current = shared;

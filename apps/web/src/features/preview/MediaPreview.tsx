@@ -7,7 +7,7 @@ import {
   mediaContentSignature,
   mediaPreviewKind,
   mediaPreviewContentSignature,
-  mediaFileContentSignature,
+  mediaThumbnailContentSignature,
   isThumbnailUnavailable,
   preloadImageObjectUrl,
   previewPlaceholderDataUrl,
@@ -85,7 +85,7 @@ export function MediaPreview({
   );
   const fallbackUrl = fallbackThumbnail ?? previewPlaceholderUrl;
   const hasRowReadyThumbnail = media.thumbnailState === "ready";
-  const hasCachedThumbnail = readCachedThumbnailObjectUrl(thumbnailObjectUrlCacheKey(media.id, mediaFileContentSignature(media), null)) !== null;
+  const hasCachedThumbnail = readCachedThumbnailObjectUrl(thumbnailObjectUrlCacheKey(media.id, mediaThumbnailContentSignature(media), null)) !== null;
   const canLoadThumbnail = hasLiveReadyThumbnail || hasRowReadyThumbnail || hasCachedThumbnail;
   const showsStaticFallback = !canUseOriginal && !canLoadThumbnail;
   useEffect(() => {
@@ -368,6 +368,7 @@ function ReadyPreviewMedia({
   const objectUrlRef = useRef<string | null>(null);
   const pendingObjectUrlRef = useRef<string | null>(null);
   const shouldUseBufferedSwap = source === "original" && preserveNaturalFrame;
+  const contentVersion = source === "original" ? media.contentVersion : media.customThumbnailVersion ?? media.contentVersion;
 
   useEffect(() => {
     return () => {
@@ -430,7 +431,7 @@ function ReadyPreviewMedia({
           signal: controller.signal
         })
       : requestThumbnailBlob(media.id, typeof versionKey === "number" ? versionKey : null, {
-          contentVersion: media.customThumbnailVersion ?? media.contentVersion,
+          contentVersion,
           requestPriority: "interactive",
           resourcePriority: "preview",
           signal: controller.signal
@@ -512,8 +513,7 @@ function ReadyPreviewMedia({
       }
     };
   }, [
-    media.contentVersion,
-    media.customThumbnailVersion,
+    contentVersion,
     media.height,
     media.id,
     media.width,

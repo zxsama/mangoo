@@ -19,7 +19,7 @@ import {
   mediaPreviewKind,
   isThumbnailUnavailable,
   isThumbnailBlobMissing,
-  mediaFileContentSignature,
+  mediaThumbnailContentSignature,
   preloadImageObjectUrl,
   previewPlaceholderDataUrl,
   prefetchOriginalPreview,
@@ -1918,7 +1918,7 @@ function MediaTile({
         style={{ height: placement.thumbHeight, width: placement.thumbWidth }}
       >
         <ThumbnailStateView
-          key={mediaFileContentSignature(item)}
+          key={mediaThumbnailContentSignature(item)}
           item={item}
           layoutMode={layoutMode}
           selected={selected}
@@ -2061,7 +2061,7 @@ function ThumbnailStateView({
   // Decoded images remain available during fast scrolling, even before a state refresh.
   const hasCachedThumbnailBlob =
     readCachedThumbnailObjectUrl(
-      thumbnailObjectUrlCacheKey(item.id, mediaFileContentSignature(item), null)
+      thumbnailObjectUrlCacheKey(item.id, mediaThumbnailContentSignature(item), null)
     ) !== null;
   const canLoadCurrentThumbnailBlob =
     hasLiveReadyThumbnail || rowState === "ready" || hasCachedThumbnailBlob;
@@ -2082,7 +2082,7 @@ function ThumbnailStateView({
         file={item}
         className={`tile-thumb tile-thumb--${layoutMode}`}
         fileId={item.id}
-        contentSignature={mediaFileContentSignature(item)}
+        contentSignature={mediaThumbnailContentSignature(item)}
         previewPlaceholderUrl={previewPlaceholderUrl}
         requestPriority={requestPriority}
         resourcePriority={resourcePriority}

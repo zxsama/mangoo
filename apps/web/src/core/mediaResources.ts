@@ -290,7 +290,7 @@ export async function requestThumbnailBlob(
 export function thumbnailObjectUrlCacheKey(
   fileId: number,
   mediaSignature: string,
-  versionKey: number | null
+  versionKey: string | number | null
 ): string {
   return `${mediaCacheEpoch}:${fileId}:${GRID_THUMBNAIL_TARGET}:${mediaSignature}:${versionKey ?? ""}`;
 }
@@ -427,7 +427,7 @@ export function prefetchThumbnailBlob(
   if (!options.assumeReady && !isReadyThumbnailMediaRecord(mediaRecord)) {
     return;
   }
-  const contentSignature = mediaFileContentSignature(mediaRecord);
+  const contentSignature = mediaThumbnailContentSignature(mediaRecord);
   const cacheKey = thumbnailObjectUrlCacheKey(mediaRecord.id, contentSignature, null);
   if (pendingThumbnailPrefetches.has(cacheKey) || readCachedThumbnailObjectUrl(cacheKey)) {
     return;
@@ -1119,7 +1119,7 @@ async function loadSessionThumbnail(
     byteSize: null, servedBy: null, asset: null, error: null
   };
   if (media.thumbnailState === "skipped_small") return { ...result, state: "skipped_small" };
-  const key = thumbnailObjectUrlCacheKey(media.id, mediaFileContentSignature(media), null);
+  const key = thumbnailObjectUrlCacheKey(media.id, mediaThumbnailContentSignature(media), null);
   if (!readCachedThumbnailObjectUrl(key)) {
     try {
       const blob = await requestThumbnailBlob(media.id, null, {
@@ -1278,21 +1278,21 @@ export function mediaContentSignature(mediaRecord: MediaRecord): string {
   return createMediaContentSignature(mediaRecord);
 }
 
-function originalFileSignature(mediaRecord: MediaRecord): string {
+export function mediaFileContentSignature(mediaRecord: MediaRecord): string {
   const signature = [mediaRecord.id, mediaRecord.mtime, mediaRecord.size].join(":");
   return mediaRecord.contentVersion ? `${signature}:${mediaRecord.contentVersion}` : signature;
 }
 
-export function mediaFileContentSignature(mediaRecord: MediaRecord): string {
-  const source = originalFileSignature(mediaRecord);
+export function mediaThumbnailContentSignature(mediaRecord: MediaRecord): string {
+  const source = mediaFileContentSignature(mediaRecord);
   return mediaRecord.customThumbnailVersion ? `${source}:${mediaRecord.customThumbnailVersion}` : source;
 }
 
 export function mediaPreviewContentSignature(mediaRecord: MediaRecord): string {
   // Decoder output may change with capabilities even when source bytes do not.
   return mediaPreviewKind(mediaRecord) === "static-thumbnail"
-    ? [mediaFileContentSignature(mediaRecord), mediaRecord.presentation?.generation ?? "legacy"].join(":")
-    : originalFileSignature(mediaRecord);
+    ? [mediaThumbnailContentSignature(mediaRecord), mediaRecord.presentation?.generation ?? "legacy"].join(":")
+    : mediaFileContentSignature(mediaRecord);
 }
 
 function thumbnailStateRank(state: ThumbnailResponse["state"]): number {
