@@ -31,7 +31,9 @@ await writeFile(path.join(mediaRoot, "11-empty.bin"), "");
 await writeFile(path.join(mediaRoot, "06-code.ts"), "export function count(items: string[]) {\n  return items.length;\n}\n");
 await writeFile(path.join(mediaRoot, "12-page.html"), "<!doctype html><h1>Local page</h1><script>document.title = 'untrusted'</script>");
 await mkdir(path.join(mediaRoot,"nested","第一层","第二层"), { recursive:true });
-const webpage = createServer((_request, response) => {
+let savedPageRequests = 0;
+const webpage = createServer((request, response) => {
+  if (request.url?.startsWith("/new-link")) savedPageRequests++;
   response.setHeader("Content-Type", "text/html; charset=utf-8");
   response.setHeader("X-Frame-Options", "DENY");
   response.end("<body style='background:#197b67;color:white;font:22px sans-serif;padding:40px'><h1>Mangoo</h1>网页缩略图测试</body>");
@@ -565,6 +567,45 @@ try {
     6500
   );
   report.windowsFileActions = { renameFile: true, moveFile: true, renameFolder: true, identityPreserved: true };
+  const setLinkField = (id, value) => evaluate(main, `(() => {
+    const input=document.getElementById(${JSON.stringify(id)});
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(value)});
+    input.dispatchEvent(new Event("input",{bubbles:true}));
+  })()`);
+  const newAddress = address + "new-link?x=1&y=2";
+  const addLink = async (selector) => {
+    await contextAction(selector, "添加网页链接…");
+    await wait(() => evaluate(main, "!!document.getElementById('web-link-address')"), "new web link address", 4000);
+    await setLinkField("web-link-address", "file:///unsupported");
+    assert.ok(await evaluate(main, "document.querySelector('#web-link-dialog button[type=submit]').disabled"));
+    await setLinkField("web-link-address", newAddress);
+    await wait(() => evaluate(main, "document.querySelector('#web-link-name').value === '127.0.0.1'"), "suggest filename", 4000);
+  };
+  await addLink(fixtureRootSelector);
+  await setLinkField("web-link-name", "13-website");
+  await click(main, "#web-link-dialog button[type=submit]");
+  await wait(() => evaluate(main, "document.getElementById('web-link-dialog')?.innerText.includes('同名文件')"), "existing shortcut kept", 6000);
+  assert.equal(await readFile(path.join(mediaRoot, "13-website.url"), "utf8"), `[InternetShortcut]\r\nURL=${address}\r\n`);
+  await escape(main);
+  await wait(() => evaluate(main, "!document.getElementById('web-link-dialog')"), "cancel duplicate", 4500);
+  await addLink(nestedSelector);
+  await setLinkField("web-link-name", "网页 示例.url");
+  await delay(270);
+  await main.screenshot(path.join(directory, "add-web-link.png"));
+  await click(main, "#web-link-dialog button[type=submit]");
+  await wait(() => evaluate(main, "!document.getElementById('web-link-dialog')"), "shortcut saved", 6000);
+  assert.equal(await readFile(path.join(mediaRoot, "资料 目录", "网页 示例.url"), "utf8"), `[InternetShortcut]\r\nURL=${newAddress}\r\n`);
+  const webLinks = (await api("/search?fileGroup=web")).items;
+  const savedLink = webLinks.find(item => item.name === "网页 示例.url");
+  assert.equal(savedLink?.folderId, nested.folderId);
+  assert.equal(webLinks.length, 3);
+  assert.equal(savedPageRequests, 0);
+  await click(main, nestedSelector);
+  await wait(() => evaluate(main, `!!document.querySelector(${JSON.stringify(tile(savedLink.id))})`), "new shortcut tile", 6000);
+  await openDocument(savedLink, ".document-preview button[aria-label='设为缩略图']:enabled");
+  assert.equal(await evaluate(main, "document.querySelector('.document-address').textContent"), newAddress);
+  assert.ok(savedPageRequests > 0);
+  report.addWebLink = { preservedExisting: true, indexed: true, openedOnDemand: true };
   report.fileCount = expectedCount; report.root = added; report.searchVisible = true; report.decoder = { enabledFromUi: true, preview: true, previewDimensions, cachedImageSurvivesDisable: true, newFileFallsBack: true, newFileGridArtwork: true, identityPreserved: true };
   report.nativeCaptureBytes = captureBytes.length; report.passed = true;
   await writeFile(path.join(directory, "result.json"), JSON.stringify(report, null, 2));

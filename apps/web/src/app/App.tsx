@@ -7,6 +7,7 @@ import {
   FolderInput,
   FolderOpen,
   Heart,
+  Link,
   Palette,
   Pencil,
   RotateCcw,
@@ -55,6 +56,7 @@ import { useLibraryData, type LibraryState } from "../core/useLibraryData";
 import { LiquidGlassLayer, useInterfaceStyle } from "../design/liquid-glass";
 import { useOverlayStack, type OverlayRootId } from "../design/overlays";
 import { type ContextMenuItem } from "../features/file-ops/ContextMenu";
+import { WebLinkDialog, type WebLinkTarget } from "../features/file-ops/WebLinkDialog";
 import {
   useFileOpsController,
   type FileOpsController
@@ -217,17 +219,19 @@ export function App() {
   const [librarySwitcherAutoFocus, setLibrarySwitcherAutoFocus] = useState(false);
   const { activeContextRevision, activeLibraryKind, activeLibraryId, activeLibraryName, activeLibraryIcon, activeLibraryColor } = useActiveLibraryIdentity(libraryPhase, notebookEnabled);
   const [removalRoot, setRemovalRoot] = useState<RootRecord | null>(null);
+  const [webLinkTarget, setWebLinkTarget] = useState<WebLinkTarget | null>(null);
   const [removalBusy, setRemovalBusy] = useState(false);
   const removalPendingRef = useRef(false);
   const [folderAppearance, setFolderAppearance] = useState<{
     kind: "folder" | "root"; folder: Pick<FolderRecord, "id" | "name" | "icon" | "color">; x: number; y: number; apply: LibraryState["updateFolderAppearance"];
   } | null>(null);
   const folderAppearanceFocusRef = useRef<HTMLElement | null>(null);
-  useEffect(() => { setFolderAppearance(null); setRemovalRoot(null); }, [activeLibraryId]);
+  useEffect(() => { setFolderAppearance(null); setRemovalRoot(null); setWebLinkTarget(null); }, [activeLibraryId]);
   useEffect(() => {
     if (libraryPhase === "starting-core" || libraryPhase === "opening-library") {
       setFolderAppearance(null);
       setRemovalRoot(null);
+      setWebLinkTarget(null);
     }
   }, [libraryPhase]);
   const [pendingMediaFocus, setPendingMediaFocus] = useState<MediaFocusCommand | null>(null);
@@ -621,7 +625,7 @@ export function App() {
     [dismissContextMenuState, overlays],
   );
   const fileOperationOpen = Boolean(
-    fileOps.rename.target || fileOps.move.target || fileOps.remove.target || removalRoot,
+    fileOps.rename.target || fileOps.move.target || fileOps.remove.target || removalRoot || webLinkTarget,
   );
   const previousFileOperationOpenRef = useRef(false);
 
@@ -876,6 +880,20 @@ export function App() {
     [beginFileOperation, closeContextMenu, fileOps, handleOpenPreview, imageViewerAvailable, library, openContextMenu]
   );
 
+  const webLinkItems = useCallback((rootId: number, folderId: number | null, folder: string): ContextMenuItem[] => {
+    const root = library.roots.find(item => item.id === rootId);
+    if (!folderId || !root?.enabled || root.reachable === false) return [];
+    return [{
+      id: "add-web-link",
+      label: "添加网页链接…",
+      icon: <Link size={14} />,
+      onSelect: () => beginFileOperation(() => setWebLinkTarget({
+        folder,
+        save: input => library.createWebLink(folderId, input)
+      }))
+    }];
+  }, [beginFileOperation, library.createWebLink, library.roots]);
+
   const handleFolderContextMenu = useCallback(
     ({
       folder,
@@ -896,6 +914,7 @@ export function App() {
           library,
           shiftKey,
           fileOps,
+          linkItems: webLinkItems(folder.rootId, folder.id, folder.name),
           onEditAppearance: (target) => {
             folderAppearanceFocusRef.current = contextMenuReturnFocusRef.current;
             closeContextMenu();
@@ -915,7 +934,7 @@ export function App() {
         })
       });
     },
-    [beginFileOperation, closeContextMenu, fileOps, library, openContextMenu]
+    [beginFileOperation, closeContextMenu, fileOps, library, openContextMenu, webLinkItems]
   );
 
   const handleRootContextMenu = useCallback(
@@ -934,6 +953,7 @@ export function App() {
         y,
         items: [...buildRootItems({
           root,
+          linkItems: webLinkItems(root.id, root.rootFolderId, root.displayName),
           onEditAppearance: (target) => {
             folderAppearanceFocusRef.current = contextMenuReturnFocusRef.current;
             closeContextMenu();
@@ -954,7 +974,7 @@ export function App() {
         }), ...rootContributions.map(({ plugin, view }) => ({ id: `plugin:${plugin.pluginId}:${view.id}`, label: view.title, onSelect: () => { closeContextMenu(); pluginView.open({ plugin, viewId: view.id, libraryUuid: activeLibraryId, rootId: root.id, rootUuid: null }); } }))]
       });
     },
-    [beginFileOperation, closeContextMenu, library, openContextMenu, rootContributions, pluginView, activeLibraryId]
+    [beginFileOperation, closeContextMenu, library, openContextMenu, rootContributions, pluginView, activeLibraryId, webLinkItems]
   );
 
   function renderCenterTitlebar() {
@@ -1151,6 +1171,7 @@ export function App() {
           onDismissContextMenu={dismissContextMenuState}
           onOpenNotificationCenter={handleOpenNotificationCenter}
         />
+        <WebLinkDialog target={webLinkTarget} onClose={() => setWebLinkTarget(null)} restoreFocusRef={contextMenuReturnFocusRef} />
         <RootRemovalDialog
           name={removalRoot?.displayName ?? null}
           rootId="file-operation"
@@ -1308,6 +1329,7 @@ interface BuildFileItemsArgs {
 
 interface BuildFolderItemsArgs {
   folder: FolderRecord;
+  linkItems: ContextMenuItem[];
   library: LibraryState;
   shiftKey: boolean;
   fileOps: FileOpsController;
@@ -1322,6 +1344,7 @@ interface BuildFolderItemsArgs {
 
 interface BuildRootItemsArgs {
   root: RootRecord;
+  linkItems: ContextMenuItem[];
   library: LibraryState;
   onRemove: (root: RootRecord) => void;
   onEditAppearance: (root: RootRecord) => void;
@@ -1456,6 +1479,7 @@ function buildFileItems({
 
 function buildFolderItems({
   folder,
+  linkItems,
   library,
   shiftKey,
   fileOps,
@@ -1479,6 +1503,7 @@ function buildFolderItems({
         onOpenFolder(folder);
       }
     },
+    ...linkItems,
     {
       id: "folder-appearance",
       label: "图标与颜色…",
@@ -1547,6 +1572,7 @@ function buildFolderItems({
 
 function buildRootItems({
   root,
+  linkItems,
   library,
   onRemove,
   onEditAppearance,
@@ -1568,6 +1594,7 @@ function buildRootItems({
         onOpenRoot(root);
       }
     },
+    ...linkItems,
     {
       id: "root-appearance",
       label: "图标与颜色…",

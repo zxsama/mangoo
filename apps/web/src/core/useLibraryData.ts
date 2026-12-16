@@ -2,6 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { libraryItemPath, type PathTarget } from "./libraryPath";
 import type {
   ActiveLibraryResponse,
+  CreateWebLinkRequest,
+  WebLinkCreated,
   FileOperationRecord,
   FolderRecord,
   UpdateFolderAppearanceRequest,
@@ -199,6 +201,7 @@ export interface LibraryState {
   retryThumbnailCacheFailures: () => Promise<void>;
   clearThumbnailCache: () => Promise<void>;
   renameFile: (fileId: number, newName: string) => Promise<FileOpResult>;
+  createWebLink: (folderId: number, input: CreateWebLinkRequest) => Promise<WebLinkCreated>;
   renameFolder: (folderId: number, newName: string) => Promise<FileOpResult>;
   moveItems: (input: {
     fileIds?: number[];
@@ -3984,6 +3987,37 @@ export function useLibraryData(
     };
   }, []);
 
+  const createWebLink = useCallback(async (folderId: number, input: CreateWebLinkRequest) => {
+    const context = libraryAdmission;
+    if (!context?.library || libraryAdmissionRef.current !== context) {
+      throw new Error("资源库已切换，请重新选择文件夹。");
+    }
+    let saved: WebLinkCreated;
+    try {
+      saved = await client.createWebLink(folderId, input, { contextRevision: context.contextRevision });
+    } catch (cause) {
+      const { code } = fileOpFailure(cause);
+      if (code === "name_conflict") throw new Error("文件夹中已有同名文件，请更换文件名。");
+      if (code === "invalid_name") throw new Error("此文件名不可用，请更换文件名。");
+      if (code === "invalid_request") throw new Error("请检查网页地址。");
+      if (code === "not_found" || code === "outside_root") throw new Error("文件夹暂不可用，请刷新目录后重试。");
+      throw new Error("保存失败，请检查文件夹的写入权限。");
+    }
+    if (libraryAdmissionRef.current === context) {
+      const attempt = createReportingAttempt();
+      const refresh = async () => {
+        const roots = await readRootsSnapshot();
+        if (libraryAdmissionRef.current !== context) return;
+        replaceRoots(roots);
+        await reloadCurrentMedia({ incremental: true });
+      };
+      void refresh().catch(cause => {
+        if (!isAbortError(cause)) void reportLibraryFailure(cause, "folder-load", "folder", "refresh-failed", attempt);
+      });
+    }
+    return saved;
+  }, [client, createReportingAttempt, libraryAdmission, readRootsSnapshot, reloadCurrentMedia, replaceRoots, reportLibraryFailure]);
+
   const renameFile = useCallback(
     async (fileId: number, newName: string): Promise<FileOpResult> => {
       const previousMedia = media;
@@ -4373,6 +4407,7 @@ export function useLibraryData(
     generateAllThumbnailCache,
     retryThumbnailCacheFailures,
     clearThumbnailCache: clearPersistentThumbnailCache,
+    createWebLink,
     renameFile,
     renameFolder,
     moveItems,

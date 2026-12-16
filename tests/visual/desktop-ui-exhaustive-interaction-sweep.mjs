@@ -992,6 +992,7 @@ async function runExhaustiveSweep(client) {
     "在资源管理器中定位"
   ], "folder");
   assertMenuItemEnabled(folderItems, "打开文件夹", "folder");
+  assertMenuItemEnabled(folderItems, "添加网页链接", "folder");
   assertMenuItemEnabled(folderItems, "刷新文件夹", "folder");
   assertMenuItemEnabled(folderItems, "重新扫描根目录", "folder");
   assertMenuItemEnabled(folderItems, "复制路径", "folder");
@@ -1039,6 +1040,7 @@ async function runExhaustiveSweep(client) {
     throw new Error("root menu still contains unsupported commands");
   }
   assertMenuItemEnabled(rootItems, "在资源管理器中打开", "root");
+  assertMenuItemEnabled(rootItems, "添加网页链接", "root");
   assertMenuItemEnabled(rootItems, "从资源库移除", "root");
   await invokeContains(client, '#context-menu-root [data-overlay-menu-item="true"]', "从资源库移除");
   await expectDialog(client, "从库移除");

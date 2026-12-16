@@ -4,7 +4,7 @@ export function webAddress(value: string): string | null {
   try {
     const url = new URL(raw);
     if (!url.hostname || url.username || url.password) return null;
-    return url.href;
+    return url.href.length <= 8192 ? url.href : null;
   } catch { return null; }
 }
 
