@@ -18,7 +18,7 @@ export function buildStaticWindowsComponents(root) {
     env.RUSTFLAGS = [env.RUSTFLAGS, "-Ctarget-feature=+crt-static"].filter(Boolean).join(" ");
   }
   execFileSync("cargo", ["build", "--release", "--target", windowsTarget,
-    "-p", "mangoo-explorer-thumbnails", "-p", "mangoo-fake-provider", "-p", "mangoo-ppm-decoder"],
+    "-p", "mangoo-explorer-thumbnails", "-p", "mangoo-fake-provider", "-p", "mangoo-ppm-decoder", "-p", "mangoo-syncthing-provider"],
   { cwd: root, env, stdio: "inherit", windowsHide: true });
 }
 

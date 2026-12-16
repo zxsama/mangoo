@@ -720,18 +720,18 @@ impl SyncCoordinator {
                     let _guard = SchedulerTurnGuard(std::sync::Arc::clone(&task_in_flight));
                     let lifecycle = coordinator.begin_library_work(library_uuid).ok().flatten();
                     if let Some(lifecycle) = lifecycle {
-                        if let Err(error) = coordinator
-                            .run_active_media_turn(library_uuid, path, writer)
-                            .await
-                        {
-                            tracing::warn!(%error,%library_uuid,"active sync media turn failed");
+                        let result = async {
+                            coordinator
+                                .run_active_media_turn(library_uuid, path, writer)
+                                .await?;
+                            lifecycle.check_current()?;
+                            coordinator
+                                .record_restore_progress(library_uuid, path)
+                                .await
                         }
-                        if lifecycle.check_current().is_ok() {
-                            if let Err(error) =
-                                coordinator.refresh_pending_metrics(library_uuid, path)
-                            {
-                                tracing::warn!(%error,"refresh sync pending metrics failed");
-                            }
+                        .await;
+                        if let Err(error) = result {
+                            tracing::warn!(%error,%library_uuid,"active sync media turn failed");
                         }
                     }
                 }
@@ -748,14 +748,13 @@ impl SyncCoordinator {
                         }
                         let path = library.local_data_dir.join("catalog.sqlite");
                         let Some(lifecycle) = coordinator.begin_library_work(&library.library_uuid).ok().flatten() else { return };
-                        if let Err(error) = coordinator
-                            .run_dormant_media_turn(&library.library_uuid, &path)
-                            .await
-                        {
+                        let result = async {
+                            coordinator.run_dormant_media_turn(&library.library_uuid, &path).await?;
+                            lifecycle.check_current()?;
+                            coordinator.record_restore_progress(&library.library_uuid,&path).await
+                        }.await;
+                        if let Err(error) = result {
                             tracing::warn!(%error,library_uuid=%library.library_uuid,"dormant sync media turn failed");
-                        }
-                        if lifecycle.check_current().is_ok() {
-                            if let Err(error) = coordinator.refresh_pending_metrics(&library.library_uuid,&path) { tracing::warn!(%error,"refresh sync pending metrics failed"); }
                         }
                     });
                 }
@@ -1357,6 +1356,10 @@ impl SyncCoordinator {
         let Some(_work) = self.begin_library_work(library_uuid)? else {
             return Ok(());
         };
+        // Only the verified restore checkpoint may create a missing Catalog.
+        if !catalog_path.is_file() {
+            return Ok(());
+        }
         let _media_permit = self.media_budget.acquire().await?;
         let database = crate::db::Database::open(catalog_path)?;
         database.apply_migrations()?;
@@ -1491,6 +1494,13 @@ impl SyncCoordinator {
         };
         lifecycle.check_current()?;
         self.refresh_pending_metrics(library_uuid, catalog_path)?;
+        if !self
+            .registry
+            .restore_plan_for_library(library_uuid)?
+            .is_some_and(|plan| plan.catalog_ready && plan.state == "catalog-ready")
+        {
+            return Ok(());
+        }
         let database = crate::db::Database::open(catalog_path)?;
         let connection = database.connection_for_fsops();
         let (total, done, bytes_total, bytes_done): (i64, i64, i64, i64) = connection

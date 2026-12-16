@@ -78,6 +78,8 @@ export function permissionLabel(permission: PluginPermission): string {
       return "在系统通知区域显示图标";
     case "login-item":
       return "可选：登录系统时在后台启动 Mangoo";
+    case "sync-folder":
+      return "在所选同步目录的 MangooSync 子目录中读写同步文件";
     case "temp-storage":
       return `临时存储（${Math.round(permission.maxBytes / 1024 / 1024)} MiB）`;
     case "network":

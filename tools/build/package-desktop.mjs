@@ -51,7 +51,7 @@ assertFile(path.join(releaseDir, "mangoo-core.exe"), "release Core");
 assertFile(explorerDll, "Static Explorer provider (run node tools/build/build-bundled-plugins.mjs --release-profile)");
 const bundledRoot = path.join(releaseDir, "bundled-plugins");
 const inventory = readInventory(bundledRoot);
-for (const plugin of inventory.plugins.filter(p => ["com.mangoo.fake-sync", "com.mangoo.ppm-decoder"].includes(p.id))) {
+for (const plugin of inventory.plugins.filter(p => ["com.mangoo.fake-sync", "com.mangoo.ppm-decoder", "com.mangoo.syncthing"].includes(p.id))) {
   const binary = path.join(staticDir, path.basename(plugin.entry));
   assertFile(binary, "Static process plugin (run node tools/build/build-bundled-plugins.mjs --release-profile)");
   if (sha256(fs.readFileSync(binary)) !== plugin.sha256) throw new Error("Rebuild the bundled release plugins and release Core to refresh the Windows static binaries and trust inventory");

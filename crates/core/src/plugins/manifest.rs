@@ -159,6 +159,9 @@ pub enum Permission {
         #[serde(rename = "maxBytes")]
         max_bytes: u64,
     },
+    SyncFolder {
+        field: String,
+    },
     HostUi {
         operations: Vec<HostUiOperation>,
     },
@@ -491,6 +494,37 @@ fn validate(m: &ManifestRecord) -> Result<(), ManifestError> {
     }
     let decoder_only = m.rpc.capabilities == [Capability::FileDecoderV1];
     let provider_only = m.rpc.capabilities == [Capability::SyncProviderV1];
+    for permission in &m.requested_permissions {
+        if let Permission::SyncFolder { field } = permission {
+            let valid = m.contributions.as_ref().is_some_and(|c| {
+                c.authentication.is_none()
+                    && c.primary_credential.is_none()
+                    && c.configuration.len() == 1
+                    && c.configuration.iter().any(|value| {
+                        value.id == *field
+                            && value.required
+                            && !value.hidden
+                            && !value.debug_only
+                            && value.environment.is_none()
+                            && value.default_value.is_none()
+                            && value.format == super::contributions::ConfigurationFormat::Text
+                    })
+            });
+            if !provider_only
+                || !valid
+                || !m.requested_permissions.iter().all(|p| {
+                    matches!(
+                        p,
+                        Permission::SyncFolder { .. } | Permission::TempStorage { .. }
+                    )
+                })
+            {
+                return Err(ManifestError::Invalid(
+                    "invalid local sync folder permission",
+                ));
+            }
+        }
+    }
     if !decoder_only && !provider_only {
         return Err(ManifestError::Invalid("unsupported capability combination"));
     }

@@ -588,6 +588,18 @@ pub async fn activate_and_register(
         {
             anyhow::bail!("provider handshake identity or capability mismatch");
         }
+        if hello
+            .granted_permissions
+            .iter()
+            .any(|p| matches!(p, crate::plugins::manifest::Permission::SyncFolder { .. }))
+        {
+            let access =
+                tokio::time::timeout(Duration::from_secs(5), provider.auth_status()).await??;
+            anyhow::ensure!(
+                access.authenticated && access.account_kind.as_deref() == Some("sync-folder"),
+                "configured sync folder is unavailable"
+            );
+        }
         manager.register(&manifest.id, account_uuid, Arc::clone(&provider))?;
         Ok::<_, anyhow::Error>(())
     }

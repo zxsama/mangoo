@@ -3108,7 +3108,7 @@ impl LibraryManager {
         self.operation.lock().await
     }
 
-    fn refresh_storage_snapshot(&self) -> anyhow::Result<()> {
+    pub(crate) fn refresh_storage_snapshot(&self) -> anyhow::Result<()> {
         let mut storage: Vec<PathBuf> = self
             .registry
             .snapshot()?
@@ -3117,6 +3117,7 @@ impl LibraryManager {
             .flat_map(|library| [library.managed_root, library.local_data_dir])
             .collect();
         storage.extend(self.registry.pending_storage_paths(None)?.0);
+        storage.extend(self.registry.sync_folders(None)?);
         self.storage_snapshot.publish(storage);
         Ok(())
     }
@@ -3167,9 +3168,18 @@ impl LibraryManager {
         &self,
         skip_restore: Option<&str>,
     ) -> anyhow::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        self.admission_paths_except(skip_restore, None)
+    }
+
+    fn admission_paths_except(
+        &self,
+        skip_restore: Option<&str>,
+        except_plugin: Option<&str>,
+    ) -> anyhow::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         // Snapshot the Host first; never hold its connection while opening a Catalog.
         let descriptors = self.registry.snapshot()?.libraries;
         let (mut storage, mut content) = self.registry.pending_storage_paths(skip_restore)?;
+        storage.extend(self.registry.sync_folders(except_plugin)?);
         for descriptor in descriptors {
             let path = crate::library_path::inspect_directory_path(&descriptor.managed_root, true)
                 .unwrap_or_else(|_| descriptor.managed_root.clone());
@@ -3210,6 +3220,30 @@ impl LibraryManager {
             })?;
         }
         Ok((storage, content))
+    }
+
+    pub(crate) fn admit_sync_folder(&self, plugin_id: &str, folder: &Path) -> anyhow::Result<()> {
+        let target = crate::library_path::inspect_directory_path(folder, false)
+            .map_err(|_| anyhow::anyhow!("invalid-sync-folder"))?;
+        let (storage, content) = self.admission_paths_except(None, Some(plugin_id))?;
+        let host = self
+            .registry
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .path()
+            .map(PathBuf::from);
+        let overlaps = storage
+            .iter()
+            .chain(&content)
+            .chain([&self.libraries_dir, &self.bundled_plugins_dir])
+            .chain(host.iter())
+            .any(|other| {
+                let resolved = other.canonicalize().unwrap_or_else(|_| other.to_owned());
+                crate::library_path::paths_overlap(&resolved, &target)
+            });
+        anyhow::ensure!(!overlaps, "sync-folder-overlap");
+        Ok(())
     }
 
     fn preflight_plan_internal(

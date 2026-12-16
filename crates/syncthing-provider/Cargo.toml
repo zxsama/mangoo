@@ -1,0 +1,17 @@
+[package]
+name = "mangoo-syncthing-provider"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+mangoo-provider-wire = { path = "../provider-wire" }
+rusqlite.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3"
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

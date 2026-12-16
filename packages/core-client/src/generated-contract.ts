@@ -819,6 +819,7 @@ export type PluginPermission =
   | { kind: "network"; schemes: "https"[]; hosts: string[] }
   | { kind: "oauth-loopback"; mode: "ephemeral-only" }
   | { kind: "secret"; namespace: string; operations: ("read" | "write" | "delete")[] }
+  | { kind: "sync-folder"; field: string }
   | { kind: "temp-storage"; maxBytes: number }
   | { kind: "host-ui"; operations: ("core-api" | "pick-folder" | "reveal-path" | "clipboard-write" | "external-link")[] }
   | { kind: "local-files"; access: "opened-folders" }

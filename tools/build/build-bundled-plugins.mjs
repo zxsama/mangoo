@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
-import { assertNoLinks, currentPlatform, DEFAULT_PLUGIN_IDS, FAKE_PLUGIN_ID, HOST_ENGINE_PLUGIN_IDS, PPM_PLUGIN_ID, parsePluginArgs, sha256, stageArtifacts, validateArtifact, validateSelection } from "./plugin-artifacts.mjs";
+import { assertNoLinks, currentPlatform, DEFAULT_PLUGIN_IDS, FAKE_PLUGIN_ID, HOST_ENGINE_PLUGIN_IDS, PPM_PLUGIN_ID, SYNCTHING_PLUGIN_ID, parsePluginArgs, sha256, stageArtifacts, validateArtifact, validateSelection } from "./plugin-artifacts.mjs";
 
 import { buildStaticWindowsComponents, staticWindowsDirectory } from "./windows-release.mjs";
 import { buildDesktopHelper } from "./infinite-desktop-helper.mjs";
@@ -22,7 +22,7 @@ const binariesDir = staticWindowsRelease ? staticWindowsDirectory(targetRoot) : 
 if (staticWindowsRelease) {
   buildStaticWindowsComponents(root);
 } else {
-  execFileSync("cargo", ["build", ...(options.releaseProfile ? ["--release"] : []), "-p", "mangoo-fake-provider", "-p", "mangoo-ppm-decoder"], {
+  execFileSync("cargo", ["build", ...(options.releaseProfile ? ["--release"] : []), "-p", "mangoo-fake-provider", "-p", "mangoo-ppm-decoder", "-p", "mangoo-syncthing-provider"], {
     cwd: root, stdio: "inherit", shell: false, windowsHide: true,
   });
 }
@@ -31,7 +31,7 @@ const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mangoo-bundle-"));
 let inventory;
 try {
   const defaults = [];
-  for (const [id, executable] of [[FAKE_PLUGIN_ID, "mangoo-fake-provider"], [PPM_PLUGIN_ID, "mangoo-ppm-decoder"]]) {
+  for (const [id, executable] of [[FAKE_PLUGIN_ID, "mangoo-fake-provider"], [PPM_PLUGIN_ID, "mangoo-ppm-decoder"], [SYNCTHING_PLUGIN_ID, "mangoo-syncthing-provider"]]) {
     const binary = platform === "windowsX64" ? `${executable}.exe` : executable;
     const built = path.join(binariesDir, binary);
     assertNoLinks(built);

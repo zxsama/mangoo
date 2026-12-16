@@ -16,13 +16,14 @@ COPY contracts/core-api/text-formats.json ./contracts/core-api/text-formats.json
 
 RUN cargo test --release -p mangoo-fake-provider --test process_conformance \
     && cargo test --release -p mangoo-ppm-decoder --test process_conformance \
-    && cargo build --release -p mangoo-fake-provider -p mangoo-ppm-decoder \
-    && strip target/release/mangoo-fake-provider target/release/mangoo-ppm-decoder \
+    && cargo test --release -p mangoo-syncthing-provider \
+    && cargo build --release -p mangoo-fake-provider -p mangoo-ppm-decoder -p mangoo-syncthing-provider \
+    && strip target/release/mangoo-fake-provider target/release/mangoo-ppm-decoder target/release/mangoo-syncthing-provider \
     && mkdir -p target/release/bundled-plugins \
     && INVENTORY=target/release/bundled-plugins/.inventory.json \
     && printf '{"schemaVersion":1,"plugins":[' > "$INVENTORY" \
     && SEP='' \
-    && for plugin in 'com.mangoo.fake-sync:mangoo-fake-provider:1.0.0' 'com.mangoo.ppm-decoder:mangoo-ppm-decoder:0.1.0'; do \
+    && for plugin in 'com.mangoo.fake-sync:mangoo-fake-provider:1.0.0' 'com.mangoo.ppm-decoder:mangoo-ppm-decoder:0.1.0' 'com.mangoo.syncthing:mangoo-syncthing-provider:1.0.0'; do \
         PLUGIN_ID=${plugin%%:*}; PLUGIN_REST=${plugin#*:}; PLUGIN_BIN=${PLUGIN_REST%%:*}; PLUGIN_VERSION=${PLUGIN_REST#*:}; \
         PLUGIN_DIR=target/release/bundled-plugins/$PLUGIN_ID; \
         mkdir -p "$PLUGIN_DIR/bin" \
@@ -94,6 +95,7 @@ COPY --from=web-builder  /web/apps/web/dist             /opt/mangoo/web
 
 RUN chown -R root:root /opt/mangoo/plugins && chmod -R a-w /opt/mangoo/plugins \
     && chmod 0555 /opt/mangoo/plugins/com.mangoo.fake-sync/bin/mangoo-fake-provider \
+        /opt/mangoo/plugins/com.mangoo.syncthing/bin/mangoo-syncthing-provider \
         /opt/mangoo/plugins/com.mangoo.ppm-decoder/bin/mangoo-ppm-decoder
 
 ENV MANGOO_HOST_DB_PATH=/data/host/host.sqlite \

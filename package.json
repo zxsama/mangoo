@@ -35,6 +35,7 @@
     "build:bundled-plugins": "node tools/build/build-bundled-plugins.mjs",
     "check:plugin-artifacts": "node --test tools/build/plugin-artifacts.test.mjs",
     "check:plugin-sdk": "npm --workspace @mangoo/plugin-sdk run build && npm --workspace @mangoo/plugin-sdk run test",
+    "check:sync-syncthing": "npm --workspace @mangoo/core-client run build && npm run build:bundled-plugins && cargo build -p mangoo-core && node tests/sync/syncthing-integration.mjs",
     "check:sync-integration": "node tests/sync/sync-integration.mjs",
     "check:sync-legacy-absence": "node tools/checks/sync-legacy-absence.mjs",
     "check:desktop-os-backdrop": "node tests/desktop/desktop-os-backdrop.mjs",

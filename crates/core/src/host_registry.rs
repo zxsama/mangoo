@@ -6072,6 +6072,13 @@ impl HostRegistry {
             .optional()?
             .flatten();
         let Some(host_capabilities) = host_capabilities else {
+            if !crate::plugin_configuration::configured(transaction, plugin_id)? {
+                transaction.execute(
+                    "UPDATE plugin_runtime_state SET state='configuration-required',
+                     last_error_code='plugin-configuration-required', last_error_detail='Provider configuration is incomplete'
+                     WHERE plugin_id=?1 AND state='starting'", [plugin_id],
+                )?;
+            }
             return Ok(());
         };
         if plugin_id == crate::workspace_leases::PLUGIN_ID && !self.workspace.available() {
@@ -6649,6 +6656,17 @@ impl HostRegistry {
         if changed != 1 {
             return Ok(false);
         }
+        // A folder-only provider has proved access during the scoped launch.
+        // Configuration commits retire the previous generation and its cursors.
+        transaction.execute(
+            "UPDATE plugin_accounts SET auth_state='authenticated',account_kind=NULL,
+              stable_account_identity=json_object('account',account_uuid,'generation',generation),
+              last_error=NULL,updated_at=?1
+             WHERE plugin_id=?2 AND EXISTS(
+               SELECT 1 FROM plugin_installations i, json_each(i.granted_permissions_json) p
+               WHERE i.plugin_id=?2 AND json_extract(p.value,'$.kind')='sync-folder')",
+            params![now, plugin_id],
+        )?;
         transaction.commit()?;
         Ok(true)
     }
@@ -7439,7 +7457,11 @@ impl HostRegistry {
         let notebook_enabled = self.notebook_enabled()?;
         let connection = self.connection.lock().unwrap_or_else(|p| p.into_inner());
         let now = unix_timestamp_millis();
-        let mut statement=connection.prepare("SELECT l.library_uuid,l.root_uuid,l.name,l.icon,l.color,l.local_data_dir,l.managed_root,l.lifecycle_state,CASE WHEN b.state IN ('preparing','capturing','seed_ready','publishing','restoring') THEN 'synchronizing' ELSE 'synchronized' END,l.availability,l.marker_identity,l.kind FROM libraries l JOIN library_sync_bindings b ON b.library_uuid=l.library_uuid WHERE (l.kind='media' OR ?2) AND ((l.kind='media' AND l.marker_version=2) OR (l.kind='notes' AND l.marker_version=3)) AND l.availability='available' AND b.state IN ('preparing','capturing','seed_ready','publishing','active','restoring','error') AND COALESCE(b.retry_after,b.poll_after,0)<=?1 ORDER BY l.library_uuid")?;
+        let mut statement=connection.prepare("SELECT l.library_uuid,l.root_uuid,l.name,l.icon,l.color,l.local_data_dir,l.managed_root,l.lifecycle_state,CASE WHEN b.state IN ('preparing','capturing','seed_ready','publishing','restoring') THEN 'synchronizing' ELSE 'synchronized' END,l.availability,l.marker_identity,l.kind FROM libraries l JOIN library_sync_bindings b ON b.library_uuid=l.library_uuid WHERE (l.kind='media' OR ?2) AND ((l.kind='media' AND l.marker_version=2) OR (l.kind='notes' AND l.marker_version=3))
+              AND (l.availability='available' OR (b.state='restoring' AND EXISTS (
+                 SELECT 1 FROM sync_restore_plans r WHERE r.library_uuid=l.library_uuid AND r.account_uuid=b.account_uuid
+                   AND r.state='restoring' AND r.catalog_ready=0 AND r.phase IN ('workers-published','catalog-staged'))))
+              AND b.state IN ('preparing','capturing','seed_ready','publishing','active','restoring','error') AND COALESCE(b.retry_after,b.poll_after,0)<=?1 ORDER BY l.library_uuid")?;
         let libraries = statement
             .query_map(params![now, notebook_enabled], descriptor_from_row)?
             .collect::<Result<_, _>>()?;
@@ -8374,8 +8396,13 @@ impl HostRegistry {
         let mut connection = self.connection.lock().unwrap_or_else(|p| p.into_inner());
         let transaction = connection.transaction()?;
         let changed = transaction.execute(
-            "UPDATE library_sync_bindings SET last_success_at=?2,last_error_code=NULL,retry_after=NULL,poll_after=?3,updated_at=?2 WHERE library_uuid=?1 AND state IN ('preparing','capturing','seed_ready','publishing','active','restoring')",
-            params![library_uuid,now,next_poll],
+            "UPDATE library_sync_bindings SET last_success_at=?2,last_error_code=NULL,retry_after=NULL,
+             poll_after=CASE WHEN state<>'active' OR pending_upload_items>0 OR pending_download_items>0 THEN ?2+1000
+               WHEN EXISTS(SELECT 1 FROM plugin_installations i, json_each(i.granted_permissions_json) p
+                 WHERE i.plugin_id=library_sync_bindings.plugin_id AND json_extract(p.value,'$.kind')='sync-folder')
+               THEN ?4 ELSE ?3 END,updated_at=?2
+             WHERE library_uuid=?1 AND state IN ('preparing','capturing','seed_ready','publishing','active','restoring')",
+            params![library_uuid,now,next_poll,now+if active {5_000} else {15_000}],
         )?;
         if changed > 0 {
             Self::bump_sync_status_revision(&transaction)?;

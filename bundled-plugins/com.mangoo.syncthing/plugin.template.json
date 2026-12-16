@@ -1,0 +1,99 @@
+{
+  "manifestVersion": 2,
+  "id": "com.mangoo.syncthing",
+  "name": "Syncthing 文件夹同步",
+  "version": "1.0.0",
+  "engine": "process",
+  "entry": {
+    "windowsX64": "bin/mangoo-syncthing-provider.exe",
+    "linuxX64": "bin/mangoo-syncthing-provider"
+  },
+  "rpc": {
+    "wireVersions": [
+      1
+    ],
+    "capabilities": [
+      "sync-provider.v1"
+    ],
+    "methodVersions": {
+      "describe": 1,
+      "health": 1,
+      "diagnostics": 1,
+      "shutdown": 1,
+      "auth.begin": 1,
+      "auth.complete": 1,
+      "auth.poll": 1,
+      "auth.cancel": 1,
+      "auth.status": 1,
+      "auth.sign_out": 1,
+      "delta.list": 1,
+      "object.head": 1,
+      "object.get": 1,
+      "object.get_range": 1,
+      "object.put_immutable": 1,
+      "upload.begin": 1,
+      "upload.write": 1,
+      "upload.commit": 1,
+      "upload.abort": 1
+    }
+  },
+  "activationEvents": [
+    "sync-enabled",
+    "diagnostics-requested"
+  ],
+  "requestedPermissions": [
+    {
+      "kind": "sync-folder",
+      "field": "folder"
+    },
+    {
+      "kind": "temp-storage",
+      "maxBytes": 268435456
+    }
+  ],
+  "integrity": {
+    "sha256": "__SHA256__"
+  },
+  "contributions": {
+    "configuration": [
+      {
+        "id": "folder",
+        "label": "本机同步目录",
+        "description": "选择已在 Syncthing 共享的独立文件夹。Mangoo 会将同步数据写入其下的 MangooSync 目录。",
+        "format": "text",
+        "required": true,
+        "environment": null,
+        "defaultValue": null,
+        "choices": [],
+        "hidden": false,
+        "debugOnly": false
+      }
+    ],
+    "authentication": null,
+    "primaryCredential": null,
+    "presentation": {
+      "setupLabel": "设置同步目录",
+      "accountLabel": "共享文件夹",
+      "icon": "storage",
+      "helpLinks": [
+        {
+          "id": "guide",
+          "label": "Syncthing 快速入门",
+          "url": "https://docs.syncthing.net/intro/getting-started.html"
+        }
+      ],
+      "setupSteps": [
+        {
+          "title": "准备共享目录",
+          "body": "在 Syncthing 中将一个独立的文件夹设为发送与接收，并与另一台设备共享。请勿选择库目录或原文件目录。",
+          "helpLinkId": "guide"
+        },
+        {
+          "title": "连接资源库",
+          "body": "在第一台设备上启用库同步。文件传输完成后，在另一台设备的同一共享目录中选择要恢复的库。",
+          "helpLinkId": null
+        }
+      ]
+    }
+  }
+}

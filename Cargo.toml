@@ -3,6 +3,8 @@ resolver = "2"
 members = [
   "crates/core",
   "crates/fake-provider",
+  "crates/provider-wire",
+  "crates/syncthing-provider",
   "crates/ppm-decoder",
   "crates/explorer-thumbnails"
 ]

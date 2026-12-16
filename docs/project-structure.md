@@ -32,6 +32,8 @@ bundled-plugins/    Built-in Host plugins, decoder and fake Provider manifests.
 crates/
   core/             Rust Core service binary and Phase 1 backend modules.
     tests/           Cross-process Core integration and fault tests.
+  provider-wire/    Framing, stream credit and digest checks shared by process providers.
+  syncthing-provider/    Local immutable store and private arrival index for Syncthing.
   fake-provider/    Scriptable framed-process sync Provider used by conformance and benchmarks.
 packages/
   core-client/      Generated-package boundary for the TypeScript Core API client.
@@ -61,6 +63,7 @@ tools/
 - `contracts` owns cross-process boundaries. API paths, DTO names, plugin manifest fields, and permissions start here before implementation.
 - `crates/core` composes API, database, queues, tasks, and service lifecycle. During Phase 1, `api`, `db`, `roots`, `scan`, `thumbnails`, `fsops`, and `plugins` live as modules inside this crate.
 - `crates/core/src/plugins/runtime` owns verified plugin process launch, framed RPC/binary streams, provider adaptation, and supervision. `crates/core/tests` exercises real child-process and process-tree faults rather than replacing those boundaries with mocks.
+- `bundled-plugins/com.mangoo.syncthing` declares the folder permission and setup fields. The process in `crates/syncthing-provider` stores transfer objects under the chosen folder and keeps its disposable index and uploads in local plugin state.
 - `crates/fake-provider` implements the portable child-process conformance target. `bundled-plugins` supplies its manifest template; `tools/build/build-bundled-plugins.mjs` produces the executable bundle and exact build-time trust hash under Cargo's target directory.
 - `bundled-plugins/com.mangoo.notebook/` includes the notebook Host plugin manifest and editor.
 - `bundled-plugins/com.mangoo.infinite-desktop/` owns the Windows workspace, canvas layout, launcher targets, desktop session bridge and native window helper. Its Windows fixture and isolated Electron acceptance harness exercise real external windows.

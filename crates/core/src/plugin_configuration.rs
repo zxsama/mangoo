@@ -147,6 +147,56 @@ pub(crate) fn configured(
 }
 
 impl HostRegistry {
+    pub(crate) fn sync_folders(
+        &self,
+        except: Option<&str>,
+    ) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        let db = self.connection.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stmt = db.prepare(
+            "SELECT c.values_json,json_extract(p.value,'$.field')
+             FROM plugin_configuration c JOIN plugin_installations i USING(plugin_id),
+                  json_each(i.requested_permissions_json) p
+             WHERE i.plugin_id IS NOT ?1 AND json_extract(p.value,'$.kind')='sync-folder'",
+        )?;
+        let rows = stmt.query_map([except], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut folders = Vec::new();
+        for row in rows {
+            let (json, field) = row?;
+            let values: BTreeMap<String, String> = serde_json::from_str(&json)?;
+            if let Some(folder) = values.get(&field) {
+                folders.push(std::path::PathBuf::from(folder));
+            }
+        }
+        drop(stmt);
+        drop(db);
+        for path in &mut folders {
+            if let Ok(resolved) = path.canonicalize() {
+                *path = resolved;
+            }
+        }
+        Ok(folders)
+    }
+
+    pub(crate) fn planned_sync_folder(
+        &self,
+        plugin_id: &str,
+        plan_uuid: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let db = self.connection.lock().unwrap_or_else(|p| p.into_inner());
+        let planned = db.query_row(
+            "SELECT c.requested_json,json_extract(p.value,'$.field')
+             FROM plugin_configuration_plans c JOIN plugin_installations i USING(plugin_id),
+                  json_each(i.requested_permissions_json) p
+             WHERE i.plugin_id=?1 AND c.plan_uuid=?2 AND json_extract(p.value,'$.kind')='sync-folder'",
+             params![plugin_id,plan_uuid],|row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).optional()?;
+        let Some((json, field)) = planned else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<BTreeMap<String, String>>(&json)?.remove(&field))
+    }
+
     pub fn finish_plugin_configuration_stop(&self, plugin_id: &str) -> anyhow::Result<()> {
         self.finish_plugin_runtime_restart(plugin_id)
     }

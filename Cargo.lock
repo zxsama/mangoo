@@ -1622,6 +1622,7 @@ dependencies = [
 name = "mangoo-fake-provider"
 version = "0.1.0"
 dependencies = [
+ "mangoo-provider-wire",
  "serde",
  "serde_json",
  "sha2",
@@ -1634,6 +1635,29 @@ version = "0.1.0"
 dependencies = [
  "image",
  "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "mangoo-provider-wire"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+ "uuid",
+]
+
+[[package]]
+name = "mangoo-syncthing-provider"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "mangoo-provider-wire",
+ "rusqlite",
  "serde_json",
  "sha2",
  "tempfile",

@@ -10419,6 +10419,27 @@ async fn commit_plugin_configuration(
         .host_plugin(&id)?
         .ok_or_else(|| not_found_plugin(&id))?;
     let prior_flow = registry.plugin_auth_flow_ownership(&id)?;
+    let sync_folder = registry.planned_sync_folder(&id, &body.plan_uuid)?;
+    let admission = if let Some(path) = sync_folder.as_deref() {
+        let guard = manager.path_admission().await;
+        manager
+            .admit_sync_folder(&id, std::path::Path::new(path))
+            .map_err(|error| {
+                let message = if error.to_string() == "sync-folder-overlap" {
+                    "请选择与数据库、原文件和其他同步目录分开的文件夹。"
+                } else {
+                    "请选择已存在且可访问的独立本机目录。"
+                };
+                CoreError::coded(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_sync_folder",
+                    message.into(),
+                )
+            })?;
+        Some(guard)
+    } else {
+        None
+    };
     let commit = registry
         .commit_plugin_configuration(&id, &body.plan_uuid, body.expected_revision, body.confirmed)
         .map_err(|error| {
@@ -10428,6 +10449,10 @@ async fn commit_plugin_configuration(
                 error.to_string(),
             )
         })?;
+    if admission.is_some() && commit.effective_changed {
+        manager.refresh_storage_snapshot()?;
+    }
+    drop(admission);
     if commit.effective_changed {
         manager
             .provider_manager()

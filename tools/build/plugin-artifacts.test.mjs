@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
-import { assertCoreTrust, assertSelectedInventory, currentPlatform, DEFAULT_PLUGIN_IDS, HOST_ENGINE_PLUGIN_IDS, INFINITE_DESKTOP_PLUGIN_ID, FAKE_PLUGIN_ID, IMAGE_VIEWER_PLUGIN_ID, PPM_PLUGIN_ID, INVENTORY_FILE, MAX_UI_DOCUMENT_BYTES, parsePluginArgs, readInventory, renderTrust, sha256, stageArtifacts, validateArtifact, validateSelection } from "./plugin-artifacts.mjs";
+import { assertCoreTrust, assertSelectedInventory, currentPlatform, DEFAULT_PLUGIN_IDS, HOST_ENGINE_PLUGIN_IDS, INFINITE_DESKTOP_PLUGIN_ID, FAKE_PLUGIN_ID, IMAGE_VIEWER_PLUGIN_ID, PPM_PLUGIN_ID, SYNCTHING_PLUGIN_ID, INVENTORY_FILE, MAX_UI_DOCUMENT_BYTES, parsePluginArgs, readInventory, renderTrust, sha256, stageArtifacts, validateArtifact, validateSelection } from "./plugin-artifacts.mjs";
 
 import { runtimeReport, verifyWindowsRuntimes } from "./windows-release.mjs";
 import { dragFilename, helperDirectory, helperFilename, readDesktopHelper } from "./infinite-desktop-helper.mjs";
@@ -44,11 +44,17 @@ function decoderFields() {
   return { rpc, activationEvents, requestedPermissions };
 }
 
+function syncthingArtifact(root) {
+  const { rpc, activationEvents, requestedPermissions, contributions } = JSON.parse(fs.readFileSync(new URL("../../bundled-plugins/com.mangoo.syncthing/plugin.template.json", import.meta.url), "utf8"));
+  return validateArtifact(artifact(root, SYNCTHING_PLUGIN_ID, { rpc, activationEvents, requestedPermissions, contributions }));
+}
+
 test("default selection stages all built-in plugins and removes stale generated artifacts", (t) => {
   const root = fixture(t);
   const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
   const ppm = validateArtifact(artifact(root, PPM_PLUGIN_ID, decoderFields()));
-  const builtins = [fake, ppm, ...HOST_ENGINE_PLUGIN_IDS.map((id) => validateArtifact(hostArtifact(root, {}, id)))];
+  const syncthing = syncthingArtifact(root);
+  const builtins = [fake, ppm, syncthing, ...HOST_ENGINE_PLUGIN_IDS.map((id) => validateArtifact(hostArtifact(root, {}, id)))];
   const external = validateArtifact(artifact(root));
   const targetRoot = path.join(root, "target");
   stageArtifacts({ targetRoot, profile: "debug", artifacts: [...builtins, external] });
@@ -159,7 +165,7 @@ test("explicit artifact selection preserves exact identity, platform, executable
   const ppm = validateArtifact(artifact(root, PPM_PLUGIN_ID, decoderFields()));
   const external = validateArtifact(artifact(root));
   const host = HOST_ENGINE_PLUGIN_IDS.map((id) => validateArtifact(hostArtifact(root, {}, id)));
-  const inventory = stageArtifacts({ targetRoot: path.join(root, "target"), profile: "release", artifacts: [external, fake, ppm, ...host] });
+  const inventory = stageArtifacts({ targetRoot: path.join(root, "target"), profile: "release", artifacts: [external, fake, ppm, syncthingArtifact(root), ...host] });
   const loaded = readInventory(path.join(root, "target", "release", "bundled-plugins"));
   assert.deepEqual(loaded, inventory);
   assertSelectedInventory(loaded, [external]);
