@@ -121,6 +121,7 @@ try {
   await delay(700);
   await settings.screenshot(path.join(directory, "local-library-settings.png"));
   let pluginSummary = null;
+  let reopenedLibrary = false;
   if (mode === "plugin") {
     await main.run("window.mangooDesktop.openPluginsWindow()");
     const manager = await connect("#/plugins");
@@ -263,8 +264,56 @@ try {
   } else {
     const captured = await evaluate(main, "window.mangooDesktop.visual.capturePage()");
     assert.ok(Buffer.from(captured, "base64").length > 1000);
+    await main.send("Page.bringToFront");
+    const openMenu = async () => {
+      if (!await main.evalJson("Boolean(document.querySelector('.shell-library-switcher-button[aria-expanded=true]'))")) {
+        await main.run("document.querySelector('.shell-library-switcher-button').click()");
+      }
+      await wait(() => main.evalJson("Boolean(document.querySelector('.library-switcher-footer-action'))"), "library actions");
+    };
+    const openCatalog = async (selectedPath) => {
+      await wait(() => main.evalJson("Boolean(document.querySelector('#library-open-dialog input'))"), "open path field");
+      await main.run("document.querySelector('#library-open-dialog input').focus()");
+      await main.send("Input.insertText", { text: '"' + selectedPath + '"' });
+      await wait(() => main.evalJson("Boolean(document.querySelector('#library-open-dialog [type=submit]:not(:disabled)'))"), "pasted catalog path");
+      if (selectedPath.endsWith(".sqlite")) {
+        await wait(() => main.evalJson("document.querySelector('#library-open-dialog')?.dataset.overlayState === 'open' && !document.querySelector('.library-switcher')"), "catalog dialog settled");
+        await main.screenshot(path.join(directory, "existing-catalog.png"));
+      }
+      await main.run("document.querySelector('#library-open-dialog [type=submit]').click()");
+      await wait(() => main.evalJson("!document.querySelector('#library-open-dialog, #managed-library-wizard')"), "catalog opened");
+      await wait(() => main.evalJson("document.querySelector('.shell-library-switcher-name')?.textContent === 'Fixture Library'"), "library activated");
+      const registry = await api("/libraries");
+      assert.equal(registry.items.length, 1);
+      assert.equal(registry.items[0].libraryUuid, created.library.libraryUuid);
+      assert.equal(registry.items[0].active, true);
+      const files = await api("/media");
+      assert.ok(files.items.some(item => item.name === "fixture.png"));
+    };
+    await openMenu();
+    await wait(() => main.evalJson("Boolean(document.querySelector('.library-switcher-more:not(:disabled)'))"), "registered library actions");
+    await main.run("document.querySelector('.library-switcher-more').click()");
+    await wait(() => main.evalJson("Boolean(document.querySelector('.library-switcher-action-menu'))"), "library context menu");
+    await clickText(main, "从列表移除…");
+    await wait(() => main.evalJson("Boolean(document.getElementById('library-forget-confirm'))"), "confirm removing the registration");
+    await clickText(main, "从列表移除");
+    await wait(async () => (await api("/libraries")).items.length === 0, "library registration cleared");
+    await wait(() => main.evalJson("!document.getElementById('library-forget-confirm')"), "registration dialog closed");
+    if (await main.evalJson("Boolean(document.getElementById('managed-library-wizard'))")) {
+      await clickText(main, "打开已有资源库…");
+    } else {
+      await openMenu();
+      await clickText(main, "打开其它资源库…");
+    }
+    await openCatalog(path.join(libraryBase, "Database", "catalog.sqlite"));
+    for (const location of [libraryBase, path.join(libraryBase, "Database")]) {
+      await openMenu();
+      await clickText(main, "打开其它资源库…");
+      await openCatalog(location);
+    }
+    reopenedLibrary = true;
   }
-  const result = { passed: true, mode, directory, packagedDesktop: Boolean(desktopExecutable), libraryUuid: created.library.libraryUuid, notificationHealth, plugin: pluginSummary, noAccountConfigured: mode !== "syncthing", noRemoteWrites: true };
+  const result = { passed: true, mode, directory, packagedDesktop: Boolean(desktopExecutable), libraryUuid: created.library.libraryUuid, notificationHealth, plugin: pluginSummary, reopenedLibrary, noAccountConfigured: mode !== "syncthing", noRemoteWrites: true };
   await writeFile(path.join(directory, "result.json"), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
 } catch (error) {
