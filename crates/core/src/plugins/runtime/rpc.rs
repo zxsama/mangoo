@@ -1678,37 +1678,61 @@ fn hex32(value: &str) -> Result<[u8; 32], RpcError> {
 }
 
 pub fn redact_stderr_jsonl(line: &[u8], max_bytes: usize) -> String {
-    let truncated = &line[..line.len().min(max_bytes)];
-    let parsed: Value = serde_json::from_slice(truncated)
-        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(truncated).into_owned()));
-    redact_text(&parsed.to_string(), max_bytes)
-}
-fn redact_text(value: &str, max_bytes: usize) -> String {
-    let mut out = value.to_owned();
-    for marker in [
-        "access_token",
-        "refresh_token",
-        "authorization",
-        "password",
-        "client_secret",
-        "code",
-    ] {
-        loop {
-            let lower = out.to_ascii_lowercase();
-            let Some(index) = lower.find(marker) else {
-                break;
-            };
-            let start = index + marker.len();
-            let end = out[start..]
-                .find([',', '}', '\n'])
-                .map_or(out.len(), |v| start + v);
-            if out[start..end].contains("[REDACTED]") {
-                break;
-            }
-            out.replace_range(start..end, ":[REDACTED]");
-        }
+    if line.len() > max_bytes {
+        return redact_text("[oversized provider message]", max_bytes);
     }
-    out.chars().take(max_bytes).collect()
+    let Ok(mut value) = serde_json::from_slice::<Value>(line) else {
+        return redact_text(&String::from_utf8_lossy(line), max_bytes);
+    };
+    sanitize_provider_log(&mut value);
+    bounded_text(&value.to_string(), max_bytes)
+}
+
+fn sanitize_provider_log(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(sanitize_provider_log),
+        Value::Object(fields) => fields.retain(|key, item| {
+            let field = key.to_ascii_lowercase().replace(['_', '-'], "");
+            if crate::debug::diagnostic_text(key) != key
+                || matches!(
+                    field.as_str(),
+                    "code"
+                        | "auth"
+                        | "cwd"
+                        | "root"
+                        | "dir"
+                        | "directory"
+                        | "email"
+                        | "username"
+                        | "hostname"
+                        | "filename"
+                        | "privatekey"
+                )
+                || field.ends_with("path")
+                || field.ends_with("paths")
+            {
+                return false;
+            }
+            sanitize_provider_log(item);
+            true
+        }),
+        Value::String(text) if crate::debug::diagnostic_text(text) != text => {
+            *text = "[redacted]".into();
+        }
+        _ => {}
+    }
+}
+
+fn bounded_text(value: &str, max_bytes: usize) -> String {
+    let mut end = value.len().min(max_bytes);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+fn redact_text(value: &str, max_bytes: usize) -> String {
+    bounded_text(crate::debug::diagnostic_text(value), max_bytes)
 }
 
 impl From<ProtocolError> for RpcError {
@@ -2210,6 +2234,19 @@ mod tests {
         let log = redact_stderr_jsonl(br#"{"access_token":"secret","message":"ok"}"#, 128);
         assert!(!log.contains("secret"));
         assert!(log.len() <= 128);
+        let local = ["X:", "Fixtures", "hidden folder"].join("\\");
+        let details = serde_json::json!({
+            "message": "scan",
+            "records": [{"access_token":"hidden-one","path":"hidden-file"}, {"accessToken":"hidden-two"}],
+            "error": format!("cannot open {local}"),
+            "count": 17
+        });
+        let safe = redact_stderr_jsonl(details.to_string().as_bytes(), 1024);
+        assert!(!safe.contains("hidden"));
+        assert!(safe.contains("scan"));
+        assert!(safe.contains("17"));
+        assert!(redact_stderr_jsonl("汉字".as_bytes(), 4).len() <= 4);
+        assert!(redact_stderr_jsonl(b"authorization: hidden", 0).is_empty());
     }
 
     #[tokio::test]

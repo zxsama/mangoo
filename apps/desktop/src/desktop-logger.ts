@@ -4,7 +4,9 @@ import {
   type ProcessLogLevel,
   type ProcessLogMetadata,
   type ProcessLogSource,
-  formatProcessLogValue
+  formatProcessLogValue,
+  redactLogArgumentPairs,
+  sanitizeProcessLogValue
 } from "./process-log-buffer.js";
 
 type ConsoleMethod = (...args: unknown[]) => void;
@@ -39,11 +41,12 @@ export class DesktopLogger {
     if (this.logging) return;
     this.logging = true;
     try {
-      this.writeConsole(level, args);
+      const values = redactLogArgumentPairs(args);
+      this.writeConsole(level, values);
       if (this.closed) return;
       let normalized: NormalizedLog;
       try {
-        normalized = normalizeLog(source, level, args);
+        normalized = normalizeLog(source, level, values);
       } catch {
         normalized = {
           source,
@@ -112,7 +115,7 @@ export class DesktopLogger {
     const method = this.consoleMethods[level];
     if (!method) return;
     try {
-      method(...args);
+      method(...args.map(sanitizeProcessLogValue));
     } catch {
       // Console failures are not allowed to affect browsing or child processes.
     }

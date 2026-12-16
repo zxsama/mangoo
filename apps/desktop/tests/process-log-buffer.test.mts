@@ -119,26 +119,66 @@ test("freezes append results and isolates snapshot and page clones from the ring
 
 test("redacts session tokens and sensitive paths from text and metadata", () => {
   const buffer = new ProcessLogBuffer();
+  const privateDir = ["X:", "Profiles", "fixture-user"].join("\\");
   const circular: Record<string, unknown> = {
     sessionToken: "session-secret",
-    filePath: "C:\\Users\\84460\\Pictures\\secret.jpg",
+    filePath: `${privateDir}\\Pictures\\fixture.jpg`,
     nested: { value: "kept" }
   };
   circular.circular = circular;
   const line = buffer.append(
     "main",
     "error",
-    "token=secret-value path=C:\\Users\\84460\\Mangoo\\library.sqlite",
+    `token=secret-value path=${privateDir}\\App\\library.sqlite`,
     circular
   );
 
   assert.ok(line);
   assert.equal(line?.message.includes("secret-value"), false);
-  assert.equal(line?.message.includes("C:\\Users"), false);
+  assert.equal(line?.message.includes(privateDir), false);
+  assert.equal(line?.message.includes("fixture-user"), false);
+  assert.equal(line?.message.includes("library.sqlite"), false);
   assert.equal(line?.metadata?.sessionToken, "[redacted]");
   assert.equal(line?.metadata?.filePath, "[redacted]");
   assert.equal((line?.metadata?.circular as string | undefined), "[circular]");
   assert.equal(sanitizeProcessLogMessage("MANGOO_SESSION_TOKEN=abc"), "MANGOO_SESSION_TOKEN=[redacted]");
+});
+
+test("redacts paths with spaces, encoded locations and addresses without losing the event", () => {
+  const drive = ["X:", "private fixture", "hidden-leaf.png"].join("\\");
+  const share = ["", "", "internal-fixture", "private fixture", "hidden-leaf.png"].join("\\");
+  const posix = ["", "home", "private fixture", "hidden-leaf.png"].join("/");
+  const host = [192, 168, 17, 41].join(".");
+  const forwardShare = share.replaceAll("\\", "/");
+  for (const location of [drive, share, forwardShare, posix, encodeURIComponent(drive),
+    encodeURIComponent(share), encodeURIComponent(forwardShare),
+    "file:" + "//" + encodeURI(posix), "file:" + "///" + drive.replaceAll("\\", "/")]) {
+    const output = sanitizeProcessLogMessage(`failed: ${location} | host=${host} | count=7`);
+    assert.doesNotMatch(output, /private|fixture|hidden-leaf/);
+    assert.ok(!output.includes(host));
+    assert.match(output, /count=7/);
+  }
+  assert.equal(sanitizeProcessLogMessage("GET /api/media/42 status=200"), "GET /api/media/42 status=200");
+});
+
+test("console and buffer both mask sensitive arguments, metadata keys and path fields", async () => {
+  const output: unknown[][] = [];
+  const buffer = new ProcessLogBuffer();
+  const logger = new DesktopLogger({ buffer, console: { info: (...args) => output.push(args) } });
+  const local = ["X:", "private fixture", "hidden-item"].join("\\");
+  logger.info("main", "Authorization:", "hidden-credential");
+  logger.info("main", "control", { "x-mangoo-desktop-control": "hidden-value", MANGOO_BASIC_AUTH: "hidden-auth" });
+  logger.info("main", "failed", { [local]: 5, relativePath: "hidden-folder/item", token: "hidden-token" });
+  logger.structured("core", "info", "failed " + local, { eventKind: "scan_failure", dataDir: "hidden-dir" });
+  await logger.flush();
+
+  assert.equal(output.length, 4);
+  for (const logged of [output, buffer.snapshot({})]) {
+    const text = JSON.stringify(logged);
+    assert.doesNotMatch(text, /private fixture|hidden-/);
+    assert.match(text, /scan_failure/);
+    assert.match(text, /\[redacted\]/);
+  }
 });
 
 test("uses the same recursive redaction for structured messages and metadata", async () => {
@@ -654,7 +694,7 @@ test("parses structured Core tracing JSON and preserves legacy text", () => {
         file_id: 42,
         folder_id: 7,
         root_id: 3,
-        relative_path: "Artists\\Portraits\\a.jpg",
+        relative_path: "Gallery\\Portraits\\a.jpg",
         failure_kind: "permanent",
         error: "decode failed"
       },
@@ -670,7 +710,7 @@ test("parses structured Core tracing JSON and preserves legacy text", () => {
       fileId: 42,
       folderId: 7,
       rootId: 3,
-      relativePath: "Artists\\Portraits\\a.jpg",
+      relativePath: "Gallery\\Portraits\\a.jpg",
       failureKind: "permanent",
       error: "decode failed",
       target: "mangoo_core::tasks"

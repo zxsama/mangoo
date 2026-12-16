@@ -253,8 +253,7 @@ fn ensure_folder_chain_with_optional_writer(
     options: &ScanOptions<'_>,
 ) -> anyhow::Result<i64> {
     crate::debug_log!(
-        "scan ensure folder chain ({}){}",
-        folder_path.display(),
+        "scan ensure folder chain (root {root_id}){}",
         if options.writer.is_some() {
             " -> writer"
         } else {

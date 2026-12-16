@@ -264,7 +264,10 @@ impl AppState {
         let (_, discovery_errors) =
             crate::plugins::reconcile_bundled(&registry, &bundled_plugins_dir);
         for entry in discovery_errors {
-            tracing::warn!(manifest_path = %entry.manifest_path.display(), error = %entry.message, "bundled Provider discovery rejected an entry");
+            tracing::warn!(
+                error = crate::debug::diagnostic_text(&entry.message),
+                "bundled Provider discovery rejected an entry"
+            );
         }
         registry.reset_plugin_runtime_states_for_startup(secret_store.is_some())?;
         registry.recover_plugin_auth_flows_for_startup()?;

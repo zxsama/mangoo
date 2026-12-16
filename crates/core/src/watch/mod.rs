@@ -449,7 +449,7 @@ fn handle_watched_path(state: &mut WatcherState, path: &Path, created: bool) -> 
         let root_path = root.path.clone();
         let root_token = root.token;
         let dir_path = path.to_path_buf();
-        crate::debug_log!("watcher folder-chain -> writer: {}", dir_path.display());
+        crate::debug_log!("watcher folder-chain -> writer (root {root_id})");
         let scan = created && fs::read_dir(path)?.next().transpose()?.is_some();
         let queued = state.writer.write_blocking(move |db| {
             let folder_id = match root_token.as_ref() {
@@ -519,7 +519,7 @@ fn upsert_media_file(
     let root_path = root.path.clone();
     let root_token = root.token;
     let parent_path = parent.to_path_buf();
-    crate::debug_log!("watcher folder-chain -> writer: {}", parent_path.display());
+    crate::debug_log!("watcher folder-chain -> writer (root {root_id})");
     let folder_id = state
         .writer
         .write_blocking(move |db| match root_token.as_ref() {
@@ -531,7 +531,7 @@ fn upsert_media_file(
             ),
             None => db.ensure_folder_chain_for_path(root_id, &root_path, &parent_path),
         })?;
-    crate::debug_log!("watcher upsert -> writer: {}", path.display());
+    crate::debug_log!("watcher upsert -> writer (root {root_id}, folder {folder_id})");
     let file_key = crate::library_path::local_file_identity(path).ok();
     let file_identity = file_key.as_deref().unwrap_or_default().as_bytes().to_vec();
     let file_upsert = FileUpsert {

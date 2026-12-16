@@ -12634,10 +12634,8 @@ mod tests {
     fn rediscovery_of_selected_embedded_plugin_updates_install_root() {
         let path = temp_registry_path();
         let registry = HostRegistry::open(&path).unwrap();
-        let release_root =
-            Path::new(r"D:\Mangoo\target\release\bundled-plugins\com.mangoo.configurable-sync");
-        let debug_root =
-            Path::new(r"D:\Mangoo\target\debug\bundled-plugins\com.mangoo.configurable-sync");
+        let release_root = path.with_file_name("bundled-release");
+        let debug_root = path.with_file_name("bundled-debug");
         registry
             .register_bundled_plugin(RegisterBundledPlugin {
                 plugin_id: "com.mangoo.configurable-sync",
@@ -12645,7 +12643,7 @@ mod tests {
                 manifest_json: r#"{"manifestVersion":2}"#,
                 entry_relative_path: "bin/provider",
                 entry_sha256: &[7; 32],
-                install_root: release_root,
+                install_root: &release_root,
                 trust_policy_id: "embedded-v1",
                 requested_permissions_json: "[]",
             })
@@ -12658,7 +12656,7 @@ mod tests {
                 manifest_json: r#"{"manifestVersion":2}"#,
                 entry_relative_path: "bin/provider",
                 entry_sha256: &[8; 32],
-                install_root: debug_root,
+                install_root: &debug_root,
                 trust_policy_id: "embedded-v1",
                 requested_permissions_json: "[]",
             })

@@ -2093,12 +2093,12 @@ mod tests {
     #[test]
     fn overlap_detects_same_parent_and_child_case_insensitively() {
         assert!(paths_overlap(
-            Path::new("C:/Users/A/Library"),
-            Path::new("c:/users/a/library/media")
+            Path::new("X:/Fixtures/A/Library"),
+            Path::new("x:/fixtures/a/library/media")
         ));
         assert!(!paths_overlap(
-            Path::new("C:/Users/A/Library"),
-            Path::new("C:/Users/A/Library2")
+            Path::new("X:/Fixtures/A/Library"),
+            Path::new("X:/Fixtures/A/Library2")
         ));
     }
 

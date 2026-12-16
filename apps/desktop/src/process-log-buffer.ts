@@ -60,11 +60,16 @@ const REDACTED = "[redacted]";
 const UNREADABLE = "[unreadable]";
 const ACCESSOR = "[accessor]";
 
-const WINDOWS_PATH_PATTERN = /(?:[A-Za-z]:[\\/]|\\\\)[^\s"'`<>]+/g;
-const UNIX_SENSITIVE_PATH_PATTERN = /(?:\/Users\/|\/home\/|\/private\/var\/|\/tmp\/)[^\s"'`<>]+/gi;
+// Consume spaces in unquoted paths, including stack traces and escaped JSON paths.
+const LOCAL_PATH = /(?:\bfile:(?:[\\/]|%2f)+|(?<![\w])[a-z](?::|%3a)(?:[\\/]|%5c|%2f)|(?:\\|%5c){2}[^\\\s"<>|]+(?:\\|%5c)|(?<![\w:])(?:\/|%2f){2}[^/\s"<>|]+(?:\/|%2f)|(?<![\w.-])(?:\/|%2f)(?:Users|home|private|root|tmp|mnt|Volumes|media|srv|storage|opt|var\/(?:folders|tmp|lib)|run\/media)(?:\/|%2f))[^\r\n"<>|]*/gi;
+const PRIVATE_ADDRESS = /\b(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168|169\.254|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d{1,3}){2}\b|(?<![\w:])(?:f[cd][a-f\d]{2}|fe[89ab][a-f\d]):[a-f\d:]+/gi;
+const URL_WITH_CREDENTIALS = /\b[a-z][a-z\d+.-]*:\/\/[^/\s@"<>]+@[^\s"<>]+/gi;
+const EMAIL = /(?<![\w.+-])[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi;
 const SENSITIVE_NORMALIZED_KEYS = new Set([
   "mangoosession",
   "mangoosessiontoken",
+  "xmangoodesktopcontrol",
+  "mangoobasicauth",
   "xmangoosession",
   "xmangoosessiontoken",
   "xsessiontoken",
@@ -92,7 +97,10 @@ const SENSITIVE_NORMALIZED_KEYS = new Set([
   "apikey",
   "xapikey"
 ]);
-const SENSITIVE_PATH_KEYS = new Set(["path", "filepath", "directory", "rootpath"]);
+const SENSITIVE_PATH_KEYS = new Set([
+  "cwd", "root", "dir", "directory", "datadir", "userdatadir", "cachedir", "librariesdir",
+  "filename", "foldername", "rootname", "libraryname", "displayname", "userprofile", "username", "hostname", "email"
+]);
 const SENSITIVE_HEADER_KEYS = new Set([
   "authorization",
   "proxyauthorization",
@@ -102,17 +110,21 @@ const SENSITIVE_HEADER_KEYS = new Set([
   "apikey",
   "mangoosession",
   "mangoosessiontoken",
+  "xmangoodesktopcontrol",
+  "mangoobasicauth",
   "xmangoosession",
   "xmangoosessiontoken",
   "xsessiontoken"
 ]);
 
 export function sanitizeProcessLogMessage(value: string): string {
-  let message = value;
+  let message = value
+    .replace(URL_WITH_CREDENTIALS, REDACTED)
+    .replace(LOCAL_PATH, REDACTED)
+    .replace(PRIVATE_ADDRESS, REDACTED)
+    .replace(EMAIL, REDACTED);
   message = scanSensitiveKeyValues(message);
   message = redactAuthorizationSchemes(message);
-  message = message.replace(WINDOWS_PATH_PATTERN, REDACTED);
-  message = message.replace(UNIX_SENSITIVE_PATH_PATTERN, REDACTED);
   message = message.replace(/\r\n?/g, "\\n");
   return truncateUtf8(message, MAX_MESSAGE_BYTES);
 }
@@ -185,7 +197,8 @@ function parseSensitiveValueAt(input: string, start: number): SensitiveValueMatc
     };
   }
 
-  const valueEnd = SENSITIVE_HEADER_KEYS.has(normalizeKey(key))
+  const normalized = normalizeKey(key);
+  const valueEnd = SENSITIVE_HEADER_KEYS.has(normalized) || isPathKey(normalized)
     ? findHeaderValueEnd(input, valueStart)
     : findBareValueEnd(input, valueStart);
   return { valueStart, valueEnd, quote: null, closedQuote: false };
@@ -630,17 +643,28 @@ function normalizeKey(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_NORMALIZED_KEYS.has(normalizeKey(key));
+function isPathKey(normalized: string): boolean {
+  return normalized.endsWith("path") || normalized.endsWith("paths") || normalized.endsWith("directory") ||
+    SENSITIVE_PATH_KEYS.has(normalized) || /^mangoo.*(?:dir|root)$/.test(normalized);
 }
 
-function isSensitiveMetadataKey(key: string): boolean {
+function isSensitiveKey(key: string): boolean {
   const normalized = normalizeKey(key);
-  return SENSITIVE_NORMALIZED_KEYS.has(normalized) || SENSITIVE_PATH_KEYS.has(normalized);
+  return SENSITIVE_NORMALIZED_KEYS.has(normalized) || isPathKey(normalized) ||
+    /(?:apikey|token|password|secret|accesskey|privatekey|basicauth)$/.test(normalized);
+}
+
+export function redactLogArgumentPairs(args: unknown[]): unknown[] {
+  return args.map((value, index) => {
+    const previous = args[index - 1];
+    if (typeof previous !== "string") return value;
+    const label = /(?:^|\s)([\w-]+)\s*(?:[:=]\s*(?:%[soj])?)?$/.exec(previous.trim());
+    return label && isSensitiveKey(label[1]!) ? REDACTED : value;
+  });
 }
 
 function sanitizeMetadataValue(value: unknown, key: string, context: SanitizeContext, depth: number): unknown {
-  if (isSensitiveMetadataKey(key)) return REDACTED;
+  if (isSensitiveKey(key)) return REDACTED;
   if (value === null || typeof value === "boolean" || typeof value === "number") return value;
   if (typeof value === "string") return truncateUtf8(sanitizeProcessLogMessage(value), MAX_METADATA_STRING_LENGTH);
   if (typeof value === "bigint") return `${value.toString()}n`;
@@ -678,12 +702,14 @@ function sanitizeMetadataValue(value: unknown, key: string, context: SanitizeCon
         output.__truncated__ = true;
         break;
       }
-      if (isSensitiveMetadataKey(childKey)) {
-        output[childKey] = REDACTED;
+      const safeKey = sanitizeProcessLogMessage(childKey);
+      if (safeKey === "__proto__") continue;
+      if (isSensitiveKey(childKey)) {
+        output[safeKey] = REDACTED;
       } else if (!("value" in descriptor)) {
-        output[childKey] = ACCESSOR;
+        output[safeKey] = ACCESSOR;
       } else {
-        output[childKey] = sanitizeMetadataValue(descriptor.value, childKey, context, depth + 1);
+        output[safeKey] = sanitizeMetadataValue(descriptor.value, childKey, context, depth + 1);
       }
     }
     return output;

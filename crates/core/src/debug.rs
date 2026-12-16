@@ -51,3 +51,102 @@ pub fn timed<T>(label: &str, op: impl FnOnce() -> T) -> T {
     eprintln!("[mangoo-debug] {label}: {}ms", start.elapsed().as_millis());
     value
 }
+
+pub fn diagnostic_address(addr: std::net::SocketAddr) -> String {
+    if addr.ip().is_loopback() || addr.ip().is_unspecified() {
+        addr.to_string()
+    } else {
+        format!("[redacted]:{}", addr.port())
+    }
+}
+
+pub fn diagnostic_text(value: &str) -> &str {
+    let lower = value.to_ascii_lowercase();
+    let drive_path = lower
+        .as_bytes()
+        .windows(3)
+        .any(|v| v[0].is_ascii_alphabetic() && v[1] == b':' && matches!(v[2], b'/' | b'\\'));
+    if drive_path
+        || [
+            r"\\",
+            "/home/",
+            "/users/",
+            "/mnt/",
+            "/volumes/",
+            "/tmp/",
+            "/var/folders/",
+            "/private/",
+            "/root/",
+            "%3a%5c",
+            "%3a%2f",
+            "%5c%5c",
+            "%2fhome%2f",
+            "file:",
+            "://",
+            "authorization",
+            "bearer ",
+            "basic ",
+            "password",
+            "secret",
+            "api_key",
+            "api-key",
+            "apikey",
+            "token",
+            "cookie",
+            "x-mangoo-session",
+            "private key",
+            "credential",
+            "code=",
+            "code:",
+            "\"code\"",
+            "path=",
+            "path:",
+        ]
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+        || lower
+            .split(|c: char| !c.is_ascii_hexdigit() && !matches!(c, '.' | ':'))
+            .any(|word| {
+                word.parse::<std::net::IpAddr>().is_ok()
+                    || word.parse::<std::net::SocketAddr>().is_ok()
+            })
+        || lower.split_whitespace().any(|word| {
+            word.split_once('@')
+                .is_some_and(|(left, right)| !left.is_empty() && right.contains('.'))
+        })
+    {
+        "[redacted]"
+    } else {
+        value
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::{diagnostic_address, diagnostic_text};
+
+    #[test]
+    fn diagnostics_do_not_echo_paths_or_credentials() {
+        let root = ["X:", "Fixtures", "folder with spaces"].join("\\");
+        let address = std::net::Ipv4Addr::new(192, 168, 8, 17);
+        assert_eq!(
+            diagnostic_address((address, 8080).into()),
+            "[redacted]:8080"
+        );
+        let loopback = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 8080));
+        assert_eq!(diagnostic_address(loopback), loopback.to_string());
+        for message in [
+            format!("open failed: {root}"),
+            format!("network error at {address}:8080"),
+            format!("file:{}", root.replace('\\', "/")),
+            String::from("authorization missing: hidden-value"),
+            String::from("access_token=hidden-value"),
+        ] {
+            assert_eq!(diagnostic_text(&message), "[redacted]");
+        }
+        assert_eq!(
+            diagnostic_text("thumbnail decode failed"),
+            "thumbnail decode failed"
+        );
+    }
+}

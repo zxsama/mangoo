@@ -184,7 +184,7 @@ async fn main() -> anyhow::Result<()> {
     let ready_addr = listener.local_addr()?;
     tracing::info!(
         event_kind = "startup_ready",
-        bind_addr = %ready_addr,
+        bind_addr = %crate::debug::diagnostic_address(ready_addr),
         "Mangoo Core ready"
     );
     let serve_result = axum::serve(
@@ -307,7 +307,7 @@ async fn bind_with_retry(bind_addr: SocketAddr) -> anyhow::Result<tokio::net::Tc
             Ok(listener) => return Ok(listener),
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
                 tracing::warn!(
-                    %bind_addr,
+                    bind_addr = %crate::debug::diagnostic_address(bind_addr),
                     attempt,
                     "port not yet free (likely TIME_WAIT after the desktop port probe); retrying bind"
                 );
@@ -342,8 +342,7 @@ fn resolve_web_dir() -> Option<PathBuf> {
         .unwrap_or_else(|| PathBuf::from("apps/web/dist"));
     if !configured.is_dir() || !configured.join("index.html").is_file() {
         tracing::warn!(
-            "MANGOO_SERVE_WEB=1 but {} is not a built web root containing index.html; static UI disabled",
-            configured.display()
+            "MANGOO_SERVE_WEB=1 requires a built web root containing index.html; static UI disabled"
         );
         return None;
     }

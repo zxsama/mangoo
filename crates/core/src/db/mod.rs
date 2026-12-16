@@ -11596,8 +11596,7 @@ fn build_thumbnail_cache_stats_with_active_count(
 fn cleanup_legacy_thumbnail_cache_tree(cache_root: &Path) {
     if let Err(error) = std::fs::remove_dir_all(cache_root) {
         tracing::debug!(
-            path = %cache_root.display(),
-            %error,
+            kind = ?error.kind(),
             "legacy thumbnail cache cleanup failed"
         );
     }
@@ -17362,8 +17361,8 @@ mod tests {
         let database = migrated_database();
         let root_id = database
             .add_root(NewRoot {
-                path: "D:/private/Artists".to_string(),
-                display_name: "Artists".to_string(),
+                path: "X:/Fixtures/private/Gallery".to_string(),
+                display_name: "Gallery".to_string(),
             })
             .expect("add root");
         let root_folder = database
@@ -17405,14 +17404,14 @@ mod tests {
                 .iter()
                 .find(|item| item.task_id == Some(root_task))
                 .and_then(|item| item.summary.as_deref()),
-            Some("Artists")
+            Some("Gallery")
         );
         assert_eq!(
             heads
                 .iter()
                 .find(|item| item.task_id == Some(folder_task))
                 .and_then(|item| item.summary.as_deref()),
-            Some("Artists\\Portraits\\Concept")
+            Some("Gallery\\Portraits\\Concept")
         );
         assert!(heads.iter().all(|item| !item
             .summary
@@ -17513,8 +17512,8 @@ mod tests {
             .upsert_folder(FolderUpsert {
                 root_id,
                 parent_id: Some(root_folder_id),
-                name: "Artists".to_string(),
-                path_hash: "target-failure-artists".to_string(),
+                name: "Gallery".to_string(),
+                path_hash: "target-failure-gallery".to_string(),
                 mtime: Some(11),
             })
             .expect("insert parent folder");
@@ -17545,7 +17544,7 @@ mod tests {
             .expect("target failure exists");
         assert_eq!(
             failure.relative_path,
-            "Pictures target-failure-path\\Artists\\Portraits\\broken.jpg"
+            "Pictures target-failure-path\\Gallery\\Portraits\\broken.jpg"
         );
 
         let explain_sql = format!("EXPLAIN QUERY PLAN {}", thumbnail_failure_by_file_sql());

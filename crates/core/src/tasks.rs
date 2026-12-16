@@ -981,9 +981,8 @@ fn handle_task_error_for_attempt(
                     file_id = detail.file_id,
                     folder_id = detail.folder_id,
                     root_id = detail.root_id,
-                    relative_path = %detail.relative_path,
                     failure_kind = %detail.failure_kind,
-                    error = %detail.error,
+                    error = crate::debug::diagnostic_text(&detail.error),
                     "thumbnail generation failed"
                 ),
                 Ok(None) => {}

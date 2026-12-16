@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CoreSession } from "./core-session.js";
-import type { ProcessLogLevel, ProcessLogMetadata } from "./process-log-buffer.js";
+import { sanitizeProcessLogMessage, type ProcessLogLevel, type ProcessLogMetadata } from "./process-log-buffer.js";
 import { LifecycleCancelledError, throwIfLifecycleAborted } from "./core-lifecycle-queue.js";
 
 export interface CoreProcessHandle {
@@ -415,7 +415,7 @@ function defaultCoreProcessLogHandler(
 ): void {
   const method = level === "info" ? "log" : level === "trace" ? "debug" : level;
   const sink = console[method] ?? console.log;
-  sink(`[core ${level}] ${message}`);
+  sink(`[core ${level}] ${sanitizeProcessLogMessage(message)}`);
 }
 
 function emitCoreLog(

@@ -2461,7 +2461,7 @@ mod tests {
             .unwrap();
         let revision = uuid::Uuid::now_v7();
         connection.execute("INSERT INTO asset_content_revisions(content_revision_uuid,asset_uuid,local_mutation_generation,created_at) VALUES (?1,?2,1,1)",params![revision.as_bytes().as_slice(),asset.as_bytes().as_slice()]).unwrap();
-        let source_path = r"D:\Private\Originals\secret.jpg";
+        let source_path = r"X:\Fixtures\Private\Originals\secret.jpg";
         connection.execute("INSERT INTO sync_publication_intents(intent_uuid,asset_uuid,content_revision_uuid,local_mutation_generation,source_path,state,attempt_count,created_at,updated_at) VALUES (?1,?2,?3,1,?4,'pending-hash',0,1,1)",params![uuid::Uuid::now_v7().as_bytes().as_slice(),asset.as_bytes().as_slice(),revision.as_bytes().as_slice(),source_path]).unwrap();
         let source_token: (Vec<u8>, Vec<u8>, i64) = connection
             .query_row(

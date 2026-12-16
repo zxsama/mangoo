@@ -1409,8 +1409,8 @@ function postMessageSafely(message: NotificationStoreWorkerMessage): void {
   }
   try {
     port.postMessage(message);
-  } catch (error) {
-    console.error("[notification-store-worker] failed to post response", serializeError(error));
+  } catch {
+    console.error("[notification-store-worker] failed to post response");
   }
 }
 
@@ -1440,7 +1440,7 @@ try {
       if (validated.requestId) {
         postProtocolError(validated.requestId, validated.message);
       } else {
-        console.error("[notification-store-worker]", validated.message);
+        console.error("[notification-store-worker] invalid request without an identifier");
       }
       return;
     }
