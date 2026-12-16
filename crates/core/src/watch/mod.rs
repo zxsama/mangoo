@@ -13,7 +13,7 @@ use notify::event::{ModifyKind, RenameMode};
 use notify::{recommended_watcher, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::db::{Database, DbWriter, FileUpsert, NotificationOrigin, SyncRootBindingToken};
-use crate::decode::formats::{lowercase_extension as extension, media_kind_for_extension};
+use crate::decode::formats::{lowercase_extension as extension, media_kind_for_entry};
 use crate::tasks::TaskSender;
 
 const EVENT_COALESCE_WINDOW: Duration = Duration::from_millis(100);
@@ -508,7 +508,7 @@ fn upsert_media_file(
     // One `lowercase_extension` allocation per event, not two: the guard and the
     // stored `files.ext` are the same string.
     let ext = extension(path);
-    let kind = media_kind_for_extension(ext.as_str());
+    let kind = media_kind_for_entry(path, &ext);
     if kind.is_none() && !state.database.captures_all_files(root.id)? {
         return Ok(());
     }

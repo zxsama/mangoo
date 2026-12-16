@@ -16,7 +16,7 @@ use crate::db::{
     Database, ExternalFileIdentity, FileUpsert, FolderUpsert, RootRecord, ScanFileUpsert,
     ScanWriteBatch, SyncRootBindingToken, TaskScanProgress,
 };
-use crate::decode::formats::{lowercase_extension as extension, media_kind_for_extension};
+use crate::decode::formats::{lowercase_extension as extension, media_kind_for_entry};
 
 pub const INTERACTIVE_SCAN_WRITE_BATCH_SIZE: usize = 1;
 pub const BACKGROUND_SCAN_WRITE_BATCH_SIZE: usize = 256;
@@ -520,7 +520,7 @@ fn scan_tree(
                     }
                 }
                 DirectoryEntry::File(entry)
-                    if all_files || media_kind_for_extension(&extension(path)).is_some() =>
+                    if all_files || media_kind_for_entry(path, &extension(path)).is_some() =>
                 {
                     if database.is_collection_control(root_path, path)? {
                         return Ok(());
@@ -615,7 +615,7 @@ fn scan_tree(
             return Ok(());
         }
         let ext = extension(path);
-        let kind = media_kind_for_extension(&ext);
+        let kind = media_kind_for_entry(path, &ext);
         if kind.is_none() && !all_files {
             return Ok(());
         }

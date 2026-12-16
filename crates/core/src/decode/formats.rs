@@ -31,7 +31,11 @@ pub fn is_camera_raw(ext: &str) -> bool {
 }
 
 /// Extensions indexed as `media.kind = "video"`.
-pub const VIDEO_EXTENSIONS: &[&str] = &[".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm", ".wmv"];
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    ".3g2", ".3gp", ".3gpp", ".asf", ".avi", ".divx", ".f4v", ".flv", ".m2p", ".m2t", ".m2ts",
+    ".m2v", ".m4v", ".mkv", ".mov", ".mp4", ".mpe", ".mpeg", ".mpg", ".mts", ".mxf", ".ogv", ".qt",
+    ".rm", ".rmvb", ".vob", ".webm", ".wmv",
+];
 
 /// What Chromium paints from raw bytes in an `<img>`/`createImageBitmap`.
 /// Anything outside this set must be transcoded to WebP by Core before the
@@ -65,6 +69,26 @@ pub fn media_kind_for_extension(ext: &str) -> Option<&'static str> {
         return Some("video");
     }
     None
+}
+
+/// A TypeScript source and an MPEG transport stream can both end in .ts.
+pub fn media_kind_for_entry(path: &Path, ext: &str) -> Option<&'static str> {
+    if ext != ".ts" {
+        return media_kind_for_extension(ext);
+    }
+    use std::io::Read;
+    let (mut file, _guard) = crate::sync::file_policy::open_source(path).ok()?;
+    let mut header = [0; 4 * 204];
+    let size = file.read(&mut header).ok()?;
+    [(0, 188), (4, 192), (0, 204)]
+        .into_iter()
+        .any(|(offset, step)| {
+            (0..4).all(|index| {
+                let pos = offset + index * step;
+                pos + 3 < size && header[pos] == 0x47 && header[pos + 3] & 0x30 != 0
+            })
+        })
+        .then_some("video")
 }
 
 /// Path-form convenience over [`lowercase_extension`] + [`media_kind_for_extension`].
@@ -120,6 +144,24 @@ mod tests {
         }
         for name in ["a.txt", "a.zip", "a", "a.PDF"] {
             assert_eq!(media_kind_for_path(Path::new(name)), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn transport_stream_detection_keeps_typescript_out_of_video() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("clip.ts");
+        std::fs::write(&path, "export const value = 42;".repeat(200)).unwrap();
+        assert_eq!(media_kind_for_entry(&path, ".ts"), None);
+        let mut data = vec![0; 188 * 4];
+        for frame in data.chunks_mut(188) {
+            frame[0] = 0x47;
+            frame[3] = 0x10;
+        }
+        std::fs::write(&path, data).unwrap();
+        assert_eq!(media_kind_for_entry(&path, ".ts"), Some("video"));
+        for other in [".m2ts", ".mxf", ".mpg", ".flv", ".3gp", ".ogv", ".rmvb"] {
+            assert_eq!(media_kind_for_extension(other), Some("video"));
         }
     }
 

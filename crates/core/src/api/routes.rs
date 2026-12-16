@@ -485,9 +485,7 @@ pub(crate) fn resolve_preview_plan(
     source_max_px: u32,
     viewport_long_px: u32,
 ) -> Option<PreviewPlan> {
-    // Video always streams. Detecting "Chromium cannot play this HEVC/WMV" needs
-    // codec probing and a transcode pipeline, both explicitly later work; this
-    // early return is that plug point.
+    // Video playback uses its own session and never enters the still-image pipeline.
     if media_kind != Some("image") {
         return None;
     }
@@ -10900,7 +10898,16 @@ pub(super) fn preview_content_type(path: &FilePath, media_kind: Option<&str>) ->
         Some("mov") => "video/quicktime",
         Some("webm") => "video/webm",
         Some("mkv") => "video/x-matroska",
-        Some("avi") => "video/x-msvideo",
+        Some("avi" | "divx") => "video/x-msvideo",
+        Some("mpg" | "mpeg" | "mpe" | "m2p" | "m2v" | "vob") => "video/mpeg",
+        Some("ts" | "m2t" | "m2ts" | "mts") if media_kind == Some("video") => "video/mp2t",
+        Some("3gp" | "3gpp") => "video/3gpp",
+        Some("3g2") => "video/3gpp2",
+        Some("asf" | "wmv") => "video/x-ms-wmv",
+        Some("flv" | "f4v") => "video/x-flv",
+        Some("ogv") => "video/ogg",
+        Some("rm" | "rmvb") => "application/vnd.rn-realmedia",
+        Some("mxf") => "application/mxf",
         _ if media_kind == Some("image") => "application/octet-stream",
         _ if media_kind == Some("video") => "application/octet-stream",
         _ => "application/octet-stream",
@@ -13153,8 +13160,6 @@ mod tests {
 
     #[test]
     fn preview_plan_never_touches_video() {
-        // Unplayable-video transcode is deliberately out of scope; this is the
-        // plug point where that branch will go.
         assert!(resolve_preview_plan(Some("video"), ".mkv", 4000, 1920).is_none());
         assert!(resolve_preview_plan(Some("video"), ".mp4", 16384, 1920).is_none());
         assert!(resolve_preview_plan(None, ".bin", 16384, 1920).is_none());
