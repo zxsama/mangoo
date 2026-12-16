@@ -168,7 +168,7 @@ try {
         await main.run("document.querySelector('.shell-library-switcher-button').click()");
       }
       await wait(() => main.evalJson("Boolean(document.querySelector('.library-switcher'))"), "open library menu");
-      await clickText(main, "打开其它资源库…");
+      await clickText(main, "打开已有资源库…");
       await wait(() => main.evalJson("Boolean(document.querySelector('#library-open-dialog'))"), "open library dialog");
       await delay(350);
       await main.screenshot(path.join(directory, "library-open.png"));
@@ -303,12 +303,12 @@ try {
       await clickText(main, "打开已有资源库…");
     } else {
       await openMenu();
-      await clickText(main, "打开其它资源库…");
+      await clickText(main, "打开已有资源库…");
     }
     await openCatalog(path.join(libraryBase, "Database", "catalog.sqlite"));
     for (const location of [libraryBase, path.join(libraryBase, "Database")]) {
       await openMenu();
-      await clickText(main, "打开其它资源库…");
+      await clickText(main, "打开已有资源库…");
       await openCatalog(location);
     }
     reopenedLibrary = true;

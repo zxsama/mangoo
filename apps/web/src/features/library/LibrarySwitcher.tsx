@@ -464,7 +464,7 @@ export function LibrarySwitcher({
     <>
       <button className="library-switcher-footer-action" data-interactive-pointer-target="true" onClick={() => openManagedLibraryWizard("media")} type="button"><Library aria-hidden="true" size={18} /><span data-button-content>创建资源库…</span></button>
       {notebookEnabled && <button className="library-switcher-footer-action" data-interactive-pointer-target="true" onClick={() => openManagedLibraryWizard("notes")} type="button"><Notepad aria-hidden="true" size={18} /><span data-button-content>创建笔记库…</span></button>}
-      <button className="library-switcher-footer-action" data-interactive-pointer-target="true" onClick={openExistingLibraryDialog} type="button"><FolderOpen aria-hidden="true" size={18} /><span data-button-content>打开其它资源库…</span></button>
+      <button className="library-switcher-footer-action" data-interactive-pointer-target="true" onClick={openExistingLibraryDialog} type="button"><FolderOpen aria-hidden="true" size={18} /><span data-button-content>打开已有资源库…</span></button>
       <PluginContributionsSlot slot="library-menu" libraryUuid={libs.find((item) => item.active)?.libraryUuid ?? null} />
     </>
   );
@@ -529,7 +529,7 @@ export function LibrarySwitcher({
         <OverlayDialogHeader title="从列表移除资源库？" titleId="library-forget-title" />
         <OverlayDialogBody data-overlay-scroll-container>
           <p className="library-operation-name" title={forgetTarget?.name}>{forgetTarget?.name}</p>
-          <p id="library-forget-description">仅从列表移除，资源库中的文件和数据会保留。以后可通过“打开其它资源库”重新打开。{forgetTarget?.bindingState !== "local-only" ? "已启用的同步仍会继续。" : ""}</p>
+          <p id="library-forget-description">仅从列表移除，资源库中的文件和数据会保留。以后可通过“打开已有资源库”重新打开。{forgetTarget?.bindingState !== "local-only" ? "已启用的同步仍会继续。" : ""}</p>
           {forgetTarget?.active ? <p>当前资源库将关闭。</p> : null}
           {forgetError ? <OverlayInlineStatus tone="error">{forgetError}</OverlayInlineStatus> : null}
         </OverlayDialogBody>

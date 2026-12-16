@@ -26,7 +26,7 @@ const libraryErrorMessages: Record<string, string> = {
   "library-local-data-unavailable": "此资源库的本机目录数据无法读取，请检查磁盘连接和访问权限后重试。",
   "nested-library-root": "此位置与已有资源库或应用数据目录重叠，请选择独立的资源库文件夹。",
   "library-open-conflict": "此位置正在由另一项打开操作使用，请稍后重试。",
-  "library-not-found": "资源库已不在列表中，请刷新列表或通过“打开其它资源库”重新打开。",
+  "library-not-found": "资源库已不在列表中，请刷新列表或通过“打开已有资源库”重新打开。",
   "library-unavailable": "资源库暂不可用，请检查存储位置并在当前操作完成后重试。",
   "path-changed": "资源库位置已变化，请重新选择文件夹后重试。",
   "stale-context-revision": "活动资源库已改变，请确认当前资源库后重试。",

@@ -1836,7 +1836,7 @@ async function runFollowupScenario(): Promise<string[]> {
     await requestNativeClick(await findButton("重试"));
     await waitFor(() => !document.body.textContent?.includes("list unavailable"), "registry retry");
     check(document.querySelectorAll('.library-switcher-row').length === 3, "Registry failure preserves rows and can retry");
-    await requestNativeClick(await findButton("打开其它资源库…"));
+    await requestNativeClick(await findButton("打开已有资源库…"));
     const openModal = await findOpenLayer("library-open-dialog");
     if (!openModal) throw new Error("Open dialog missing");
     const path = openModal.querySelector('input')!;
@@ -1950,7 +1950,7 @@ async function runEntryScenario(): Promise<string[]> {
   } });
   const native = await mountScenario(<OverlayProvider><ProductionLibrarySwitcherScenario control={{ api: null }} /></OverlayProvider>);
   const trigger = await openFromTitlebar();
-  await requestNativeClick(await findButton("打开其它资源库…"));
+  await requestNativeClick(await findButton("打开已有资源库…"));
   const choose = await findOpenLayer("library-open-dialog");
   if (!choose) throw new Error("Open dialog missing");
   await requestNativeClick(await findButton("选择文件夹…", choose));
@@ -1962,7 +1962,7 @@ async function runEntryScenario(): Promise<string[]> {
   check(opens === 0 && document.activeElement === trigger, "Launcher picker cancel makes no API mutation and restores a reachable launcher");
   picker = deferred<string | null>();
   await openFromTitlebar();
-  await requestNativeClick(await findButton("打开其它资源库…"));
+  await requestNativeClick(await findButton("打开已有资源库…"));
   const pendingDialog = await findOpenLayer("library-open-dialog");
   if (!pendingDialog) throw new Error("Pending dialog missing");
   await requestNativeClick(await findButton("选择文件夹…", pendingDialog));
