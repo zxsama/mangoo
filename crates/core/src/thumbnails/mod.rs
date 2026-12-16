@@ -274,6 +274,9 @@ pub fn generate_image_thumbnail_bytes(source_path: &Path) -> anyhow::Result<Gene
     generate_image_thumbnail_bytes_with_checkpoint(source_path, || Ok(()))
 }
 
+// A cover and its base64 envelope must fit in one bounded catalog field.
+pub(crate) const MAX_COVER_BYTES: usize = 128 * 1024;
+
 pub(crate) fn custom_thumbnail(bytes: &[u8]) -> anyhow::Result<GeneratedThumbnail> {
     use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
     let format = image::guess_format(bytes)?;
@@ -301,22 +304,31 @@ pub(crate) fn custom_thumbnail(bytes: &[u8]) -> anyhow::Result<GeneratedThumbnai
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
-    let rgba = if image.width().max(image.height()) > 640 {
+    let mut rgba = if image.width().max(image.height()) > 640 {
         image.thumbnail(640, 640).into_rgba8()
     } else {
         image.into_rgba8()
     };
-    let data = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
-        .encode(85.0)
-        .to_vec();
-    Ok(GeneratedThumbnail {
-        width: rgba.width() as i64,
-        height: rgba.height() as i64,
-        byte_size: data.len() as i64,
-        data,
-        source_width: width as i64,
-        source_height: height as i64,
-    })
+    loop {
+        let data = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
+            .encode(85.0)
+            .to_vec();
+        if data.len() <= MAX_COVER_BYTES {
+            return Ok(GeneratedThumbnail {
+                width: rgba.width().into(),
+                height: rgba.height().into(),
+                byte_size: data.len() as i64,
+                data,
+                source_width: width.into(),
+                source_height: height.into(),
+            });
+        }
+        let edge = rgba.width().max(rgba.height()) * 3 / 4;
+        anyhow::ensure!(edge > 0, "cover byte limit");
+        rgba = DynamicImage::ImageRgba8(rgba)
+            .thumbnail(edge, edge)
+            .into_rgba8();
+    }
 }
 
 pub fn generate_image_thumbnail_bytes_with_checkpoint(

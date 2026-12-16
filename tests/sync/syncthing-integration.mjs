@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
@@ -245,6 +245,18 @@ try {
   );
   const active = await client.getActiveLibrary();
   await client.updateUserMetadata(file.id, { favorite: true, rating: 4 });
+  const picture = new Blob(
+    [
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64"
+      )
+    ],
+    { type: "image/png" }
+  );
+  const cover = await client.setCustomThumbnail(file.id, picture, { contextRevision: active.contextRevision });
+  assert.match(cover.customThumbnailVersion, /^[0-9a-f]{64}$/);
+  assert.equal(cover.contentVersion, file.contentVersion);
   const accountUuid = await configure(a, sourceShare, source);
   const args = { providerId: pluginId, accountUuid };
   const preflight = await client.preflightLibrarySync(id, { ...args, remoteLibraryUuid: null });
@@ -327,6 +339,16 @@ try {
     async () => (await b.client.listMedia()).items.find((f) => f.name === filename),
     Boolean
   );
+  assert.equal(secondFile.customThumbnailVersion, cover.customThumbnailVersion);
+  const restoredCover = await b.client.getThumbnailBlob(secondFile.id, "grid_320", {
+    version: cover.customThumbnailVersion
+  });
+  assert.equal(
+    createHash("sha256")
+      .update(Buffer.from(await restoredCover.arrayBuffer()))
+      .digest("hex"),
+    cover.customThumbnailVersion
+  );
   const metadata = await b.client.getUserMetadata(secondFile.id);
   assert.equal(metadata.favorite, true);
   assert.equal(metadata.rating, 4);
@@ -335,12 +357,19 @@ try {
   assert.equal((await state(b)).lifecycle, "paused");
   await b.client.resumeLibrarySync(id, receiverContext.contextRevision, { operationUuid: randomUUID() });
   await b.client.updateUserMetadata(secondFile.id, { rating: 5, note: "另一台设备的备注" });
+  await b.client.resetCustomThumbnail(secondFile.id, { contextRevision: receiverContext.contextRevision });
   await until(
     "bidirectional metadata",
     () => client.getUserMetadata(file.id),
     (row) => row.rating === 5 && row.note === "另一台设备的备注" && row.favorite === true,
     60000
   );
+  await until(
+    "custom cover reset",
+    async () => (await client.listMedia()).items.find((item) => item.id === file.id),
+    (row) => row && !row.customThumbnailVersion
+  );
+  summary.customCoverAndReset = true;
   summary.reverseChange = true;
   const sharedFiles = await readdir(sourceShare, { recursive: true });
   assert.ok(!sharedFiles.some((name) => /\.sqlite(?:-|$)|\.db$|\.upload$/.test(name)));

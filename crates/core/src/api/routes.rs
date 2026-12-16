@@ -7562,7 +7562,7 @@ async fn save_custom_thumbnail(
     cover: Option<crate::thumbnails::GeneratedThumbnail>,
 ) -> ApiResult<Json<MediaRecord>> {
     let browse = state.resources()?.browse.clone();
-    let item = run_shared_database(state, move |db| {
+    let item = run_authoritative_database(state, move |db| {
         db.set_custom_thumbnail(file_id, cover)?
             .ok_or_else(|| CoreError::not_found("File unavailable".into()))
     })

@@ -160,7 +160,8 @@ pub fn build_checkpoint(
     }
     let mut projection = capture_projection(&snapshot)?;
     capture_root_truth(&snapshot, &mut state)?;
-    let bootstrap = bootstrap_projection_events(fence.library_uuid, &projection, &state, &events)?;
+    let bootstrap =
+        bootstrap_projection_events(&snapshot, fence.library_uuid, &projection, &state, &events)?;
     for event in bootstrap {
         if !state.applied_events.contains(&event.event_uuid) {
             state.apply(&event);
@@ -483,7 +484,7 @@ pub fn capture_protocol_state(
     drop(statement);
     capture_root_truth(connection, &mut state)?;
     let projection = capture_projection(connection)?;
-    for event in bootstrap_projection_events(library, &projection, &state, &events)? {
+    for event in bootstrap_projection_events(connection, library, &projection, &state, &events)? {
         if !state.applied_events.contains(&event.event_uuid) {
             state.apply(&event);
             events.push(event);
@@ -808,6 +809,7 @@ fn ingest_media_index_shards(
 }
 
 fn bootstrap_projection_events(
+    connection: &Connection,
     library: LibraryUuid,
     projection: &CatalogProjectionSnapshot,
     existing: &ProtocolState,
@@ -995,6 +997,25 @@ fn bootstrap_projection_events(
                 member_uuid: *tag,
             },
         )?;
+    }
+    let mut covers = connection.prepare(
+        "SELECT f.asset_uuid,c.data FROM custom_thumbnails c JOIN files f ON f.id=c.file_id
+         WHERE f.status='active' AND NOT EXISTS (
+             SELECT 1 FROM sync_root_local_bindings b WHERE b.root_id=f.root_id AND b.state='local-only-fork'
+         ) ORDER BY f.asset_uuid")?;
+    let mut rows = covers.query([])?;
+    while let Some(row) = rows.next()? {
+        let asset = super::capture::entity_uuid(row.get_ref(0)?.as_blob()?)?;
+        if !existing.entities.get(&asset).is_some_and(|entity| {
+            entity
+                .fields
+                .contains_key(crate::db::custom_thumbnails::FIELD)
+        }) {
+            push(
+                asset,
+                crate::db::custom_thumbnails::operation(Some(row.get_ref(1)?.as_blob()?)),
+            )?;
+        }
     }
     Ok(output)
 }
@@ -1655,6 +1676,14 @@ fn restore_projection(
             [file.uuid.0.as_bytes().as_slice()],
             |row| row.get(0),
         )?;
+        if let Some(field) = checkpoint
+            .state
+            .entities
+            .get(&file.uuid)
+            .and_then(|entity| entity.fields.get(crate::db::custom_thumbnails::FIELD))
+        {
+            crate::db::custom_thumbnails::apply(&transaction, file_id, &field.value)?;
+        }
         crate::db::sync_media_fts_for_file_in_transaction_pub(&transaction, file_id)?;
     }
     transaction.commit()?;
@@ -2125,6 +2154,7 @@ mod tests {
         let recovery = capture_recovery_snapshot(recovery_database.connection_for_fsops()).unwrap();
         for history_first in [true, false] {
             let mut events = bootstrap_projection_events(
+                recovery_database.connection_for_fsops(),
                 LibraryUuid(library),
                 &original,
                 &ProtocolState::default(),

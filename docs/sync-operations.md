@@ -5,6 +5,20 @@ objects. It does not copy a live SQLite database or its WAL, and it is not a
 backup replacement. Keep an independent backup of source media and exported
 metadata.
 
+## Syncthing 文件夹同步
+
+1. 参照 [Syncthing 入门指南](https://docs.syncthing.net/intro/getting-started.html) 配对两台设备，单独共享一个「发送与接收」文件夹。两端的本机路径可以不同。仅与可信设备共享，文件夹中的对象包含可恢复的文件内容和资料。
+2. 在两端分别打开 Mangoo 的「插件 → Syncthing 文件夹同步」，启用插件并查看授权范围。选择上一步的本机目录，保存。Web 模式填写运行 Core 的服务器路径。
+3. 在有原文件的设备上选择「启用同步」，核对资源库名后点击「开始同步」。同步目录、原文件夹和数据库目录必须分开。请保留独立备份。
+4. 在另一台设备点击「打开已有资源库 → 从同步目录恢复…」，或进入同一个插件。等待「从共享目录恢复」出现资源库，点击「选择位置…」。指定已存在的空目录，核对下方每个原文件夹的目标路径，确认后开始恢复。恢复笔记库时，两端需要启用笔记库插件。
+5. 目录就绪后点击「打开资源库」。文件可能仍在传输。收发是否完成可以在 [Syncthing 状态界面](https://docs.syncthing.net/users/syncing.html) 中核对。
+
+Mangoo 使用服务进程读取和写入 `MangooSync/v1` 下的不可变对象。配对和文件传输由设备上的 Syncthing 负责。插件不读取 Syncthing 管理密钥，不创建配对，不改动共享设置。每端的临时上传、到达顺序索引、运行中的 SQLite、WAL 和自动缩略图留在本机。请勿把数据库目录直接交给 Syncthing，也不要手工改名或删除传输对象。
+
+自定义封面随文件的资料同步，取消自定义封面也会传到其他设备。封面使用最长边 640 像素、最大 128 KiB 的静态 WebP，内容过大时会等比缩小。原文件不受影响。自动生成的预览和临时缓存可以在各设备重新生成。
+
+「暂停」暂停此库在 Mangoo 的工作，Syncthing 仍可以接收文件。「断开」先完成待发布的变更，保留本机文件和共享目录中的数据。更换目录前核对将暂停的资源库。若另一端没有出现资源库，检查两台设备的共享目录是否对应、共享服务是否已完成传输、两边插件是否运行、接收端是否已经登记了同一个库。
+
 ## Release gates
 
 Run these from a clean commit:

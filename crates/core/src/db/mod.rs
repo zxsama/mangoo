@@ -1,3 +1,4 @@
+pub(crate) mod custom_thumbnails;
 mod directory_preferences;
 pub mod notebook;
 pub mod plugin_records;
@@ -4849,31 +4850,6 @@ impl Database {
         media.tag_ids = self.list_file_tag_ids(file_id)?;
         self.project_decoder_media(&mut media)?;
         Ok(Some(media))
-    }
-
-    pub(crate) fn set_custom_thumbnail(
-        &self,
-        file_id: i64,
-        cover: Option<crate::thumbnails::GeneratedThumbnail>,
-    ) -> anyhow::Result<Option<MediaRecord>> {
-        use sha2::{Digest, Sha256};
-        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM files f JOIN roots r ON r.id=f.root_id WHERE f.id=?1 AND f.status='active' AND r.enabled=1)", [file_id], |row| row.get::<_, bool>(0))? {
-            return Ok(None);
-        }
-        if let Some(cover) = cover {
-            let version = format!("{:x}", Sha256::digest(&cover.data));
-            tx.execute("INSERT INTO custom_thumbnails(file_id, version, width, height, byte_size, updated_at, data)
-                        VALUES(?1,?2,?3,?4,?5,?6,?7)
-                        ON CONFLICT(file_id) DO UPDATE SET version=excluded.version, width=excluded.width, height=excluded.height,
-                        byte_size=excluded.byte_size, updated_at=excluded.updated_at, data=excluded.data",
-                rusqlite::params![file_id, version, cover.width, cover.height, cover.byte_size, unix_timestamp_millis(), cover.data])?;
-        } else {
-            tx.execute("DELETE FROM custom_thumbnails WHERE file_id=?1", [file_id])?;
-        }
-        let updated = self.get_media(file_id)?;
-        tx.commit()?;
-        Ok(updated)
     }
 
     /// A viewport needs metadata from the actual blob, never its compressed bytes.

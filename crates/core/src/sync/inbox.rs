@@ -302,6 +302,30 @@ pub(crate) fn materialize_truth(
     Ok(())
 }
 
+// A field may arrive before the content and location needed to create the file row.
+fn materialize_pending_file_fields(
+    transaction: &Transaction<'_>,
+    entity: &[u8],
+) -> anyhow::Result<()> {
+    let mut statement = transaction.prepare_cached(
+        "SELECT field_name,value FROM sync_field_versions WHERE entity_uuid=?1 AND is_winner=1
+         AND field_name IN ('rating','favorite','note',?2)",
+    )?;
+    for row in statement.query_map(
+        params![entity, crate::db::custom_thumbnails::FIELD],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+    )? {
+        let (field, value) = row?;
+        materialize_scalar_projection(
+            transaction,
+            entity,
+            &field,
+            &serde_json::from_slice(&value)?,
+        )?;
+    }
+    materialize_tag_projection(transaction, entity)
+}
+
 fn materialize_scalar_projection(
     transaction: &Transaction<'_>,
     entity: &[u8],
@@ -358,6 +382,9 @@ fn materialize_scalar_projection(
     let file_id = file_id.expect("checked above");
     let now = unix_timestamp_millis() / 1000;
     match field {
+        crate::db::custom_thumbnails::FIELD => {
+            crate::db::custom_thumbnails::apply(transaction, file_id, value)?
+        }
         "rating" => {
             transaction.execute(
                 "INSERT OR IGNORE INTO user_metadata(file_id,rating,favorite,note,updated_at) VALUES (?1,NULL,0,NULL,?2)",
@@ -713,6 +740,7 @@ fn rematerialize_location_projection(
                     ));
                     transaction.execute("INSERT INTO files(root_id,folder_id,name,ext,size,mtime,status,asset_uuid) VALUES (?1,?2,?3,?4,?5,?6,'active',?7)", params![root_id,parent_id,location.display_name,ext,size,mtime,entity])?;
                     let file_id = transaction.last_insert_rowid();
+                    materialize_pending_file_fields(transaction, entity)?;
                     crate::db::set_media_presentation_in_transaction(
                         transaction,
                         file_id,
