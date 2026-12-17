@@ -11,6 +11,9 @@ import { managedLibraryHostEnv, createAndActivateManagedLibrary } from "../../to
 import { connectCdp } from "../../tools/dev/cdp-client.mjs";
 
 if (process.platform !== "win32") throw Error("This acceptance test requires an interactive Windows desktop.");
+const bulk = process.argv.includes("--bulk") || process.argv.includes("--bulk-100");
+if (bulk && (process.env.USERNAME !== "WDAGUtilityAccount" || process.argv.includes("--auto")))
+  throw Error("Run --bulk in a disposable Windows Sandbox with the test windows already open.");
 const manyWindows = process.argv.includes("--many");
 const scale = process.argv.find(arg=>arg.startsWith("--display-scale="))?.split("=")[1];
 if (scale !== undefined && (!["1.25","1.5"].includes(scale) || !process.argv.includes("--auto") ||
@@ -60,7 +63,10 @@ async function fixtureCommand(...args) {
   fs.rmSync(path.join(control, "done"), { force: true });
   fs.writeFileSync(path.join(control, "next"), args.join("\n"));
   fs.renameSync(path.join(control, "next"), path.join(control, "command"));
-  const result = await wait(() => fs.readFileSync(path.join(control, "done"), "utf8"), args[0], 4000);
+  // The full native selection includes opening the picker and walking its UI
+  // automation tree. Submit it once so a late acknowledgement cannot select twice.
+  const result = await wait(() => fs.readFileSync(path.join(control, "done"), "utf8"), args[0],
+    args[0] === "bulk-pick" ? 20000 : 4000);
   assert.equal(result, "ok");
 }
 const state = () => fs.readFileSync(path.join(control, "status"), "utf8").split("\n");
@@ -156,7 +162,7 @@ try {
   // Skip reloading it altogether when it already has the provisioned library.
   // The loading shell also renders a placeholder switcher. Its presence
   // alone does not tell us which library the first renderer connected to.
-  const libraryReady = "document.querySelector('.shell-library-switcher-button')?.textContent.includes('Workspace Test Library') && !document.querySelector('#managed-library-wizard-title')";
+  const libraryReady = "document.querySelector('.shell-library-switcher-button')?.textContent.includes('Workspace Test Library') && !document.querySelector('#managed-library-wizard-title,.library-loading-overlay')";
   if (!await wait(() => cdp.evalJson(libraryReady), "initial library", 2500).catch(() => false)) {
     await cdp.send("Page.reload");
     await wait(() => cdp.evalJson(`performance.timeOrigin !== ${initialDocument} && document.readyState === 'complete'`), "start with provisioned library");
@@ -234,17 +240,22 @@ try {
     execFileSync(fixture, ["library-frame", String(app.pid), file, ...bounds.map(String)], { windowsHide:true, timeout:5000 });
     return fs.readFileSync(file,"utf8").split(",").map(Number);
   }
-  async function stableLibrarySize() {
+  async function stableLibrarySize(physical = false) {
     let lastSize, stableSince;
     return wait(async () => {
       const {size, bounds} = await placement();
-      if (size[0] > bounds.width || size[1] > bounds.height) {
+      // At a forced fractional scale Chromium and Electron can round the
+      // startup frame in opposite directions. Compare both native rectangles.
+      const client = physical ? libraryFrame("client").slice(2) : size;
+      const outer = physical ? libraryFrame().slice(2) : [bounds.width, bounds.height];
+      if (client.some((value, i) => value <= 0 || value > outer[i])) {
         lastSize = undefined;
         return false;
       }
-      if (String(size) !== String(lastSize)) {
+      const snapshot = String([size, client, outer]);
+      if (snapshot !== lastSize) {
         stableSince = Date.now();
-        lastSize = size;
+        lastSize = snapshot;
       }
       return Date.now() - stableSince >= 400 && size;
     }, "stable library size after acrylic initialization");
@@ -255,7 +266,7 @@ try {
       const {data} = await cdp.send("Page.captureScreenshot", {clip:{x:0,y:0,width:16,height:16,scale:1}});
       return data;
     }, "first composited library frame before testing physical pixels");
-    await stableLibrarySize();
+    await stableLibrarySize(true);
     const raw = scale==="1.5" ? [105,10,1810,1091] : [122,44,1710,950];
     assert.deepEqual(libraryFrame(...raw), raw);
     observations.libraryPixels = raw;
@@ -941,7 +952,7 @@ try {
       assert.ok(frames.length && frames.every(([,zoom]) => zoom === away.zoom), "no scale changes in a switch");
       const returned = layout().scene.view;
       assert.ok(frames.some(([x])=>x < away.x - 1 && x > returned.x + 1), "the switch contains an intermediate camera position");
-      sizes.first = nativeSize();
+      sizes.first = await wait(nativeSize, "first native dimensions on return");
       await wait(async () => !await parked(), "direct application input after Alt+Tab");
       sizes.returned = await clientSize();
       assert.deepEqual(sizes.returned, sizes.client, "Alt+Tab must preserve the live client size");
@@ -954,7 +965,7 @@ try {
         frames:frames.length, positions:new Set(frames.map(([x])=>x)).size, contrast};
       steps.push("Alt+Tab returned to a folded offscreen editor without resizing the application or zooming the canvas");
       const beforeMax = layout().scene;
-      const initialFrame = state()[2].split(",").map(Number);
+      const initialFrame = (await wait(state, "editor frame before maximize"))[2].split(",").map(Number);
       await click("[data-hosted] button", "最大化窗口");
       await wait(() => cdp.evalJson("!!document.querySelector('[data-hosted][data-maximized]')"), "maximize only the editor");
       const maximumFrame = await wait(() => {
@@ -1054,6 +1065,10 @@ try {
     await wait(() => state()[2] === source, "fixture restored after disable");
     await libraryRestored();
     steps.push("Title drop, navigation, automatic save and exact instance restoration across workspace sessions");
+  } else if (bulk) {
+    const { checkBulk } = await import("./infinite-desktop-bulk.mjs");
+    await checkBulk({ app, cdp, click, control, fixtureCommand, helperBinary, helperPid, openPicker,
+      observations, run, steps, wait, api, plugin, libraryRestored });
   } else if (manyWindows) {
     const { checkCollection } = await import("./infinite-desktop-collection.mjs");
     await checkCollection({ app, cdp, click, control, disposeApplications, fixture, fixtureCommand, helperPid, observations, run, steps, wait });

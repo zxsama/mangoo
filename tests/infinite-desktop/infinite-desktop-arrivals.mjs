@@ -238,6 +238,8 @@ async function checkSceneZoom({cdp,click,wait,run,app,fixtureCommand,observation
   };
   observations[handoff?"handoffMotion":"wheelMotion"]=movement;
   if (handoff) {
+    movement.releaseMs=Number(fs.readFileSync(path.join(run,"fixture","handoff-release"),"utf8"));
+    assert.ok(movement.releaseMs>0 && rows.at(-1)[0]-movement.releaseMs>=1000,"sampled the full return after releasing Win");
     assert.ok(turn>0 && turn<rows.length-1);
     assert.ok(rows.at(-1).slice(1).every((n,i)=>Math.abs(n-rows[0][i+1])<=1),"return to live window locations");
   }
@@ -497,7 +499,7 @@ export async function checkArrivals({cdp, click, wait, run, app, fixtureCommand,
       continue;
     }
     const samples=observations[handoff?"zoomRounds":"overviewRounds"]=[];
-    const files=handoff ? /^handoff(?:-\d+\.png|\.csv)$/ : /^wheel(?:-\d+\.png|\.csv)$/;
+    const files=handoff ? /^handoff(?:-\d+\.png|-release|\.csv)$/ : /^wheel(?:-\d+\.png|\.csv)$/;
     const folder=path.join(run,"fixture");
     for (let i=0;i<rounds;i++) {
       await checkSceneZoom(scene,handoff);

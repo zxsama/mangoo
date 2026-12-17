@@ -59,13 +59,21 @@ export async function checkCollection({ app, cdp, click, control, disposeApplica
   await fixtureCommand("activate-host", String(app.pid));
   const pid = await wait(helperPid, "workspace helper");
   await delay(500);
+  const nativeWidths = await cdp.evalJson(`Array.from(document.querySelectorAll('[data-caption-controls="native"]'), el =>
+    [el.closest('[data-card]').dataset.card, Math.round(el.getBoundingClientRect().width * devicePixelRatio)])`);
   await fixtureCommand("sample-overview", String(pid));
   observations.click = Date.now();
   await click("button", "查看全部");
+  await cdp.send("Input.dispatchMouseEvent", { type:"mouseMoved", x:8, y:55, button:"none" });
   await ready("!document.querySelector('[data-zooming]') && document.querySelectorAll('[data-window-slot]').length===28",
     "all editor windows on screen");
   observations.rendered = Date.now();
   observations.overview = await cdp.evalJson("Number(document.querySelector('.infd-canvas').dataset.zoom)");
+  await ready("!!document.querySelector('[data-native-surface] [data-projected-strip]')", "first composited controls");
+  observations.controlsMs = Date.now() - observations.click;
+  await ready(`document.querySelectorAll('[data-native-surface] [data-projected-strip]').length === ${count}`,
+    "every control strip shares its document projection");
+  observations.completeMs = Date.now() - observations.click;
   await capture("many");
 
   const file = path.join(control, "overview.csv");
@@ -77,20 +85,30 @@ export async function checkCollection({ app, cdp, click, control, disposeApplica
   });
   const before = frames[0].widths;
   const after = frames.at(-1).widths;
-  const cap = Math.max(...after);
-  const expected = await cdp.evalJson(`Array.from(document.querySelectorAll('[data-caption-controls]'),
-    e => e.getBoundingClientRect().width * devicePixelRatio)`);
+  const expected = await cdp.evalJson(`Array.from(document.querySelectorAll('[data-projected-strip]'), el => {
+    const r = el.getBoundingClientRect();
+    const hits = Array.from(el.querySelectorAll('button'), b => {
+      const p = b.getBoundingClientRect();
+      return !b.disabled && document.elementFromPoint(p.x + p.width/2, p.y + p.height/2)?.closest('button') === b;
+    });
+    return { id:el.closest('[data-card]').dataset.card, box:[r.x,r.y,r.width,r.height].map(n => Math.round(n*devicePixelRatio)), hits };
+  })`);
   assert.equal(expected.length, count);
-  const ordered = widths => widths.slice().sort((a, b) => a - b);
-  const targetWidths = ordered(expected);
-  assert.ok(ordered(after).every((w, i) => Math.abs(w - targetWidths[i]) <= 1), "native controls match the projected widths");
-  assert.ok(before.length > 0 && Math.max(...before) > cap, "100% controls before switching to overview");
-  assert.equal(after.length, count, "all independent caption controls visible");
+  const cap = Math.max(...expected.map(entry => entry.box[2]));
+  assert.ok(before.length > 0 && before.every(w => nativeWidths.some(([,width]) => Math.abs(w-width)<=1)),
+    "the native buttons match their 100% hit areas");
+  const widths = new Map(expected.map(({id,box}) => [id,box[2]]));
+  for (const [id,width] of nativeWidths) assert.ok(Math.abs(widths.get(id)-width)<=1, "each strip keeps its physical width");
+  assert.equal(after.length, 0, "no duplicate native strips above the shared projection");
   const stale = frames.filter(r => r.widths.length > before.length && r.widths.some(w => w > cap + 1));
   assert.equal(stale.length, 0, "existing captions travel before new controls are added");
-  observations.controlsMs = frames.find(r => r.widths.length >= before.length && r.widths.every(w => w <= cap + 1)).at;
-  observations.completeMs = frames.find(r => r.widths.length === count && r.widths.every(w => w <= cap + 1)).at;
-  observations.captionCount = after.length;
+  for (const entry of expected) assert.deepEqual(entry.hits, [true,true,true], "each strip has three working targets");
+  await fixtureCommand("check-overview-controls", String(app.pid), ...expected.map(entry => entry.box.join(",")));
+  const pixels = fs.readFileSync(path.join(control, "overview-controls.csv"), "utf8").trim().split(/\r?\n/)
+    .map(row => row.split(",").map(Number));
+  assert.equal(pixels.length, count);
+  assert.ok(pixels.every(row => row.length === 3 && row.every(n => n > 48)), "all glyphs visible at their physical targets");
+  observations.captionCount = pixels.length;
   const geometry = await cdp.evalJson(`Array.from(document.querySelectorAll('[data-window-slot]'), node => {
     const { x, y, right, bottom } = node.getBoundingClientRect();
     return { x, y, right, bottom, inside: x >= 0 && y >= 0 && right <= innerWidth && bottom <= innerHeight };

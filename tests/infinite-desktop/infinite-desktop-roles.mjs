@@ -8,6 +8,30 @@ import {connectCdp} from "../../tools/dev/cdp-client.mjs";
 import {availableLoopbackPort} from "../../tools/dev/web-dev-url.mjs";
 import {directView,prepareReviewFolder} from "./infinite-desktop-canvas-apps.mjs";
 
+export const toolbarGeometry = cdp => cdp.evalJson(`(() => {
+    const bar = document.querySelector('.infd-toolbar');
+    const point = el => {
+      const r = el.getBoundingClientRect();
+      return [r.x+r.width/2,r.y+r.height/2].map(n=>String(Math.round(n*devicePixelRatio)));
+    };
+    const buttons = [...bar.querySelectorAll('button')].filter(el=>el.offsetWidth && el.offsetHeight);
+    return {drag:point(bar.querySelector('.infd-titlebar-drag')),buttons:buttons.flatMap(point),
+      toggle:point(bar.querySelector('button[aria-label$="小地图"]'))};
+  })()`);
+
+export async function dragLiveClient({ cdp, app, fixtureCommand, run }, hwnd, name) {
+  const {drag:grip,buttons:icons}=await toolbarGeometry(cdp);
+  await fixtureCommand("drag-live-client",String(app.pid),...grip,...icons,String(hwnd));
+  const positions=fs.readFileSync(path.join(run,"fixture","live-drag"),"utf8").trim().split(/\r?\n/).map(row=>row.split(",").map(Number));
+  const travel=positions.map(row=>row.map((val,j)=>val-positions[0][j]));
+  const error=([x,y,left,top,right,bottom])=>Math.max(Math.abs(x-left),Math.abs(x-right),Math.abs(y-top),Math.abs(y-bottom));
+  const held=travel.slice(1,-1);
+  const last=travel.at(-1);
+  assert.ok(held.length>=16 && Math.abs(last[0])>=80 && Math.abs(last[1])>=30,"exercise host with a live "+name);
+  assert.equal(error(last),0,name+" native input frame caught up");
+  return {samples:held.length,max:Math.max(...held.map(error)),delta:last.slice(0,2)};
+}
+
 // Run only in the disposable desktop. All browser/editor profiles and documents
 // belong to this run. The UE PID names the guest's already-open scratch project.
 export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixtureCommand, newExplorer, explorerInput, registerFolderCopy,
@@ -62,16 +86,7 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
   const candidates = () => JSON.parse(execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-Command",
     "$win=[Reflection.Assembly]::LoadFile($env:MANGOO_QA_HELPER).GetType('Win'); $windows=$win.GetMethod('Candidates').Invoke($null,@([int]$env:MANGOO_QA_PID)); ConvertTo-Json -InputObject @($windows | Select-Object Title,App,Pid,@{Name='hwnd';Expression={$_.Handle.ToInt64()}}) -Compress"],
     {encoding:"utf8",windowsHide:true,timeout:18000,env:{...process.env,MANGOO_QA_HELPER:helperBinary,MANGOO_QA_PID:String(app.pid)}}));
-  const toolbar = () => cdp.evalJson(`(() => {
-    const bar = document.querySelector('.infd-toolbar');
-    const point = el => {
-      const r = el.getBoundingClientRect();
-      return [r.x+r.width/2,r.y+r.height/2].map(n=>String(Math.round(n*devicePixelRatio)));
-    };
-    const buttons = [...bar.querySelectorAll('button')].filter(el=>el.offsetWidth && el.offsetHeight);
-    return {drag:point(bar.querySelector('.infd-titlebar-drag')),buttons:buttons.flatMap(point),
-      toggle:point(bar.querySelector('button[aria-label$="小地图"]'))};
-  })()`);
+  const toolbar = () => toolbarGeometry(cdp);
   const ownedProcesses = [];
   let browser, referenceBrowser, codeInspector;
   try {
@@ -143,19 +158,11 @@ export async function checkRoleWorkflow({cdp, click, hover, wait, run, app, fixt
         assert.equal(live.zoom,1);
         assert.equal(await cdp.evalJson("!!document.querySelector('[data-maximized=true]')"),false);
         snapshot("mixed-live-"+names[i]);
-        const {drag:grip,buttons:icons}=await toolbar();
-        await fixtureCommand("drag-live-client",String(app.pid),...grip,...icons,String(client.Hwnd));
-        const positions=fs.readFileSync(path.join(run,"fixture","live-drag"),"utf8").trim().split(/\r?\n/).map(row=>row.split(",").map(Number));
-        const travel=positions.map(row=>row.map((val,j)=>val-positions[0][j]));
-        const error=([x,y,left,top,right,bottom])=>Math.max(Math.abs(x-left),Math.abs(x-right),Math.abs(y-top),Math.abs(y-bottom));
-        const held=travel.slice(1,-1);
-        const last=travel.at(-1);
-        assert.ok(held.length>=16 && Math.abs(last[0])>=80 && Math.abs(last[1])>=30,"exercise host with a live "+names[i]);
-        assert.equal(error(last),0,names[i]+" native input frame caught up");
+        const motion = await dragLiveClient({ cdp, app, fixtureCommand, run }, client.Hwnd, names[i]);
         const returned=await hit(client.Hwnd);
         assert.deepEqual(returned.world,live.world);
         assert.deepEqual(returned.origin,live.origin);
-        group.focus.push({name:names[i],live,motion:{samples:held.length,max:Math.max(...held.map(error)),delta:last.slice(0,2)}});
+        group.focus.push({name:names[i],live,motion});
       }
       await wake();
       await click("button","查看全部");
