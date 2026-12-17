@@ -39,7 +39,7 @@ export function windowFrame(c: Card, view: View, viewport: DesktopRect): Desktop
 }
 export const STACK_TAB_HEIGHT = 36;
 
-export function captionPlacement(caption: NonNullable<WindowChoice["caption"]>, card: DesktopRect, viewport: DesktopRect, zoom: number, stacked: boolean) {
+export function captionPlacement(caption: NonNullable<WindowChoice["caption"]>, card: DesktopRect, viewport: DesktopRect, zoom: number, stacked: boolean, badgeSpace = 0) {
   const width = Math.max(1, caption.width - 4), height = Math.max(1, caption.height - 4);
   const y = card.y + (stacked ? WINDOW_TITLE_HEIGHT : 0);
   const x = card.x + card.width;
@@ -58,7 +58,8 @@ export function captionPlacement(caption: NonNullable<WindowChoice["caption"]>, 
       depth = h;
     }
   }
-  // Reserve a constant physical control strip until the card itself is narrower.
+  // A mark cutting through the acrylic strip would split it into four HWNDs.
+  if (badgeSpace) room = Math.min(room, x - right - Math.max(card.x, viewport.x) - badgeSpace / zoom);
   const scale = Math.max(0, Math.min(1 / zoom, room / width, depth / height));
   return { width: width * scale, height: height * scale, right, marginTop };
 }

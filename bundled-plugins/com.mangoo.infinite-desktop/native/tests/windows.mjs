@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import {spawn, spawnSync} from 'node:child_process';
+import {execFile, spawn, spawnSync} from 'node:child_process';
 import {copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {createInterface} from 'node:readline';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
+import {promisify} from 'node:util';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const scratch = path.resolve('.tmp/infinite-native');
@@ -162,9 +163,10 @@ const observations = [];
 let renew;
 function createShortcut(link,target) {
   const script = '$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:MANGOO_LINK); $s.TargetPath=$env:MANGOO_TARGET; $s.Save()';
-  assert.equal(spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],{
+  // Slow shell startup must not block renewal of the helper's lease.
+  return promisify(execFile)('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],{
     windowsHide:true, env:{...process.env,MANGOO_LINK:link,MANGOO_TARGET:target}
-  }).status,0);
+  });
 }
 async function exercise() {
   // PowerShell startup and Shell enumeration are synchronous. Complete these
@@ -222,7 +224,7 @@ async function exercise() {
     return windows[0];
   }
   async function pick(...args) { return (await pickChoice(...args)).objectId; }
-  if (['--host-clip','--host-motion','--zoom-motion','--client-matrix'].some(name=>process.argv.includes(name))) {
+  if (['--host-clip','--host-motion','--zoom-motion','--overview-motion','--client-matrix'].some(name=>process.argv.includes(name))) {
     const {verifyCanvasMotion} = await import('./canvas-motion.mjs');
     await verifyCanvasMotion({host,target,session:s,pick,pickChoice,ui,until,run,glassTheme});
     return;
@@ -298,7 +300,7 @@ async function exercise() {
     const app = process.env.MANGOO_TEST_MUSIC_APP;
     assert.ok(app && path.basename(app).toLowerCase()==='cloudmusic.exe');
     const shortcut=path.join(run,'Music player.lnk');
-    createShortcut(shortcut,app);
+    await createShortcut(shortcut,app);
     await call('watchDrops',{enabled:true,theme:glassTheme});
     await call('autoCollect',{enabled:true});
     const launch = async (name,link=false) => {
@@ -392,8 +394,7 @@ async function exercise() {
       try {
         await host.command('maximize-player',hwnd);
         await delay(500);
-        const [w,h,dpi]=(await readFile(path.join(host.dir,'player-size'),'utf8')).split(',').map(Number);
-        await dragFromTitle('maximized-drag',{width:w*96/dpi,height:h*96/dpi});
+        await dragFromTitle('maximized-drag',first.contentSize);
       } finally { await host.command('restore-player',hwnd); }
     }
     if (process.argv.includes('--hidden')) {
@@ -445,7 +446,7 @@ async function exercise() {
     await mkdir(path.join(folder,'Workspace folder'),{recursive:true});
     const targetFile = path.join(folder,'Workspace app.exe');
     await copyFile(fixture,targetFile);
-    createShortcut(path.join(folder,'Workspace link.lnk'),targetFile);
+    await createShortcut(path.join(folder,'Workspace link.lnk'),targetFile);
     for (const [kind,caption,name] of [
       ['folder','选择文件夹','Workspace folder'],['application','选择应用程序','Workspace app.exe'],['shortcut','选择快捷方式','Workspace link.lnk']
     ]) {
@@ -560,6 +561,8 @@ async function exercise() {
   if (process.argv.includes('--fullscreen')) {
     assert.equal(process.env.USERNAME,'WDAGUtilityAccount','Use the isolated Windows desktop');
     const objectId = await pick();
+    const second = await ui('second');
+    const otherId = await pick(second);
     await host.command('fullscreen-host');
     await host.command('expose-for-drag');
     await host.command('quick-click');
@@ -567,7 +570,7 @@ async function exercise() {
     const [x,y,w,h] = (await readFile(path.join(host.dir,'client-bounds'),'utf8')).split(',').map(Number);
     const rect = {x:x+28,y:y+h-360,width:460,height:360};
     const items = [{objectId,rect,clip:rect,occlusions:[]}];
-    const coverage = async (name,foreground) => {
+    const coverage = async (name,foreground,rightSurface = host) => {
       await delay(360);
       await host.command('taskbar-coverage');
       const [left,right,tray,active,topmost] = (await readFile(path.join(host.dir,'coverage'),'utf8')).split(',');
@@ -576,13 +579,18 @@ async function exercise() {
       if (foreground) {
         assert.equal(active,foreground.initial.hwnd);
         assert.equal(left,target.initial.hwnd,'editor fills the taskbar area');
-        assert.equal(right,host.initial.hwnd,'canvas fills the taskbar area');
+        assert.equal(right,rightSurface.initial.hwnd,'canvas or second editor fills the taskbar area');
       } else assert.equal(right,tray,'normal taskbar after exiting fullscreen');
       assert.equal(topmost,'0','no global topmost flag');
     };
     await call('fullscreen',{enabled:true});
     assert.deepEqual((await call('syncCanvas',{items})).mirrored,[]);
     await coverage('host',host);
+    const otherRect = {...rect, x: x + w - rect.width - 28};
+    await call('syncCanvas',{items:[...items,{objectId:otherId,rect:otherRect,clip:otherRect,occlusions:[]}]});
+    await coverage('two live clients',host,second);
+    await call('syncCanvas',{items});
+    await coverage('one client leaves',host);
     for (let i=0; i<3; i++) {
       await target.command('click');
       await coverage('editor',target);
@@ -931,12 +939,14 @@ async function exercise() {
       clip.width = Math.min(rect.x+rect.width, viewport.x+viewport.width)-clip.x;
       clip.height = Math.min(rect.y+rect.height, viewport.y+viewport.height)-clip.y;
       const thumbnail = {x:x+w-204,y:y+h-140,width:144,height:96};
+      const moving = !!dx || !!dy;
+      const mirror = scale!==1 || (moving && name!=='guarded-drag');
       const result = await next.call('syncCanvas',{items:[{objectId,rect,clip,content:size,
-        caption:true,mirror:scale!==1,radius:9,occlusions:[],moving:!!dx || !!dy}],
+        caption:true,mirror,radius:9,occlusions:[],moving}],
         thumbnails:[{objectId,rect:thumbnail,clip:thumbnail,occlusions:[],mirror:true,minimap:name==='minimap'}]});
       assert.deepEqual(result.unavailable,[]);
       assert.deepEqual(result.miniatures,[objectId]);
-      const projected = !!dx || !!dy || scale!==1 || name==='fixed-frame';
+      const projected = mirror || name==='fixed-frame';
       assert.deepEqual(result.placeholders, []);
       assert.deepEqual(result.mirrored,projected ? [objectId] : []);
       const sample = async (region,label,live=false) => {
@@ -956,6 +966,9 @@ async function exercise() {
       frames.push({name,pixels,map,empty:!visible(pixels)||!visible(map)});
     }
     await check('original',1);
+    // Dragging a guarded 1:1 client keeps native input. Overview motion
+    // explicitly hands input to the canvas, even at the same coordinates.
+    await check('guarded-drag',1,-Math.round(width*.28));
     await check('left',1,-Math.round(width*.28));
     await check('top',1,0,-Math.round(height*.28));
     await check('right',1,viewport.width-Math.round(width*.75));
@@ -1318,18 +1331,21 @@ async function exercise() {
     assert.equal(s.events.filter(item=>item.event === 'dropped').length,1);
     const moved = (await second.state()).bounds;
     const wide = await ui('wide');
+    const restoredSize = await originalSize(wide);
     await wide.command('maximize');
     await until(async () => (await wide.state()).show === 'Maximized','maximized before title drag');
     const fullSize = await originalSize(wide);
     await directDrag('hit',wide);
     const maximizedDrop = await until(()=>s.events.find(item=>item.event === 'dropped' && item.windows[0].title===wide.caption),'maximized title drag');
-    verifyContentSize(maximizedDrop.windows[0],fullSize);
+    assert.notDeepEqual(restoredSize, fullSize);
+    verifyContentSize(maximizedDrop.windows[0],restoredSize);
+    await until(async()=>(await wide.state()).show==='Normal','normalized title drop');
     assert.equal((await call('release',{objectId:maximizedDrop.windows[0].objectId})).results[0].state,'restored');
     await until(async () => (await wide.state()).show === 'Maximized','pre-drag maximization restored');
     await wide.command('exit');
     assert.equal((await call('release',{objectId:choice.objectId})).results[0].state,'restored');
     await until(async()=>JSON.stringify((await target.state()).bounds) === JSON.stringify(original),'pre-drag bounds');
-    observations.push('Normal and maximized title drags keep their pre-drag client sizes in DIP');
+    observations.push('Title drags use the normal client size and restore the original show state on release');
     await call('watchDrops',{enabled:false});
     assert.deepEqual((await call('reconnect',{layoutKeys:['0'.repeat(64)]})).windows,[]);
     // A reader without FILE_SHARE_DELETE blocks the first atomic replacement.
@@ -1388,8 +1404,9 @@ async function exercise() {
     }
     for (const kind of ['owned-tool', 'topmost', 'untitled', 'maximized', 'minimized']) {
       const source = await ui(kind);
+      const beforeMaximize = kind === 'maximized' && await metadata(source);
       await source.command('window-kind', kind);
-      const normal = await metadata(source);
+      const normal = beforeMaximize || await metadata(source);
       if (kind === 'minimized') await source.command('minimize');
       const original = await metadata(source);
       const name = kind === 'untitled' ? path.basename(fixture,'.exe') + '（无标题）' : source.caption;
@@ -1406,6 +1423,7 @@ async function exercise() {
         return windows[0];
       }
       const link = await choose();
+      if (beforeMaximize) assert.equal((await metadata(source))[6],'Normal');
       assert.ok(Math.abs(link.contentSize.width - Number(normal[3]) * 96 / Number(normal[5])) <= 1, kind + ' initial client width');
       assert.ok(Math.abs(link.contentSize.height - Number(normal[4]) * 96 / Number(normal[5])) <= 1, kind + ' initial client height');
       await host.command('expose-for-drag'); await host.command('click-caption');

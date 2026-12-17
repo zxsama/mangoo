@@ -90,6 +90,25 @@ class Fixture : Form
     {
         public int left, top, right, bottom;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Placement
+    {
+        public int length, flags, show;
+        public POINT minimized, maximized;
+        public RECT normal;
+    }
+    [DllImport("user32.dll")]
+    static extern bool GetWindowPlacement(IntPtr h, ref Placement position);
+    static string WindowStateRow(IntPtr h, int pid, string name)
+    {
+        int frame;
+        var position = new Placement { length = Marshal.SizeOf(typeof(Placement)) };
+        if (!GetWindowPlacement(h, ref position)) throw new Exception("window-placement-missing");
+        if (DwmGetWindowAttribute(h, 1, out frame, 4) != 0) frame = -1;
+        var box = position.normal;
+        return String.Join(",", h.ToInt64(), pid, name, IsZoomed(h), IsIconic(h), frame,
+            box.left, box.top, box.right, box.bottom);
+    }
     readonly TextBox input = new TextBox { Dock = DockStyle.Fill, Multiline = true, ScrollBars = ScrollBars.Vertical };
     readonly Button open = new Button { Text = "Open dialog", Dock = DockStyle.Bottom };
     readonly string folder;
@@ -226,7 +245,8 @@ class Fixture : Form
         }
         throw new Exception("fixture-row-not-found: " + elements.Count + " window rows");
     }
-    void CaptureFixtureSurface(IntPtr hwnd, string name, bool withEditor = false, IntPtr ownedPopup = default(IntPtr))
+    void CaptureFixtureSurface(IntPtr hwnd, string name, bool withEditor = false, IntPtr ownedPopup = default(IntPtr),
+                               IntPtr activeEditor = default(IntPtr))
     {
         RECT r;
         if (DwmGetWindowAttribute(hwnd, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0)
@@ -236,7 +256,7 @@ class Fixture : Form
             foreach (int y in new[] { rect.Top, rect.Top + rect.Height/2, rect.Bottom-1 })
             {
                 var source = GetAncestor(WindowFromPoint(new POINT { x = x, y = y }), 2);
-                if (source != hwnd && !(withEditor && (source == Handle ||
+                if (source != hwnd && !(activeEditor != IntPtr.Zero && source == activeEditor) && !(withEditor && (source == Handle ||
                     (splitDocument != null && splitDocument.IsHandleCreated && source == splitDocument.Handle))) &&
                     !(source == ownedPopup && ownedPopup != IntPtr.Zero && GetWindow(ownedPopup, 4) == hwnd))
                     throw new Exception("fixture-surface-obscured: " + name + " at " + x + "," + y + " by " + source);
@@ -314,7 +334,8 @@ class Fixture : Form
         RECT initial = new RECT(), control = new RECT();
         if (moving && (!IsCaption(strip) || !GetWindowRect(editor, out initial) || !GetWindowRect(strip, out control)))
             throw new Exception("caption-missing");
-        var origin = moving ? new Point(marker > 0 ? Math.Min(probe.X-1, marker-9) : probe.X-1,control.top-6) : probe;
+        var origin = moving ? new Point(marker > 0 ? Math.Min(probe.X-1, marker-9) : probe.X-1,control.top-6)
+                            : new Point(probe.X-142, probe.Y-82);
         int edgeWidth = control.right - origin.X + 96;
         int markerStart = marker > 0 ? marker - 9 - origin.X : 0;
         var worker = new Thread(delegate() {
@@ -322,13 +343,15 @@ class Fixture : Form
             var time = Stopwatch.StartNew();
             Bitmap firstMove = null;
             int firstEdge = 0;
-            using (var image = moving ? new Bitmap(Math.Max(edgeWidth, markerStart+110), probe.Y-origin.Y+3) : new Bitmap(3,3))
+            using (var image = moving ? new Bitmap(Math.Max(edgeWidth, markerStart+110), probe.Y-origin.Y+3) : new Bitmap(336,190))
             using (var graphics = Graphics.FromImage(image))
             {
-                while (time.ElapsedMilliseconds < (marker > 0 ? 1350 : moving ? 770 : 1640))
+                while (time.ElapsedMilliseconds < (marker > 0 ? 1350 : moving ? 770 : 2250))
                 {
                     graphics.CopyFromScreen(origin, Point.Empty, image.Size);
-                    var color = image.GetPixel(Math.Max(1,probe.X-origin.X),image.Height-2);
+                    var color = moving ? image.GetPixel(Math.Max(1,probe.X-origin.X),image.Height-2) : image.GetPixel(143,83);
+                    if (!moving && (color.R < 215 || color.G < 215 || color.B < 215) && firstMove == null)
+                        firstMove = (Bitmap)image.Clone();
                     int x = 0, y = 0, delta = 0;
                     RECT next, bar, check;
                     if (moving && GetWindowRect(editor,out next) && GetWindowRect(strip,out bar) &&
@@ -362,12 +385,12 @@ class Fixture : Form
                     }
                     rows.Add(String.Join(",", time.ElapsedMilliseconds,color.R,color.G,color.B,x,y,delta,inset,topGap,
                                          moving && IsWindowVisible(strip) ? 1 : 0,edge,mark,
-                                         name == "motion" ? SampleLayer(editor) : -1));
+                                         name == "pan" ? -1 : SampleLayer(editor)));
                     Thread.Sleep(6);
                 }
             }
             if (firstMove != null)
-                using (firstMove) firstMove.Save(Path.Combine(folder, "first-move.png"), System.Drawing.Imaging.ImageFormat.Png);
+                using (firstMove) firstMove.Save(Path.Combine(folder, moving ? "first-move.png" : "zoom-gap.png"), System.Drawing.Imaging.ImageFormat.Png);
             File.WriteAllLines(Path.Combine(folder, name+".csv"), rows);
         });
         worker.IsBackground = true;
@@ -449,7 +472,8 @@ class Fixture : Form
         for (int x = Math.Max(0,cx-dx); x <= Math.Min(cx+dx,image.Width-1); x++)
         {
             var pixel = image.GetPixel(x,y);
-            if (pixel.R<=61 || pixel.G<=85 || pixel.B<=94 || (pixel.R<=95 && pixel.G<=108)) continue;
+            if (pixel.R<=61 || pixel.G<=85 || pixel.B<=94 || (pixel.R<=95 && pixel.G<=108) ||
+                SelectionPixel(pixel)) continue;
             left = Math.Min(left,x);
             right = Math.Max(right,x);
             first = Math.Min(first,y);
@@ -523,7 +547,12 @@ class Fixture : Form
                preview(image.GetPixel(right - 66, 478)) && preview(image.GetPixel(right - 11, 478)) &&
                !preview(image.GetPixel(right - 71, 478)) && !preview(image.GetPixel(right - 6, 478));
     }
-    void SampleContainer(bool zoom, int helperPid)
+    static bool SelectionPixel(Color color)
+    {
+        return Math.Abs(color.R-152)<=12 && Math.Abs(color.G-205)<=12 && Math.Abs(color.B-233)<=12;
+    }
+    volatile bool samplingCenter;
+    void SampleContainer(bool zoom, int helperPid, bool outlines)
     {
         if (Environment.UserName != "WDAGUtilityAccount") throw new Exception("sandbox-only");
         var host = Handle;
@@ -536,6 +565,7 @@ class Fixture : Form
         var first = FindStrip(helperPid,origin.X+400,origin.Y+81);
         var second = FindStrip(helperPid,origin.X+900,origin.Y+352);
         var file = Path.Combine(folder,zoom ? "center" : "host");
+        samplingCenter = zoom;
         var sampler = new Thread(delegate() {
             var rows = new List<string>();
             var time = Stopwatch.StartNew();
@@ -556,7 +586,11 @@ class Fixture : Form
                     }
                     return -1;
                 };
-                while (time.ElapsedMilliseconds < (zoom ? 2650 : 2400))
+                Func<int,int,bool> selectedEdge = (x,y) => {
+                    if (x<0 || x>=image.Width) return false;
+                    return SelectionPixel(image.GetPixel(x,y));
+                };
+                while (zoom ? samplingCenter && time.ElapsedMilliseconds < 15000 : time.ElapsedMilliseconds < 2400)
                 {
                     // Read host, windows and caption glyphs at a composition boundary.
                     if (!zoom && SampleAtComposition) DwmFlush();
@@ -596,7 +630,11 @@ class Fixture : Form
                                          (d > 0 && d < 800 && MinusError(image,935,340) >= 0);
                         bool mapAligned = AlignedMap(image, a);
                         sample += "," + error1 + "," + error2 + "," + (duplicate ? 1 : 0) + "," + (mapAligned ? 0 : 1);
-                        if (!mapAligned || duplicate || error1 < 0 || error2 < 0 || error1 > 3 || error2 > 3)
+                        int missingEdges = (selectedEdge(a-1,267) ? 0 : 1) | (selectedEdge(b,267) ? 0 : 2) |
+                            (selectedEdge(c-1,372) ? 0 : 4) | (selectedEdge(d,372) ? 0 : 8);
+                        sample += "," + missingEdges;
+                        if (!mapAligned || duplicate || error1 < 0 || error2 < 0 || error1 > 3 || error2 > 3 ||
+                            (outlines && missingEdges != 0))
                             image.Save(file+"-strip-"+rows.Count+".png",System.Drawing.Imaging.ImageFormat.Png);
                     }
                     rows.Add(sample);
@@ -660,7 +698,8 @@ class Fixture : Form
         if (!Screen.FromHandle(host).Bounds.Contains(region)) throw new Exception("wheel sample crosses a display edge");
         bool handoff = cmd.Length > 8 && cmd[8] == "handoff";
         bool immediate = handoff && cmd.Length > 9 && cmd[9] == "immediate";
-        int held = 1;
+        int releasedAt = -1;
+        var gestureTime = Stopwatch.StartNew();
         var anchor = new POINT { x = r.left+Int32.Parse(cmd[6]), y = r.top+Int32.Parse(cmd[7]) };
         var hit = GetAncestor(WindowFromPoint(anchor),2);
         if (!region.Contains(anchor.x,anchor.y) || GetAsyncKeyState(1)<0 || GetAsyncKeyState(0x5b)<0 ||
@@ -680,21 +719,24 @@ class Fixture : Form
                     }
                     return -1;
                 };
-                var time = Stopwatch.StartNew();
                 double ratio = 0;
                 int deviations = 0;
-                while(time.ElapsedMilliseconds < 3500 && (handoff || Thread.VolatileRead(ref held) != 0))
+                while(gestureTime.ElapsedMilliseconds < 8000)
                 {
+                    int end = Thread.VolatileRead(ref releasedAt);
+                    // Input delivery also waits on the desktop. Sample the return from actual key-up.
+                    if (end >= 0 && (!handoff || gestureTime.ElapsedMilliseconds >= Math.Max(3500, end + 1400))) break;
                     graphics.CopyFromScreen(region.Location, Point.Empty, region.Size);
                     int a=edge(0,1), b=edge(0,-1), c=edge(region.Height-1,1), d=edge(region.Height-1,-1);
                     if (rows.Count == 0 && d > c) ratio = (b-a)/(double)(d-c);
                     bool skew = a < 0 || c < 0 || Math.Abs(b-a-ratio*(d-c)) > 3;
                     if (rows.Count==0 || rows.Count==17 || (handoff && rows.Count==46) || (skew && deviations++ < 3))
                         image.Save(Path.Combine(folder,(handoff ? "handoff-" : "wheel-")+rows.Count+".png"),System.Drawing.Imaging.ImageFormat.Png);
-                    rows.Add(String.Join(",",time.ElapsedMilliseconds,a,b,c,d));
+                    rows.Add(String.Join(",",gestureTime.ElapsedMilliseconds,a,b,c,d));
                     Thread.Sleep(6);
                 }
             }
+            if (handoff) File.WriteAllText(Path.Combine(folder,"handoff-release"),Thread.VolatileRead(ref releasedAt).ToString());
             File.WriteAllLines(Path.Combine(folder,handoff ? "handoff.csv" : "wheel.csv"),rows);
         }) { IsBackground = true };
         sampler.Start();
@@ -715,8 +757,8 @@ class Fixture : Form
             }
             finally
             {
-                Thread.VolatileWrite(ref held, 0);
                 keybd_event(0x5b,0,3,UIntPtr.Zero);
+                Thread.VolatileWrite(ref releasedAt, (int)gestureTime.ElapsedMilliseconds);
             }
         }) { IsBackground = true }.Start();
     }
@@ -728,6 +770,61 @@ class Fixture : Form
         var dst = graphics.GetHdc();
         try { return BitBlt(dst,0,0,image.Width,image.Height,src,x,y,0x40cc0020); }
         finally { graphics.ReleaseHdc(dst); ReleaseDC(IntPtr.Zero,src); }
+    }
+    volatile bool samplingBatch;
+    void SampleBatch(bool live)
+    {
+        if (Environment.UserName != "WDAGUtilityAccount") throw new Exception("sandbox-only");
+        var origin = PointToScreen(Point.Empty);
+        samplingBatch = true;
+        new Thread(delegate() {
+            var rows = new List<string>();
+            var clock = Stopwatch.StartNew();
+            using (var pixels = new Bitmap(980, 670))
+            using (var graphics = Graphics.FromImage(pixels))
+            {
+                int saved = 0;
+                while (samplingBatch && clock.ElapsedMilliseconds < 15000)
+                {
+                    if (!ReadDisplay(graphics,pixels,origin.X,origin.Y)) break;
+                    int top=-1, bottom=-1, leaks=0;
+                    for (int y=0;y<pixels.Height;y++)
+                    {
+                        var pixel = pixels.GetPixel(352,y);
+                        if (pixel.R<75 && pixel.G>164 && pixel.B<190)
+                        {
+                            if (top<0) top=y;
+                            bottom=y;
+                        }
+                        if (y>=58 && y<647) continue;
+                        for (int x=42;x<950;x+=47)
+                        {
+                            var guard = pixels.GetPixel(x,y);
+                            if ((guard.R>210 && guard.G<95 && guard.B<80) || SelectionPixel(guard)) leaks++;
+                        }
+                    }
+                    bool edges=top>0 && bottom<669 && SelectionPixel(pixels.GetPixel(352,top-1)) &&
+                        SelectionPixel(pixels.GetPixel(352,bottom+1));
+                    bool stable = true;
+                    if (live)
+                    {
+                        // The client nearest the host edge keeps its compositor backing at 1:1.
+                        foreach (int x in new[] { 24, 117, 209, 494, 587, 679 })
+                        {
+                            var side = pixels.GetPixel(x, 345);
+                            if (side.R < 210 || side.G > 95 || side.B > 80) stable = false;
+                        }
+                    }
+                    if (rows.Count==0 || ((!edges || leaks>0 || !stable) && saved++<5))
+                        pixels.Save(Path.Combine(folder,"batch-"+rows.Count+".png"),System.Drawing.Imaging.ImageFormat.Png);
+                    rows.Add(String.Join(",",clock.ElapsedMilliseconds,top,bottom,leaks,edges?0:1,stable?0:1));
+                    Thread.Sleep(4);
+                }
+            }
+            var file = Path.Combine(folder,"batch.csv");
+            File.WriteAllLines(file+".tmp",rows);
+            File.Move(file+".tmp",file);
+        }) { IsBackground = true }.Start();
     }
     volatile bool samplingCutouts;
     void SampleCutouts()
@@ -862,7 +959,7 @@ class Fixture : Form
                 };
                 var time=Stopwatch.StartNew();
                 var missing = false;
-                int firstGap = 0;
+                int leftGap = 0, rightGap = 0, leftBarGap = 0, rightBarGap = 0;
                 Bitmap mismatch = null;
                 int lastY = 0;
                 long lastTime = -100;
@@ -889,8 +986,17 @@ class Fixture : Form
                     int view=find(x[11],x[12],c=>c.G>186 && c.B>202 && c.R<188);
                     rows.Add(String.Join(",",time.ElapsedMilliseconds,a,b,c2,bar1,bar2,mini1,mini2,view,l0,r0,l1,r1));
                     bool lost = a<0 || b<0 || c2<0 || bar1<0 || bar2<0 || mini1<0 || mini2<0 || view<0;
-                    if (rows.Count == 1) firstGap = b-a;
-                    if (!lost && mismatch == null && Math.Abs(b-a-firstGap)>1) mismatch = (Bitmap)image.Clone();
+                    if (rows.Count == 1)
+                    {
+                        leftGap = b-a;
+                        rightGap = c2-a;
+                        leftBarGap = bar1-a;
+                        rightBarGap = bar2-a;
+                    }
+                    if (!lost && mismatch == null &&
+                        (Math.Abs(b-a-leftGap)>1 || Math.Abs(c2-a-rightGap)>1 ||
+                         Math.Abs(bar1-a-leftBarGap)>1 || Math.Abs(bar2-a-rightBarGap)>1))
+                        mismatch = (Bitmap)image.Clone();
                     if (rows.Count == 1 || (lost && !missing))
                         image.Save(Path.Combine(folder,sample+(lost ? "-missing.png" : "-sample.png")), System.Drawing.Imaging.ImageFormat.Png);
                     missing |= lost;
@@ -1141,12 +1247,12 @@ class Fixture : Form
         var element = PickerControl(root, id);
         ((InvokePattern)element.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
     }
-    static void AwaitPicker(Func<bool> check, string message)
+    static void AwaitPicker(Func<bool> check, string message, int limit = 1200)
     {
         var timer = Stopwatch.StartNew();
         while (!check())
         {
-            if (timer.ElapsedMilliseconds > 1200) throw new Exception(message);
+            if (timer.ElapsedMilliseconds > limit) throw new Exception(message);
             Thread.Sleep(30);
         }
     }
@@ -1826,7 +1932,9 @@ class Fixture : Form
                 keybd_event(win,0,1,UIntPtr.Zero);
                 try
                 {
-                    Thread.Sleep(45);
+                    bool held = cmd.Length >= 6 && cmd[4] == "held";
+                    Thread.Sleep(held ? 850 : 45);
+                    if (held) CaptureFixtureSurface(Process.GetProcessById(Int32.Parse(cmd[5])).MainWindowHandle, "bulk-labels");
                     mouse_event(2,0,0,0,UIntPtr.Zero);
                     Thread.Sleep(45);
                     if (cmd.Length > 4 && cmd[4] == "drag")
@@ -2396,10 +2504,124 @@ class Fixture : Form
                 await Task.Run(() => Pick(Int32.Parse(cmd[1]), cmd[2],
                     cmd.Length>3 ? cmd[3] : null, cmd.Length>4 ? Int32.Parse(cmd[4]) : 0));
                 break;
+            case "bulk-input":
+            {
+                if (Environment.UserName != "WDAGUtilityAccount") throw new Exception("sandbox-only");
+                Hide();
+                var sources = new List<string>();
+                foreach (var item in Candidates(cmd[1], Int32.Parse(cmd[2])))
+                {
+                    var h = (IntPtr)item.GetType().GetField("Handle").GetValue(item);
+                    int pid;
+                    GetWindowThreadProcessId(h, out pid);
+                    sources.Add(WindowStateRow(h, pid, (string)item.GetType().GetField("App").GetValue(item)));
+                }
+                File.WriteAllLines(Path.Combine(folder, "bulk-input.csv"), sources);
+                break;
+            }
+            case "bulk-state":
+            {
+                if (Environment.UserName != "WDAGUtilityAccount") throw new Exception("sandbox-only");
+                var observations = new List<string>();
+                foreach (string row in File.ReadAllLines(Path.Combine(folder, "bulk-input.csv")))
+                {
+                    var fields = row.Split(',');
+                    var hwnd = new IntPtr(Int64.Parse(fields[0]));
+                    int pid;
+                    if (GetWindowThreadProcessId(hwnd, out pid) == 0 || pid != Int32.Parse(fields[1])) continue;
+                    observations.Add(WindowStateRow(hwnd, pid, fields[2]));
+                }
+                File.WriteAllLines(Path.Combine(folder, "bulk-state.csv"), observations);
+                File.WriteAllText(Path.Combine(folder, "bulk-focus"), GetForegroundWindow().ToInt64().ToString());
+                break;
+            }
+            case "bulk-explorer":
+            {
+                if (Environment.UserName != "WDAGUtilityAccount") throw new Exception("sandbox-only");
+                var active = GetForegroundWindow();
+                int pid;
+                GetWindowThreadProcessId(active, out pid);
+                var prefix = active.ToInt64() + "," + pid + ",explorer,";
+                if (!Array.Exists(File.ReadAllLines(Path.Combine(folder, "bulk-input.csv")),
+                      row => row.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))) throw new Exception("unexpected-editor");
+                CaptureFixtureSurface(Process.GetProcessById(Int32.Parse(cmd[1])).MainWindowHandle,
+                                      "bulk-explorer", activeEditor: active);
+                break;
+            }
+            case "bulk-pick":
+            {
+                if (Environment.UserName != "WDAGUtilityAccount") throw new Exception("sandbox-only");
+                int helper = Int32.Parse(cmd[1]);
+                if (Process.GetProcessById(helper).ProcessName != "mangoo-infinite-desktop") throw new Exception("helper-only");
+                await Task.Run(() => {
+                    IntPtr hwnd = IntPtr.Zero;
+                    AwaitPicker(() => (hwnd = FindSurface(helper, "选择要添加的窗口")) != IntPtr.Zero, "picker-not-found", 6000);
+                    long opened = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    var root = AutomationElement.FromHandle(hwnd);
+                    var matches = new PropertyCondition(AutomationElement.AutomationIdProperty, "SelectMatches");
+                    AutomationElement all = null;
+                    AwaitPicker(() => {
+                        if (all == null) all = root.FindFirst(TreeScope.Descendants, matches);
+                        return all != null && all.Current.IsEnabled;
+                    }, "waiting-for-windows", 7000);
+                    long ready = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    var select = (InvokePattern)all.GetCurrentPattern(InvokePattern.Pattern);
+                    var status = PickerControl(root, "SelectedWindows");
+                    var add = (InvokePattern)PickerControl(root, "Add").GetCurrentPattern(InvokePattern.Pattern);
+                    var previous = status.Current.Name;
+                    long begin = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    select.Invoke();
+                    AwaitPicker(() => status.Current.Name != previous, "selection-not-acknowledged");
+                    var count = status.Current.Name;
+                    File.WriteAllText(Path.Combine(folder, "bulk-confirm"), String.Join(",", begin,
+                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), count, ready, opened));
+                    add.Invoke();
+                });
+                break;
+            }
             case "pick-many":
                 var titles = new string[cmd.Length-2]; Array.Copy(cmd,2,titles,0,titles.Length);
                 await Task.Run(() => PickMany(Int32.Parse(cmd[1]), titles));
                 break;
+            case "check-overview-controls":
+            {
+                if (Environment.UserName != "WDAGUtilityAccount") throw new Exception("sandbox-only");
+                var host = Process.GetProcessById(Int32.Parse(cmd[1])).MainWindowHandle;
+                var hostBox = ClientFrame(host);
+                var client = Rectangle.FromLTRB(hostBox.left, hostBox.top, hostBox.right, hostBox.bottom);
+                var rows = new List<string>();
+                using (var image = new Bitmap(client.Width, client.Height))
+                using (var graphics = Graphics.FromImage(image))
+                {
+                    graphics.CopyFromScreen(client.Location, Point.Empty, client.Size);
+                    for (int i = 2; i < cmd.Length; i++)
+                    {
+                        var rect = Array.ConvertAll(cmd[i].Split(','), Int32.Parse);
+                        var bar = new Rectangle(rect[0], rect[1], rect[2], rect[3]);
+                        if (!new Rectangle(Point.Empty, client.Size).Contains(bar) || bar.Width < 48 || bar.Height < 12)
+                            throw new Exception("strip-outside-host");
+                        var contrast = new List<int>();
+                        for (int j = 0; j < 3; ++j)
+                        {
+                            int cx = bar.X + bar.Width * (2*j+1)/6, cy = bar.Y + bar.Height/2;
+                            var probeAt = new POINT { x = client.X + cx, y = client.Y + cy };
+                            if (GetAncestor(WindowFromPoint(probeAt), 2) != host) throw new Exception("strip-intercepted");
+                            int low = 255, high = 0, radius = Math.Min(bar.Height/3, bar.Width/8);
+                            for (int y = cy - radius; y <= cy + radius; y++)
+                            for (int x = cx - radius; x <= cx + radius; x++)
+                            {
+                                int ink = image.GetPixel(x,y).G;
+                                low = Math.Min(low, ink);
+                                high = Math.Max(high, ink);
+                            }
+                            contrast.Add(high - low);
+                        }
+                        rows.Add(String.Join(",", contrast));
+                    }
+                }
+                File.WriteAllLines(Path.Combine(folder,"overview-controls.csv"), rows);
+                break;
+            }
             case "sample-overview":
             {
                 if (Environment.UserName != "WDAGUtilityAccount") throw new Exception("sandbox-only");
@@ -2479,15 +2701,24 @@ class Fixture : Form
                     cmd[1] == "left" ? Color.FromArgb(247,67,47) : Color.FromArgb(38,217,134);
                 Refresh();
                 break;
+            case "sample-batch":
+                SampleBatch(cmd.Length > 1 && cmd[1] == "live");
+                break;
+            case "end-batch":
+                samplingBatch = false;
+                break;
             case "sample-cutouts":
                 SampleCutouts();
                 break;
             case "end-cutouts":
                 samplingCutouts = false;
                 break;
+            case "end-center":
+                samplingCenter = false;
+                break;
             case "sample-host":
             case "sample-center":
-                SampleContainer(cmd[0] == "sample-center", Int32.Parse(cmd[1]));
+                SampleContainer(cmd[0] == "sample-center", Int32.Parse(cmd[1]), cmd.Length > 2 && cmd[2] == "outline");
                 break;
             case "replace-region":
                 Region = new Region(new Rectangle(Point.Empty, Size));

@@ -72,6 +72,7 @@ export function createWorkspaceSession(transport: WorkspaceTransport, id: string
     releaseWindow: object => call("releaseWindow", object),
     closeWindow: object => call("closeWindow", object),
     windowTarget: object => call("windowTarget", object),
+    collectedTargets: objects => call("collectedTargets", objects),
     duplicateWindow: object => call("duplicateWindow", object),
     previewWindow: (object, size) => call("previewWindow", object, size),
     pickTarget: kind => call("pickTarget", { kind, theme: pickerTheme() }),

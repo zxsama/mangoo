@@ -70,6 +70,7 @@ class Candidate
     public bool Collected, InSavedLayout, GroupedExplorer;
     public string GroupedPath;
     public ContentSize DragContentSize;
+    internal System.Windows.Media.Imaging.BitmapSource PickerIcon;
 }
 
 // A top-level handle can be recycled while the picker is open, even within
@@ -497,6 +498,33 @@ static class Win
     static readonly int OwnPid = Process.GetCurrentProcess().Id;
     static readonly int OwnSession = Process.GetCurrentProcess().SessionId;
     static readonly int OwnIntegrity = Integrity(OwnPid);
+    [DllImport("kernel32.dll")]
+    static extern bool ProcessIdToSessionId(int pid, out int session);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder path, ref int length);
+    // Process.ProcessName and SessionId can enumerate the entire system for
+    // each candidate on .NET Framework. Read just this process instead.
+    static bool ApplicationIdentity(int pid, out string app, out long started)
+    {
+        app = null;
+        started = 0;
+        int session;
+        if (!ProcessIdToSessionId(pid, out session) || session != OwnSession) return false;
+        var process = OpenProcess(0x1000, false, pid);
+        if (process == IntPtr.Zero) return false;
+        try
+        {
+            long created, exited, kernel, user;
+            int length = 1024;
+            var path = new StringBuilder(length);
+            if (!GetProcessTimes(process, out created, out exited, out kernel, out user) ||
+                !QueryFullProcessImageName(process, 0, path, ref length)) return false;
+            started = DateTime.FromFileTimeUtc(created).Ticks;
+            app = System.IO.Path.GetFileNameWithoutExtension(path.ToString());
+            return !String.IsNullOrEmpty(app);
+        }
+        finally { CloseHandle(process); }
+    }
     public static Rectangle Frame(IntPtr h)
     {
         Box box;
@@ -601,27 +629,24 @@ static class Win
         }
         try
         {
-            using (var p = Process.GetProcessById(pid))
+            int level = Integrity(pid);
+            string app;
+            long started;
+            if (level < 0 || level > OwnIntegrity || !ApplicationIdentity(pid, out app, out started)) return null;
+            if (grouped && !String.Equals(app, "explorer", StringComparison.OrdinalIgnoreCase)) return null;
+            switch (app.ToLowerInvariant())
             {
-                int level = Integrity(pid);
-                if (level < 0 || level > OwnIntegrity || p.SessionId != OwnSession)
-                    return null;
-                string app = p.ProcessName;
-                if (grouped && !String.Equals(app, "explorer", StringComparison.OrdinalIgnoreCase)) return null;
-                switch (app.ToLowerInvariant())
-                {
-                case "shellexperiencehost":
-                case "startmenuexperiencehost":
-                case "searchhost":
-                case "searchapp":
-                case "textinputhost":
-                case "lockapp":
-                case "logonui":
-                    return null;
-                }
-                return new Candidate { Handle = h, Pid = pid, Started = p.StartTime.ToUniversalTime().Ticks, GroupedExplorer = grouped,
-                                       App = app, Title = String.IsNullOrWhiteSpace(title.ToString()) ? app + "（无标题）" : title.ToString() };
+            case "shellexperiencehost":
+            case "startmenuexperiencehost":
+            case "searchhost":
+            case "searchapp":
+            case "textinputhost":
+            case "lockapp":
+            case "logonui":
+                return null;
             }
+            return new Candidate { Handle = h, Pid = pid, Started = started, GroupedExplorer = grouped,
+                                   App = app, Title = String.IsNullOrWhiteSpace(title.ToString()) ? app + "（无标题）" : title.ToString() };
         }
         catch (Exception)
         {

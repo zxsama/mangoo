@@ -3,19 +3,8 @@ import { dotGrid, world, zoomAt, ZOOM_MAX, ZOOM_MIN, type Point, type Size, type
 /** The map can be zoomed without holding a modifier. */
 export const WHEEL_IDLE_MS = 210;
 
-/** Keep discrete wheel notches immediate. Group a trackpad's fine deltas into steps. */
-export function wheelNavigation() {
-  let accumulated = 0, last = -Infinity, lastStep = -Infinity;
-  return (pixels: number, time: number) => {
-    if (!pixels || !Number.isFinite(pixels)) return 0;
-    if (time - last > 155 || pixels * accumulated < 0) accumulated = 0;
-    last = time;
-    accumulated += pixels;
-    if (Math.abs(pixels) < 48 && (Math.abs(accumulated) < 42 || time - lastStep < 135)) return 0;
-    lastStep = time;
-    accumulated = 0;
-    return Math.sign(pixels);
-  };
+export function wheelScroll(deltaX: number, deltaY: number, shift: boolean): Point {
+  return shift && !deltaX ? { x: deltaY, y: 0 } : { x: deltaX, y: deltaY };
 }
 
 // Quantize one shared translation, never each window independently. The

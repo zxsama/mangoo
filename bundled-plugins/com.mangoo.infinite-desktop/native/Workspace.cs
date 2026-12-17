@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
@@ -21,14 +22,15 @@ class Record
     public Box OriginalFrame, LastFrame, Target, OriginalWorkArea;
     public bool Changed, AllowPreview, HadPreview, Incomplete, DragBaseline, CanvasOnly;
     public CanvasOriginal Canvas;
-    [ScriptIgnore] public bool Automatic, Presented, HiddenToTray, RecoveredPlacement;
+    [ScriptIgnore] public bool Automatic, Presented, HiddenToTray, RecoveredPlacement, Enrolling, FullscreenMarked;
+    [ScriptIgnore] public Task<Dictionary<IntPtr, object>> PendingTargets;
     [ScriptIgnore] public long HiddenSince, CloseRequestedAt, RestoringSince;
     [ScriptIgnore] public GroupedExplorerView GroupedView;
     [ScriptIgnore] public string CanvasIcon;
     [ScriptIgnore] public System.Drawing.Rectangle? BeforeMaximize;
     [ScriptIgnore] public Size ProjectedClientRequest;
     [ScriptIgnore] public Rectangle AppliedClip, AppliedRegion, RoundedSource, QueuedMove;
-    [ScriptIgnore] public bool FrameGuarded, ClientCaption, AllowSystemFrame, SlowPlacement;
+    [ScriptIgnore] public bool FrameGuarded, RequiresFrameClip, ClientCaption, AllowSystemFrame, SlowPlacement, ParkByPosition, IconParked;
     public ContentSize OriginalContentSize;
     [ScriptIgnore]
     public IntPtr Handle
@@ -57,10 +59,10 @@ class ReleaseResult
 
 partial class Workspace : IDisposable
 {
-    public static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+    public static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
     readonly string folder, marker, owner, session;
     readonly Mutex gate;
-    bool ownsGate, marked;
+    bool ownsGate, marked, releasingAll;
     Journal journal;
     readonly List<ReleaseResult> finished = new List<ReleaseResult>();
     readonly List<object> releasePositions = new List<object>();
@@ -81,7 +83,7 @@ partial class Workspace : IDisposable
         this.session = session;
         HostPid = hostPid;
         Host = host;
-        plane.Owner = mapPlane.Owner = Host;
+        plane.Owner = mapPlane.Owner = clientEdges.Owner = Host;
         Directory.CreateDirectory(this.folder);
         string login = Win.LoginSid();
         using (var hash = SHA256.Create())
@@ -236,6 +238,7 @@ partial class Workspace : IDisposable
         if (r.Canvas == null || !Win.IsWindowEnabled(r.Handle) || Win.IsHungAppWindow(r.Handle))
             throw new InvalidOperationException("window-busy");
         // The application owns confirmation, cancellation and tray behaviour.
+        CanvasWindow.ReturnSource(r);
         if (!Win.PostMessage(r.Handle, 0x0010, IntPtr.Zero, IntPtr.Zero))
             throw new InvalidOperationException("window-close-unavailable");
         r.CloseRequestedAt = StopwatchDeadline.Now;
@@ -259,6 +262,237 @@ partial class Workspace : IDisposable
         // may retain a known instance, but never renew a preview grant.
         foreach (var key in layoutKeys)
             if (previousCanvasOnly.Contains(key) || previewGrants.Contains(key)) releasedCanvasOnly.Add(key);
+    }
+    static Record CreateRecord(Candidate current, Candidate choice, Placement? baseline, Rectangle initialFrame,
+                               bool allowPreview, bool canvas, bool automatic)
+    {
+        Placement placement = Win.Position(current.Handle);
+        Box frame = BoxOf(Win.Frame(current.Handle));
+        var r = new Record { ObjectId = Guid.NewGuid().ToString("N"),
+                         Hwnd = current.Handle.ToInt64(),
+                         Pid = current.Pid,
+                         Title = current.Title, App = current.App,
+                         Started = current.Started,
+                         OriginalContentSize = choice.DragContentSize ?? Win.OriginalContentSize(current.Handle),
+                         State = "linked",
+                         Original = baseline ?? placement,
+                         Confirmed = placement,
+                         AllowPreview = allowPreview,
+                         Automatic = automatic,
+                         CanvasOnly = canvas && !allowPreview,
+                         DragBaseline = baseline.HasValue,
+                         Changed = baseline.HasValue,
+                         OriginalFrame = baseline.HasValue ? BoxOf(initialFrame) : frame,
+                         LastFrame = frame,
+                         Monitor = (baseline.HasValue ? Screen.FromRectangle(initialFrame)
+                                                      : Screen.FromHandle(current.Handle))
+                                       .DeviceName };
+        r.OriginalWorkArea = BoxOf(Screen.FromRectangle(r.OriginalFrame.Rectangle).WorkingArea);
+        if (canvas)
+        {
+            r.Canvas = CanvasWindow.Snapshot(r.Handle);
+            r.State = "canvas";
+        }
+        return r;
+    }
+    sealed class Enrollment
+    {
+        public Candidate Choice, Current;
+        public Record Window;
+        public object Caption;
+        public Task Measurement;
+        public int Index;
+        public bool Measuring, Failed;
+    }
+    async Task MeasureRestored(Enrollment entry)
+    {
+        try
+        {
+            var r = entry.Window;
+            RequireLive(r);
+            RequestNormal(r.Handle);
+            var limit = new StopwatchDeadline(480);
+            var previous = Rectangle.Empty;
+            do
+            {
+                await Task.Delay(12).ConfigureAwait(false);
+                if (!Permitted()) return;
+            } while (!limit.Expired && !Measured(r, ref previous));
+            if (Identity(r)) entry.Caption = Win.Caption(r.Handle);
+        }
+        catch (Exception) { entry.Failed = true; }
+    }
+    public Task EnrollmentWork { get; private set; }
+    // Foreign GUI threads can spend a full paint cycle on a style or region
+    // change. Preserve order within each input queue and bound concurrency.
+    static void ForEachClient<T>(IEnumerable<T> items, Func<T, Record> record, Action<T> action, Action<T> finish = null)
+    {
+        var queues = items.GroupBy(item => {
+            int pid;
+            return Win.GetWindowThreadProcessId(record(item).Handle, out pid);
+        }).OrderByDescending(group => group.Count()).ToArray();
+        Action<IEnumerable<T>> run = queue => {
+            foreach (var item in queue) action(item);
+            // Post restores after the last synchronous style change on this thread.
+            if (finish != null) foreach (var item in queue) finish(item);
+        };
+        if (queues.Length <= 1)
+        {
+            foreach (var queue in queues) run(queue);
+            return;
+        }
+        var work = System.Collections.Concurrent.Partitioner.Create(queues, true);
+        Parallel.ForEach(work, new ParallelOptions { MaxDegreeOfParallelism = 10 }, run);
+    }
+    public async Task<object[]> CollectCanvas(IList<Candidate> choices, PickerLifetime lifetime, bool allowPreview, bool reconnect)
+    {
+        var links = new object[choices.Count];
+        var pending = new List<Enrollment>();
+        var handles = new HashSet<IntPtr>();
+        if (!Permitted() || !Win.DesktopReady()) throw new InvalidOperationException("lease-expired");
+        // Keep the input dispatcher available during the per-window eligibility
+        // checks. The journal and the identity tags below are one uninterrupted step.
+        long slice = StopwatchDeadline.Now;
+        for (int i = 0; i < choices.Count; ++i)
+        {
+            if (StopwatchDeadline.Now - slice >= 12)
+            {
+                await Task.Yield();
+                if (!Permitted()) return new object[0];
+                slice = StopwatchDeadline.Now;
+            }
+            var c = choices[i];
+            if (!handles.Add(c.Handle) || !lifetime.Continuous(c)) continue;
+            try
+            {
+                if (c.GroupedExplorer || IsLinked(c.Handle))
+                {
+                    links[i] = reconnect ? Rejoin(c) : Claim(c, null, Rectangle.Empty, allowPreview, canvas: true, reopen: true);
+                    continue;
+                }
+                if (reconnect && Win.Busy(c.Handle, allowNotices: true)) continue;
+                var current = Win.Eligible(c.Handle, HostPid);
+                if (current == null || current.Pid != c.Pid || current.Started != c.Started ||
+                    Win.IsHungAppWindow(c.Handle) || Win.GroupyStrip(c.Handle) != IntPtr.Zero) continue;
+                string key = reconnect ? InstanceKey(c.Started, c.Pid, c.Handle.ToInt64()) : null;
+                var r = CreateRecord(current, c, null, Rectangle.Empty, reconnect ? previewGrants.Contains(key) : allowPreview,
+                                     true, reconnect && automaticInstances.Contains(key));
+                pending.Add(new Enrollment { Index = i, Window = r, Choice = c, Current = current });
+            }
+            catch (InvalidOperationException) { }
+        }
+        if (!Permitted() || !Win.DesktopReady()) return new object[0];
+        pending.RemoveAll(entry => IsLinked(entry.Window.Handle));
+        if (pending.Count == 0) return links.Where(link => link != null).ToArray();
+
+        // No HWND has changed yet. Flush the entire recovery set before the
+        // first tag, region, opacity or show-state change.
+        int start = journal.Windows.Count;
+        journal.Windows.AddRange(pending.Select(e => e.Window));
+        try { Save(); }
+        catch
+        {
+            journal.Windows.RemoveRange(start, pending.Count);
+            throw;
+        }
+        var accepted = new List<Enrollment>();
+        foreach (var entry in pending)
+        {
+            var r = entry.Window;
+            int pid;
+            if (!Permitted() || !lifetime.Continuous(entry.Choice) ||
+                Win.GetWindowThreadProcessId(r.Handle, out pid) == 0 || pid != r.Pid || !Win.SameProcess(pid, r.Started) ||
+                !Win.SetProp(r.Handle, r.Tag, new IntPtr(1)))
+            {
+                journal.Windows.Remove(r);
+                continue;
+            }
+            r.Enrolling = true;
+            accepted.Add(entry);
+        }
+
+        // Allocate shared sources before USER32 starts updating many client
+        // styles. Creating them in the first frame can wait on every repaint.
+        if (accepted.Count > 8)
+        {
+            var area = PlaneBounds(HostOrigin());
+            plane.PrepareOverview(area);
+            mapPlane.PrepareOverview(area);
+        }
+        // Shell and application metadata are optional. Bound them independently
+        // of the time taken to restore any number of minimized windows.
+        var deadline = Task.Delay(500);
+        var selected = accepted.Select(e => e.Current).ToArray();
+        var targets = reconnect ? null : Task.Run(() => ReopenTargets(selected));
+        var folders = reconnect ? null : Task.Run(() => ReopenFolders(selected));
+        var images = new System.Collections.Concurrent.ConcurrentDictionary<System.Windows.Media.Imaging.BitmapSource, string>();
+        try
+        {
+            EnrollmentWork = Task.Run(async () => {
+                ForEachClient(accepted, e => e.Window, entry => {
+                    try
+                    {
+                        RequireLive(entry.Window);
+                        // Frozen class icons are shared by picker rows. Encode them
+                        // on the client workers before changing any window styles.
+                        var image = entry.Choice.PickerIcon;
+                        entry.Window.CanvasIcon = image == null ? TargetIcon.Window(entry.Window.Handle) :
+                            images.GetOrAdd(image, bitmap => TargetIcon.Window(entry.Window.Handle, bitmap));
+                        entry.Measuring = BeginCanvas(entry.Window, !entry.Choice.InSavedLayout);
+                        if (!entry.Measuring) entry.Caption = Win.Caption(entry.Window.Handle);
+                    }
+                    catch (Exception) { entry.Failed = true; }
+                }, entry => {
+                    if (entry.Measuring) entry.Measurement = MeasureRestored(entry);
+                });
+                await Task.WhenAll(accepted.Where(e => e.Measurement != null).Select(e => e.Measurement));
+            });
+            await EnrollmentWork;
+            if (targets != null) await Task.WhenAny(targets, deadline);
+            if (folders != null) await Task.WhenAny(folders, deadline);
+        }
+        finally
+        {
+            EnrollmentWork = null;
+            foreach (var e in accepted) e.Window.Enrolling = false;
+        }
+        if (!Permitted()) return new object[0];
+        foreach (var e in accepted)
+        {
+            if (!Permitted()) break;
+            var r = e.Window;
+            try
+            {
+                if (e.Failed || !lifetime.Continuous(e.Choice) || !Identity(r)) throw new InvalidOperationException("window-disconnected");
+                object target = null;
+                var lookup = String.Equals(r.App, "explorer", StringComparison.OrdinalIgnoreCase) ? folders : targets;
+                if (lookup != null && lookup.Status == TaskStatus.RanToCompletion)
+                    lookup.Result.TryGetValue(r.Handle, out target);
+                else r.PendingTargets = lookup;
+                links[e.Index] = CanvasLink(r, e.Current, false, target: target, loadIcon: false, caption: e.Caption);
+            }
+            catch (InvalidOperationException) { if (journal.Windows.Contains(r)) Release(r); }
+        }
+        return links.Where(link => link != null).ToArray();
+    }
+    public async Task<object[]> CollectedTargets(IEnumerable<string> ids)
+    {
+        var requested = new HashSet<string>(ids.Take(256));
+        var pending = journal.Windows.Where(r => requested.Contains(r.ObjectId) && r.PendingTargets != null)
+                                     .ToDictionary(r => r, r => r.PendingTargets);
+        if (pending.Count == 0) return new object[0];
+        foreach (var r in pending.Keys) r.PendingTargets = null;
+        await Task.WhenAny(Task.WhenAll(pending.Values.Distinct()), Task.Delay(8000));
+        var results = new List<object>();
+        foreach (var entry in pending)
+        {
+            object target;
+            var r = entry.Key;
+            if (entry.Value.Status != TaskStatus.RanToCompletion || !entry.Value.Result.TryGetValue(r.Handle, out target) ||
+                !journal.Windows.Contains(r) || !Permitted() || r.Canvas == null || !Identity(r)) continue;
+            results.Add(new { objectId = r.ObjectId, reopenTarget = target });
+        }
+        return results.ToArray();
     }
     public object Rejoin(Candidate c, Placement? baseline = null, Rectangle initialFrame = default(Rectangle))
     {
@@ -289,28 +523,7 @@ partial class Workspace : IDisposable
             throw new InvalidOperationException("window-unavailable");
         if (r == null)
         {
-            Placement placement = Win.Position(current.Handle);
-            Box frame = BoxOf(Win.Frame(current.Handle));
-            r = new Record { ObjectId = Guid.NewGuid().ToString("N"),
-                             Hwnd = current.Handle.ToInt64(),
-                             Pid = current.Pid,
-                             Title = current.Title, App = current.App,
-                             Started = current.Started,
-                             OriginalContentSize = choice.DragContentSize ?? Win.OriginalContentSize(current.Handle),
-                             State = "linked",
-                             Original = baseline ?? placement,
-                             Confirmed = placement,
-                             AllowPreview = allowPreview,
-                             Automatic = automatic,
-                             CanvasOnly = canvasOnly,
-                             DragBaseline = baseline.HasValue,
-                             Changed = baseline.HasValue,
-                             OriginalFrame = baseline.HasValue ? BoxOf(initialFrame) : frame,
-                             LastFrame = frame,
-                             Monitor = (baseline.HasValue ? Screen.FromRectangle(initialFrame)
-                                                          : Screen.FromHandle(current.Handle))
-                                           .DeviceName };
-            r.OriginalWorkArea = BoxOf(Screen.FromRectangle(r.OriginalFrame.Rectangle).WorkingArea);
+            r = CreateRecord(current, choice, baseline, initialFrame, allowPreview, canvas, automatic);
             journal.Windows.Add(r);
             try { Save(); }
             catch
@@ -337,7 +550,15 @@ partial class Workspace : IDisposable
         }
         if (canvas)
         {
-            try { EnrollCanvas(r.Handle, !choice.InSavedLayout); }
+            try
+            {
+                if (isNew)
+                {
+                    RequireLive(r);
+                    SettleCanvas(r, !choice.InSavedLayout);
+                }
+                else EnrollCanvas(r.Handle, !choice.InSavedLayout);
+            }
             catch
             {
                 // A tagged window is journalled before its region is touched.
@@ -348,14 +569,16 @@ partial class Workspace : IDisposable
         }
         return CanvasLink(r, current, reopen, canvas);
     }
-    object CanvasLink(Record r, Candidate current, bool reopen, bool canvas = true)
+    object CanvasLink(Record r, Candidate current, bool reopen, bool canvas = true, object target = null,
+                      bool loadIcon = true, object caption = null)
     {
+        if (canvas && loadIcon && r.CanvasIcon == null) r.CanvasIcon = TargetIcon.Window(r.Handle);
         return new { objectId = r.ObjectId, title = current.Title, instanceKey = InstanceKey(r.Started, r.Pid, r.Hwnd),
                      app = current.App,     sourceId = "window:" + r.Hwnd + ":0",
                      state = r.State,       canPreview = r.AllowPreview, contentSize = r.OriginalContentSize,
-                     caption = canvas ? Win.Caption(r.Handle) : null,
-                     iconPng = canvas ? (r.CanvasIcon = TargetIcon.Window(r.Handle)) : null,
-                     reopenTarget = reopen ? ReopenTarget(current) : null };
+                     caption = canvas ? caption ?? Win.Caption(r.Handle) : null,
+                     iconPng = canvas ? r.CanvasIcon : null,
+                     reopenTarget = reopen ? ReopenTarget(current) : target, targetPending = r.PendingTargets != null };
     }
     void Intent(Record r, string op, Rectangle rect)
     {
@@ -717,7 +940,7 @@ partial class Workspace : IDisposable
         }
         journal.Windows.Remove(r);
         finished.Add(result);
-        Save();
+        if (!releasingAll) Save();
         // "restored" as a canvas command means leaving maximized mode.
         if (StateChanged != null)
             StateChanged(r.ObjectId, state == "restored" ? "released" : state);
@@ -750,23 +973,41 @@ partial class Workspace : IDisposable
             preserveDrop = journal.Windows.Any(r => r.Handle == target && canvasShown.Contains(r.ObjectId));
         }
         WatchCanvasClicks(false);
-        foreach (var r in journal.Windows.ToArray())
+        // One durable checkpoint suffices on shutdown. Completed releases
+        // have already removed their identity tags and cannot be moved again.
+        releasingAll = true;
+        try
         {
-            if (!journal.Windows.Contains(r))
-                continue;
-            try
+            var clients = journal.Windows.Where(r => r.Canvas != null && r.GroupedView == null).ToArray();
+            if (clients.Length > 1)
             {
-                Release(r, minimize, preserveDrop);
+                foreach (var client in clients) DropCanvasViews(client.ObjectId);
+                var outcomes = new System.Collections.Concurrent.ConcurrentDictionary<Record,string>();
+                ForEachClient(clients, r => r, r => {
+                    try { outcomes[r] = RestoreClient(r, minimize, preserveDrop); }
+                    catch (Exception) { /* A failed client keeps its journal entry for recovery. */ }
+                });
+                foreach (var client in clients)
+                {
+                    string state;
+                    if (outcomes.TryGetValue(client, out state)) Finish(client, state);
+                }
             }
-            catch (Exception)
+            foreach (var r in journal.Windows.ToArray())
             {
-                // A failed journal write forbids further movement. Preserve the pending journal for recovery.
-                if (journal.Windows.Contains(r))
-                    finished.Add(new ReleaseResult { objectId = r.ObjectId, state = "unconfirmed" });
+                if (!journal.Windows.Contains(r)) continue;
+                try { Release(r, minimize, preserveDrop); }
+                catch (Exception)
+                {
+                    if (journal.Windows.Contains(r))
+                        finished.Add(new ReleaseResult { objectId = r.ObjectId, state = "unconfirmed" });
+                }
             }
         }
+        finally { releasingAll = false; }
         if (marked)
         {
+            Save();
             Write(Path.Combine(folder, "last-window-release.json"),
                   new { session = journal.Session, results = finished.ToArray(),
                         positions = releasePositions.ToArray(), previewGrants = releasedPreviewGrants.Take(4096).ToArray(),
@@ -855,6 +1096,7 @@ partial class Workspace : IDisposable
         foreach (var caption in CaptionWindows) caption.Close();
         EndPan();
         plane.Dispose();
+        clientEdges.Dispose();
         if (sparePlane != null) sparePlane.Dispose();
         mapPlane.Dispose();
         if (spareMap != null) spareMap.Dispose();

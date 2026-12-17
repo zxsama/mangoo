@@ -95,6 +95,23 @@ test("dragging at 150% keeps the raw client size at an outer screen edge", async
   assert.deepEqual(placed, [{ ...raw, width: frame.width, height: frame.height }]);
 });
 
+test("release carries the last negotiated position exactly once while a placement is pending", async () => {
+  const area = { x: 0, y: 0, width: 1920, height: 1080 };
+  const frame = { x: 120, y: 72, width: 1456, height: 928 };
+  const placed: number[] = [];
+  let done!: (value: boolean) => void;
+  const drag = workspaceDrag(rect => {
+    placed.push(rect.y);
+    return new Promise(resolve => { done = resolve; });
+  }, () => 0);
+  for (const y of [100, 96, 108]) assert.ok(drag({ ...frame, y }, area, frame));
+  assert.deepEqual(drag.takePending(), { ...frame, y: 108 });
+  done(true);
+  await Promise.resolve();
+  assert.equal(drag.takePending(), undefined);
+  assert.deepEqual(placed, [100]);
+});
+
 test("a stalled or unavailable helper immediately gives the next drag back to Windows", async () => {
   let clock = 0, count = 0;
   let release!: (value: boolean) => void;
@@ -106,6 +123,8 @@ test("a stalled or unavailable helper immediately gives the next drag back to Wi
   const frame = { x: 60, y: 60, width: 1100, height: 720 };
   const area = { x: 0, y: 0, width: 1920, height: 1032 };
   assert.equal(drag(frame, area, frame), true);
+  clock = 62;
+  assert.equal(drag({ ...frame, y: 68 }, area, frame), true, "two slow frames keep the host in the shared move");
   clock = 70;
   assert.equal(drag(frame, area, frame), false);
   release(true);

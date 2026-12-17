@@ -46,8 +46,8 @@ export function workspaceDrag(move: (rect: Rectangle) => Promise<boolean>, now =
     if (from === to) return to < end && to + size > start;
     return Math.min(from, to) >= start && Math.max(from, to) + size <= end;
   }
-  return (rect: Rectangle, area: Rectangle, frame?: Rectangle, client?: Pick<Rectangle, "x" | "y">,
-          display: DragDisplay = { single: false, scale: 1 }) => {
+  function drag(rect: Rectangle, area: Rectangle, frame?: Rectangle, client?: Pick<Rectangle, "x" | "y">,
+                display: DragDisplay = { single: false, scale: 1 }) {
     pending = undefined;
     // A frameless Electron window still has resize margins. The helper gives
     // their actual offset from the client origin, including fractional DPI.
@@ -63,12 +63,21 @@ export function workspaceDrag(move: (rect: Rectangle) => Promise<boolean>, now =
       if (!areas || !covered(x + frame.x, y + frame.y, frame, areas) || !covered(rect.x, rect.y, frame, areas)) return false;
     }
     rect = { ...rect, width: frame.width, height: frame.height };
-    // Never queue a trail of pointer positions behind a slow application.
+    // Allow two compositor frames at 30 Hz before giving the drag back
+    // to Windows. Keep only the latest position during that interval.
     if (started === undefined) void dispatch(rect);
-    else if (now() - started < 48) pending = rect;
+    else if (now() - started < 67) pending = rect;
     else { fallback(); return false; }
     return true;
-  };
+  }
+  // The move loop can end before the last native placement replies.
+  // Deliver the latest negotiated rectangle with the release itself.
+  function takePending() {
+    const next = pending;
+    pending = undefined;
+    return next;
+  }
+  return Object.assign(drag, { takePending });
 }
 
 // Windows can replay the previous WM_MOVING rectangle between losing

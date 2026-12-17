@@ -22,7 +22,8 @@ type Core = { baseUrl: string; sessionToken: string };
 type Target = { id: string; label: string; kind: string; path: string; fingerprint: string };
 type CanvasCutout = Rectangle & { radius?: number };
 type CanvasItem = { id: string; rect: Rectangle; clip: Rectangle; occlusions?: CanvasCutout[]; mirror?: boolean;
-  controls?: Rectangle; selectionMark?: boolean; waypoint?: string; moving?: boolean; oversized?: boolean; radius?: number; minimap?: boolean; dimmed?: boolean;
+  controls?: Rectangle; selected?: boolean; selectionMark?: boolean; overviewControls?: boolean;
+  waypoint?: string; moving?: boolean; oversized?: boolean; radius?: number; minimap?: boolean; dimmed?: boolean;
   contentSize?: Pick<Rectangle, "width" | "height">; maximized?: boolean; zoomPreview?: boolean; caption?: boolean };
 type Session = {
   lease: Lease; core: Core; win: BrowserWindow; helper: NativeClient; expires: number;
@@ -159,7 +160,9 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
       try {
         let graceful = false;
         try {
-          const result = await session.helper.request("close", { minimize, restoreHost: !!fallbackBounds }, 2200);
+          // Collections can still be normalizing clients when the host closes.
+          const budget = session.busy ? 12000 : 2200 + Math.min(9800, Math.max(0, session.objects.size - 8) * 70);
+          const result = await session.helper.request("close", { minimize, restoreHost: !!fallbackBounds }, budget);
           if (result.hostRestored === true) fallbackBounds = undefined;
           remember(session.outcomes, result);
           graceful = true;
@@ -339,7 +342,8 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
         if (current !== s || s.closing || performance.now() >= s.expires) return;
         // Only the helper knows whether capture ended on a mouse release
         // or Escape. It also has the unrounded rectangle at fractional DPI.
-        void s.helper.request("finishHostMove", { ended }, 120).catch(() => {});
+        const rect = ended ? drag.takePending() : undefined;
+        void s.helper.request("finishHostMove", { ended, rect }, 180).catch(() => {});
       };
       const settle = () => {
         if (finish?.correction(() => win.getBounds()) && canMove() && win.isFocused()) requestSettle();
@@ -352,7 +356,7 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
         usable(s);
         const from = finish && win.getBounds();
         const moved = from && finish.begin(from, electron.screen.getDisplayMatching(from).scaleFactor);
-        const ok = (await s.helper.request("moveHost", { rect }, 120)).moved === true;
+        const ok = (await s.helper.request("moveHost", { rect }, 180)).moved === true;
         if (ok && canMove()) moved?.(win.getBounds());
         return ok;
       });
@@ -471,17 +475,59 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
   }
   async function registerChoices(s: Session, result: Record<string, unknown>) {
     usable(s);
-    const choices = [];
-    for (const item of Array.isArray(result.windows) ? result.windows : []) {
-      if (typeof item?.objectId !== "string") continue;
-      s.objects.set(item.objectId, String(item.app ?? ""));
-      const reopen = item.reopenTarget;
-      const target = reopen && ["application","folder"].includes(reopen.kind) && typeof reopen.path === "string"
-        ? await registerTarget(s,reopen.kind,reopen.path).catch(() => undefined) : undefined;
-      choices.push({ id: item.objectId, title: item.title, app: item.app, instanceKey: item.instanceKey,
-        contentSize: item.contentSize ?? undefined, caption: item.caption ?? undefined, icon: windowIcon(item.iconPng), target });
+    const items = (Array.isArray(result.windows) ? result.windows : []).filter(item => typeof item?.objectId === "string");
+    for (const item of items) s.objects.set(item.objectId, String(item.app ?? ""));
+    const targets = await registerChoiceTargets(s, items);
+    return items.map(item => ({
+      id: item.objectId, title: item.title, app: item.app, instanceKey: item.instanceKey,
+      contentSize: item.contentSize ?? undefined, caption: item.caption ?? undefined, icon: windowIcon(item.iconPng),
+      target: targets.get(item.objectId), targetPending: item.targetPending === true || undefined
+    }));
+  }
+  async function registerChoiceTargets(s: Session, items: { objectId: string; reopenTarget?: { kind: string; path: string } }[]) {
+    const sources = new Map<string, { kind: string; file: string }>();
+    const keys = items.map(item => {
+      const source = item.reopenTarget;
+      if (!s.objects.has(item.objectId) || !source || !["application", "folder"].includes(source.kind) || typeof source.path !== "string") return;
+      const key = source.kind + "\0" + source.path;
+      sources.set(key, { kind: source.kind, file: source.path });
+      return key;
+    });
+    const targets = new Map<string, Target>();
+    if (sources.size) {
+      // A disconnected folder must not hold the entire picker open. A late
+      // stat cannot grant a launch target after this session has gone away.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, 400); });
+      const ready = new Map<string, Target>();
+      const pending = sources.entries();
+      async function readNext() {
+        for (const [key, { kind, file }] of pending) {
+          if (!timer || s.closing) return;
+          const target = await prepareTarget(kind, file).catch(() => undefined);
+          if (target) ready.set(key, target);
+        }
+      }
+      try { await Promise.race([Promise.all(Array.from({ length: Math.min(sources.size, 4) }, readNext)), deadline]); }
+      finally { clearTimeout(timer); timer = undefined; }
+      usable(s);
+      const currentKeys = new Set(keys.filter((_, i) => s.objects.has(items[i].objectId)));
+      for (const key of ready.keys()) if (!currentKeys.has(key)) ready.delete(key);
+      if (ready.size) {
+        try {
+          const registered = saveTargets(s, [...ready.values()]);
+          let index = 0;
+          for (const key of ready.keys()) targets.set(key, registered[index++]);
+        } catch { /* A missing launch shortcut does not invalidate the live window. */ }
+      }
     }
-    return choices;
+    const registered = new Map<string, ReturnType<typeof describeTarget>>();
+    items.forEach((item, index) => {
+      const key = keys[index];
+      const target = key && targets.get(key);
+      if (target && s.objects.has(item.objectId)) registered.set(item.objectId, describeTarget(target));
+    });
+    return registered;
   }
   async function pickTarget(s: Session, kind: string, theme: unknown) {
     if (!["application", "shortcut", "folder"].includes(kind)) throw Error("不支持的目标");
@@ -490,17 +536,35 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
     if (picker.path == null) return null;
     return registerTarget(s,kind,picker.path);
   }
-  async function registerTarget(s: Session, kind: string, file: unknown) {
+  async function prepareTarget(kind: string, file: unknown): Promise<Target> {
     if (typeof file !== "string" || !path.isAbsolute(file)) throw Error("启动目标无效");
     if (kind !== "folder" && path.extname(file).toLowerCase() !== (kind === "shortcut" ? ".lnk" : ".exe")) throw Error("启动目标类型不符");
-    const key = await fingerprint(file, kind);
+    return { id: randomUUID(), label: path.basename(file) || path.parse(file).root, kind, path: file,
+      fingerprint: await fingerprint(file, kind) };
+  }
+  function saveTargets(s: Session, items: Target[]) {
     usable(s);
     const targets = readLocal<Target[]>(targetFile, []);
-    const target = targets.find(t => t.kind === kind && t.path === file && t.fingerprint === key) ??
-      { id: randomUUID(), label: path.basename(file) || path.parse(file).root, kind, path: file, fingerprint: key };
-    if (!targets.includes(target)) writeLocal(targetFile, [...targets, target]);
-    s.icons?.add(target);
-    return { id: target.id, kind, label: target.label, detail: file };
+    const before = targets.length;
+    const key = (t: Target) => [t.kind, t.path, t.fingerprint].join("\0");
+    const known = new Map(targets.map(t => [key(t), t]));
+    const result = items.map(item => {
+      const existing = known.get(key(item));
+      if (existing) return existing;
+      known.set(key(item), item);
+      targets.push(item);
+      return item;
+    });
+    if (targets.length !== before) writeLocal(targetFile, targets);
+    for (const target of result) s.icons?.add(target);
+    return result;
+  }
+  function describeTarget(target: Target) {
+    return { id: target.id, kind: target.kind, label: target.label, detail: target.path };
+  }
+  async function registerTarget(s: Session, kind: string, file: unknown) {
+    const [target] = saveTargets(s, [await prepareTarget(kind, file)]);
+    return describeTarget(target);
   }
   async function captureBeforePark(s: Session, id: string): Promise<boolean> {
     // Let any existing low-resolution poll finish before the source is hidden.
@@ -596,6 +660,8 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
       return { objectId:item.id, rect:convert(rect), clip:convert(clip),
         occlusions:holes.map(hole => ({ ...convert(hole), radius: pixelRadius(scale, hole.radius) })),
         selectionMark: item.selectionMark === true || undefined,
+        overviewControls: item.mirror && item.overviewControls === true || undefined,
+        outline: item.selected && !item.maximized ? Math.max(1, Math.round(2 * scale)) : undefined,
         waypoint: item.mirror === true && typeof item.waypoint === "string" ? item.waypoint.slice(0, 180) : undefined,
         radius: pixelRadius(scale, item.radius), controls: item.controls && convert(item.controls), moving: item.moving === true,
         oversized: item.oversized === true && (rect.width > bounds.width / factor - 3 ||
@@ -706,6 +772,15 @@ export function createInfiniteDesktopHost(electron: Electron, options: Options) 
       if (typeof arg !== "string" || !s.objects.has(arg)) throw Error("请先选取窗口");
       await s.helper.request("closeWindow", { objectId: arg });
       return;
+    }
+    if (action === "collectedTargets") {
+      if (!Array.isArray(arg) || arg.length > 256 || arg.some(id => typeof id !== "string")) throw Error("窗口列表无效");
+      const objectIds = new Set(arg.filter(id => s.objects.has(id)));
+      if (!objectIds.size) return [];
+      const result = await s.helper.request("collectedTargets", { objectIds: [...objectIds] }, 10000);
+      usable(s);
+      const items = Array.isArray(result.windows) ? result.windows.filter(item => objectIds.has(item?.objectId)) : [];
+      return [...await registerChoiceTargets(s, items)].map(([id, target]) => ({ id, target }));
     }
     if (action === "windowTarget") {
       if (typeof arg !== "string" || !s.objects.has(arg)) throw Error("请先选取窗口");

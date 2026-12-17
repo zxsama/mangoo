@@ -1,4 +1,5 @@
 import { type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { flushSync } from "react-dom";
 import {
   IdentityAppearanceEditor,
   LiquidGlassButton,
@@ -83,7 +84,8 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
   const [deleteLayout, setDeleteLayout] = useState<Snapshot | null>(null);
   const [closingGroup, setClosingGroup] = useState<{ bundle: string; sources: Map<string, string> } | null>(null);
   const [working, setWorking] = useState<string | null>(null),
-    [nativeBusy, setNativeBusy] = useState(false);
+    [nativeBusy, setNativeBusy] = useState(false),
+    [collecting, setCollecting] = useState(false);
   const [trail, setTrail] = useState<View[]>([]),
     [layoutPreview, setLayoutPreview] = useState<Card[] | null>(null);
   const [missing, setMissing] = useState<Set<string> | null>(null);
@@ -93,6 +95,8 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
   const { setNotice } = status;
   const [directions, setDirections] = useState(false);
   const mapOpen = store.document.mapOpen !== false;
+  const mapCorner = store.document.mapCorner ?? "bottom-right";
+  const reservedCorner = mapOpen ? mapCorner : undefined;
   const blocked = nativeBusy || !!menu || !!dialog || !!appearance || !!missing || !!deleteLayout || shortcuts || !!closingGroup;
   const { fullscreen, toggleFullscreen } = useWorkspaceWindow(store, blocked || !!working, setNotice);
   const [bindings, setBindings] = useState(new Map<string, WindowChoice>());
@@ -280,9 +284,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     if (!store.ready || restored.current === store) return;
     restored.current = store;
     if (libraryWindow) {
-      const area = canvas.current;
-      const target = { width: area?.clientWidth || size.width, height: area?.clientHeight || size.height };
-      store.applyScene(withLibrary(store.document.scene, target), true);
+      store.applyScene(withLibrary(store.document.scene, canvasSize()), true);
     }
     canvas.current?.focus({ preventScroll: true });
     if (bridge.reconnectWindows && reconnectSlots(store.document.scene.cards, bindingsRef.current).size)
@@ -300,10 +302,11 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
   function report(e: unknown) {
     if (live.current) setNotice(describeNativeFailure(e));
   }
-  async function guarded(fn: () => Promise<void>) {
+  async function guarded(fn: () => Promise<void>, collect = false) {
     if (busy.current || !store.ready) return;
     busy.current = true;
-    setNativeBusy(true);
+    const update = collect ? setCollecting : setNativeBusy;
+    update(true);
     try {
       await releases.current;
       if (live.current) await fn();
@@ -311,7 +314,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
       report(error);
     } finally {
       busy.current = false;
-      if (live.current) setNativeBusy(false);
+      if (live.current) update(false);
     }
   }
   async function reconnect() {
@@ -367,7 +370,10 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     }
     select(ids.filter((id) => store.document.scene.cards.some((c) => c.id === id)));
   }
-  const center = () => world(store.document.scene.view, { x: size.width / 2, y: size.height / 2 });
+  function canvasSize() {
+    return { width: canvas.current?.clientWidth || size.width, height: canvas.current?.clientHeight || size.height };
+  }
+  const center = (viewport = size) => world(store.document.scene.view, { x: viewport.width / 2, y: viewport.height / 2 });
   function locate(c: Card, keepVisibleView = false, native?: WindowChoice, switching = false, centerAtNative = false) {
     setDirections(false);
     const fixed = !switching && native?.caption?.fixedSize;
@@ -467,13 +473,12 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
   // Raising a partially covered card changes paint order. Keep cycling in spatial order.
   const navigable = useMemo(() => heads(cards).filter(c => isApplication(c) || c.kind === "media")
     .sort((a, b) => a.y - b.y || a.x - b.x || a.id.localeCompare(b.id)), [cards]);
-  function cycle(step: number, center = false) {
+  function cycle(step: number) {
     if (!navigable.length) return;
     const index = navigable.findIndex(c => c.id === ids.at(-1));
     const offset = index < 0 && step < 0 ? 0 : index;
     const next = navigable[(offset + step + navigable.length) % navigable.length];
-    if (center) zoomToCard(next);
-    else focusCard(next);
+    focusCard(next);
   }
   function toggleDirections() {
     requestFocus(null);
@@ -515,6 +520,16 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     if (!ungroup) rememberGroup(bundle);
     canvas.current?.focus({ preventScroll: true });
   }
+  function rememberTargets(context: number, targets: Map<string, { source: WindowChoice; target: LaunchTarget }>, bundle?: string) {
+    if (!live.current || context !== launchContext.current || !targets.size) return;
+    const scene = store.document.scene;
+    const next = scene.cards.map(c => {
+      const found = targets.get(c.id);
+      return found && (!bundle || c.bundle === bundle) && !c.target && bindingsRef.current.get(c.id) === found.source
+        ? { ...c, target: found.target } : c;
+    });
+    if (next.some((c, i) => c !== scene.cards[i])) store.applyScene({ ...scene, cards: next }, true);
+  }
   function rememberGroup(bundle?: string) {
     if (!bundle || !bridge.windowTarget) return;
     const resolve = bridge.windowTarget;
@@ -530,16 +545,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
         if (target) targets.set(card.id, { source, target });
       }
     };
-    if (pending.length) void Promise.all([worker(), worker()]).then(() => {
-      if (!live.current || context !== launchContext.current || !targets.size) return;
-      const scene = store.document.scene;
-      const next = scene.cards.map(c => {
-        const found = targets.get(c.id);
-        return found && c.bundle === bundle && !c.target && bindingsRef.current.get(c.id) === found.source
-          ? { ...c, target: found.target } : c;
-      });
-      if (next.some((c, i) => c !== scene.cards[i])) store.applyScene({ ...scene, cards: next }, true);
-    }).catch(report);
+    if (pending.length) void Promise.all([worker(), worker()]).then(() => rememberTargets(context, targets, bundle)).catch(report);
   }
   function tileVisibleWindows() {
     const original = store.document.scene;
@@ -553,18 +559,14 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     store.applyScene(next);
     canvas.current?.focus({ preventScroll: true });
   }
-  function revealAdded(added: Card[], previousCards: Card[]) {
+  function revealAdded(added: Card[], previousCards: Card[], viewport = size) {
     const view = store.document.scene.view;
     const neighbours = heads(previousCards).filter(c => {
       if (c.kind !== "window" || !inWorld(c)) return false;
       const pos = screen(view, c);
-      return pos.x < size.width && pos.y < size.height && pos.x + c.width * view.zoom > 0 && pos.y + c.height * view.zoom > 0;
+      return pos.x < viewport.width && pos.y < viewport.height && pos.x + c.width * view.zoom > 0 && pos.y + c.height * view.zoom > 0;
     });
-    // Preserve the measured client on a compact host. When it cannot fit at
-    // 100%, leave just the drag gutter outside the card instead of reflowing it.
-    const oversized = added.length === 1 && added[0].kind === "window" &&
-      (added[0].width > size.width || added[0].height > size.height);
-    const target = oversized ? fit(added, size.width, size.height, 1, 5) : revealWindows(added, neighbours, view, size);
+    const target = revealWindows(added, neighbours, view, viewport);
     if (target === view) return;
     setPrevious(view);
     moveCamera(target);
@@ -592,31 +594,37 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     void pick(center(), false, undefined, true, choice);
   };
   async function pick(at: Point, receive = false, replace?: string, autoPlace = false, droppedChoice?: WindowChoice) {
+    const batchPicker = !replace && !receive && !droppedChoice;
     await guarded(async () => {
       setNotice("");
-      const slots = store.document.scene.cards.filter(c => c.kind === "window" && c.id !== replace && !bindingsRef.current.has(c.id));
-      const layoutKeys = replace ? [] : slots.flatMap(c => c.instanceKey ? [c.instanceKey] : []);
+      const slots = () => store.document.scene.cards.filter(c => c.kind === "window" && c.id !== replace && !bindingsRef.current.has(c.id));
+      const layoutKeys = replace ? [] : slots().flatMap(c => c.instanceKey ? [c.instanceKey] : []);
+      const context = launchContext.current, intent = interaction.current;
       const picked = droppedChoice ? [droppedChoice] :
         receive ? [await bridge.receiveWindow()].filter((v): v is WindowChoice => !!v) : await bridge.pickWindows(layoutKeys);
       if (!live.current) return;
-      if (!picked.length) {
+      if (!picked.length) return;
+      if (context !== launchContext.current) {
+        const retained = new Set([...bindingsRef.current.values()].map(b => b.id));
+        for (const win of picked) if (!retained.has(win.id)) await bridge.releaseWindow(win.id);
         return;
       }
       let next = [...store.document.scene.cards];
+      const viewport = canvasSize();
       const newCards: Card[] = [];
       const links = new Map(bindingsRef.current),
         chosen: string[] = [],
         duplicates: string[] = [];
-      const bound = new Set([...links.values()].map(win => win.id));
-      const reconnect = savedWindowMatches(picked.filter((win, i) => !bound.has(win.id) && !(replace && i === 0)), slots);
+      const bound = new Map([...links].map(([id, win]) => [win.id, id]));
+      const positions = new Map(next.map((c, i) => [c.id, i]));
+      const reconnect = savedWindowMatches(picked.filter((win, i) => !bound.has(win.id) && !(replace && i === 0)), slots());
       for (const [index, choice] of picked.entries()) {
-        const existing = [...links].find(([, win]) => win.id === choice.id);
+        const existing = bound.get(choice.id);
         if (existing) {
-          const c = next.find((c) => c.id === existing[0]) ?? newCards.find(c => c.id === existing[0]);
-          if (c) {
-            chosen.push(c.id);
-            duplicates.push(c.id);
-            if (replace && replace !== c.id) setNotice("这扇窗口已在画布中，已定位到原卡片。");
+          if (positions.has(existing) || chosen.includes(existing)) {
+            chosen.push(existing);
+            duplicates.push(existing);
+            if (replace && replace !== existing) setNotice("这扇窗口已在画布中，已定位到原卡片。");
           }
           continue;
         }
@@ -628,33 +636,67 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
               target: choice.target ?? (prior.app === choice.app ? prior.target : undefined) }
           : {
               ...makeCard("window", choice.title, at),
-              ...initialWindowSize(size, choice.contentSize, true, choice.caption?.inset),
+              ...initialWindowSize(viewport, choice.contentSize, true, choice.caption?.inset),
               app: choice.app, target: choice.target, instanceKey: choice.instanceKey, sourceTitle
             };
         if (prior) {
           const old = links.get(prior.id);
           if (old) await bridge.releaseWindow(old.id);
-          next = next.map((item) => (item.id === prior.id ? c : item));
+          next[positions.get(prior.id)!] = c;
         } else newCards.push(c);
+        bound.set(choice.id, c.id);
         links.set(c.id, choice);
         chosen.push(c.id);
       }
-      const placed = placeWindows(newCards, next, size, autoPlace ? center() : at, autoPlace, true);
+      const placed = placeWindows(newCards, next, viewport, autoPlace ? center(viewport) : at, autoPlace, true);
       const previousCards = next;
       next = [...previousCards, ...placed];
-      if (duplicates.length !== picked.length) edit(next);
-      publishBindings(links);
-      select(chosen);
-      if (chosen.length === 1 && (duplicates.includes(chosen[0]) || reconnect.size > 0)) {
+      const keepView = batchPicker && intent !== interaction.current;
+      const selectedIds = new Set(chosen);
+      const batch = !keepView && chosen.length > 1 && placed.length
+        ? heads(next.filter(c => selectedIds.has(c.id) && inWorld(c))) : [];
+      const overview = batch.length ? overviewView(batch, viewport, 1, reservedCorner) : undefined;
+      // The external store publishes synchronously. Give bindings and selection
+      // the same priority so Chromium never builds a batch of unbound cards.
+      flushSync(() => {
+        if (duplicates.length !== picked.length) edit(next);
+        publishBindings(links);
+        if (keepView) return;
+        select(chosen);
+        if (overview) {
+          setPrevious(store.document.scene.view);
+          if (placed.length > 8) store.view(overview);
+        }
+      });
+      const pending = picked.filter(win => win.targetPending);
+      if (pending.length && bridge.collectedTargets) {
+        void bridge.collectedTargets(pending.map(win => win.id)).then(resolved => {
+          const targets = new Map<string, { source: WindowChoice; target: LaunchTarget }>();
+          for (const { id, target } of resolved) {
+            const card = bound.get(id);
+            if (!card) continue;
+            const source = links.get(card);
+            if (source?.targetPending) targets.set(card, { source, target });
+          }
+          rememberTargets(context, targets);
+        }).catch(() => {});
+      }
+      // Do not take the camera or selection from a user already navigating.
+      if (keepView) {
+        if (placed.length) status.confirm(`已收纳 ${placed.length} 扇窗口`);
+        return;
+      }
+      if (overview) {
+        if (placed.length <= 8) moveCamera(overview);
+      } else if (chosen.length === 1 && (duplicates.includes(chosen[0]) || reconnect.size > 0)) {
         const c = next.find((c) => c.id === chosen[0]);
         if (c) locate(c, reconnect.size > 0);
       } else if (placed.length === 1 && (droppedChoice || receive)) {
         setPrevious(store.document.scene.view);
-        moveCamera(fit(placed, size.width, size.height, 1, 5));
-      } else if (placed.length) revealAdded(placed, previousCards);
-      else if (duplicates.length > 1) revealAdded(next.filter(c => duplicates.includes(c.id)), []);
+        moveCamera(fit(placed, viewport.width, viewport.height, 1, 5));
+      } else if (placed.length) revealAdded(placed, previousCards, viewport);
       if (reconnect.size) setNotice(`已在原布局中收纳 ${reconnect.size} 扇窗口。`);
-    });
+    }, batchPicker);
   }
   function leaveWindow(restoreFocus = false) {
     if (parking.current) return parking.current;
@@ -822,13 +864,14 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
         }
       }
       const identity = choice ? { instanceKey: choice.instanceKey, sourceTitle: labelOf(choice.title, choice.app), autoReconnect: undefined } : {};
+      const viewport = canvasSize();
       const card: Card = slot ? { ...slot, ...identity, app: choice?.app ?? slot.app, target,
         name: identity.sourceTitle && slot.name === slot.sourceTitle ? identity.sourceTitle : slot.name } :
         placeWindows([{
           ...makeCard("window", choice?.title || label, origin),
-          ...initialWindowSize(size, choice?.contentSize, true, choice?.caption?.inset),
+          ...initialWindowSize(viewport, choice?.contentSize, true, choice?.caption?.inset),
           app: choice?.app, target: target ?? choice?.target, automatic: copy ? true : undefined, ...identity
-        }], currentCards, size, origin, !at)[0];
+        }], currentCards, viewport, origin, !at)[0];
       const next = slot ? currentCards.map(c => c === slot ? card : c) : [...currentCards, card];
       edit(next);
       if (choice) {
@@ -838,7 +881,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
       else setNotice("应用已启动，尚未识别到窗口。可在卡片上手动关联。");
       if (!foreground) return;
       select([card.id]);
-      if (!slot) revealAdded([card], currentCards);
+      if (!slot) revealAdded([card], currentCards, viewport);
       if (choice && store.document.scene.view.zoom === 1) requestFocus({ id: choice.id });
     } catch (error) {
       if (live.current && launchContext.current === context) {
@@ -1138,7 +1181,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     requestFocus(null);
     setMaximized(null);
     setPrevious(store.document.scene.view);
-    moveCamera(overviewView(visible, size, visible.length === 1 && visible[0].kind === "media" ? 2.5 : 1));
+    moveCamera(overviewView(visible, size, visible.length === 1 && visible[0].kind === "media" ? 2.5 : 1, reservedCorner));
   }
   function selectItems(items: Card[]) {
     setDirections(false);
@@ -1153,7 +1196,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
     requestFocus(null);
     setMaximized(null);
     setPrevious(store.document.scene.view);
-    moveCamera(focusView(items, size));
+    moveCamera(focusView(items, size, reservedCorner));
   }
   function arrangeMenu() {
     return arrangementActions({
@@ -1388,6 +1431,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
         canCycle={navigable.length > 1}
         ready={store.ready}
         busy={nativeBusy}
+        collecting={collecting}
         working={!!working}
         canPair={!bridge.syncWindows && !working && !!currentPair()}
         returnToCanvas={() => void leaveWindow(true).catch(report)}
@@ -1416,7 +1460,6 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
         focusCard={focusCard}
         zoomToCard={zoomToCard}
         focusGroup={selectItems}
-        cycle={step => cycle(step, true)}
         menuOpen={!!menu}
         directions={directions}
         findObject={findObject}
@@ -1430,7 +1473,7 @@ export function InfiniteDesktopWorkspace({ store, titlebarTarget, onReady, libra
         working={working}
         size={size}
         mapOpen={mapOpen}
-        mapCorner={store.document.mapCorner ?? "bottom-right"}
+        mapCorner={mapCorner}
         moveMap={corner => store.moveMap(corner)}
         toggleMap={toggleMap}
         fitAll={() => fitCards(cards)}

@@ -62,18 +62,22 @@ static class TargetIcon
             if (icon == IntPtr.Zero) icon = ClassIcon(hwnd, -34);
             return icon != IntPtr.Zero ? CopyIcon(icon) : null;
         }
+        catch (NotSupportedException) { return null; }
         catch (ArgumentException) { return null; }
         catch (InvalidOperationException) { return null; }
         catch (ExternalException) { return null; }
     }
 
-    public static string Window(IntPtr hwnd)
+    public static string Window(IntPtr hwnd, BitmapSource cached = null)
     {
         try
         {
-            var image = WindowImage(hwnd);
+            var image = cached != null && cached.IsFrozen && cached.PixelWidth <= 48 && cached.PixelHeight <= 48
+                ? cached : WindowImage(hwnd);
             return image != null ? Encode(image) : null;
         }
+        catch (NotSupportedException) { return null; }
+        catch (IOException) { return null; }
         catch (ArgumentException) { return null; }
         catch (InvalidOperationException) { return null; }
         catch (ExternalException) { return null; }

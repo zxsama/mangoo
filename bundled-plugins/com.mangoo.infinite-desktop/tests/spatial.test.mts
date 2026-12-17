@@ -2,8 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { emptyDocument, fit, initialWindowSize, intersects, makeCard, parseDocument, placeWindows, rectOf, type Scene, type Card } from "../src/web/layout.ts";
 import { automaticWindow } from "../src/web/reconnect.ts";
-import { arrangeVisible, bearingPanels, canArrangeVisible, directionalTarget, groupHeaderSlot, nearestCard, nativeView, offscreenTargets, waypointLayout, withLibrary } from "../src/web/spatial.ts";
+import { arrangeVisible, bearingPanels, canArrangeVisible, directionalTarget, groupHeaderSlot, nearestCard, nativeView, offscreenTargets, waypointLayout, waypointName, withLibrary } from "../src/web/spatial.ts";
 import { intersection, uncovered } from "../src/web/panSurfaces.ts";
+
+test("small navigation labels distinguish windows with a shared folder prefix", () => {
+  assert.equal(waypointName("D:\\Scenes\\Build 1\\"), "Build 1");
+  assert.equal(waypointName("\\\\studio.example\\Scenes\\Build 2"), "Build 2");
+  assert.equal(waypointName("D:\\"), "D:\\");
+  assert.equal(waypointName("Notes \\ Lighting"), "Notes \\ Lighting");
+});
 
 test("the group menu moves into a free gap above its members even with overlapping applications", () => {
   const band = { x:100, y:363, width:940, height:60 };
@@ -195,10 +202,21 @@ test("successive automatic windows stay compact around the work area, even as fo
   }
 });
 
-test("dragging preserves both small tools and clients larger than the display in world coordinates", () => {
+test("admission preserves small tools and fits oversized clients inside the visible canvas", () => {
   const client = { width: 420, height: 286 };
   assert.deepEqual(initialWindowSize(size, client, true), { width: 420, height: 316 });
-  assert.deepEqual(initialWindowSize(size, { width: 2560, height: 1440 }, true), { width: 2560, height: 1470 });
+  assert.deepEqual(initialWindowSize(size, { width: 2560, height: 1440 }, true), { width: 1452, height: 847 });
+  for (const viewport of [size, { width: 620, height: 430 }, { width: 870, height: 1560 }]) {
+    for (const content of [undefined, client, { width: 900, height: 2400 }, { width: 3300, height: 1500 }]) {
+      for (const inset of [0, 28, 41]) {
+        const card = initialWindowSize(viewport, content, true, inset);
+        assert.ok(card.width <= viewport.width - 48 && card.height <= viewport.height - 48);
+        if (content && card.width > 200 && card.height > 136) {
+          assert.ok(Math.abs(card.width / content.width - (card.height - inset) / content.height) < .003);
+        }
+      }
+    }
+  }
   assert.deepEqual(initialWindowSize(size, undefined, true), initialWindowSize(size));
 });
 

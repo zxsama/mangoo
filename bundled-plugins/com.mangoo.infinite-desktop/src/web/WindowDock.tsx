@@ -141,7 +141,7 @@ export const WindowDock = memo(function WindowDock(p: Props) {
       {search && <QuietButton type="button" className="infd-dock-find" aria-label="查找最小化的窗口"
         title={"查找最小化的窗口 · " + p.cards.length} aria-haspopup="dialog"
         disabled={p.disabled} onClick={e => { dismiss(); p.find(e.currentTarget); }}>
-        <icons.Search size={14} /><span data-button-content>{p.cards.length > 99 ? "99+" : p.cards.length}</span>
+        <icons.Search size={14} /><span data-button-content>{p.cards.length}</span>
       </QuietButton>}
     </LiquidGlassSurface>
     {peek && card && <LiquidGlassSurface className="infd-dock-preview" tone="elevated"

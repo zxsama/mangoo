@@ -13,6 +13,7 @@ class CanvasOriginal
     public int TaskbarStyle;
     public string Region;
     public int RegionWidth, RegionHeight;
+    public Box SourceHome;
     public int LayerStyle;
     public uint LayerKey, LayerFlags;
     public byte LayerAlpha;
@@ -22,11 +23,19 @@ class CanvasItem
 {
     public string Id, Waypoint;
     public bool Mirror, Maximized, ZoomPreview, Caption, Moving, Oversized, Minimap, Dimmed;
-    public Rectangle Rect, Clip, Controls, Selection;
-    public int Radius;
+    public Rectangle Rect, Clip, Controls, Selection, Strip;
+    public int Radius, Outline;
     public Size Content;
     public Rectangle[] Holes;
     public int[] HoleRadii;
+    int Cutouts { get { return Holes.Length - (Selection.IsEmpty ? 0 : 1) - (Waypoint == null ? 0 : 1); } }
+    public bool HitDocument(Point point)
+    {
+        if (!Clip.Contains(point) || Controls.Contains(point)) return false;
+        // The document owns its validated navigation label and selection mark.
+        for (int i = 0; i < Cutouts; ++i) if (Holes[i].Contains(point)) return false;
+        return true;
+    }
     public CanvasItem Projected(bool preview)
     {
         var copy = (CanvasItem)MemberwiseClone();
@@ -56,12 +65,21 @@ class CanvasItem
         // Restoring the input region splits one rounded source into a body
         // and corner bands. Finish all bands before the full image leaves.
         if (roundedSource && Mirror && !next.Mirror && next.Radius > 0) return true;
+        // A projected name or check sits on top of the same body. It does
+        // not need a new set of thumbnails for the whole desktop.
+        if (Mirror && next.Mirror && Radius == next.Radius && Dimmed == next.Dimmed && Controls == next.Controls &&
+            Cutouts == next.Cutouts)
+        {
+            for (int i = 0; i < Cutouts; i++)
+                if (Holes[i] != next.Holes[i] || HoleRadii[i] != next.HoleRadii[i]) return true;
+            return false;
+        }
         return (Holes.Length != 0 || next.Holes.Length != 0) && !SameShape(next, 0, 0);
     }
     public bool SameShape(CanvasItem next, int dx, int dy, bool compareClip = true)
     {
         if (Maximized != next.Maximized || Caption != next.Caption || Radius != next.Radius || Dimmed != next.Dimmed ||
-            Waypoint != next.Waypoint || Holes.Length != next.Holes.Length) return false;
+            Waypoint != next.Waypoint || Strip.IsEmpty != next.Strip.IsEmpty || Holes.Length != next.Holes.Length) return false;
         if (Controls.IsEmpty ? !next.Controls.IsEmpty : !Translated(Controls, next.Controls, dx, dy)) return false;
         if (!Translated(Rect, next.Rect, dx, dy) || (compareClip && !Translated(Clip, next.Clip, dx, dy))) return false;
         for (int i = 0; i < Holes.Length; i++)
@@ -70,7 +88,7 @@ class CanvasItem
     }
     public bool SameProjection(CanvasItem next, int dx, int dy, bool compareClip = true)
     {
-        return Id == next.Id && Selection.IsEmpty == next.Selection.IsEmpty &&
+        return Id == next.Id && Outline == next.Outline && Selection.IsEmpty == next.Selection.IsEmpty &&
             Mirror == next.Mirror && Moving == next.Moving && ZoomPreview == next.ZoomPreview &&
             Content == next.Content && Minimap == next.Minimap && Oversized == next.Oversized &&
             SameShape(next, dx, dy, compareClip);
@@ -156,6 +174,14 @@ static class CanvasWindow
         if (region == IntPtr.Zero) throw new InvalidOperationException("window-region-unavailable");
         Transfer(handle, region);
     }
+    public static void ClipLabels(IntPtr handle, IEnumerable<CanvasLabel> labels)
+    {
+        var region = Region(Rectangle.Empty);
+        if (region == IntPtr.Zero) throw new InvalidOperationException("window-region-unavailable");
+        try { foreach (var label in labels) Combine(region, Round(label.Bounds, label.Radius), 2); }
+        catch { DeleteObject(region); throw; }
+        Transfer(handle, region);
+    }
     public static void ClipWidgets(IntPtr handle, Rectangle[] areas, Rectangle[] holes, int[] radii, Rectangle crop, Size size, int stroke)
     {
         var bounds = new Rectangle(Point.Empty, size);
@@ -215,6 +241,25 @@ static class CanvasWindow
         }
         catch { DeleteObject(visible); throw; }
     }
+    public static void AddOutline(IntPtr region, CanvasItem item, Rectangle surface, Rectangle clip, Point offset)
+    {
+        int padding = item.Outline;
+        var edge = Round(Rectangle.Inflate(surface, padding, padding), item.Radius + padding);
+        if (edge == IntPtr.Zero) throw new InvalidOperationException("window-region-unavailable");
+        try
+        {
+            Combine(edge, Region(clip), 1);
+            Combine(edge, Round(surface, item.Radius), 4);
+            for (int i = 0; i < item.Holes.Length; ++i)
+            {
+                var hole = item.Holes[i];
+                hole.Offset(offset);
+                if (!surface.Contains(hole)) Combine(edge, Round(hole, item.HoleRadii[i]), 4);
+            }
+            if (CombineRgn(region, region, edge, 2) == 0) throw new InvalidOperationException("window-region-unavailable");
+        }
+        finally { DeleteObject(edge); }
+    }
     // DWM thumbnails ignore destination window regions. Use the very same
     // region as the live HWND and feed its visible bands to the compositor.
     public static Rectangle[] Pieces(Rectangle surface, Rectangle clip, CanvasItem item, Point offset,
@@ -268,6 +313,7 @@ static class CanvasWindow
         if (Win.IsIconic(h)) return original;
         Box raw;
         if (!Win.GetWindowRect(h, out raw)) throw new InvalidOperationException("window-region-unavailable");
+        if (!Win.IsZoomed(h)) original.SourceHome = raw;
         original.RegionWidth = raw.Rectangle.Width;
         original.RegionHeight = raw.Rectangle.Height;
         var region = Region(Rectangle.Empty);
@@ -312,6 +358,9 @@ static class CanvasWindow
     {
         if (item.Radius <= 0 || surface.Width < 1 || surface.Height < 1 || item.Rect.Width < 1) return false;
         if (r.RoundedSource == surface) return true;
+        // At overview scale, a couple of destination bands cost much less
+        // than forcing every application to repaint a newly rounded region.
+        if (item.Radius <= 2 && r.RoundedSource.IsEmpty) return false;
         if (r.Canvas == null || Win.GetProp(r.Handle, r.Tag + ".Layer") == IntPtr.Zero || !Parked(r)) return false;
         int radius = Math.Max(1, (int)Math.Round((double)item.Radius * surface.Width / item.Rect.Width));
         var region = Round(surface, radius);
@@ -328,7 +377,7 @@ static class CanvasWindow
         }
         finally { if (region != IntPtr.Zero) DeleteObject(region); }
     }
-    static void Transfer(IntPtr h, IntPtr region, bool redraw = true)
+    public static void Transfer(IntPtr h, IntPtr region, bool redraw = true)
     {
         // USER32 takes ownership of a successfully assigned region.
         if (SetWindowRgn(h, region, redraw) != 0) return;
@@ -374,19 +423,18 @@ static class CanvasWindow
         if (DwmSetWindowAttribute(h, attribute, ref none, 4) != 0) Win.RemoveProp(h, key);
         return true;
     }
-    // DWM can draw a complete system frame outside a valid USER32 region.
-    // Only disable a frame that was actually rendered. DWM exposes the
-    // effective state but not the policy used to obtain it.
-    static bool ClipFrame(Record r, bool clipped)
+    // Only suppress the system frame for a completely cropped caption or
+    // when Windows has actually discarded a required input region.
+    static bool ClipFrame(Record r, bool hidden)
     {
         const int enabled = 1, policy = 2;
         var h = r.Handle;
         string key = r.Tag + ".Frame";
         bool owned = Win.GetProp(h, key) != IntPtr.Zero;
-        if (!clipped && !owned) return true;
+        if (!hidden && !owned) return true;
         int active;
         if (Win.DwmInt(h, enabled, out active, 4) != 0) return !owned;
-        if (clipped)
+        if (hidden)
         {
             if (active == 0 || (!owned && !Win.SetProp(h, key, new IntPtr(1)))) return true;
             int disable = 1;
@@ -411,7 +459,10 @@ static class CanvasWindow
         r.RoundedSource = Rectangle.Empty;
         try
         {
-            Transfer(r.Handle, OriginalRegion(r.Canvas.Region));
+            ReturnSource(r);
+            Box box;
+            if (r.Canvas.Region != null || GetWindowRgnBox(r.Handle, out box) != 0)
+                Transfer(r.Handle, OriginalRegion(r.Canvas.Region));
             Taskbar(r.Handle, r.Canvas.TaskbarStyle);
         }
         finally { Reveal(r); }
@@ -457,10 +508,75 @@ static class CanvasWindow
     }
     public static bool Parked(Record r)
     {
+        if (r.ParkByPosition) return OutsideDesktop(r);
         uint key, flags;
         byte alpha;
         return (Style(r.Handle, ExStyle) & Mask) == Mask &&
                GetLayeredWindowAttributes(r.Handle, out key, out alpha, out flags) && (flags & 2) != 0 && alpha == 0;
+    }
+    static bool OutsideDesktop(Record r)
+    {
+        Box box;
+        return Win.GetProp(r.Handle, r.Tag + ".Park") != IntPtr.Zero &&
+               Win.IsIconic(r.Handle) == r.IconParked && Win.GetWindowRect(r.Handle, out box) &&
+               !SystemInformation.VirtualScreen.IntersectsWith(box.Rectangle);
+    }
+    public static void ReturnSource(Record r, bool undo = false)
+    {
+        var key = r.Tag + ".Park";
+        if (Win.GetProp(r.Handle, key) == IntPtr.Zero) return;
+        var home = r.Canvas.SourceHome.Rectangle;
+        if (Win.IsIconic(r.Handle) && r.Original.Show == 1)
+        {
+            var original = r.Original;
+            original.Flags = 1;
+            original.Show = 4;
+            if (!Win.SetWindowPlacement(r.Handle, ref original)) throw new InvalidOperationException("window-position-unconfirmed");
+        }
+        else if (!home.IsEmpty && (undo || OutsideDesktop(r)) &&
+            !Win.SetWindowPos(r.Handle, IntPtr.Zero, home.X, home.Y, home.Width, home.Height, 0x0214))
+            throw new InvalidOperationException("window-position-unconfirmed");
+        r.IconParked = false;
+        Win.RemoveProp(r.Handle, key);
+    }
+    // Per-pixel windows and clients that reject WS_EX_LAYERED need their
+    // original alpha and region for DWM. An owned palette is a separate
+    // top-level surface. Never move its owner or change their stacking order.
+    static bool ParkSource(Record r)
+    {
+        var h = r.Handle;
+        if (OutsideDesktop(r)) return true;
+        var home = r.Canvas.SourceHome.Rectangle;
+        if (home.IsEmpty || Win.IsIconic(h) || Win.IsZoomed(h) || Win.IsHungAppWindow(h)) return false;
+        var desktop = SystemInformation.VirtualScreen;
+        int margin = ScaledMargin(h, 96);
+        int x = desktop.Right + margin;
+        if (x + home.Width > 32767) x = desktop.Left - margin - home.Width;
+        if (x < -32767 || !Win.SetProp(h, r.Tag + ".Park", new IntPtr(1))) return false;
+        // Some per-pixel tool palettes continually snap back to their owner.
+        // Keep DWM's last composed frame instead of fighting their position
+        // every tick. Leave the owner and the user's dock state untouched.
+        var owner = Win.GetWindow(h, 4);
+        if (r.ParkByPosition && (r.Canvas.TaskbarStyle & Tool) != 0 && (r.Canvas.LayerStyle & Layered) != 0 &&
+            r.Canvas.LayerFlags == 0 && owner != IntPtr.Zero && Win.IsWindowEnabled(owner) && r.Original.Show == 1)
+        {
+            var icon = r.Original;
+            icon.Flags = 1; // WPF_SETMINPOSITION
+            icon.Show = 7;  // SW_SHOWMINNOACTIVE
+            icon.Min = new Pt { X = x, Y = home.Y };
+            r.IconParked = Win.SetWindowPlacement(h, ref icon) && Win.IsIconic(h);
+            if (r.IconParked && OutsideDesktop(r)) return true;
+            if (r.IconParked) ReturnSource(r, true);
+            if (!Win.SetProp(h, r.Tag + ".Park", new IntPtr(1))) return false;
+        }
+        if (Win.SetWindowPos(h, IntPtr.Zero, x, home.Y, 0, 0, 0x0215) && OutsideDesktop(r))
+        {
+            r.ParkByPosition = true;
+            Transfer(h, SourceRegion(r), false);
+            return true;
+        }
+        ReturnSource(r, true);
+        return false;
     }
     static bool SetOpacity(IntPtr h, byte opacity)
     {
@@ -497,9 +613,9 @@ static class CanvasWindow
         bool cut = item.Holes.Length != 0 || !clip.Contains(target);
         // A direct drag needs the HWND and its glass in one placement batch.
         // Keep its existing redirection surface to avoid a blank first paint.
-        if (item.Moving && !cut && r.Canvas.LayerStyle == 0 && Win.GetProp(h, r.Tag + ".Layer") != IntPtr.Zero &&
+        if (item.Moving && !cut && !r.FrameGuarded && r.Canvas.LayerStyle == 0 && Win.GetProp(h, r.Tag + ".Layer") != IntPtr.Zero &&
             (Style(h, ExStyle) & Mask) == Layered && SetOpacity(h, 255)) return;
-        bool project = r.SlowPlacement || (cut && mirror != null &&
+        bool project = r.SlowPlacement || r.FrameGuarded || (cut && mirror != null &&
             (Win.GetProp(h, r.Tag + ".Backdrop") != IntPtr.Zero || CaptionCut(item, mirror.CaptionHeight, target, clip)));
         if (mirror != null && project && ProjectInput(r)) return;
         Reveal(r);
@@ -517,6 +633,7 @@ static class CanvasWindow
     public static bool Hide(Record r, bool projecting = false, CanvasMirror pending = null)
     {
         var h = r.Handle;
+        if (r.ParkByPosition && ParkSource(r)) return true;
         string key = r.Tag + ".Layer";
         bool owned = Win.GetProp(h, key) != IntPtr.Zero;
         if (owned && Parked(r))
@@ -535,21 +652,26 @@ static class CanvasWindow
         bool supported = (r.Canvas.LayerStyle & Layered) != 0
             ? r.Canvas.LayerFlags != 0
             : owned || (style & Layered) == 0;
-        if (supported && (owned || Win.SetProp(h, key, new IntPtr(1))))
+        if (!r.ParkByPosition && supported && (owned || Win.SetProp(h, key, new IntPtr(1))))
         {
             // Leave the source's taskbar identity intact. Its icon is also a
             // way back to an offscreen, collapsed or zoomed-out document.
             SetStyle(h, ExStyle, style | Mask);
             if (SetLayeredWindowAttributes(h, 0, 0, 2) && Parked(r))
             {
+                ClipFrame(r, false);
                 ClipBackdrop(r, true);
                 // Install the final source shape during handoff to avoid two region changes on the first frame.
-                if (pending == null || !pending.PrepareSource(r)) Transfer(h, SourceRegion(r), !r.ClientCaption);
+                Box box;
+                if ((pending == null || !pending.PrepareSource(r)) &&
+                    (r.Canvas.Region != null || GetWindowRgnBox(h, out box) != 0))
+                    Transfer(h, SourceRegion(r), !r.ClientCaption);
                 if (!Win.IsIconic(h)) InvalidateClient(h);
                 return true;
             }
             Reveal(r);
         }
+        if (!r.ParkByPosition && ParkSource(r)) return true;
         // A window class may forbid layering. Keep it out of both the desktop
         // and the hit-test path, and allow explicit 1:1 native interaction.
         ClipBackdrop(r, true);
@@ -579,18 +701,19 @@ static class CanvasWindow
     }
     // Both projection planes resize the same client. Remember even rejected
     // sizes on that client to avoid fighting an application's minimum size.
-    public static void ResizeProjectedClient(Record r, CanvasItem item)
+    public static void ResizeProjectedClient(Record r, CanvasItem item, bool post = false)
     {
         var content = item.Content;
-        if (content.IsEmpty || content == r.ProjectedClientRequest) return;
+        if (content.IsEmpty || content == r.ProjectedClientRequest || r.ParkByPosition || !Win.IsWindowEnabled(r.Handle)) return;
         var bounds = Win.Bounds(r.Handle);
         var client = Win.CanvasBounds(r.Handle, bounds, item.Caption);
         int dw = content.Width - client.Width, dh = content.Height - client.Height;
         if ((Math.Abs(dw) > 1 || Math.Abs(dh) > 1) && !Win.IsZoomed(r.Handle) && !Win.FixedSize(bounds))
         {
             var window = bounds.Window.Rectangle;
+            const uint flags = 0x0216; // NOMOVE | NOZORDER | NOACTIVATE | NOOWNERZORDER
             if (!Win.SetWindowPos(r.Handle, IntPtr.Zero, 0, 0, window.Width + dw, window.Height + dh,
-                                  0x0216)) // NOMOVE | NOZORDER | NOACTIVATE | NOOWNERZORDER
+                                  post ? flags | 0x4000u : flags))
                 return;
         }
         r.ProjectedClientRequest = content;
@@ -656,24 +779,46 @@ static class CanvasWindow
     {
         bool cropped = !clip.Contains(surface);
         r.FrameGuarded = GuardFrame(r, item, surface, clip, shadowArea);
-        r.AllowSystemFrame = item.Caption && !r.ClientCaption && !r.FrameGuarded &&
-            item.Holes.Length == 0 && r.Canvas.Region == null;
-        // A client reaching the top edge draws its own title. Restoring a
-        // system frame underneath can make it discard the entire hit region.
-        ClipFrame(r, r.FrameGuarded || r.ClientCaption);
+        bool masked = cropped || item.Holes.Length != 0;
+        r.AllowSystemFrame = item.Caption && !r.ClientCaption && !masked && r.Canvas.Region == null;
+        bool hiddenTitle = false;
+        if (item.Caption && clip.Top > surface.Top)
+        {
+            // Extended frames can still tint the toolbar through a clipped
+            // input window. Keep the native caption until it is above the cut.
+            int height = r.ClientCaption
+                ? (item.Controls.IsEmpty ? SystemInformation.CaptionHeight : item.Controls.Bottom - item.Rect.Top)
+                : Win.Bounds(r.Handle).Client.Top - surface.Top;
+            hiddenTitle = height > 0 && clip.Top - surface.Top >= height;
+        }
+        r.RequiresFrameClip &= masked;
+        ClipFrame(r, hiddenTitle || r.RequiresFrameClip);
         ClipBackdrop(r, r.FrameGuarded, CornerPreference);
         // A system backdrop fills the raw HWND outside the client region too.
         // Keep it suppressed while those invisible resize margins are clipped.
-        ClipBackdrop(r, item.Holes.Length > 0 || cropped || raw != surface);
+        ClipBackdrop(r, masked || raw != surface);
         clip.Offset(-raw.Left, -raw.Top);
         surface.Offset(-raw.Left, -raw.Top);
         var local = new Point(offset.X - raw.Left, offset.Y - raw.Top);
+        ClipInput(r, item, raw.Size, surface, clip, local);
+        // Some themed windows clear the HRGN inside SetWindowRgn. A missing
+        // cutout would let this client intercept a menu or the host titlebar.
+        if (masked && !hiddenTitle && !r.RequiresFrameClip && !RegionIntact(r))
+        {
+            r.RequiresFrameClip = true;
+            ClipFrame(r, true);
+            ClipInput(r, item, raw.Size, surface, clip, local);
+        }
+        r.RoundedSource = Rectangle.Empty;
+    }
+    static void ClipInput(Record r, CanvasItem item, Size size, Rectangle surface, Rectangle clip, Point local)
+    {
         var visible = Shape(surface, clip, item, local);
         try
         {
             // The glass strip stays above either source. Its backdrop must
             // contain the same pixels in direct input and in overview.
-            if (RegionMatches(r, raw.Size)) Combine(visible, OriginalRegion(r.Canvas.Region), 1);
+            if (RegionMatches(r, size)) Combine(visible, OriginalRegion(r.Canvas.Region), 1);
             Box bounds;
             if (GetRgnBox(visible, out bounds) == 0) throw new InvalidOperationException("window-region-unavailable");
             r.AppliedClip = clip;
@@ -681,7 +826,6 @@ static class CanvasWindow
         }
         catch { DeleteObject(visible); throw; }
         Transfer(r.Handle, visible, !r.ClientCaption || !Parked(r));
-        r.RoundedSource = Rectangle.Empty;
     }
     public static bool RegionIntact(Record r)
     {
@@ -729,6 +873,7 @@ partial class Workspace
     Dictionary<string,CanvasMirror> miniatures { get { return mapPlane.Mirrors; } }
     readonly List<string> restoring = new List<string>();
     CanvasPlane plane = new CanvasPlane(), sparePlane;
+    readonly CanvasPlane clientEdges = new CanvasPlane();
     CanvasPlane mapPlane = new CanvasPlane(), spareMap;
     Rectangle projectionFrame;
     bool translatedProjection, scalingProjection;
@@ -787,9 +932,9 @@ partial class Workspace
                                  bool shapeChanged, bool reveal = true, CanvasMoves growth = null, bool defer = false)
     {
         CanvasMirror mirror = null;
-        // A moving, fully visible HWND already supplies every pixel. A second
-        // copy underneath can advance before the system finishes moving it.
-        if (item.Moving && item.Holes.Length == 0 && clip.Contains(target))
+        // Keep the backing warm when it travels with the HWND. Otherwise a
+        // second copy under a moving window can advance before the input layer.
+        if (item.Moving && projectionFrame.IsEmpty && !r.FrameGuarded && item.Holes.Length == 0 && clip.Contains(target))
         {
             CanvasWindow.PresentLive(r, item, null, target, clip);
             if (mirrors.TryGetValue(item.Id, out mirror) && mirror.Visible)
@@ -899,11 +1044,18 @@ partial class Workspace
         }
     }
     bool hostTitlePressed, hostMoveCanceled;
+    Point hostGrip;
+    Rectangle hostAtPress, hostAtRelease;
+    Rectangle AtPointer(Point cursor)
+    {
+        return new Rectangle(cursor.X - hostGrip.X, cursor.Y - hostGrip.Y, hostAtPress.Width, hostAtPress.Height);
+    }
     IntPtr OnCanvasMouse(int code, IntPtr message, IntPtr data)
     {
         if (code == 0 && message.ToInt32() == 0x0201)
         {
             hostTitlePressed = hostMoveCanceled = false;
+            hostAtPress = hostAtRelease = Rectangle.Empty;
             dragBefore = dragFrom = dragTo = dragStart = Rectangle.Empty;
             hostDragEnd = null;
             dragReleaseUntil = 0;
@@ -916,7 +1068,11 @@ partial class Workspace
                 DispatchCanvas(FinishInputPositions);
             if (hostTitlePressed || !dragFrom.IsEmpty) dragReleaseUntil = StopwatchDeadline.Now + 150;
             if (hostTitlePressed && !hostMoveCanceled && !dragFrom.IsEmpty)
+            {
+                var up = (Pt)Marshal.PtrToStructure(data, typeof(Pt));
+                hostAtRelease = AtPointer(new Point(up.X, up.Y));
                 hostDragEnd = new TaskCompletionSource<bool>();
+            }
             hostTitlePressed = false;
         }
         if (code == 0 && entrySource != null && ContinueWindowEntry(message.ToInt32(), data))
@@ -948,7 +1104,15 @@ partial class Workspace
             }
             var h = Win.GetAncestor(Win.WindowFromPoint(point), 2);
             if (h == Host && !right && canvasVisible && point.Y < observedOrigin.Y + CanvasTop)
+            {
                 hostTitlePressed = true;
+                Box raw;
+                if (!Win.IsZoomed(Host) && Win.GetWindowRect(Host, out raw))
+                {
+                    hostAtPress = raw.Rectangle;
+                    hostGrip = new Point(point.X - raw.Left, point.Y - raw.Top);
+                }
+            }
             var r = journal.Windows.Find(w => w.Handle == h && canvasShown.Contains(w.ObjectId));
             if (!right && BeginWindowEntry(h, r, point)) return new IntPtr(1);
             if (h == Host && canvasVisible && canvasBand.Contains(Win.GetForegroundWindow()))
@@ -986,7 +1150,10 @@ partial class Workspace
         for (var h = Win.GetWindow(editor, 2); h != IntPtr.Zero && seen.Add(h); h = Win.GetWindow(h, 2))
         {
             if (h == Host) return;
-            if (canvasBand.Contains(h)) last = h;
+            // The outgoing frame is still on screen when the incoming
+            // selection plane first appears. Keep both above the host.
+            if (canvasBand.Contains(h) || h == clientEdges.Handle || h == plane.Handle || h == mapPlane.Handle ||
+                (widgets != null && h == widgets.Handle)) last = h;
             else if (VisibleSibling(h) && !Win.IsIconic(h) && !Win.ShellCloaked(h))
             {
                 if (Win.GetForegroundWindow() == editor)
@@ -1085,28 +1252,47 @@ partial class Workspace
         r.Canvas = CanvasWindow.Snapshot(r.Handle);
         r.State = "canvas";
         Save();
+        SettleCanvas(r, measure);
+    }
+    static void RequestNormal(IntPtr h)
+    {
+        var placement = Win.Position(h);
+        // Clear RESTORETOMAXIMIZED on the canvas copy. Keep the original
+        // placement intact in the recovery journal, including its show state.
+        placement.Flags = 4; // WPF_ASYNCWINDOWPLACEMENT
+        placement.Show = 4;  // SW_SHOWNOACTIVATE
+        if (!Win.SetWindowPlacement(h, ref placement)) Win.ShowWindowAsync(h, 4);
+    }
+    static bool BeginCanvas(Record r, bool measure)
+    {
+        if (!Win.IsIconic(r.Handle)) r.ClientCaption = Win.ClientCaption(Win.Bounds(r.Handle));
         CanvasWindow.Hide(r);
-        // An iconic window has no usable client rectangle. Measure the real
-        // restored client behind the empty region before creating its card.
-        // A saved card already has a layout. Keep it minimized until it enters
-        // the viewport, so rejoining distant windows needn't wake each one.
-        if (measure && r.OriginalContentSize == null && Win.IsIconic(r.Handle))
-        {
-            Win.ShowWindowAsync(r.Handle, 4);
-            Rectangle previous = Rectangle.Empty;
-            if (Wait(() => {
-                if (!Identity(r) || Win.IsIconic(r.Handle)) return false;
-                var current = Win.Bounds(r.Handle);
-                bool stable = current.Client.Rectangle == previous && previous.Width > 0 && previous.Height > 0 &&
-                              Screen.AllScreens.Any(s => s.Bounds.IntersectsWith(current.Window.Rectangle));
-                previous = current.Client.Rectangle;
-                return stable;
-            }))
-            {
-                r.OriginalContentSize = Win.OriginalContentSize(r.Handle);
-                Save();
-            }
-        }
+        if (!Win.IsZoomed(r.Handle) && (!measure || !Win.IsIconic(r.Handle))) return false;
+        // The UI thread may still be restoring other windows when measurement
+        // times out. Prefer its saved normal bounds to a generic launch size.
+        r.OriginalContentSize = Win.OriginalContentSize(Win.MonitorFromWindow(r.Handle, 2), r.Original.Normal.Rectangle.Size);
+        return true;
+    }
+    bool Measured(Record r, ref Rectangle previous)
+    {
+        if (!Identity(r)) return true;
+        if (Win.IsIconic(r.Handle) || Win.IsZoomed(r.Handle)) return false;
+        var bounds = Win.Bounds(r.Handle);
+        var client = bounds.Client.Rectangle;
+        if (client.Width <= 0 || client.Height <= 0 ||
+            !Screen.AllScreens.Any(s => s.Bounds.IntersectsWith(bounds.Window.Rectangle))) return false;
+        r.ClientCaption = Win.ClientCaption(bounds);
+        r.OriginalContentSize = Win.OriginalContentSize(Win.MonitorFromWindow(r.Handle, 2), client.Size) ?? r.OriginalContentSize;
+        if (client == previous) return true;
+        previous = client;
+        return false;
+    }
+    void SettleCanvas(Record r, bool measure)
+    {
+        if (!BeginCanvas(r, measure)) return;
+        RequestNormal(r.Handle);
+        var previous = Rectangle.Empty;
+        Wait(() => Measured(r, ref previous));
     }
     public async Task<bool> FocusCanvas(Record r)
     {
@@ -1185,31 +1371,55 @@ partial class Workspace
     Rectangle dragStart, dragBefore, dragFrom, dragTo;
     TaskCompletionSource<bool> hostDragEnd;
     long dragReleaseUntil;
-    public void EndHostDrag()
+    // WM_MOVING starts after the system drag threshold, which may include
+    // several coalesced pointer events. Keep the original grab point for
+    // translations within one work area. Windows owns snaps and DPI changes.
+    Rectangle DragPosition(Rectangle negotiated, bool released)
     {
-        if (hostDragEnd != null) hostDragEnd.TrySetResult(true);
+        if (hostAtPress.Size != negotiated.Size || !displayArea.Contains(hostAtPress) ||
+            !displayArea.Contains(negotiated) || (!released && !hostTitlePressed)) return negotiated;
+        var current = released ? hostAtRelease : AtPointer(System.Windows.Forms.Cursor.Position);
+        return current.Size == negotiated.Size && displayArea.Contains(current) ? current : negotiated;
+    }
+    public bool EndHostDrag(Rectangle? pending)
+    {
+        var end = hostDragEnd;
+        if (end == null || end.Task.IsCompleted) return false;
+        var last = DragPosition(pending ?? dragTo, true);
+        bool replace = (pending.HasValue || last != dragTo) && StopwatchDeadline.Now < dragReleaseUntil &&
+                       Permitted() && canvasVisible && !hostMoveCanceled;
+        // An older placement can still be waiting for this exact release.
+        // Acknowledge it without replaying that intermediate position.
+        end.TrySetResult(replace);
+        return replace && PlaceHost(last, true);
     }
     public async Task<bool> MoveHost(Rectangle target)
     {
         // WM_MOVING can still have one placement in transit at button-up.
         // Let Windows finish the move loop before committing that last batch.
         var end = StopwatchDeadline.Now < dragReleaseUntil ? hostDragEnd : null;
-        if (end != null && !end.Task.IsCompleted)
+        if (end != null)
         {
-            await Task.WhenAny(end.Task, Task.Delay(48));
+            if (!end.Task.IsCompleted) await Task.WhenAny(end.Task, Task.Delay(80));
             if (end != hostDragEnd || !Permitted() || StopwatchDeadline.Now >= dragReleaseUntil ||
                 !canvasVisible || Win.IsIconic(Host)) return false;
+            if (end.Task.IsCompleted && end.Task.Result) return true;
         }
+        return PlaceHost(target, end != null);
+    }
+    bool PlaceHost(Rectangle target, bool released)
+    {
         Box raw;
         int pid;
         if (hostMoveCanceled || fullscreen || hostLocationHook == IntPtr.Zero || Win.GetForegroundWindow() != Host ||
             Win.GetWindowThreadProcessId(Host, out pid) == 0 || pid != HostPid || Win.IsZoomed(Host) ||
             !Win.IsWindowEnabled(Host) || !Win.GetWindowRect(Host, out raw) ||
-            (end != null && raw.Rectangle != dragTo) ||
+            (released && raw.Rectangle != dragTo) ||
             Math.Abs(raw.Rectangle.Width - target.Width) > 1 || Math.Abs(raw.Rectangle.Height - target.Height) > 1 ||
             (!displayArea.IntersectsWith(target) && !SharedDesktop(target)))
             return false;
         target.Size = raw.Rectangle.Size;
+        target = DragPosition(target, released);
         bool pressed = hostTitlePressed;
         if (!TranslateHost(target)) return false;
         if (pressed && dragStart.IsEmpty) dragStart = raw.Rectangle;
@@ -1242,18 +1452,21 @@ partial class Workspace
         bool echo = raw.Rectangle == dragFrom || raw.Rectangle == dragBefore || (hostMoveCanceled && raw.Rectangle == dragTo);
         if (!echo || destination.IsEmpty || raw.Rectangle.Size != destination.Size || raw.Rectangle == destination)
             return false;
-        // Only this exact replay has already been negotiated. Asking the
-        // host again blocks behind its move loop and can expose a stale frame.
-        const uint restorePosition = 0x0215u | 0x0400u; // SWP_NOSENDCHANGING
-        if (!Win.SetWindowPos(Host, IntPtr.Zero, destination.X, destination.Y, 0, 0, restorePosition))
-            return false;
+        if (!RestoreHostPosition(destination)) return false;
         if (!hostMoveCanceled) dragFrom = Rectangle.Empty;
         return true;
+    }
+    bool RestoreHostPosition(Rectangle destination)
+    {
+        // Only correct an already negotiated move. Asking the host again
+        // can block behind its move loop and expose a stale frame.
+        const uint restorePosition = 0x0215u | 0x0400u; // SWP_NOSENDCHANGING
+        return Win.SetWindowPos(Host, IntPtr.Zero, destination.X, destination.Y, 0, 0, restorePosition);
     }
     // EndDeferWindowPos waits for every recipient. Probe once per busy
     // thread per retry interval, including when several windows share it.
     readonly Dictionary<uint,long> retryMove = new Dictionary<uint,long>();
-    bool ReadyToMove(Record r, HashSet<uint> ready = null)
+    bool ReadyToMove(Record r, HashSet<uint> ready = null, long deadline = 0)
     {
         int pid;
         var thread = Win.GetWindowThreadProcessId(r.Handle, out pid);
@@ -1264,7 +1477,8 @@ partial class Workspace
         if (delayed && StopwatchDeadline.Now < retry) return false;
         IntPtr reply;
         const int blockAndAbortIfHung = 3;
-        if (Win.SendMessageTimeout(r.Handle, 0, IntPtr.Zero, IntPtr.Zero, blockAndAbortIfHung, delayed ? 2 : 4, out reply) != IntPtr.Zero)
+        int timeout = delayed ? 2 : deadline == 0 ? 4 : (int)Math.Max(1, deadline - StopwatchDeadline.Now);
+        if (Win.SendMessageTimeout(r.Handle, 0, IntPtr.Zero, IntPtr.Zero, blockAndAbortIfHung, timeout, out reply) != IntPtr.Zero)
         {
             retryMove.Remove(thread);
             if (ready != null) ready.Add(thread);
@@ -1313,10 +1527,23 @@ partial class Workspace
     {
         if (presenting || !canvasVisible || Win.IsIconic(Host) || !Win.IsWindowVisible(Host)) return false;
         var origin = HostOrigin();
+        bool replay = false;
         if (target.HasValue)
         {
             Box frame;
-            if (origin != observedOrigin || !Win.GetWindowRect(Host, out frame)) return false;
+            if (!Win.GetWindowRect(Host, out frame)) return false;
+            if (origin != observedOrigin)
+            {
+                // A cancelled WM_MOVING may have put just the host back at the
+                // previous position. Keep the surfaces' committed origin and
+                // rejoin the host at the next negotiated point in the same batch.
+                var raw = frame.Rectangle;
+                if (!hostTitlePressed || hostMoveCanceled || dragTo.IsEmpty ||
+                    (raw != dragFrom && raw != dragBefore) || raw.Size != dragTo.Size ||
+                    origin.X - raw.X != observedOrigin.X - dragTo.X ||
+                    origin.Y - raw.Y != observedOrigin.Y - dragTo.Y) return false;
+                replay = true;
+            }
             origin.Offset(target.Value.X - frame.Left, target.Value.Y - frame.Top);
         }
         int dx = origin.X - observedOrigin.X, dy = origin.Y - observedOrigin.Y;
@@ -1337,6 +1564,7 @@ partial class Workspace
         // A paused drag still has to catch up both skipped threads and slow
         // input windows whose last asynchronous position was acknowledged.
         bool stationary = dx == 0 && dy == 0;
+        if (stationary && replay) return RestoreHostPosition(dragTo);
         if (stationary && (target.HasValue || !hostTitlePressed || (retryMove.Count == 0 && !pendingInput))) return true;
         var skipped = stationary && retryMove.Count != 0 ? new HashSet<uint>(retryMove.Keys) : null;
         if (stationary) pendingInput = false;
@@ -1344,6 +1572,9 @@ partial class Workspace
         var moves = new CanvasMoves();
         if (target.HasValue) moves.Add(Host, target.Value);
         if (!stationary && StopwatchDeadline.Now - translatedAt > 1000) retryMove.Clear();
+        // All clients share one frame of headroom. A short focus repaint
+        // should not leave the input window behind its outline for a frame.
+        long deadline = StopwatchDeadline.Now + 16;
         var ready = canvasShown.Count > 1 ? new HashSet<uint>() : null;
         foreach (var r in journal.Windows)
         {
@@ -1355,9 +1586,11 @@ partial class Workspace
                 (skipped == null || !skipped.Contains(Win.GetWindowThreadProcessId(r.Handle, out pid)))) continue;
             frame.Offset(dx, dy);
             canvasFrames[r.ObjectId] = frame;
-            if (r.SlowPlacement && Win.GetProp(r.Handle, r.Tag + ".Layer") != IntPtr.Zero)
-                MoveInput(r, frame, hostTitlePressed && !hostMoveCanceled);
-            else if (ReadyToMove(r, ready)) moves.Add(r.Handle, frame);
+            // A slow first resize does not imply a slow translation. Keep
+            // responsive input windows in the visual batch, even when projected.
+            if (r.QueuedMove.IsEmpty && ReadyToMove(r, ready, deadline)) moves.Add(r.Handle, frame);
+            else if (r.SlowPlacement && Win.GetProp(r.Handle, r.Tag + ".Layer") != IntPtr.Zero)
+                moves.Presented += () => MoveInput(r, frame, hostTitlePressed && !hostMoveCanceled);
         }
         if (stationary)
         {
@@ -1369,6 +1602,13 @@ partial class Workspace
         projection.Offset(dx, dy);
         plane.Bounds = projection;
         mapPlane.Bounds = area;
+        if (clientEdges.Visible)
+        {
+            var edges = clientEdges.Bounds;
+            edges.Offset(dx, dy);
+            clientEdges.Bounds = edges;
+            clientEdges.Present(true, moves);
+        }
         plane.Present(plane.Visible, moves);
         mapPlane.Present(mapPlane.Visible, moves);
         PositionWidgets(origin, CanvasBounds(area, origin), moves);
@@ -1384,9 +1624,41 @@ partial class Workspace
         try { moves.Commit(); }
         finally { presenting = false; }
     }
+    // Leave room for the shared surface to slide. Only the slots crossing
+    // a viewport edge or a fixed overlay need new thumbnail coordinates.
+    Rectangle OverviewProjection(CanvasItem[] items)
+    {
+        var size = mapPlane.Bounds.Size;
+        if (size.IsEmpty || items.Any(item => !item.Mirror || item.Rect.Width > size.Width / 2 ||
+            item.Rect.Height > size.Height / 2)) return Rectangle.Empty;
+        int padX = size.Width / 6, padY = size.Height / 6;
+        var home = new Rectangle(-padX, -padY, size.Width + 2 * padX, size.Height + 2 * padY);
+        if (!plane.Visible || projectionFrame.Size != home.Size || scalingProjection) return home;
+        var previous = new Dictionary<string, CanvasItem>();
+        foreach (var prior in canvasItems) previous[prior.Id] = prior;
+        Point? shift = null;
+        foreach (var item in items)
+        {
+            CanvasItem prior;
+            if (!previous.TryGetValue(item.Id, out prior)) continue;
+            var delta = new Point(item.Rect.X - prior.Rect.X, item.Rect.Y - prior.Rect.Y);
+            if (!prior.Mirror || item.Rect.Size != prior.Rect.Size || (shift.HasValue && shift.Value != delta))
+                return projectionFrame;
+            shift = delta;
+        }
+        if (!shift.HasValue) return home;
+        var frame = projectionFrame;
+        frame.Offset(shift.Value);
+        return frame.Contains(new Rectangle(Point.Empty, size)) ? frame : home;
+    }
     Rectangle PanProjection(CanvasItem[] items)
     {
         if (items.Length == 0) return Rectangle.Empty;
+        if (items.Length > 1)
+        {
+            var overview = OverviewProjection(items);
+            if (!overview.IsEmpty || items.Length > 8) return overview;
+        }
         bool moving = items.Any(item => item.Moving);
         if (moving && (scalingProjection || !plane.Visible || items.Length != canvasItems.Length)) return Rectangle.Empty;
         int dx = moving ? items[0].Rect.X - canvasItems[0].Rect.X : 0;
@@ -1397,17 +1669,22 @@ partial class Workspace
         for (int i = 0; i < items.Length; i++)
         {
             var slot = items[i];
-            if (!slot.Mirror) return Rectangle.Empty;
             if (moving)
             {
                 var prior = canvasItems[i];
-                if (!prior.Mirror || slot.Id != prior.Id || slot.Rect.Size != prior.Rect.Size ||
+                if (prior.Mirror != slot.Mirror || slot.Id != prior.Id || slot.Rect.Size != prior.Rect.Size ||
                     slot.Rect.X - prior.Rect.X != dx || slot.Rect.Y - prior.Rect.Y != dy) return Rectangle.Empty;
             }
             var visible = Rectangle.Intersect(slot.Rect, slot.Clip);
+            if (visible.Width > 0 && visible.Height > 0 && slot.Outline > 0)
+                visible.Inflate(slot.Outline, slot.Outline);
             if (visible.Width > 0 && visible.Height > 0)
                 frame = frame.IsEmpty ? visible : Rectangle.Union(frame, visible);
         }
+        // At 1:1 the backing also supplies pixels for guarded system frames.
+        // Let the plane crop at the host edge and keep its origin attached to
+        // the clients even as the outermost selection reaches that edge.
+        if (!mapPlane.Bounds.IsEmpty) frame.Intersect(new Rectangle(Point.Empty, mapPlane.Bounds.Size));
         return frame;
     }
     Rectangle ScaleProjection(CanvasItem[] items)
@@ -1425,6 +1702,10 @@ partial class Workspace
     {
         if (!canvasVisible || restoring.Count != 0) return false;
         bool resizing = false, transfer = false;
+        // A jump out of a dense overview starts with round-off at the edges.
+        // Update those pixels in place instead of replacing the entire plane.
+        bool smallStep = items.Length > 8 && items.Length == canvasItems.Length && !scalingProjection &&
+            canvasShown.Count == 0 && !ProjectingWidgets;
         CanvasItem[] pose = null;
         for (int i = 0; i < items.Length; i++)
         {
@@ -1435,8 +1716,9 @@ partial class Workspace
             // cross the viewport edge during the same zoom.
             int index = i < canvasItems.Length && canvasItems[i].Id == item.Id
                 ? i : Array.FindIndex(canvasItems, candidate => candidate.Id == item.Id);
-            if (index < 0) continue;
+            if (index < 0) { smallStep = false; continue; }
             var prior = canvasItems[index];
+            if (smallStep && (!prior.Mirror || !Near(item.Rect, prior.Rect))) smallStep = false;
             if (prior.Maximized != item.Maximized) continue;
             if (item.Rect.Size != prior.Rect.Size) resizing = true;
             bool live = canvasShown.Contains(item.Id);
@@ -1445,7 +1727,7 @@ partial class Workspace
             pose[index] = prior.Projected(item.ZoomPreview);
             transfer |= live;
         }
-        if (!resizing) return false;
+        if (!resizing || smallStep) return false;
         // Coalesced input can skip the unscaled frame. Keep the stationary
         // projection visible until the first scaled frame is ready.
         if (pose != null)
@@ -1557,9 +1839,10 @@ partial class Workspace
             ? new { x = host.Left - observedOrigin.X, y = host.Top - observedOrigin.Y,
                     width = host.Rectangle.Width, height = host.Rectangle.Height } : null;
         return new { hostFrame, unavailable, panning = widgets != null, tracking = mapMarker != null, marquee = selectionEdges != null,
-            mirrored = reflected.ToArray(), pending = restoring.ToArray(),
+            mirrored = reflected.ToArray(), pending = restoring.ToArray(), outlines = plane.Outlines.Concat(clientEdges.Outlines).ToArray(),
             projectedMarks = mirrors.Where(m => m.Value.HasMark).Select(m => m.Key).ToArray(),
             projectedLabels = mirrors.Where(m => m.Value.HasLabel).Select(m => m.Key).ToArray(),
+            projectedStrips = mirrors.Where(m => m.Value.HasStrip).Select(m => m.Key).ToArray(),
             miniatures = miniatures.Where(m => m.Value.Visible).Select(m => m.Key).ToArray(),
             placeholders = reflected.Where(id => !mirrors.ContainsKey(id) && !restoring.Contains(id)).ToArray() };
     }
@@ -1585,9 +1868,10 @@ partial class Workspace
         if (!Win.SetWindowPlacement(r.Handle, ref placement))
             throw new InvalidOperationException("window-position-unconfirmed");
     }
-    bool ClientReady(Record r, bool scale)
+    bool ClientReady(Record r)
     {
-        bool show = Win.IsIconic(r.Handle) || (!scale && Win.IsZoomed(r.Handle));
+        if (r.IconParked) CanvasWindow.ReturnSource(r);
+        bool show = Win.IsIconic(r.Handle) || Win.IsZoomed(r.Handle);
         if (!show && HasClient(r.Handle))
         {
             if (r.RestoringSince != 0) CanvasWindow.InvalidateClient(r.Handle);
@@ -1603,7 +1887,7 @@ partial class Workspace
             if (show)
             {
                 if (r.GroupedView != null) r.GroupedView.RestoreWindow();
-                else Win.ShowWindowAsync(r.Handle, 4);
+                else RequestNormal(r.Handle);
             }
         }
         long elapsed = StopwatchDeadline.Now - r.RestoringSince;
@@ -1618,6 +1902,15 @@ partial class Workspace
     }
     Rectangle CanvasBounds(Rectangle bounds, Point origin)
     {
+        // The renderer may reserve space on any edge. The measured viewport
+        // remains valid through translations, but not after a host resize.
+        if (!zoomViewport.IsEmpty && bounds.Location == origin &&
+            (bounds.Size == zoomHostSize || bounds.Size == new Size(zoomViewport.Right, zoomViewport.Bottom)))
+        {
+            var viewport = zoomViewport;
+            viewport.Offset(origin);
+            return Rectangle.Intersect(bounds, viewport);
+        }
         int top = Math.Max(bounds.Top, Math.Min(bounds.Bottom, origin.Y + CanvasTop));
         return Rectangle.FromLTRB(bounds.Left, top, bounds.Right, bounds.Bottom);
     }
@@ -1662,7 +1955,7 @@ partial class Workspace
         if (restoring.Count > 0) changed = true;
         restoring.Clear();
         bool hostCurrent = Win.Current(Host);
-        foreach (var r in journal.Windows.Where(w => w.Canvas != null).ToArray())
+        foreach (var r in journal.Windows.Where(w => w.Canvas != null && !w.Enrolling).ToArray())
         {
             if (!Identity(r)) { Finish(r,Win.IsWindow(r.Handle) ? "unconfirmed" : "closed"); changed = true; continue; }
             bool closing = r.CloseRequestedAt != 0 && StopwatchDeadline.Now - r.CloseRequestedAt < 60000;
@@ -1723,9 +2016,11 @@ partial class Workspace
                  ((raw.Rectangle != frame || !CanvasWindow.RegionIntact(r)) && ReadyToMove(r)))) changed = true;
             CanvasMirror mirror;
             if (mirrors.TryGetValue(r.ObjectId, out mirror) &&
-                (!CanMirror(r) || (!canvasShown.Contains(r.ObjectId) && !CanvasWindow.Parked(r)) || Win.IsIconic(r.Handle) ||
-                 !Win.GetClientRect(r.Handle, out raw) || raw.Rectangle.Size != mirror.Client)) changed = true;
-            if (!canvasShown.Contains(r.ObjectId) && Win.GetProp(r.Handle, r.Tag + ".Layer") != IntPtr.Zero &&
+                (!CanMirror(r) || (!canvasShown.Contains(r.ObjectId) && !CanvasWindow.Parked(r)) ||
+                 (!r.IconParked && (Win.IsIconic(r.Handle) || !Win.GetClientRect(r.Handle, out raw) ||
+                                    raw.Rectangle.Size != mirror.Client)))) changed = true;
+            if (!canvasShown.Contains(r.ObjectId) && (Win.GetProp(r.Handle, r.Tag + ".Layer") != IntPtr.Zero ||
+                r.ParkByPosition) &&
                 !CanvasWindow.Parked(r)) changed = true;
         }
         IntPtr foreground = Win.GetForegroundWindow();
@@ -1773,6 +2068,7 @@ partial class Workspace
             var above = AboveWindow(Host);
             changed = journal.Windows.Any(w => canvasShown.Contains(w.ObjectId) && !above.Contains(w.Handle)) ||
                       (plane.Visible && !above.Contains(plane.Handle)) ||
+                      (clientEdges.Visible && !above.Contains(clientEdges.Handle)) ||
                       (mapPlane.Visible && !above.Contains(mapPlane.Handle)) ||
                       CaptionWindows.Any(c => c.Showing && !above.Contains(c.Handle)) ||
                       journal.Windows.Any(w => miniatures.ContainsKey(w.ObjectId) && (!CanMirror(w) || !Win.IsWindowVisible(w.Handle)));
@@ -1818,26 +2114,46 @@ partial class Workspace
         mapPlane.Bounds = bounds;
         var area = projectionFrame;
         area.Offset(current);
-        var destination = area.Width > 0 && bounds.Contains(area) ? area : bounds;
-        // Adding the widgets can expand a cropped plane to the whole host
-        // before the first size change. Its old local coordinates would then
-        // appear at the host origin for a frame. Exchange both the crop and
-        // its thumbnails in the same batch as an actual change of scale.
+        bool overview = canvasItems.Length > 1 && !ProjectingWidgets && bounds.Location == current &&
+            area.Contains(bounds) && !scalingProjection && canvasItems.All(item => item.Mirror);
+        var destination = area.Width > 0 && (overview || bounds.Contains(area)) ? area : bounds;
+        // A live window near an edge can still get its pixels from this
+        // plane. Exchange the destination and its contents together whenever
+        // we switch between host, cropped and padded coordinates.
         bool rebase = active && !retain && plane.Bounds.Location != destination.Location &&
-            (plane.Bounds == bounds || destination == bounds) && canvasItems.Any(item => item.Mirror);
+            (plane.Bounds == bounds || destination == bounds || plane.Bounds.Contains(bounds) != overview);
         CanvasPlane previousFrame = null;
         // A stationary window can split into many DWM bands when navigation
         // appears. Build the cutouts offscreen before replacing its old body.
         if (plane.Visible && (rebase || scaleFrame && scalingProjection ||
-            active && !retain && changed && plane.NeedsCutoutSwap(canvasItems)))
+            !overview && active && !retain && changed && plane.NeedsCutoutSwap(canvasItems)))
             previousFrame = PrepareNext(ref plane, ref sparePlane, destination);
         else if (!scalingProjection && sparePlane != null && sparePlane.Mirrors.Count != 0)
             sparePlane.Clear();
+        var previousOrigin = plane.Bounds.Location;
         plane.Bounds = destination;
+        if (active) plane.PrepareNames(canvasItems, records);
         var allowed = CanvasBounds(bounds, current);
+        bool sliding = overview && previousFrame == null && plane.Visible && previousOrigin != destination.Location;
+        var beforeMove = allowed;
+        beforeMove.Offset(destination.X - previousOrigin.X, destination.Y - previousOrigin.Y);
         var shadowArea = CanvasWindow.ShadowArea(Host, allowed);
+        // Post independent first-fit requests before sampling the thumbnails.
+        // A later WM_SIZE is picked up by the mirror.Client check on the next tick.
+        if (active && !retain && canvasItems.Length > 1)
+        foreach (var item in canvasItems)
+        {
+            Record client;
+            if (!item.Mirror || item.Maximized || item.Moving || !records.TryGetValue(item.Id, out client) ||
+                client.Presented || client.Enrolling || client.Canvas == null || client.HiddenSince != 0 ||
+                client.GroupedView != null || !Identity(client) || Win.IsIconic(client.Handle) || Win.IsZoomed(client.Handle) ||
+                !CanvasWindow.Parked(client) || !CanMirror(client)) continue;
+            try { CanvasWindow.ResizeProjectedClient(client, item, true); }
+            catch (InvalidOperationException) { /* Recheck identity and geometry during presentation. */ }
+        }
         for (int index = canvasItems.Length - 1; index >= 0; index--)
         {
+            if ((index & 3) == 0) ServiceNavigationInput();
             var item = canvasItems[index];
             Record r;
             if (!records.TryGetValue(item.Id, out r) || !Identity(r)) { missing.Add(item.Id); continue; }
@@ -1864,7 +2180,11 @@ partial class Workspace
                 clip.Intersect(allowed);
                 clip.Intersect(target);
                 if (clip.Width <= 0 || clip.Height <= 0) continue;
-                bool scale = item.Mirror || (!item.Oversized && !clip.Contains(target)) || (!enabled && pickerPress == null) ||
+                // A guarded input client already has a clipped compositor
+                // backing. Keep both in the same move batch through an edge.
+                bool movingGuard = item.Moving && r.FrameGuarded && canvasShown.Contains(item.Id) &&
+                    r.Canvas.LayerStyle == 0 && mirrors.ContainsKey(item.Id);
+                bool scale = item.Mirror || (!item.Oversized && !movingGuard && !clip.Contains(target)) || (!enabled && pickerPress == null) ||
                     (item.Moving && reflected.Contains(item.Id));
                 // Changes to a sibling (launch, drag, focus, occlusion) must not
                 // reassign the region, invalidate the surface or resize this one.
@@ -1907,7 +2227,7 @@ partial class Workspace
                 // when returning directly to a scaled overview.
                 if (item.Maximized && !r.BeforeMaximize.HasValue && !Win.IsIconic(r.Handle))
                     r.BeforeMaximize = Win.Bounds(r.Handle).Window.Rectangle;
-                bool ready = ClientReady(r, scale);
+                bool ready = scale && r.IconParked && CanvasWindow.Parked(r) || ClientReady(r);
                 if (!ready) scale = true;
                 bool panRestore = ready && scale && !item.Maximized && r.BeforeMaximize.HasValue &&
                     item.Moving && item.Mirror && clip.Contains(target) && canvasShown.Contains(item.Id) &&
@@ -1968,8 +2288,11 @@ partial class Workspace
                     // A parked window keeps one source shape across navigation,
                     // scale and rest. Changing its region can blank a GPU frame.
                     bool projecting = item.Mirror && ready && !canvasShown.Contains(item.Id);
-                    mirror.Draw(r.Handle, target, clip, item, offset, projection: projecting ? r : null, icon: r.CanvasIcon,
-                        defer: item.Moving && plane.Visible && mirror.Visible && !canvasShown.Contains(item.Id));
+                    mirror.Draw(r.Handle, target, clip, item, offset, projection: projecting ? r : null,
+                        // Crop the outgoing edge before moving the surface. Only
+                        // expose a newly arriving strip once it is inside the host.
+                        defer: sliding ? !beforeMove.Contains(clip) :
+                            item.Moving && plane.Visible && mirror.Visible && !canvasShown.Contains(item.Id));
                     if (mirror.Visible && canvasShown.Contains(item.Id) && liveSlots.TryGetValue(item.Id, out previous) &&
                         liveOffset == offset && (previous.SameShape(item, 0, 0) ||
                             (previousFrame != null && previous.SameSurface(item))))
@@ -1997,7 +2320,7 @@ partial class Workspace
                 if (!restoring.Contains(item.Id)) missing.Add(item.Id);
             }
         }
-        foreach (var r in journal.Windows.Where(w => w.Canvas != null).ToArray())
+        foreach (var r in journal.Windows.Where(w => w.Canvas != null && !w.Enrolling).ToArray())
         {
             if (!Identity(r))
             {
@@ -2029,7 +2352,14 @@ partial class Workspace
         if (!refreshMap || previousMap != null) UpdateMiniatures(active, allowed, offset, records, refreshMap);
         if (active) PositionWidgets(current, allowed, moves);
         else EndPan();
-        bool present = active && (mirrors.Values.Any(m => m.Visible) || ProjectingWidgets);
+        // The source mask can become visible before the destination moves.
+        // Keep only the portion safe in both poses until the batch commits.
+        bool cropEdges = sliding && canvasItems.Any(item => item.Outline != 0 &&
+            !beforeMove.Contains(Rectangle.Inflate(item.Clip, item.Outline, item.Outline)));
+        plane.SelectWindows(canvasItems, active ? shown : null, offset,
+            cropEdges ? Rectangle.Intersect(allowed, beforeMove) : allowed);
+        clientEdges.SelectClients(canvasItems, active ? shown : null, offset, allowed, moves);
+        bool present = active && (plane.Outlines.Count != 0 || mirrors.Values.Any(m => m.Visible) || ProjectingWidgets);
         if (previousFrame != null) plane.Replace(previousFrame, present, moves);
         else plane.Present(present, moves);
         bool showMap = active && miniatures.Values.Any(m => m.Visible);
@@ -2062,6 +2392,7 @@ partial class Workspace
                 if (Win.Topmost(hwnd) || above.Contains(hwnd)) continue;
                 PlaceAboveHost(hwnd);
             }
+            if (clientEdges.Visible && !above.Contains(clientEdges.Handle)) PlaceAboveHost(clientEdges.Handle);
             if (present)
             {
                 var behind = Win.GetWindow(Host, 3);
@@ -2079,6 +2410,7 @@ partial class Workspace
         if (scalingProjection) CommitMirrors(scaled, missing, true);
         moves.Commit();
         CommitMirrors(scaled, missing, false);
+        if (cropEdges) plane.SelectWindows(canvasItems, active ? shown : null, offset, allowed);
         if (resumeClients != null) resumeClients();
         // Changing the viewport cutouts on live thumbnails can wait for DWM.
         // Commit the documents and their controls first, within this same frame.
@@ -2116,11 +2448,13 @@ partial class Workspace
         {
             bool live = shown.Contains(record.ObjectId);
             if (live) canvasBand.Add(record.Handle);
+            if (fullscreen) FollowFullscreen(record, live);
             // A main window can minimize to tray while already outside the
             // viewport. Retain its binding until this enrollment ends.
             if (live || mirrors.ContainsKey(record.ObjectId)) record.Presented = true;
         }
         if (plane.Visible) canvasBand.Add(plane.Handle);
+        if (clientEdges.Visible) canvasBand.Add(clientEdges.Handle);
         if (mapPlane.Visible) canvasBand.Add(mapPlane.Handle);
         if (widgets != null) canvasBand.Add(widgets.Handle);
         if (mapMarker != null) canvasBand.Add(mapMarker.Handle);
@@ -2130,9 +2464,6 @@ partial class Workspace
         if (active && shown.Count != 0 && foreground == Host && Win.GetForegroundWindow() == Host)
             ExposeModalDialogs(shown);
         canvasShown = shown;
-        if (fullscreen)
-            FollowFullscreen(active && focused != null && shown.Contains(focused.ObjectId) &&
-                focused.Handle == Win.GetForegroundWindow() ? focused : null);
         if (locating != null && shown.Contains(locating.ObjectId)) locating = null;
         if (zoomReleased && zoomEditor != null && shown.Contains(zoomEditor.ObjectId)) zoomEditor = null;
         WatchCanvasClicks(zoomWheel != null || dropPress != null || journal.Windows.Any(r => r.Canvas != null));
@@ -2154,11 +2485,19 @@ partial class Workspace
         if (canvasItems.Length > 0 || journal.Windows.Any(w => w.Canvas != null))
             ApplyCanvas(false);
     }
+    void DropCanvasViews(string id)
+    {
+        DropCaption(id);
+        DropMiniature(id);
+        DropMirror(id);
+    }
     string RestoreCanvas(Record r, bool minimize, bool preserveDrop)
     {
-        DropCaption(r.ObjectId);
-        DropMiniature(r.ObjectId);
-        DropMirror(r.ObjectId);
+        DropCanvasViews(r.ObjectId);
+        return RestoreClient(r, minimize, preserveDrop);
+    }
+    string RestoreClient(Record r, bool minimize, bool preserveDrop)
+    {
         if (!Identity(r)) return Win.IsWindow(r.Handle) ? "unconfirmed" : "closed";
         bool hidden = CanvasWindow.Parked(r);
         try
@@ -2184,13 +2523,22 @@ partial class Workspace
     {
         // Restore even after a host crash. This window retained its original
         // parent and its identity property for the entire session.
+        var expected = r.Original;
+        if (!minimize && Identity(r))
+        {
+            // A projected client can keep its original placement throughout.
+            // Avoid a cross-process show/resize, especially for modal owners.
+            CanvasWindow.ReturnSource(r);
+            var current = Win.Position(r.Handle);
+            if (current.Show == expected.Show && current.Normal.Rectangle == expected.Normal.Rectangle)
+                return "restored";
+        }
         if (!Win.DesktopReady() || !Wait(() => Identity(r) && Win.Current(r.Handle) && !Win.Busy(r.Handle, false)))
         {
             Console.Error.WriteLine("canvas-release desktopReady={0} current={1} busy={2}",
                                     Win.DesktopReady(),Win.Current(r.Handle),Win.Busy(r.Handle,false));
             return "left-in-windows";
         }
-        var expected = r.Original;
         if (minimize && !Win.Busy(r.Handle, allowNotices: true) && !Win.IsHungAppWindow(r.Handle))
         {
             // Set placement and show state together. This keeps the real restore

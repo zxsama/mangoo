@@ -20,7 +20,9 @@ struct TitleDrag
         monitor = Win.MonitorFromWindow(h, 2);
         client = Win.Bounds(h).Client.Rectangle.Size;
     }
-    public ContentSize Content { get { return Win.OriginalContentSize(monitor, client); } }
+    // Use the restored client at drop for a maximized drag. Its starting
+    // frame belongs only to the placement restored on release.
+    public ContentSize Content { get { return Baseline.Show == 3 ? null : Win.OriginalContentSize(monitor, client); } }
     public bool HeaderPress
     {
         get { return Origin.Y >= Frame.Top && Origin.Y < Frame.Top + Math.Min(128, Frame.Height / 3); }

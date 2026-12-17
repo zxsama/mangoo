@@ -1,4 +1,5 @@
 import type { DesktopRect, LaunchTarget } from "./bridge.ts";
+import { mapDimensions } from "./mapProjection.ts";
 import { validMedia, type MediaRef } from "./media.ts";
 
 export type Point = { x: number; y: number };
@@ -413,14 +414,30 @@ export function withoutCards(cards: Card[], removed: ReadonlySet<string>) {
 
 export type Size = Pick<DesktopRect, "width" | "height">;
 
-export function overviewView(visible: Card[], viewport: Size, limit = 1): View {
+export function overviewView(visible: Card[], viewport: Size, limit = 1, corner?: MapCorner): View {
   const rects = visible.map(rectOf);
-  const view = fit(rects, viewport.width, viewport.height, limit);
-  if (!visible.some((c, i) => c.bundle && (rects[i].y - view.y) * view.zoom < 46)) return view;
-  // The group label stays readable at every zoom. Reserve its height in screen pixels.
-  const extra = Math.min(40, viewport.height / 4);
-  const inset = fit(rects, viewport.width, viewport.height - extra, limit);
-  return { ...inset, y: inset.y - extra / inset.zoom };
+  const frame = (width: number, height: number) => {
+    const view = fit(rects, width, height, limit);
+    if (!visible.some((c, i) => c.bundle && (rects[i].y - view.y) * view.zoom < 46)) return view;
+    // Group headers have a constant height on screen.
+    const extra = Math.min(40, height / 4);
+    const inset = fit(rects, width, height - extra, limit);
+    return { ...inset, y: inset.y - extra / inset.zoom };
+  };
+  const { width, height } = viewport;
+  const view = frame(width, height);
+  if (!corner || rects.length < 2) return view;
+  const map = mapDimensions(viewport);
+  const left = corner.endsWith("left"), top = corner.startsWith("top");
+  const dx = map.width + 14, dy = map.height + 12;
+  const reserved = { x: left ? 0 : width - dx, y: top ? 0 : height - dy, width: dx, height: dy };
+  if (!rects.some(r => intersects(reserved, {
+    ...screen(view, r), width: r.width * view.zoom, height: r.height * view.zoom
+  }))) return view;
+  // Use the side that leaves more working space. Keep empty corners available.
+  const beside = frame(width - dx, height), above = frame(width, height - dy);
+  if (beside.zoom > above.zoom) return { ...beside, x: beside.x - (left ? dx / beside.zoom : 0) };
+  return { ...above, y: above.y - (top ? dy / above.zoom : 0) };
 }
 
 export function isWindowOverview(card: Size, zoom: number) {
@@ -429,28 +446,31 @@ export function isWindowOverview(card: Size, zoom: number) {
 }
 
 /** Focusing a small legacy window should give it working space without changing its stored rectangle. */
-export function focusView(cards: Card[], viewport: Size): View {
+export function focusView(cards: Card[], viewport: Size, corner?: MapCorner): View {
   const visible = heads(cards);
   const limit = visible.reduce((scale, c) => {
     if (c.kind === "media") return ZOOM_MAX;
     if (!isApplication(c)) return scale;
     return Math.max(scale, 1.5, WINDOW_W / c.width, WINDOW_H / c.height);
   }, 1);
-  return overviewView(visible, viewport, limit);
+  return overviewView(visible, viewport, limit, corner);
 }
 
 export function initialWindowSize(viewport: Size, content?: Size, keepOriginal = false, titleHeight = WINDOW_TITLE_HEIGHT): Size {
   const measured = content && finite(content.width) && finite(content.height) && content.width > 0 && content.height > 0;
-  if (keepOriginal && measured) return {
-    width: Math.max(MIN_W, Math.ceil(content.width)),
-    height: Math.max(MIN_H, Math.ceil(content.height) + titleHeight)
-  };
-  // A compact host should shrink the camera, not permanently save a phone-sized application.
-  const axis = (requested: number, span: number, minimum: number, preferred: number) =>
-    Math.max(minimum, Math.min(span - 48, Math.max(requested, preferred)));
+  const width = Math.max(MIN_W, Math.floor(viewport.width) - 48);
+  const height = Math.max(MIN_H, Math.floor(viewport.height) - 48);
+  if (keepOriginal && measured) {
+    // Fit once at admission. Only the client scales, the caption is measured in DIPs.
+    const scale = Math.min(1, width / content.width, (height - titleHeight) / content.height);
+    return {
+      width: clamp(Math.round(content.width * scale), MIN_W, width),
+      height: clamp(Math.round(content.height * scale + titleHeight), MIN_H, height)
+    };
+  }
   return {
-    width: axis(measured ? Math.ceil(content.width) : 0, viewport.width, 960, WINDOW_W),
-    height: axis(measured ? Math.ceil(content.height) + titleHeight : 0, viewport.height, 640, WINDOW_H)
+    width: Math.min(width, Math.max(measured ? Math.ceil(content.width) : 0, WINDOW_W)),
+    height: Math.min(height, Math.max(measured ? Math.ceil(content.height) + titleHeight : 0, WINDOW_H))
   };
 }
 
@@ -474,9 +494,14 @@ export function placeWindows(added: Card[], cards: Card[], viewport: Size, at: P
   };
   balance(widths);
   balance(heights);
+  // Leave a visible gap between adjacent selection outlines in the initial overview.
+  const spacing = (sizes: number[], available: number) =>
+    8 * sizes.reduce((sum, size) => sum + size, 0) / Math.max(available / 2, available - 8 * (sizes.length - 1), 1);
+  const gap = preserveSize && added.length > 1
+    ? Math.ceil(Math.max(GAP, spacing(widths, viewport.width), spacing(heights, viewport.height))) : GAP;
   const offsets = (sizes: number[]) => {
     let offset = 0;
-    return sizes.map(size => { const start = offset; offset += size + GAP; return start; });
+    return sizes.map(size => { const start = offset; offset += size + gap; return start; });
   };
   const x = offsets(widths), y = offsets(heights);
   const expand = (size: number, cell: number) => centered && !preserveSize && cell <= size * 1.2 ? cell : size;

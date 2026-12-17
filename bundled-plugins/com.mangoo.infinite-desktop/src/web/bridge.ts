@@ -11,6 +11,7 @@ export interface WindowChoice {
   caption?: { inset: number; width: number; height: number; right?: number; top?: number;
     fixedSize?: { width: number; height: number } | null };
   target?: LaunchTarget;
+  targetPending?: boolean;
 }
 export type PreviewUpdate = { dataUrl: string; expiresAt: number; frameId?: number } | { retain: true; busy?: boolean } | null;
 
@@ -44,8 +45,10 @@ export interface WindowSurface {
   rect: DesktopRect;
   clip: DesktopRect;
   occlusions?: DesktopRect[];
+  selected?: boolean;
   /** The last cutout is this slot's unobstructed selection check. */
   selectionMark?: boolean;
+  overviewControls?: boolean;
   waypoint?: string;
   controls?: DesktopRect;
   moving?: boolean;
@@ -95,7 +98,8 @@ export interface InfiniteDesktopBridge {
   receiveWindow(): Promise<WindowChoice | null>;
   syncWindows?(items: WindowSurface[], thumbnails?: WindowSurface[], pan?: PanSurface): Promise<{
     unavailable: string[]; mirrored?: string[]; pending?: string[]; placeholders?: string[]; miniatures?: string[];
-    projectedMarks?: string[]; projectedLabels?: string[]; softwareCompositing?: boolean; panning?: boolean; tracking?: boolean; marquee?: boolean;
+    projectedMarks?: string[]; projectedLabels?: string[]; projectedStrips?: string[]; outlines?: string[];
+    softwareCompositing?: boolean; panning?: boolean; tracking?: boolean; marquee?: boolean;
   }>;
   focusWindow?(id: string): Promise<string>;
   enterWindow(id: string, rect: DesktopRect): Promise<string>;
@@ -104,6 +108,7 @@ export interface InfiniteDesktopBridge {
   releaseWindow(id: string): Promise<void>;
   closeWindow?(id: string): Promise<void>;
   windowTarget?(id: string): Promise<LaunchTarget | null>;
+  collectedTargets?(ids: string[]): Promise<{ id: string; target: LaunchTarget }[]>;
   duplicateWindow?(id: string): Promise<WindowChoice | null>;
   pickTarget(kind: TargetKind): Promise<LaunchTarget | null>;
   targetIcon?(id: string): Promise<string | null>;

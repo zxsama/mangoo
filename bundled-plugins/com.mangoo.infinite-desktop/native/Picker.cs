@@ -81,6 +81,7 @@ sealed class WindowRow : INotifyPropertyChanged
                 image = Imaging.CreateBitmapSourceFromHIcon(icon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
                 image.Freeze();
             }
+            catch (NotSupportedException) { image = null; }
             catch (ArgumentException) { image = null; }
             catch (System.Runtime.InteropServices.COMException) { image = null; }
             catch (System.ComponentModel.Win32Exception) { image = null; }
@@ -423,9 +424,7 @@ sealed class Picker : PickerSurface
                 list.ItemsSource = visible;
                 if (visible.Count > 0) list.ScrollIntoView(visible[0]);
             }
-            foreach (var row in list.SelectedItems.Cast<WindowRow>().Where(r => !selected.Contains(r)).ToArray())
-                list.SelectedItems.Remove(row);
-            foreach (var row in visible) if (selected.Contains(row) && !list.SelectedItems.Contains(row)) list.SelectedItems.Add(row);
+            ApplySelection(visible);
         }
         finally { filtering = false; }
         empty.Visibility = visible.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -461,6 +460,31 @@ sealed class Picker : PickerSurface
         return selected.Count == 0 && !String.IsNullOrWhiteSpace(query.Text) && list.Items.Count == 1
             ? (WindowRow)list.Items[0] : null;
     }
+    void ApplySelection(IList<WindowRow> visible)
+    {
+        if (selected.Count == 0) { list.UnselectAll(); return; }
+        var current = new HashSet<WindowRow>(list.SelectedItems.Cast<WindowRow>());
+        var add = visible.Where(r => selected.Contains(r) && !current.Contains(r)).ToList();
+        var remove = current.Where(r => !selected.Contains(r)).ToList();
+        int count = current.Count + add.Count - remove.Count;
+        int edits = add.Count + remove.Count;
+        if (edits == 0) return;
+        if (count <= visible.Count / 2 && count < edits)
+        {
+            list.UnselectAll();
+            foreach (var row in visible) if (selected.Contains(row)) list.SelectedItems.Add(row);
+        }
+        else if (visible.Count - count < edits)
+        {
+            list.SelectAll();
+            foreach (var row in visible) if (!selected.Contains(row)) list.SelectedItems.Remove(row);
+        }
+        else
+        {
+            foreach (var row in remove) list.SelectedItems.Remove(row);
+            foreach (var row in add) list.SelectedItems.Add(row);
+        }
+    }
     void SelectMatches()
     {
         // Filtering retains previous choices. Existing cards are available for
@@ -468,8 +492,10 @@ sealed class Picker : PickerSurface
         filtering = true;
         try
         {
-            foreach (WindowRow row in list.Items)
-                if (!row.Candidate.Collected && selected.Add(row)) list.SelectedItems.Add(row);
+            var visible = list.Items.Cast<WindowRow>().ToList();
+            foreach (var row in visible)
+                if (!row.Candidate.Collected) selected.Add(row);
+            ApplySelection(visible);
         }
         finally { filtering = false; }
         UpdateAction();
@@ -479,7 +505,10 @@ sealed class Picker : PickerSurface
         var single = SingleMatch();
         if (single != null) selected.Add(single);
         if (selected.Count == 0) return;
-        Selected = rows.Where(r => selected.Contains(r)).Select(r => r.Candidate).ToList();
+        Selected = rows.Where(r => selected.Contains(r)).Select(r => {
+            r.Candidate.PickerIcon = r.Icon;
+            return r.Candidate;
+        }).ToList();
         AllowPreview = preview.IsChecked == true;
         DialogResult = true;
     }

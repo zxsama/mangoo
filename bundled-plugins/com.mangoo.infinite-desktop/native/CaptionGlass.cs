@@ -72,8 +72,73 @@ sealed class CanvasMoves
     }
 }
 
+// All projected strips sit directly above one destination. Walk its Z band
+// once per placement batch rather than walking through every preceding strip.
+sealed class CaptionOrder
+{
+    readonly HashSet<IntPtr> strips;
+    readonly Dictionary<IntPtr,HashSet<IntPtr>> groups = new Dictionary<IntPtr,HashSet<IntPtr>>();
+    public CaptionOrder(IEnumerable<CaptionGlass> captions) { strips = new HashSet<IntPtr>(captions.Select(c => c.Handle)); }
+    public void Add(IntPtr hwnd) { strips.Add(hwnd); }
+    public void Place(IntPtr source, IntPtr handle)
+    {
+        HashSet<IntPtr> band;
+        if (!groups.TryGetValue(source, out band))
+        {
+            groups[source] = band = new HashSet<IntPtr>();
+            var p = Win.GetWindow(source, 3);
+            while (strips.Contains(p) && band.Add(p)) p = Win.GetWindow(p, 3);
+        }
+        if (band.Contains(handle) || Win.Topmost(source)) return;
+        var previous = Win.GetWindow(source, 3);
+        if (previous == handle || Win.SetWindowPos(handle,
+            previous != IntPtr.Zero && !Win.Topmost(previous) ? previous : IntPtr.Zero, 0, 0, 0, 0, 0x0213))
+            band.Add(handle);
+    }
+}
+
 sealed class CaptionGlass : PickerSurface
 {
+    // One DWM source supplies all miniature strips. Use the same icon paths
+    // as the interactive glass buttons without creating a Window per client.
+    public static readonly System.Drawing.Size StripSize = new System.Drawing.Size(300, 60);
+    public static void PaintStrip(System.Drawing.Graphics graphics, PickerTheme theme)
+    {
+        var bg = theme.Background;
+        var fg = theme.Foreground;
+        graphics.Clear(System.Drawing.Color.FromArgb(bg.R, bg.G, bg.B));
+        var state = graphics.Save();
+        try
+        {
+            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            var icons = CaptionResources();
+            using (var brush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(fg.R, fg.G, fg.B)))
+            {
+                int x = 50;
+                foreach (var key in new[] { "IconMinus", "IconArrowsOutSimple", "IconDotsThree" })
+                {
+                    var icon = ((Geometry)icons[key]).GetFlattenedPathGeometry();
+                    using (var path = new System.Drawing.Drawing2D.GraphicsPath(System.Drawing.Drawing2D.FillMode.Winding))
+                    {
+                        foreach (var figure in icon.Figures)
+                        {
+                            var points = new List<System.Windows.Point> { figure.StartPoint };
+                            foreach (var segment in figure.Segments)
+                            {
+                                if (segment is LineSegment) points.Add(((LineSegment)segment).Point);
+                                else points.AddRange(((PolyLineSegment)segment).Points);
+                            }
+                            if (points.Count >= 3) path.AddPolygon(points.Select(p => new System.Drawing.PointF(
+                                x + (float)(p.X - 128) / 7, 30 + (float)(p.Y - 128) / 7)).ToArray());
+                        }
+                        graphics.FillPath(brush, path);
+                    }
+                    x += 100;
+                }
+            }
+        }
+        finally { graphics.Restore(state); }
+    }
     [DllImport("user32.dll", EntryPoint="GetWindowLongW")] static extern int GetStyle(IntPtr hwnd, int index);
     [DllImport("user32.dll", EntryPoint="SetWindowLongW")] static extern int SetStyle(IntPtr hwnd, int index, int style);
     public IntPtr Handle { get; private set; }
@@ -162,7 +227,7 @@ sealed class CaptionGlass : PickerSurface
         }
         return parts;
     }
-    public void Place(IntPtr source, CanvasItem item, Point offset, Rectangle clip, CanvasMoves moves, HashSet<IntPtr> strips,
+    public void Place(IntPtr source, CanvasItem item, Point offset, Rectangle clip, CanvasMoves moves, CaptionOrder strips,
                       bool atEdge)
     {
         var area = item.Controls;
@@ -208,15 +273,7 @@ sealed class CaptionGlass : PickerSurface
         lastClip = clip;
         // Projected documents share the plane. Their disjoint captions can
         // stay in any relative order without chasing one another every frame.
-        var previous = Win.GetWindow(source, 3);
-        for (int i = 0; strips.Contains(previous) && i < strips.Count; i++)
-        {
-            if (previous == Handle) return;
-            previous = Win.GetWindow(previous, 3);
-        }
-        if (previous != Handle && !Win.Topmost(source))
-            Win.SetWindowPos(Handle, previous != IntPtr.Zero && !Win.Topmost(previous) ? previous : IntPtr.Zero,
-                             0, 0, 0, 0, 0x0213);
+        strips.Place(source, Handle);
     }
 }
 
@@ -245,7 +302,7 @@ partial class Workspace
         captionTheme = theme;
         ClearMarker();
         ClearSelectionEdges();
-        plane.Theme = theme;
+        plane.Theme = clientEdges.Theme = theme;
         if (sparePlane != null) sparePlane.Theme = theme;
         captionKey = key;
         foreach (var id in captions.Keys.ToArray()) DropCaption(id);
@@ -285,13 +342,13 @@ partial class Workspace
         }
         List<PendingCaption> pending = null;
         var visible = new HashSet<CaptionGlass>();
-        var strips = new HashSet<IntPtr>(CaptionWindows.Select(c => c.Handle));
+        var strips = new CaptionOrder(CaptionWindows);
         // During a frame exchange the outgoing plane is still visible until
         // the batch commits. Never insert a strip between the two planes.
         var front = plane.Handle;
         if (sparePlane != null && sparePlane.Visible && AboveWindow(front).Contains(sparePlane.Handle))
             front = sparePlane.Handle;
-        var abovePlane = handovers == null ? null : AboveWindow(front);
+        var abovePlane = front != IntPtr.Zero && (handovers != null || liveSlots.Count > 0) ? AboveWindow(front) : null;
         var inner = CaptionInterior(allowed);
         if (enabled && CaptionInput != null)
         foreach (var slot in canvasItems)
@@ -307,11 +364,17 @@ partial class Workspace
                 if (!mirrors.TryGetValue(slot.Id, out mirror) || !mirror.Visible) continue;
                 // Until the first projection is presented the original may
                 // still cover it. Keep its controls above both surfaces.
-                if (handovers == null || !handovers.Contains(record) || !abovePlane.Contains(source))
+                if (handovers == null || !handovers.Contains(record) || abovePlane == null || !abovePlane.Contains(source))
                     source = front;
                 // A client may enforce a minimum size or a fixed aspect ratio.
                 // Track the rendered pixels even when the requested box is larger.
                 item = slot.Fitted(mirror.Content);
+            }
+            else if (abovePlane != null && !abovePlane.Contains(source))
+            {
+                // During projection-to-input handoff the outgoing image can
+                // still sit above the newly positioned application.
+                source = front;
             }
             var area = item.Controls;
             var clip = Rectangle.Intersect(area, item.Clip);
@@ -357,7 +420,7 @@ partial class Workspace
     void AttachCaptions(List<PendingCaption> pending, Point offset, bool workspaceActive, int start = 0)
     {
         var moves = new CanvasMoves();
-        var strips = new HashSet<IntPtr>(CaptionWindows.Select(c => c.Handle));
+        var strips = new CaptionOrder(CaptionWindows);
         // Leave time for input and composition between batches on a cold overview.
         var deadline = StopwatchDeadline.Now + 8;
         for (int i = start; i < pending.Count; i++)

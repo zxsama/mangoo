@@ -704,6 +704,20 @@ async function inspect() {
       assert.deepEqual(await cards(), items);
     }
   });
+  await scenario("wheel-stays-on-canvas-as-the-library-passes-under-it", async () => {
+    await reset(doc([base("library", "Library", 80, 180, { width:680, height:480 })]), "composite");
+    const position = await point(el(".infd-canvas"), .25, .1);
+    const step = deltaY => mouse("mouseWheel", position, { deltaX:0, deltaY });
+    await step(220);
+    await until("fixture.saved.scene.view.y === 220", "pan library under pointer");
+    assert.ok(await run(`!!document.elementFromPoint(${position.x},${position.y})?.closest(".infd-library-body")`));
+    await step(40);
+    await until("fixture.saved.scene.view.y === 260", "continue scrolling the canvas");
+    await pause(300);
+    await step(40);
+    await pause(90);
+    assert.equal((await saved()).scene.view.y, 260, "a separate gesture belongs to the library");
+  });
   await scenario("pan-to-wheel-handoff-never-samples-a-masked-library", async () => {
     await reset(doc([
       base("window", "Editor", 60, 60, { width:620, height:495, instanceKey:"a".repeat(64) }),
@@ -1868,10 +1882,17 @@ async function inspect() {
       await click("上一视角");
       assert.deepEqual((await saved()).scene.view, overview);
       await add(entries.slice(1));
-      await bodySize(entries[1].id, 600, 350);
+      for (const entry of entries.slice(1)) await bodySize(entry.id, 270, 190);
       const occupied = JSON.parse(JSON.stringify(await cards()));
       assert.equal(occupied.length, 24);
-      assert.deepEqual(occupied.slice(existing.length).map(c=>[c.width,c.height]), entries.map(({contentSize:s})=>[s.width,s.height+30]));
+      const viewport = await run("(() => {const c=document.querySelector('.infd-canvas');return [c.clientWidth,c.clientHeight]})()");
+      for (const [i,c] of occupied.slice(existing.length).entries()) {
+        const original = entries[i].contentSize;
+        assert(c.width <= viewport[0] - 48 && c.height <= viewport[1] - 48);
+        assert(Math.abs(c.width/original.width - (c.height-30)/original.height) < .002);
+        if (original.width <= viewport[0]-48 && original.height+30 <= viewport[1]-48)
+          assert.deepEqual([c.width,c.height], [original.width,original.height+30]);
+      }
       assert.deepEqual(occupied.slice(0, existing.length), existing);
       await click("上一视角");
       assert.deepEqual((await saved()).scene.view, overview);
@@ -1879,19 +1900,18 @@ async function inspect() {
       await reset(doc(occupied, overview), "surfaces");
       await run("fixture.received=" + q({ ...entries[3], id: "compact-document", title: "Milestone review" }));
       await menu("添加内容", "开启拖入区…");
-      // A portrait document in a 720 × 560 viewport must retain its original
-      // 740 × 980 client, with both long edges reachable at the fitted zoom.
-      await bodySize("compact-document", 320, 420);
+      await bodySize("compact-document", 310, 410);
       const afterDrop = await cards();
       const portrait = afterDrop.find(c => c.name === "Milestone review");
-      assert.deepEqual([portrait.width, portrait.height], [740, 1010]);
+      assert(portrait.height <= 560 && Math.abs(portrait.width/(portrait.height-30)-740/980)<.002);
       assert.deepEqual(afterDrop.slice(0, occupied.length), occupied);
       await run("fixture.nextWindow=" + q({ ...entries[2], id: "new-reference" }));
       await menu("添加内容", "启动应用到画布…");
-      await bodySize("new-reference", 600, 385);
+      await bodySize("new-reference", 510, 410);
       const reference = (await cards()).at(-1);
       assert.equal(reference.name, "Browser · Reference");
-      assert.deepEqual([reference.width, reference.height], [980, 810], "launched client keeps its aspect and native size");
+      assert(reference.width <= 720 && reference.height <= 560);
+      assert(Math.abs(reference.width/(reference.height-30)-980/780)<.002, "the launched client fits at its original aspect ratio");
       assert.deepEqual((await cards()).slice(0, afterDrop.length), afterDrop);
       await fs.writeFile(path.join(output, "working-client-sizes.json"), JSON.stringify(measurements, null, 2));
     } finally {
@@ -2393,18 +2413,22 @@ async function inspect() {
     await drag(blank, { x: blank.x + 72, y: blank.y + 40 }, { button: "middle" });
     assert(Math.abs((await saved()).scene.view.x + 72) < 0.01);
     const step = await point(el(".infd-canvas"), 0.6, 0.6);
-    actions.push("Wheel, then Ctrl+wheel");
+    actions.push("Vertical scroll, Ctrl+wheel, reverse scroll and horizontal scroll");
+    const start = (await saved()).scene.view;
+    const selection = await selected();
     await mouse("mouseWheel", step, { deltaX: 0, deltaY: 70 });
-    await until("!!document.querySelector('[data-card=A][data-current=true]') && !document.querySelector('[data-zooming]')", "scroll through windows");
-    assert.equal(await run("+document.querySelector('.infd-canvas').dataset.zoom"), 1);
+    await until("fixture.saved.scene.view.y === " + (start.y + 70), "scroll vertically without cycling");
+    assert.deepEqual((await saved()).scene.view, { ...start, y: start.y + 70 });
     await mouse("mouseWheel", step, { deltaX: 0, deltaY: -240, modifiers: 2 });
     await pause(100);
-    assert.equal(await run("+document.querySelector('.infd-canvas').dataset.zoom"),1);
+    assert.deepEqual((await saved()).scene.view, { ...start, y: start.y + 70 });
     await key("H");
-    await mouse("mouseWheel", step, { deltaX: 0, deltaY: -240 });
-    await until("!!document.querySelector('[data-card=B][data-current=true]') && !document.querySelector('[data-zooming]')", "reverse wheel in hand mode");
-    assert.equal(await run("+document.querySelector('.infd-canvas').dataset.zoom"), 1);
-    assert.equal((await saved()).scene.view.zoom,1);
+    await mouse("mouseWheel", step, { deltaX: 0, deltaY: -70 });
+    await until("fixture.saved.scene.view.y === " + start.y, "reverse scroll with directions visible");
+    await mouse("mouseWheel", step, { deltaX: 0, deltaY: 64, modifiers: 8 });
+    await until("fixture.saved.scene.view.x === " + (start.x + 64), "Shift+wheel pans horizontally");
+    assert.deepEqual((await saved()).scene.view, { ...start, x: start.x + 64 });
+    assert.deepEqual(await selected(), selection);
   });
   async function htmlDrag(from, to) {
     actions.push("HTML DragEvent " + from + " → " + to);
@@ -2779,6 +2803,66 @@ async function inspect() {
     await click("工作区");
     assert.equal((await body()).includes("打开缺少的窗口…"), false);
     await key("Escape");
+  });
+  await scenario("collect-all-renders-the-first-overview-without-temporary-placeholders", async () => {
+    await reset(doc([]), "surfaces");
+    await run(`(() => {
+      const canvas = document.querySelector(".infd-canvas");
+      const watch = new MutationObserver(() => {
+        const windows = [...canvas.querySelectorAll('[data-card][data-kind="window"]')];
+        if (!windows.length) return;
+        fixture.firstOverview = {
+          count: windows.length,
+          bound: windows.filter(el => el.hasAttribute("data-hosted")).length,
+          selected: windows.filter(el => el.dataset.selected === "true").length,
+          placeholders: canvas.querySelectorAll(".infd-placeholder").length
+        };
+        watch.disconnect();
+      });
+      watch.observe(canvas, { childList: true, subtree: true });
+    })()`);
+    await add(Array.from({ length: 100 }, (_, i) => ({
+      id: "all-" + i, app: "app-" + (i % 50), title: "Document " + i,
+      contentSize: { width: 1200, height: 720 }, caption: { inset: 0, width: 138, height: 32 }
+    })));
+    await until("!!fixture.firstOverview", "first batch render");
+    assert.deepEqual(await run("fixture.firstOverview"), { count: 100, bound: 100, selected: 100, placeholders: 0 });
+    assert.equal((await cards()).length, 100);
+  });
+  await scenario("collect-while-scrolling-and-attach-late-targets", async () => {
+    await reset(doc([]), "surfaces");
+    const choices = Array.from({ length: 100 }, (_, i) => ({
+      id: "batch-" + i, app: "explorer", title: "folder-" + i, targetPending: i === 0,
+      contentSize: { width: 2100, height: 1120 }
+    }));
+    await run("fixture.waitForPick=true;fixture.choices=" + q(choices));
+    await click("收纳窗口");
+    await until("!!fixture.finishPick", "the native picker is pending");
+    const pointOnCanvas = await point(el(".infd-canvas"), .3, .3);
+    await mouse("mouseWheel", pointOnCanvas, { deltaX: 0, deltaY: 83 });
+    await until("fixture.saved.scene.view.y===83", "scroll during collection");
+    const viewport = await run(`(() => {
+      const canvas = document.querySelector(".infd-canvas");
+      canvas.style.maxWidth = "804px";
+      canvas.style.maxHeight = "480px";
+      return { width:canvas.clientWidth, height:canvas.clientHeight };
+    })()`);
+    try {
+      await run("fixture.finishPick()");
+      await until("!!fixture.finishTargets && fixture.saved.scene.cards.length===100", "mount before folder metadata");
+      assert.ok(viewport.width <= 804 && viewport.height <= 480);
+      assert.ok((await cards()).every(c => c.width <= viewport.width && c.height <= viewport.height),
+        "a resize while native windows are restoring sets the admission bounds");
+    } finally {
+      await run("Object.assign(document.querySelector('.infd-canvas').style, {maxWidth:'',maxHeight:''}); true");
+    }
+    assert.deepEqual(await run("fixture.pendingTargets"), ["batch-0"]);
+    assert.deepEqual((await saved()).scene.view, { x: 0, y: 83, zoom: 1 });
+    assert.deepEqual(await selected(), []);
+    await run("fixture.finishTargets([{id:'batch-0',target:{id:'resolved',kind:'folder',label:'Project'}}])");
+    await until("fixture.saved.scene.cards[0]?.target?.id==='resolved'", "merge the folder without moving the camera");
+    assert.equal((await cards()).filter(c => c.target).length, 1);
+    assert.deepEqual((await saved()).scene.view, { x: 0, y: 83, zoom: 1 });
   });
   await scenario("picker-cancel-relink-duplicate-error", async () => {
     await add(windows.slice(0, 2));

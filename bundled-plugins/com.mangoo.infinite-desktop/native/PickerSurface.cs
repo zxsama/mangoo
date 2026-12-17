@@ -124,7 +124,7 @@ class PickerSurface : Window
     // WPF templates are dispatcher-bound. A caption only needs these two styles
     // and four immutable paths. Each window still resolves its own theme brushes.
     [ThreadStatic] static ResourceDictionary captionResources;
-    static ResourceDictionary CaptionResources()
+    internal static ResourceDictionary CaptionResources()
     {
         if (captionResources != null) return captionResources;
         var icons = (ResourceDictionary)LoadEmbedded("PickerIcons.xaml");

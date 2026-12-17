@@ -8,7 +8,8 @@ using System.Text;
 partial class Workspace
 {
     Rectangle zoomViewport;
-    public int CanvasTop { get; private set; }
+    Size zoomHostSize;
+    public int CanvasTop { get { return zoomViewport.Top; } }
     Action<int, int, int> zoomWheel;
     public Action<string,int,int> PanInput;
     public Action<bool> NavigationInput;
@@ -189,9 +190,16 @@ partial class Workspace
 
     public void WatchZoom(Rectangle viewport, Action<int, int, int> notify)
     {
-        bool insetChanged = !viewport.IsEmpty && viewport.Top != CanvasTop;
-        if (!viewport.IsEmpty) CanvasTop = viewport.Top;
-        zoomViewport = viewport;
+        bool insetChanged = false;
+        // Popup menus suspend gestures without changing the canvas or its crop.
+        if (!viewport.IsEmpty)
+        {
+            Box client;
+            var size = Win.GetClientRect(Host, out client) ? client.Rectangle.Size : Size.Empty;
+            insetChanged = viewport != zoomViewport || zoomHostSize != size;
+            zoomHostSize = size;
+            zoomViewport = viewport;
+        }
         zoomWheel = viewport.IsEmpty ? null : notify;
         if (zoomWheel == null) { zoomEditor = null; middlePan = false; navigating = false; }
         else if (WinModifier() != 0) SetNavigation(true);
@@ -220,7 +228,7 @@ partial class Workspace
     static extern bool PeekMessage(out NativeMessage message, IntPtr window, uint first, uint last, uint flags);
     void ServiceNavigationInput()
     {
-        if (!navigating || zoomWheel == null) return;
+        if (zoomWheel == null) return;
         // WH_MOUSE_LL and WH_KEYBOARD_LL arrive as sent messages. Service them
         // between compositor waits without dispatching queued layout changes.
         NativeMessage unused;
@@ -260,8 +268,7 @@ partial class Workspace
         // clip and occlusions so a popup, map or foreground card wins the hit.
         var slot = canvasItems.FirstOrDefault(item =>
             (live != null ? item.Id == live.ObjectId : reflected.Contains(item.Id)) &&
-            item.Clip.Contains(slotPoint) && !item.Controls.Contains(slotPoint) &&
-            !item.Holes.Any(hole => hole.Contains(slotPoint)));
+            item.HitDocument(slotPoint));
         if (slot == null) return false;
         // The projected title can start a drag or a click. Leave both
         // halves of that gesture with the canvas so the threshold is shared.
@@ -319,7 +326,7 @@ partial class Workspace
         if (!zoomViewport.Contains(x, y)) return false;
         var hit = Win.GetAncestor(Win.WindowFromPoint(point), 2);
         if (hit != Host && !CaptionWindows.Any(c => c.Showing && c.Handle == hit) &&
-            !(canvasVisible && canvasBand.Contains(hit) && (hit == plane.Handle || hit == mapPlane.Handle ||
+            !(canvasVisible && canvasBand.Contains(hit) && (hit == plane.Handle || hit == mapPlane.Handle || hit == clientEdges.Handle ||
                 (widgets != null && hit == widgets.Handle) || (mapMarker != null && hit == mapMarker.Handle))))
         {
             var editor = journal.Windows.Find(r => r.Handle == hit && (canvasShown.Contains(r.ObjectId) ||

@@ -24,7 +24,7 @@ partial class Workspace
     // Before launch, include every registered shell view, including virtual
     // folders and views which have not yet loaded a filesystem document.
     static Dictionary<long,string> ReadShellWindows(HashSet<IntPtr> registrations, bool includeVirtual = false,
-                                                    long onlyHandle = 0)
+                                                    long onlyHandle = 0, HashSet<long> selected = null)
     {
         var found = new Dictionary<long,string>();
         var seen = new HashSet<long>();
@@ -42,7 +42,7 @@ partial class Workspace
                 {
                     entry = windows.Item(i);
                     long handle = (long)entry.HWND;
-                    if (onlyHandle != 0 && handle != onlyHandle) continue;
+                    if (onlyHandle != 0 && handle != onlyHandle || selected != null && !selected.Contains(handle)) continue;
                     if (registrations != null)
                     {
                         if (handle == 0) throw new InvalidOperationException("shell-entry-unavailable");
@@ -52,6 +52,16 @@ partial class Workspace
                     // Multiple shell views sharing a frame do not identify
                     // a single directory, even when only one is accessible.
                     if (!seen.Add(handle)) { found.Remove(handle); continue; }
+                    if (selected != null)
+                    {
+                        // A file URL needs a single shell query. The desktop
+                        // validates the directory and its identity before saving.
+                        Uri location;
+                        if (Uri.TryCreate((string)entry.LocationURL, UriKind.Absolute, out location) && location.IsFile &&
+                            location.UserInfo.Length == 0 && Path.IsPathRooted(location.LocalPath))
+                            found[handle] = location.LocalPath;
+                        continue;
+                    }
                     doc = entry.Document;
                     itemFolder = doc.Folder;
                     item = itemFolder.Self;
@@ -75,7 +85,7 @@ partial class Workspace
                 }
                 finally { foreach (object value in new object[] { item,itemFolder,doc,entry }) if(value != null && Marshal.IsComObject(value)) Marshal.ReleaseComObject(value); }
             }
-            if ((registrations != null || onlyHandle != 0) && count != (int)windows.Count)
+            if ((registrations != null || onlyHandle != 0 || selected != null) && count != (int)windows.Count)
                 throw new InvalidOperationException("shell-views-changed");
         }
         finally { if (windows != null) Marshal.ReleaseComObject(windows); Marshal.ReleaseComObject(shell); }
@@ -107,8 +117,56 @@ partial class Workspace
     {
         public string kind, path;
     }
+    static readonly HashSet<string> Hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "mmc","applicationframehost","rundll32","dllhost","svchost","msiexec","cmd","powershell","pwsh","conhost",
+        "windowsterminal","wscript","cscript","msedge","chrome","firefox","brave","msedgewebview2","java","javaw",
+        "python","pythonw","node","electron","dotnet"
+    };
+    static Dictionary<IntPtr,object> ReopenTargets(Candidate[] selected)
+    {
+        var targets = new Dictionary<IntPtr,object>();
+        var processes = selected.Where(c => !Hosts.Contains(c.App) && !String.Equals(c.App, "explorer", StringComparison.OrdinalIgnoreCase))
+            .GroupBy(c => c.Pid).ToDictionary(g => g.Key, g => g.ToArray());
+        // Validate each selected process once, even if it owns many windows.
+        // Arguments are used only for the bare-executable test and never saved.
+        var pids = processes.Keys.ToArray();
+        for (int i = 0; i < pids.Length; i += 64)
+        {
+            try
+            {
+                string condition = String.Join(" OR ", pids.Skip(i).Take(64).Select(pid => "ProcessId=" + pid));
+                using (var query = new ManagementObjectSearcher("SELECT ProcessId,CommandLine FROM Win32_Process WHERE " + condition))
+                using (var rows = query.Get())
+                foreach (ManagementObject row in rows) using (row)
+                {
+                    var windows = processes[Convert.ToInt32(row["ProcessId"])];
+                    var target = ResolveTarget(windows[0], false, row["CommandLine"] as string ?? "");
+                    if (target != null)
+                        foreach (var c in windows) if (c.Started == windows[0].Started) targets[c.Handle] = target;
+                }
+            }
+            catch (Exception) { }
+        }
+        return targets;
+    }
+    static Dictionary<IntPtr,object> ReopenFolders(Candidate[] selected)
+    {
+        var targets = new Dictionary<IntPtr,object>();
+        var handles = new HashSet<long>(selected.Where(c => String.Equals(c.App, "explorer", StringComparison.OrdinalIgnoreCase))
+                                                .Select(c => c.Handle.ToInt64()));
+        if (handles.Count > 0)
+        {
+            try
+            {
+                foreach (var folder in ReadShellWindows(null, selected: handles))
+                    targets[new IntPtr(folder.Key)] = new LaunchSource { kind = "folder", path = folder.Value };
+            }
+            catch (Exception) { }
+        }
+        return targets;
+    }
     public static object ReopenTarget(Candidate c) { return ResolveTarget(c, false); }
-    static LaunchSource ResolveTarget(Candidate c, bool independent)
+    static LaunchSource ResolveTarget(Candidate c, bool independent, string commandLine = null)
     {
         try
         {
@@ -119,8 +177,7 @@ partial class Workspace
                 return ReadShellWindows(null, false, handle).TryGetValue(handle, out path)
                     ? new LaunchSource { kind="folder", path=path } : null;
             }
-            string[] hosts = {"mmc","applicationframehost","rundll32","dllhost","svchost","msiexec","cmd","powershell","pwsh","conhost","windowsterminal","wscript","cscript","msedge","chrome","firefox","brave","msedgewebview2","java","javaw","python","pythonw","node","electron","dotnet"};
-            if (hosts.Contains(c.App,StringComparer.OrdinalIgnoreCase) && !(independent && NewWindowArguments(c.App) != null)) return null;
+            if (Hosts.Contains(c.App) && !(independent && NewWindowArguments(c.App) != null)) return null;
             using (var p = Process.GetProcessById(c.Pid))
             {
                 if (p.StartTime.ToUniversalTime().Ticks != c.Started) return null;
@@ -131,18 +188,15 @@ partial class Workspace
                 // Persist an automatic bare-exe target only if this instance
                 // itself started without document paths, profile switches or
                 // other launch arguments. Never store the process arguments.
-                using (var query = new ManagementObjectSearcher("SELECT CommandLine FROM Win32_Process WHERE ProcessId=" + c.Pid))
-                using (var rows = query.Get())
+                if (commandLine == null)
                 {
-                    bool bare = false;
-                    foreach (ManagementObject row in rows) using (row)
-                    {
-                        var command = (row["CommandLine"] as string ?? "").Trim().Trim('"');
-                        bare = String.Equals(command,path,StringComparison.OrdinalIgnoreCase) ||
-                               String.Equals(command,Path.GetFileName(path),StringComparison.OrdinalIgnoreCase);
-                    }
-                    if (!bare) return null;
+                    using (var query = new ManagementObjectSearcher("SELECT CommandLine FROM Win32_Process WHERE ProcessId=" + c.Pid))
+                    using (var rows = query.Get())
+                        foreach (ManagementObject row in rows) using (row) commandLine = row["CommandLine"] as string;
                 }
+                var command = (commandLine ?? "").Trim().Trim('"');
+                if (!String.Equals(command,path,StringComparison.OrdinalIgnoreCase) &&
+                    !String.Equals(command,Path.GetFileName(path),StringComparison.OrdinalIgnoreCase)) return null;
                 return target;
             }
         }

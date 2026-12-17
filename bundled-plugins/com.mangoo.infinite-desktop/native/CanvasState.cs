@@ -71,6 +71,7 @@ partial class Workspace
         // restored into a projection. In that interval a taskbar click sends
         // minimize, not activate. It still means "take me to this card".
         bool iconic = tray || Win.IsIconic(r.Handle);
+        if (r.IconParked && iconic && !tray) return false;
         bool projectedClick = !interactive && iconic && RecentTaskbarClick() &&
                               (lastFocus == r.Handle || taskbarOrigin == r.Handle) && CanvasWindow.Parked(r);
         // An application can minimize itself while its last frame is projected.
@@ -127,7 +128,7 @@ partial class Workspace
             throw new System.InvalidOperationException("window-outside-workspace");
         state.RequestRestore();
         var foreground = Win.GetForegroundWindow();
-        if (!ClientReady(r, false))
+        if (!ClientReady(r))
         {
             for (int i = 0; i < 30; i++)
             {

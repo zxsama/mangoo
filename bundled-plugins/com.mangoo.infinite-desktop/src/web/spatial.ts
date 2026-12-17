@@ -47,6 +47,13 @@ export function nativeView(card: Card, size: Size) {
   return { x: point.x - size.width / 2, y: point.y - size.height / 2, zoom: 1 };
 }
 
+export function waypointName(title: string) {
+  if (!/^(?:[a-z]:\\|\\\\)/i.test(title)) return title;
+  const path = title.replace(/\\+$/, "");
+  const last = path.lastIndexOf("\\");
+  return last < 0 ? title : path.slice(last + 1);
+}
+
 /** A label stays inside its visible window. Reserve the navigation controls in screen pixels. */
 export function waypointLayout(view: View & Size, bearings: DesktopRect[], map?: MapCorner, dock = false, position?: Point | null) {
   const size = { width: view.width * view.zoom, height: view.height * view.zoom };

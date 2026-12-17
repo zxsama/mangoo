@@ -11,6 +11,89 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
     return readFile(path.join(host.dir,'frame'),'utf8');
   };
   const samples = async () => (await readFile(path.join(host.dir,'samples'),'utf8')).split(',');
+  if (process.argv.includes('--overview-motion')) {
+    const live = process.argv.includes('--direct-client');
+    const clients = await Promise.all(Array.from({length:live?3:12},(_,i)=>ui('overview-'+String(i).padStart(2,'0'))));
+    await Promise.all(clients.map((c,i)=>c.command('mark-document',(live ? i===1 : i>=4 && i<8) ? 'right' : 'left')));
+    const pending = call('pick',{theme:glassTheme,canvas:true});
+    await until(async () => {
+      try { await host.command('pick-many',String(child.pid),...clients.map(c=>c.caption)); return true; }
+      catch (error) {
+        if (/picker-not-found|fixture-row-not-found/.test(error.message)) return false;
+        throw error;
+      }
+    },'pick overview clients',20000);
+    const {windows} = await pending;
+    assert.equal(windows.length,clients.length);
+    const ids=clients.map(client=>windows.find(w=>w.title===client.caption).objectId);
+    const field=await ui('background');
+    await field.command('guard-field');
+    await field.command('expose-for-drag');
+    await host.command('mark-document','host');
+    await host.command('host-box','268','163','1000','710');
+    await host.command('expose-for-drag');
+    await host.command('click-caption');
+    await call('watchDrops',{enabled:true,theme:glassTheme});
+    await call('watchZoom',{enabled:true,rect:{x:0,y:58,width:980,height:589}});
+    const sync = async (dy,moving) => {
+      const items=ids.map((objectId,i)=>{
+        const x=22+(i%4)*235;
+        if (live) {
+          const y=275+(i===1?dy:0);
+          const rect={x,y,width:190,height:139};
+          return {objectId,rect,clip:rect,occlusions:[],controls:{x:x+56,y:y+2,width:132,height:28},
+            content:{width:190,height:139},outline:i===1?2:0,radius:4,caption:true,mirror:false,moving:moving && i===1};
+        }
+        const y=86+Math.floor(i/4)*189+dy;
+        const top=Math.max(y,58), bottom=Math.min(y+139,647);
+        return {objectId,rect:{x,y,width:190,height:139},clip:{x,y:top,width:190,height:bottom-top},
+          occlusions:[{x:x+110,y:y+3,width:76,height:18,radius:2}],
+          content:{width:380,height:278},outline:2,radius:4,caption:true,mirror:true,moving};
+      });
+      const state=await call('syncCanvas',{clientRelative:true,items});
+      assert.deepEqual(state.unavailable,[]);
+      assert.deepEqual(state.placeholders,[]);
+      assert.equal(state.outlines.length,live?1:clients.length);
+      if (live) assert.deepEqual(state.mirrored,[]);
+    };
+    await sync(0,false);
+    await delay(300);
+    await host.command('sample-batch',live?'live':'overview');
+    try {
+      for (let i=0;i<=72;i++) {
+        await sync(Math.round(84*Math.sin(Math.PI*i/18)),true);
+        await delay(15);
+      }
+      // Release and grab the middle window repeatedly. Its two neighbors
+      // must stay visible as the compositor changes destination coordinates.
+      if (live) for (let i=0;i<16;i++) {
+        const dy=i%2?12:-12;
+        await sync(dy,true);
+        await delay(24);
+        await sync(dy,false);
+        await delay(24);
+      }
+      await sync(0,false);
+      await delay(120);
+    } finally {
+      await host.command('end-batch');
+    }
+    const rows=(await until(()=>readFile(path.join(host.dir,'batch.csv'),'utf8'),'overview frames'))
+      .trim().split(/\r?\n/).map(line=>line.split(',').map(Number));
+    const positions=new Set(rows.map(r=>r[1])).size;
+    const summary={frames:rows.length,positions,leaks:rows.filter(r=>r[3]>0).length,
+      brokenOutlines:rows.filter(r=>r[4]>0).length,missing:rows.filter(r=>r[1]<0 || r[2]<0).length,
+      missingNeighbors:rows.filter(r=>r[5]>0).length};
+    console.log(summary);
+    await writeFile(path.join(run,'results.json'),JSON.stringify(summary,null,2));
+    assert.ok(positions>8,'sampled a moving overview');
+    assert.equal(summary.missing,0,'every frame includes the center row');
+    assert.equal(summary.leaks,0,'no client or selection on the toolbar or below the canvas');
+    assert.equal(summary.brokenOutlines,0,'both edges of the selected row move with its contents');
+    assert.equal(summary.missingNeighbors,0,'stationary clients remain visible through every release');
+    await call('close');
+    return;
+  }
   if (process.argv.includes('--client-matrix')) {
     const {App,HWND,Title}=JSON.parse(process.env.MANGOO_TEST_WINDOW);
     assert.ok(App && Title && Number.isSafeInteger(HWND) && HWND>0);
@@ -76,11 +159,14 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
     await host.command('paint-guard',...toolbar);
     const result={app:App,before,width,height,frames:[]};
     const zoom=Math.min(.6,815/width,427/height);
-    for (const [name,l,t,scale] of [['live',22,84,1],['edge',-58,-37,1],['zoom',20,82,zoom],
-      ['smaller',109,122,zoom*.72],['restore',9,72,1]]) {
-      const rect={x:l,y:t,width:Math.round(width*scale),height:Math.round(height*scale)};
+    const phases=[['live',22,84,1],['edge',-58,-37,1],['zoom',20,82,zoom],
+      ['smaller',109,122,zoom*.72],['restore',9,72,1]];
+    if (process.argv.includes('--frame-cycle')) phases.push(['contained',24,78,1]);
+    for (const [name,l,t,scale] of phases) {
+      const content = name==='contained' ? {width:Math.min(width,840),height:Math.min(height,436)} : {width,height};
+      const rect={x:l,y:t,width:Math.round(content.width*scale),height:Math.round(content.height*scale)};
       const moving=scale!==1;
-      const item={objectId,rect,clip,content:{width,height},oversized:true,caption:true,mirror:moving,moving,radius:9,occlusions:[]};
+      const item={objectId,rect,clip,content,oversized:true,caption:true,mirror:moving,moving,radius:9,occlusions:[]};
       const start=Date.now();
       let passes=0;
       const r=await until(async()=>{
@@ -102,7 +188,9 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
       const paint=await samples();
       const colors=Number(paint.pop());
       assert.ok(colors>=4,App+' '+name+' must show content inside the window');
-      result.frames.push({name,mirror:moving,passes,time,overlap,unavailable:r.unavailable.length,placeholders:r.placeholders.length,body,paint,colors});
+      const policy=await frame(HWND);
+      if (name==='contained') assert.equal(policy.split(',')[0],before.split(',')[0],'visible system caption restored after clipping');
+      result.frames.push({name,mirror:moving,passes,time,policy,overlap,unavailable:r.unavailable.length,placeholders:r.placeholders.length,body,paint,colors});
       console.log(name,body,paint);
     }
     assert.equal((await call('release',{objectId})).results[0].state,'restored');
@@ -207,6 +295,7 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
     return;
   }
   const zoom = process.argv.includes('--zoom-motion');
+  const outline = zoom && process.argv.includes('--outline-motion');
   const peer = await ui('moving-peer');
   await target.command('mark-document','left');
   await peer.command('mark-document','right');
@@ -237,6 +326,7 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
     const width = Math.min(172, rect.width - 12);
     const occlusions = label ? [{x:Math.round((l+r-width)/2),y:b-35,width,height:26,radius:7}] : [];
     return {objectId,rect,controls,clip:rect,content:{width:400,height:230},occlusions,
+      outline:outline && (objectId===left || objectId===right) ? 2 : 0,
       waypoint:label ? '工作窗口 & Render' : undefined,
       radius:Math.round(10*z),caption:true,mirror:z!==1 || (!fixed && objectId===right),moving:z!==1};
   };
@@ -258,6 +348,7 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
     assert.deepEqual(result.unavailable,[]);
     assert.deepEqual(result.placeholders,[]);
     assert.deepEqual(result.miniatures,[right]);
+    if (outline) assert.deepEqual(result.outlines.slice().sort(),[left,right].sort());
     if (zoom) assert.equal(result.tracking,true);
     assert.deepEqual(result.projectedLabels.slice().sort(), zoom && z < .94 ? [left,right].sort() : [],
       'a roaming label is projected above each complete window');
@@ -325,7 +416,7 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
   await delay(510);
   if (fixed) atRest=(await fixed.state()).bounds;
   const name=zoom?'center':'host';
-  await host.command('sample-'+name,String(child.pid));
+  await host.command('sample-'+name,String(child.pid),outline?'outline':'plain');
   if (zoom) {
     await delay(125);
     // A wheel burst can arrive without a stationary projection frame.
@@ -347,6 +438,7 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
       await delay(85);
       if (fixed) assert.deepEqual((await fixed.state()).bounds,atRest,'pinned window keeps native geometry');
     }
+    await host.command('end-center');
   }
   const rows=(await until(()=>readFile(path.join(host.dir,name+'.csv'),'utf8'),'motion samples')).trim()
     .split(/\r?\n/).map(line=>line.split(',').map(Number));
@@ -368,7 +460,8 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
   const missingGlyphs=rows.filter(row=>row[9]<0 || row[10]<0).length;
   const duplicateStrips=zoom ? rows.filter(row=>row[11]!==0).length : undefined;
   const brokenMap=zoom ? rows.filter(row=>row[12]!==0).length : undefined;
-  const summary={sample:name,frames:rows.length,positions,bad,reversals,missingGlyphs,duplicateStrips,brokenMap,
+  const brokenOutlines=outline ? rows.filter(row=>row[13]!==0).length : undefined;
+  const summary={sample:name,frames:rows.length,positions,bad,reversals,missingGlyphs,duplicateStrips,brokenMap,brokenOutlines,
     stripError:zoom ? undefined : stripError,glyphError,max:Math.max(...departures),
     wrong:departures.filter(d=>d>1).length,settled:departures.at(-1)};
   console.log(summary);
@@ -387,6 +480,7 @@ export async function verifyCanvasMotion({host,target,session,pick,pickChoice,ui
     assert.ok(glyphError<=3,'scaled glyphs follow the top right of each document');
     assert.equal(duplicateStrips,0,'the previous caption has left its original position');
     assert.equal(brokenMap,0,'the four viewport edges and moving miniature match the document on every frame');
+    if (outline) assert.equal(brokenOutlines,0,'the selection touches both sides of each document throughout the move');
     assert.ok(peak>301 && rows.at(-1)[1]===65,'zoom out and return to the original position');
     assert.equal(reversals,0,'all four edges move monotonically within each half of the zoom');
   }

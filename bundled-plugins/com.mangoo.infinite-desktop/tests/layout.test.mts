@@ -13,6 +13,7 @@ import {
   heads,
   indexCards,
   initialWindowSize,
+  intersects,
   makeCard,
   members,
   parseDocument,
@@ -34,7 +35,33 @@ import {
 import { DesktopStore } from "../src/web/store.ts";
 import { alignSelection, packBundle } from "../src/web/align.ts";
 import { pairFrames, windowFrame } from "../src/web/presentation.ts";
+import { mapDimensions } from "../src/web/mapProjection.ts";
 import type { InfiniteDesktopBridge } from "../src/web/bridge.ts";
+
+test("a full picker batch fits beside the minimap at all four corners", () => {
+  const cards = Array.from({ length: 100 }, (_, i) => ({
+    ...makeCard("window", "Editor " + i, { x: i % 10 * 1420, y: Math.floor(i / 10) * 814 }),
+    width: 1390, height: 790
+  }));
+  for (const size of [{ width: 1438, height: 868 }, { width: 940, height: 600 }]) {
+    const map = mapDimensions(size);
+    const placed = placeWindows(cards, [], size, { x: 0, y: 0 }, true, true);
+    for (const corner of ["top-left", "top-right", "bottom-left", "bottom-right"] as const) {
+      const view = overviewView(placed, size, 1, corner);
+      assert.ok((placed[1].x - placed[0].x - placed[0].width) * view.zoom >= 5);
+      assert.ok((placed[10].y - placed[0].y - placed[0].height) * view.zoom >= 5);
+      const bounds = { ...map, x: corner.endsWith("left") ? 14 : size.width - map.width - 14,
+        y: corner.startsWith("top") ? 12 : size.height - map.height - 12 };
+      for (const c of placed) {
+        const rect = { ...screen(view, c), width: c.width * view.zoom, height: c.height * view.zoom };
+        assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= size.width && rect.y + rect.height <= size.height);
+        assert.ok(!intersects(bounds, rect));
+      }
+    }
+    const row = cards.slice(0, 4);
+    assert.deepEqual(overviewView(row, size, 1, "top-right"), overviewView(row, size));
+  }
+});
 
 test("fitting a tall group keeps the entire menu above its topmost member inside the canvas", () => {
   const group = [0, 1].map(i => ({ ...makeCard("window", "Editor", { x: 40, y: i * 1060 }), bundle: "tools", height: 1010 }));
@@ -71,7 +98,7 @@ test("new windows retain a usable canvas size even when added from a compact hos
   assert.deepEqual(initialWindowSize(viewport, { width: 160, height: 80 }), { width: 1080, height: 720 });
   const compact = { width: 640, height: 420 };
   const size = initialWindowSize(compact, viewport);
-  assert.deepEqual(size, { width: 960, height: 640 });
+  assert.deepEqual(size, { width: 592, height: 372 });
   const card = { ...windows()[0], ...size };
   const view = revealWindows([card], [], { x: 0, y: 0, zoom: 1 }, compact);
   assert.ok(card.width * view.zoom <= compact.width - 48 && card.height * view.zoom <= compact.height - 48);

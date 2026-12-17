@@ -241,7 +241,7 @@ class Server : ApplicationContext
         if (current == r) return true;
         return Win.SetWindowPos(workspace.Host, IntPtr.Zero, r.X, r.Y, r.Width, r.Height, 0x0214) && HostBounds() == r;
     }
-    void Stop(long? id, bool minimize = false, bool restoreHost = false)
+    async void Stop(long? id, bool minimize = false, bool restoreHost = false)
     {
         if (closed)
             return;
@@ -254,6 +254,8 @@ class Server : ApplicationContext
             closeChooser();
         try
         {
+            var work = workspace.EnrollmentWork;
+            if (work != null) await work;
             // An expired session, a lost host or EOF always gets ordinary recovery.
             bool switching = minimize && StopwatchDeadline.Now < Interlocked.Read(ref expires)
                              && Win.IsWindow(workspace.Host) && Win.DesktopReady();
@@ -273,13 +275,13 @@ class Server : ApplicationContext
             ExitThread();
         }
     }
-    void Select(long id, bool drag, PickerTheme theme, bool canvas, HashSet<string> layoutKeys)
+    async Task Select(long id, bool drag, PickerTheme theme, bool canvas, HashSet<string> layoutKeys)
     {
         if (closeChooser != null)
             throw new InvalidOperationException("picker-open");
-        using (var lifetime = new PickerLifetime()) SelectWindows(id, drag, lifetime, theme, canvas, layoutKeys);
+        using (var lifetime = new PickerLifetime()) await SelectWindows(id, drag, lifetime, theme, canvas, layoutKeys);
     }
-    void SelectWindows(long id, bool drag, PickerLifetime lifetime, PickerTheme theme, bool canvas, HashSet<string> layoutKeys)
+    async Task SelectWindows(long id, bool drag, PickerLifetime lifetime, PickerTheme theme, bool canvas, HashSet<string> layoutKeys)
     {
         Placement baseline = new Placement();
         Rectangle frame = Rectangle.Empty;
@@ -320,6 +322,13 @@ class Server : ApplicationContext
             var picked = picker.ShowFor(workspace) == true ? picker.Selected : new List<Candidate>();
             if (closed)
                 return;
+            if (canvas && !drag && picked.Count != 0)
+            {
+                closeChooser = delegate {};
+                var windows = await workspace.CollectCanvas(picked, lifetime, picker.AllowPreview, false);
+                if (!closed) Send(new { id, ok = true, result = new { windows, unavailable = picked.Count - windows.Length } });
+                return;
+            }
             var objects = new List<object>();
             int unavailable = 0;
             foreach (var c in picked)
@@ -366,22 +375,20 @@ class Server : ApplicationContext
         }
         finally { closeChooser = null; }
     }
-    object Reconnect(HashSet<string> layoutKeys)
+    async Task<object> Reconnect(HashSet<string> layoutKeys)
     {
         if (closeChooser != null) throw new InvalidOperationException("picker-open");
         workspace.KeepSavedInstances(layoutKeys);
-        var windows = new List<object>();
-        using (var lifetime = new PickerLifetime())
+        closeChooser = delegate {};
+        try
         {
-            foreach (var c in workspace.SavedChoices(layoutKeys).Where(c => c.InSavedLayout))
+            using (var lifetime = new PickerLifetime())
             {
-                if (!workspace.Permitted()) break;
-                if (!lifetime.Continuous(c)) continue;
-                try { windows.Add(workspace.Rejoin(c)); }
-                catch (InvalidOperationException) { /* A closed or busy instance stays disconnected. */ }
+                var saved = workspace.SavedChoices(layoutKeys).Where(c => c.InSavedLayout).ToList();
+                return new { windows = await workspace.CollectCanvas(saved, lifetime, false, true) };
             }
         }
-        return new { windows = windows };
+        finally { closeChooser = null; }
     }
     static int Radius(Dictionary<string, object> row)
     {
@@ -411,6 +418,7 @@ class Server : ApplicationContext
             }
             var item = new CanvasItem { Id = row["objectId"] as string, Rect = rect,
                                        Controls = controls, Radius = Radius(row),
+                                       Outline = !thumbnails && row.ContainsKey("outline") ? Math.Max(0, Math.Min(12, Number(row, "outline"))) : 0,
                                        HoleRadii = occlusions.Cast<Dictionary<string, object>>().Select(Radius).ToArray(),
                                        Moving = row.ContainsKey("moving") && true.Equals(row["moving"]),
                                        Minimap = thumbnails && row.ContainsKey("minimap") && true.Equals(row["minimap"]),
@@ -440,6 +448,15 @@ class Server : ApplicationContext
                 if (label.Height >= 10 && label.Height <= 160 && label.Width <= 1024 && label.Width >= label.Height - 2 &&
                     rect.Contains(label) && item.Clip.Contains(label) && !controls.IntersectsWith(label) &&
                     !holes.Take(last).Any(label.IntersectsWith)) item.Waypoint = (string)waypoint;
+            }
+            if (item.Waypoint != null) --last;
+            if (!thumbnails && item.Caption && item.Mirror && !item.Maximized && controls.IsEmpty && last >= 0 &&
+                row.ContainsKey("overviewControls") && true.Equals(row["overviewControls"]))
+            {
+                var strip = holes[last];
+                if (strip.Width <= 1600 && strip.Height <= 480 && strip.Width >= strip.Height &&
+                    rect.Contains(strip) && item.Clip.Contains(strip) &&
+                    !holes.Where((hole, i) => i != last).Any(strip.IntersectsWith)) item.Strip = strip;
             }
             items.Add(item);
         }
@@ -551,9 +568,9 @@ class Server : ApplicationContext
                     foreach (var key in keys.OfType<string>().Take(4096))
                         if (key.Length == 64) layoutKeys.Add(key);
                 if (op == "reconnect")
-                    Send(new { id, ok = true, result = Reconnect(layoutKeys) });
+                    Send(new { id, ok = true, result = await Reconnect(layoutKeys) });
                 else
-                    Select(id, op == "drag", PickerTheme.FromRequest(request), request.ContainsKey("canvas") && true.Equals(request["canvas"]), layoutKeys);
+                    await Select(id, op == "drag", PickerTheme.FromRequest(request), request.ContainsKey("canvas") && true.Equals(request["canvas"]), layoutKeys);
                 return;
             }
             if (op == "targetIcon")
@@ -578,6 +595,8 @@ class Server : ApplicationContext
                 result = new { results = new[] { workspace.Release(request["objectId"] as string) } };
             else if (op == "windowTarget")
                 result = new { target = await workspace.WindowTarget(workspace.Find(request["objectId"] as string)) };
+            else if (op == "collectedTargets")
+                result = new { windows = await workspace.CollectedTargets(((System.Collections.IList)request["objectIds"]).OfType<string>()) };
             else if (op == "launch")
                 result = new { window = await workspace.Launch(request["kind"] as string, request["path"] as string,
                     groupWindow: request.ContainsKey("groupWindow") && true.Equals(request["groupWindow"])) };
@@ -610,12 +629,15 @@ class Server : ApplicationContext
             }
             else if (op == "finishHostMove")
             {
-                result = new { moved = StopwatchDeadline.Now - received < 48 && workspace.FinishHostMove() };
+                bool fresh = StopwatchDeadline.Now - received < 150;
+                bool moved = fresh && workspace.FinishHostMove();
                 object ended;
-                if (request.TryGetValue("ended", out ended) && true.Equals(ended)) workspace.EndHostDrag();
+                if (request.TryGetValue("ended", out ended) && true.Equals(ended))
+                    moved |= workspace.EndHostDrag(fresh && request.ContainsKey("rect") ? ReadRect(request) : (Rectangle?)null);
+                result = new { moved };
             }
             else if (op == "moveHost")
-                result = new { moved = StopwatchDeadline.Now - received < 48 && await workspace.MoveHost(ReadRect(request)) };
+                result = new { moved = StopwatchDeadline.Now - received < 67 && await workspace.MoveHost(ReadRect(request)) };
             else if (op == "pair")
             {
                 var items = request["items"] as System.Collections.IList;

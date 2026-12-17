@@ -85,6 +85,11 @@ function measure(canvas: HTMLElement, mirror: boolean, modal: boolean, panels: H
     if (card.dataset.screenFixed) fixedLayers.push(bounds);
     else if (prepare && !card.dataset.hosted && card.dataset.mediaKind !== "video")
       prepare.include(card, bounds, viewport, above);
+    const buttons = modal ? null : card.querySelector<HTMLElement>("[data-caption-controls]");
+    // Reserve the real canvas controls in a dense overview. A separate acrylic
+    // HWND for every miniature would serialize the entire desktop on each pan.
+    const overview = buttons?.dataset.captionControls === "overview" && rounded(buttons);
+    if (overview) above.push(overview);
     const guide = card.querySelector(".infd-waypoint");
     const label = guide && rounded(guide);
     if (label) above.push(label);
@@ -105,15 +110,17 @@ function measure(canvas: HTMLElement, mirror: boolean, modal: boolean, panels: H
       const clip = intersection(rect, viewport);
       if (clip) {
         const fixed = !!card.dataset.screenFixed;
-        const controls = modal ? undefined : card.querySelector<HTMLElement>("[data-caption-controls]")?.getBoundingClientRect();
+        const controls = overview ? undefined : buttons?.getBoundingClientRect();
         const occlusions = cuts(above, clip);
         if (!bearingMask && bearings.length) bearingMask = occlusions.some(r => bearings.includes(r));
         const selectionMark = selection && occlusions.at(-1) === selection && covers(clip, selection) &&
           (!controls || !intersection(controls, selection)) || undefined;
+        const waypoint = label && occlusions.at(selectionMark ? -2 : -1) === label ? guide.querySelector("span")?.textContent ?? "" : undefined;
+        const overviewControls = overview && occlusions.at(-1 - Number(!!selectionMark) - Number(waypoint !== undefined)) === overview || undefined;
         const radius = bounds.radius;
         if (!occlusions.some(r => covers(r, clip))) items.push({ id: slot.dataset.windowSlot, rect, clip, occlusions, radius,
-          selectionMark,
-          waypoint: label && occlusions.at(selectionMark ? -2 : -1) === label ? guide.querySelector("span")?.textContent ?? "" : undefined,
+          selected: card.dataset.selected === "true" && !card.dataset.maximized && !modal || undefined, selectionMark,
+          waypoint, overviewControls,
           controls: controls?.width && controls.height ? rectangle(controls) : undefined,
           moving: (!fixed && (!!canvas.dataset.navigating || !!canvas.dataset.win)) || !!card.dataset.moving,
           oversized: rect.width > viewport.width + .5 || rect.height > viewport.height + .5 || undefined,
@@ -145,7 +152,7 @@ export function useWindowSurfaces(bridge: InfiniteDesktopBridge, canvas: RefObje
   enabled: boolean, hasWindows: boolean, mirror: boolean, focus: { id: string; preserveSize?: boolean } | null, report: (message: string) => void) {
   const [surfaces, setSurfaces] = useState(() => ({
     unavailable: [] as string[], mirrored: [] as string[], placeholders: [] as string[], miniatures: [] as string[],
-    projectedMarks: [] as string[], projectedLabels: [] as string[]
+    projectedMarks: [] as string[], projectedLabels: [] as string[], projectedStrips: [] as string[], outlines: [] as string[]
   }));
   const refresh = useRef<(() => void) | undefined>();
   const [retainBearings, setRetainBearings] = useState(false);
@@ -342,11 +349,13 @@ export function useWindowSurfaces(bridge: InfiniteDesktopBridge, canvas: RefObje
             previous = undefined;
             schedule();
           }, 32);
-          const { unavailable, mirrored = [], placeholders = [], miniatures = [], projectedMarks = [], projectedLabels = [] } = result;
+          const { unavailable, mirrored = [], placeholders = [], miniatures = [], projectedMarks = [], projectedLabels = [],
+            projectedStrips = [], outlines = [] } = result;
           setSurfaces(current => sameIds(current.unavailable, unavailable) && sameIds(current.mirrored, mirrored) &&
             sameIds(current.placeholders, placeholders) && sameIds(current.miniatures, miniatures) &&
-            sameIds(current.projectedMarks, projectedMarks) && sameIds(current.projectedLabels, projectedLabels)
-            ? current : { unavailable, mirrored, placeholders, miniatures, projectedMarks, projectedLabels });
+            sameIds(current.projectedMarks, projectedMarks) && sameIds(current.projectedLabels, projectedLabels) &&
+            sameIds(current.projectedStrips, projectedStrips) && sameIds(current.outlines, outlines)
+            ? current : { unavailable, mirrored, placeholders, miniatures, projectedMarks, projectedLabels, projectedStrips, outlines });
         }
         if (!disposed && !dirty && shouldFocus && !result.pending?.includes(request.id) &&
           readyForInput() && wanted.current === request && active.current && !document.hidden &&

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { world, zoomAt, ZOOM_MAX, ZOOM_MIN } from "../src/web/layout.ts";
 import { SurfaceFrames } from "../src/web/surfaceFrames.ts";
-import { cameraFrame, displayView, dotLayers, jumpDuration, releasedView, wheelNavigation, wheelTarget } from "../src/web/zoomMotion.ts";
+import { cameraFrame, displayView, dotLayers, jumpDuration, releasedView, wheelScroll, wheelTarget } from "../src/web/zoomMotion.ts";
 
 test("a delayed compositor acknowledgement resumes only the most recent camera tick", t => {
   let sequence = 0;
@@ -44,11 +44,11 @@ test("a delayed compositor acknowledgement resumes only the most recent camera t
   assert.deepEqual(ticks, [20]);
 });
 
-test("wheel navigation preserves detents and accumulates fine trackpad motion without skipping windows", () => {
-  const step = wheelNavigation();
-  assert.deepEqual([step(100, 0), step(100, 10), step(-120, 11)], [1, 1, -1]);
-  assert.deepEqual([step(17, 250), step(15, 260), step(15, 270), step(25, 290)], [0, 0, 1, 0]);
-  assert.deepEqual([step(-15, 445), step(-20, 690), step(-25, 704)], [0, 0, -1]);
+test("wheel scrolling keeps fine vertical deltas and honors horizontal input once", () => {
+  assert.deepEqual(wheelScroll(0, -1.25, false), { x: 0, y: -1.25 });
+  assert.deepEqual(wheelScroll(.25, 8, false), { x: .25, y: 8 });
+  assert.deepEqual(wheelScroll(0, 73, true), { x: 73, y: 0 });
+  assert.deepEqual(wheelScroll(73, 0, true), { x: 73, y: 0 });
 });
 
 const size = { width: 1501, height: 903 };

@@ -14,7 +14,7 @@ import { flushSync } from "react-dom";
 import { IdentityArtwork, LiquidGlassButton, LiquidGlassSurface, QuietButton, icons, type AppIcon } from "@mangoo/web/plugin-host";
 import { Minimap } from "./Minimap.tsx";
 import { WindowDock } from "./WindowDock.tsx";
-import { bearingPanels, groupHeaderSlot, offscreenTargets, waypointLayout } from "./spatial.ts";
+import { bearingPanels, groupHeaderSlot, offscreenTargets, waypointLayout, waypointName } from "./spatial.ts";
 import { MediaContent, useMediaDrop } from "./mediaView.tsx";
 import { libraryTransfer } from "./mediaDrop.ts";
 import type { MediaItem } from "./media.ts";
@@ -24,7 +24,7 @@ import { useWindowSurfaces } from "./useWindowSurfaces.ts";
 import { SurfaceFrames } from "./surfaceFrames.ts";
 import { launchKey } from "./reconnect.ts";
 import { useCameraMotion, type CameraControls } from "./useCameraMotion.ts";
-import { displayView, dotLayers, wheelNavigation } from "./zoomMotion.ts";
+import { displayView, dotLayers, wheelScroll, WHEEL_IDLE_MS } from "./zoomMotion.ts";
 import type { CaptionInput, DesktopRect, InfiniteDesktopBridge, WindowChoice } from "./bridge.ts";
 import {
   arrange,
@@ -80,7 +80,6 @@ interface CanvasProps extends CameraControls {
   focusCard(card: Card): void;
   zoomToCard(card: Card): void;
   focusGroup(items: Card[]): void;
-  cycle(step: number): void;
   menuOpen: boolean;
   directions: boolean;
   findObject(minimizedFrom?: HTMLButtonElement): void;
@@ -394,7 +393,7 @@ export function Canvas(p: CanvasProps) {
     [dragging, setDragging] = useState(false),
     [spaceDown, setSpaceDown] = useState(false),
     [winDown, setWinDown] = useState(false),
-    [zooming, setZooming] = useState(false);
+    [scrolling, setScrolling] = useState(false);
   const tabDrag = useRef<string | null>(null),
     tileDrag = useRef<{ card: string; tile: string; marker?: HTMLElement } | null>(null);
   const releaseSpace = useCallback(() => {
@@ -440,7 +439,7 @@ export function Canvas(p: CanvasProps) {
     [cards, draft.cards, scene.cards]);
   const mirror = !p.maximizedId && (motion.scaling || Math.abs(view.zoom - 1) > 1e-6 || roaming || navigatingWithWin);
   const nativeSurfaces = !!p.bridge.syncWindows && p.bindings.size > 0;
-  const { unavailable, mirrored, placeholders, miniatures, projectedMarks, projectedLabels, refresh, retainBearings } =
+  const { unavailable, mirrored, placeholders, miniatures, projectedMarks, projectedLabels, projectedStrips, outlines, refresh, retainBearings } =
     useWindowSurfaces(p.bridge, canvasRef, frames, !p.disabled && !p.working, nativeSurfaces, mirror, p.focusRequest, p.error);
   const all = useMemo(() => heads(cards.filter(onCanvas)), [cards]);
   const fixedCards = useMemo(() => cards.filter(c => c.screenFixed && !c.collapsed), [cards]);
@@ -622,7 +621,13 @@ export function Canvas(p: CanvasProps) {
     const el = canvasRef.current;
     if (!el) return;
     let settled = 0;
-    const wheelStep = wheelNavigation();
+    let scrollPoint: Point | undefined;
+    const releaseScroll = () => {
+      if (!scrollPoint) return;
+      scrollPoint = undefined;
+      clearTimeout(settled);
+      setScrolling(false);
+    };
     const wheel = (e: WheelEvent) => {
       if (latest.current.maximizedId) return;
       const dock = (e.target as Element).closest<HTMLElement>(".infd-dock, .infd-dock-preview");
@@ -648,8 +653,12 @@ export function Canvas(p: CanvasProps) {
         return;
       }
       const hand = space.current;
-      if (!hand && !e.metaKey && (e.target as Element).closest(".infd-library-body")) return;
-      if (!hand && !e.metaKey) {
+      // Keep a wheel burst on its starting surface when a library or tile
+      // scrolls under a stationary pointer. A fresh gesture belongs to it.
+      const continuing = scrollPoint && Math.abs(e.clientX - scrollPoint.x) < 5 && Math.abs(e.clientY - scrollPoint.y) < 5;
+      if (!continuing && !hand && !e.metaKey) {
+        if (scrollPoint) releaseScroll();
+        if ((e.target as Element).closest(".infd-library-body")) return;
         if (tiles && tiles.scrollHeight > tiles.clientHeight) return;
         const tabs = (e.target as Element).closest<HTMLElement>(".infd-tabs");
         if (tabs && tabs.scrollWidth > tabs.clientWidth) {
@@ -666,20 +675,14 @@ export function Canvas(p: CanvasProps) {
           local(e.clientX, e.clientY), e.deltaY * amount, e.metaKey ? "Meta" : undefined);
         return;
       }
-      if (!e.shiftKey && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
-        const step = wheelStep(e.deltaY * amount, e.timeStamp);
-        if (step) latest.current.cycle(step);
-        return;
-      }
-      if (latest.current.bindings.size && !hand) {
-        // Hold native projection across a burst of wheel pans. Scale
-        // gestures have their own lifetime in useCameraMotion.
-        setZooming(true);
-        clearTimeout(settled);
-        settled = window.setTimeout(() => setZooming(false), 125);
-      }
-      wheelPan.current.x += e.deltaX * amount;
-      wheelPan.current.y += e.deltaY * amount;
+      if (continuing) e.stopPropagation();
+      scrollPoint = { x: e.clientX, y: e.clientY };
+      if (latest.current.bindings.size && !hand) setScrolling(true);
+      clearTimeout(settled);
+      settled = window.setTimeout(releaseScroll, WHEEL_IDLE_MS);
+      const delta = wheelScroll(e.deltaX * amount, e.deltaY * amount, e.shiftKey);
+      wheelPan.current.x += delta.x;
+      wheelPan.current.y += delta.y;
       frames.request("pan", () => {
         const v = camera.current, delta = wheelPan.current;
         wheelPan.current = { x: 0, y: 0 };
@@ -689,10 +692,12 @@ export function Canvas(p: CanvasProps) {
         motion.endDrag(camera.current);
       });
     };
-    el.addEventListener("wheel", wheel, { passive: false });
+    el.addEventListener("pointerdown", releaseScroll, true);
+    el.addEventListener("wheel", wheel, { passive: false, capture: true });
     return () => {
       clearTimeout(settled);
-      el.removeEventListener("wheel", wheel);
+      el.removeEventListener("pointerdown", releaseScroll, true);
+      el.removeEventListener("wheel", wheel, true);
     };
   }, [canvasRef]);
   p.captionInput.current = event => {
@@ -1084,7 +1089,7 @@ export function Canvas(p: CanvasProps) {
   const originX = Math.abs(view.x - origin.current.x) > 4096 ? Math.round(view.x / 4096) * 4096 : origin.current.x;
   const originY = Math.abs(view.y - origin.current.y) > 4096 ? Math.round(view.y / 4096) * 4096 : origin.current.y;
   useLayoutEffect(() => { origin.current = { x: originX, y: originY }; }, [originX, originY]);
-  const navigating = !!draft.view || zooming || motion.animating;
+  const navigating = !!draft.view || scrolling || motion.animating;
   const outside = !p.disabled && !p.working && !maximized && !roaming && !dragging && !navigating && !draft.rect &&
     all.length > 0 && !fixedCards.length && !visible.some(c => intersects(rectOf(c), clip));
   const namesRequested = navigatingWithWin && !maximized && view.zoom < .94;
@@ -1116,6 +1121,7 @@ export function Canvas(p: CanvasProps) {
     const blocked = choice && placeholders.includes(choice.id);
     const inMotion = hosted && moving?.has(c);
     const caption = hosted && !fallback ? choice?.caption : undefined;
+    const overviewControls = caption && p.bindings.size > 8 && zoom < .6 && !blocked;
     const resizing = inMotion && gesture.current?.mode === "resize";
     const projectMove = inMotion && (!caption || resizing);
     const projected = hosted && !fallback && ((!fixed && mirror) || projectMove || mirrored.includes(choice!.id));
@@ -1137,6 +1143,7 @@ export function Canvas(p: CanvasProps) {
     // Keep a usable hit target even in an overview. Only the invisible
     // edges compensate for zoom, never the application or its title.
     const handleScale = screenControls || zoom >= 1 ? undefined : Math.max(1, Math.round(2 / zoom) / 2);
+    const strip = caption && captionPlacement(caption, bounds, clip, zoom, !!tabs.length, badge + 2 * inset);
     const more = <IconButton label={"更多操作 · " + c.name}
       icon={compact ? c.stack ? icons.Layers : Icon : icons.MoreHorizontal} disabled={p.disabled} action={(el) => {
       if (!indicators.has(c.id)) p.select([c.id]);
@@ -1167,6 +1174,8 @@ export function Canvas(p: CanvasProps) {
         data-kind={c.kind}
         data-media-kind={c.media?.kind}
         data-selected={indicators.has(c.id)}
+        data-native-outline={hosted && outlines.includes(choice.id) || undefined}
+        data-native-surface={hosted && !blocked && !fallback && mirrored.includes(choice.id) || undefined}
         data-compact={compact || undefined}
         data-collapsed={c.collapsed || undefined}
         data-current={indicators.has(c.id) && selected.at(-1) === c.id}
@@ -1282,8 +1291,10 @@ export function Canvas(p: CanvasProps) {
             ) : (
               <strong className="infd-window-grip" title={c.name}>{caption ? null : c.name}</strong>
             )}
-            {caption ? <div data-caption-controls={blocked ? "fallback" : "native"}
-              style={captionPlacement(caption, bounds, clip, zoom, !!tabs.length)}>
+            {caption ? <div data-caption-controls={blocked ? "fallback" : overviewControls ? "overview" : "native"}
+              data-projected-strip={overviewControls && choice && projectedStrips.includes(choice.id) || undefined}
+              style={overviewControls && strip ? { ...strip, width: strip.width * zoom, height: strip.height * zoom,
+                borderRadius: 2, transformOrigin: "top right", transform: `scale(${1 / zoom})` } : strip}>
               {controls}
             </div> : controls}
           </header>}
@@ -1390,7 +1401,7 @@ export function Canvas(p: CanvasProps) {
                     {c.target?.detail && <small title={c.target.detail}>{c.target.detail}</small>}
                   </> : <>
                     <FoldedIcon card={c} choice={choice} bridge={p.bridge} />
-                    {(roaming || zooming || blocked) && !!choice && <small>{c.app || c.name}</small>}
+                    {(roaming || scrolling || blocked) && !!choice && <small>{c.app || c.name}</small>}
                     {blocked && !fallback && <small>暂不可预览 · Win + 左键进入</small>}
                     {(!choice || fallback) && (!restart || launching) && <small>
                       {c.app && c.app !== c.name && <span>{c.app} · </span>}
@@ -1418,7 +1429,7 @@ export function Canvas(p: CanvasProps) {
             opacity: projected && choice && projectedLabels.includes(choice.id) ? 0 : undefined,
             transform: `translate(-50%, -50%) scale(${1 / zoom})`, maxWidth: guide.width }}>
           <FoldedIcon card={c} choice={choice} bridge={p.bridge} size={shortSide < 48 ? 14 : 18} />
-          {guide.width >= 86 && <span>{c.name}</span>}
+          {guide.width >= 86 && <span>{waypointName(c.name)}</span>}
         </span>}
         {badge > 0 &&
           <span className="infd-selection-mark" role="img" aria-label="已选中"

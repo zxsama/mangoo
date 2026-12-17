@@ -39,7 +39,12 @@ const bridge = {
   },
   pickWindows: async (layoutKeys) => {
     fixture.layoutKeys = layoutKeys;
+    if (fixture.waitForPick) await new Promise(resolve => { fixture.finishPick = resolve; });
     return fixture.choices;
+  },
+  collectedTargets: async ids => {
+    fixture.pendingTargets = ids;
+    return new Promise(resolve => { fixture.finishTargets = resolve; });
   },
   receiveWindow: async () => fixture.received,
   pickTarget: async (kind) => {
@@ -130,7 +135,6 @@ if (mode === "surfaces" || mode === "restore" || mode === "composite" || mode ==
     if (fixture.present) await fixture.present(items, fixture.thumbnails);
     const pending = items.filter(item => item.id === fixture.pendingWindow).map(item => item.id);
     const mirrored = items.filter(item => item.mirror || pending.includes(item.id) || fixture.forceMirror === item.id).map(item => item.id);
-    fixture.forceMirror = null;
     const placeholders = mirrored.filter(id => id === fixture.blockedPreview);
     return { unavailable: fixture.unavailable, mirrored, pending, placeholders, miniatures: fixture.visiblePreviews,
       panning: !!(fixture.panSupported && pan && !pan.markerOnly),

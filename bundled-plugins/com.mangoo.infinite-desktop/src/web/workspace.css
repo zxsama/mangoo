@@ -128,9 +128,12 @@
 .infd-canvas[data-win][data-dragging="true"] :is(.infd-world, .infd-card) {
   cursor: grabbing;
 }
-.infd-card.liquid-glass[data-selected="true"]:not([data-maximized]) {
+.infd-card.liquid-glass[data-selected="true"]:not([data-hosted], [data-maximized]) {
   --glass-border-current: var(--accent);
   box-shadow: 0 0 calc(var(--infd-halo) * 5) calc(var(--infd-halo) * 1.7) rgb(var(--accent-rgb) / .82);
+}
+.infd-card.liquid-glass[data-hosted][data-selected="true"]:not([data-maximized], [data-native-outline]) {
+  box-shadow: 0 0 0 calc(var(--infd-halo) * 2) var(--accent);
 }
 .infd-bundle {
   position: absolute;
@@ -481,6 +484,9 @@
 .infd-card[data-native-caption] .infd-card-content {
   position: relative;
 }
+.infd-card[data-native-caption][data-stacked="false"] > .infd-card-content {
+  container-type: normal;
+}
 .infd-canvas .infd-card[data-native-caption][data-stacked="false"] .infd-card-content > .infd-card-tools {
   position: absolute;
   inset: 0 0 auto;
@@ -514,8 +520,16 @@
 }
 /* The native strip travels with the document. Keep its DOM hit targets
    measurable without painting a second set of glyphs during motion. */
-.infd-card [data-caption-controls="native"] {
+.infd-card [data-caption-controls="native"],
+.infd-card [data-projected-strip],
+.infd-card:not([data-native-surface]) [data-caption-controls="overview"] {
+  --infd-caption-icon: none;
+  container-type: normal;
+  backdrop-filter: none;
   opacity: 0;
+}
+.infd-card [data-caption-controls="overview"] {
+  background: var(--glass-control);
 }
 .infd-card [data-caption-controls] .infd-button {
   flex: 1;
@@ -525,6 +539,7 @@
   color: inherit;
 }
 .infd-card [data-caption-controls] .infd-button svg {
+  display: var(--infd-caption-icon, block);
   width: min(50cqh, 14cqw);
   height: min(50cqh, 14cqw);
 }

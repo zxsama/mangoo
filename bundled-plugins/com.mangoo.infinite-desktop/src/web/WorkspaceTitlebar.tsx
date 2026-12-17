@@ -29,6 +29,7 @@ interface Props {
   canCycle: boolean;
   ready: boolean;
   busy: boolean;
+  collecting: boolean;
   working: boolean;
   canPair: boolean;
   enterPair(): void;
@@ -93,7 +94,8 @@ export function WorkspaceTitlebar(p: Props) {
   const disabled = !p.ready || p.busy;
   const layout = p.layoutName ? "工作区 · " + p.layoutName : "工作区";
   const command = (menu: CommandMenu) => ({
-    active: p.menu === menu, popup: menu === "locate" ? "dialog" as const : "menu" as const, disabled,
+    active: p.menu === menu, popup: menu === "locate" ? "dialog" as const : "menu" as const,
+    disabled: disabled || (menu === "layouts" && p.collecting),
     onClick: (button: HTMLButtonElement) => p.openMenu(menu, button)
   });
   return createPortal(
@@ -105,9 +107,9 @@ export function WorkspaceTitlebar(p: Props) {
           <icons.ChevronDown aria-hidden="true" size={11} className="infd-command-caret" />
         </Tool>
         <span className="shell-titlebar-utility-separator" aria-hidden="true" />
-        <Tool label="收纳窗口" hint="选择 Windows 中已打开的窗口 (Ctrl+O)" shortcut="Control+O" icon={icons.Inbox}
-          popup="dialog" onClick={p.collectWindows} disabled={disabled}>
-          <span className="infd-command-caption infd-compact-caption">收纳窗口</span>
+        <Tool label="收纳窗口" hint={p.collecting ? "正在收纳窗口" : "选择 Windows 中已打开的窗口 (Ctrl+O)"} shortcut="Control+O" icon={icons.Inbox}
+          popup="dialog" onClick={p.collectWindows} disabled={disabled || p.collecting}>
+          <span className="infd-command-caption infd-compact-caption">{p.collecting ? "收纳中…" : "收纳窗口"}</span>
         </Tool>
         <Tool label="自动收录" hint={p.autoCollect ? "自动收录已开启 · 点击暂停收录新窗口" : "自动收录已暂停 · 点击收录之后打开的窗口"}
           icon={p.autoCollect ? icons.Lightning : icons.Pause} pressed={p.autoCollect} active={p.autoCollect}
@@ -118,7 +120,7 @@ export function WorkspaceTitlebar(p: Props) {
           <icons.ChevronDown aria-hidden="true" size={11} className="infd-command-caret" />
         </Tool>
         <Tool label="排列" icon={icons.LayoutGrid} hint={p.selection > 1 ? `排列 · 已选 ${p.selection} 项` : undefined} {...command("arrange")}>
-          <span className="infd-command-caption infd-compact-caption">排列{p.selection > 1 && <span className="infd-selection-count">{p.selection > 99 ? "99+" : p.selection}</span>}</span>
+          <span className="infd-command-caption infd-compact-caption">排列{p.selection > 1 && <span className="infd-selection-count">{p.selection}</span>}</span>
           <icons.ChevronDown aria-hidden="true" size={11} className="infd-command-caret" />
         </Tool>
         {p.working ? <Tool label="返回画布" icon={icons.ArrowLeft} onClick={p.returnToCanvas} returnAction>

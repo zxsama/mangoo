@@ -6,8 +6,8 @@
 
 namespace {
 // Keep the exact physical rectangle returned by a cancelled WM_MOVING.
-// USER32 can replay it after capture ends, even though the host and its
-// surfaces have already been moved together by the desktop helper.
+// USER32 can replay it during the next move as well as on release, after
+// the host and its surfaces have already been moved together.
 struct Drag {
     RECT previous;
     bool armed;
@@ -17,8 +17,8 @@ struct Drag {
 bool IsReplay(HWND host, const RECT& before, const WINDOWPOS& next, RECT& now) {
     if ((next.flags & (SWP_NOMOVE | SWP_HIDEWINDOW)) || next.x != before.left || next.y != before.top)
         return false;
-    if (GetAsyncKeyState(VK_LBUTTON) < 0 || GetAsyncKeyState(VK_ESCAPE) < 0 ||
-        IsZoomed(host) || IsIconic(host) || !GetWindowRect(host, &now) || EqualRect(&now, &before))
+    if (GetAsyncKeyState(VK_ESCAPE) < 0 ||
+        IsZoomed(host) || IsIconic(host) || !GetWindowRect(host, &now))
         return false;
     const int width = before.right - before.left;
     const int height = before.bottom - before.top;
@@ -39,14 +39,18 @@ LRESULT CALLBACK Track(HWND host, UINT message, WPARAM w, LPARAM l, UINT_PTR id,
         drag->released = true;
         break;
     case WM_WINDOWPOSCHANGING:
-        if (drag->armed && drag->released && l) {
+        // Cross-thread placement can legitimately return to this same point.
+        if (drag->armed && l && (drag->released ? GetAsyncKeyState(VK_LBUTTON) >= 0 :
+            GetCapture() == host && InSendMessageEx(nullptr) == ISMEX_NOSEND)) {
             auto& next = *reinterpret_cast<WINDOWPOS*>(l);
             RECT now;
             if (IsReplay(host, drag->previous, next, now)) {
+                // Even a no-op can overwrite a concurrent batch between
+                // WM_WINDOWPOSCHANGING and WM_WINDOWPOSCHANGED.
                 next.x = now.left;
                 next.y = now.top;
                 next.flags |= SWP_NOMOVE;
-                drag->armed = false;
+                if (!EqualRect(&now, &drag->previous) || drag->released) drag->armed = false;
             }
         }
         break;
