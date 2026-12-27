@@ -16,6 +16,15 @@ export interface ImageEntry {
   cameraRaw?: boolean;
   /** The other half of a camera RAW+JPEG pair. */
   pairPath?: string;
+  /** Path relative to the opened root folder (used for recursive sorting and local web drops). */
+  relativePath?: string;
+  /** Browser-dropped File/Blob when running without the Desktop bridge. */
+  localFile?: Blob;
+}
+
+export interface SortEntriesOptions {
+  recursive?: boolean;
+  baseDirectory?: string | null;
 }
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -25,13 +34,54 @@ export function compareNames(left: string, right: string): number {
   return collator.compare(left, right) || (left < right ? -1 : left > right ? 1 : 0);
 }
 
+/**
+ * Natural relative-path ordering for recursive folder listings: compares
+ * ancestor directory segments first (keeping each folder's images grouped
+ * together before its subfolders), then compares filenames naturally.
+ */
+export function compareRelativePaths(left: string, right: string): number {
+  const leftParts = left.split(/[\\/]+/).filter(Boolean);
+  const rightParts = right.split(/[\\/]+/).filter(Boolean);
+  const leftDirs = leftParts.slice(0, -1);
+  const rightDirs = rightParts.slice(0, -1);
+  const shared = Math.min(leftDirs.length, rightDirs.length);
+  for (let index = 0; index < shared; index += 1) {
+    const order = compareNames(leftDirs[index], rightDirs[index]);
+    if (order !== 0) return order;
+  }
+  if (leftDirs.length !== rightDirs.length) return leftDirs.length - rightDirs.length;
+  return compareNames(leftParts[leftParts.length - 1] ?? left, rightParts[rightParts.length - 1] ?? right);
+}
+
+function relativeSortKey(entry: ImageEntry, baseDirectory?: string | null): string {
+  if (entry.relativePath) return entry.relativePath;
+  if (baseDirectory) {
+    const trimmedBase = baseDirectory.replace(/[\\/]+$/, "");
+    const windowsLike = /^[a-zA-Z]:[\\/]|^\\\\/.test(trimmedBase) || /^[a-zA-Z]:[\\/]|^\\\\/.test(entry.path);
+    const normalizedBase = windowsLike ? trimmedBase.replace(/\//g, "\\").toLowerCase() : trimmedBase;
+    const normalizedPath = windowsLike ? entry.path.replace(/\//g, "\\").toLowerCase() : entry.path;
+    const sep = windowsLike ? "\\" : "/";
+    if (normalizedPath.startsWith(`${normalizedBase}${sep}`)) {
+      return entry.path.slice(trimmedBase.length + 1);
+    }
+  }
+  return entry.path;
+}
+
 export function sortEntries(
   entries: readonly ImageEntry[],
   key: ImageSortKey,
-  direction: ImageSortDirection
+  direction: ImageSortDirection,
+  options?: SortEntriesOptions
 ): ImageEntry[] {
   const sign = direction === "asc" ? 1 : -1;
-  const byName = (a: ImageEntry, b: ImageEntry) => compareNames(a.name, b.name);
+  const recursive = Boolean(options?.recursive);
+  const baseDirectory = options?.baseDirectory ?? null;
+  const byName = recursive
+    ? (a: ImageEntry, b: ImageEntry) =>
+        compareRelativePaths(relativeSortKey(a, baseDirectory), relativeSortKey(b, baseDirectory))
+        || compareNames(a.name, b.name)
+    : (a: ImageEntry, b: ImageEntry) => compareNames(a.name, b.name);
   const compare = (a: ImageEntry, b: ImageEntry): number => {
     switch (key) {
       case "modified":

@@ -53,6 +53,26 @@ test("access policy admits only images directly inside folders the user opened",
   assert.equal(posix.allows("/fixtures/gallery/pictures/x.heic", extensions), false, "case-sensitive on Linux");
 });
 
+test("access policy admitFolderTree admits nested subtrees without leaking siblings or parents", () => {
+  const win = new ViewerAccessPolicy("win32");
+  win.admitFolderTree("C:\\Photos\\2025.05\\");
+  assert.equal(win.allows("C:\\Photos\\2025.05\\cover.jpg", extensions), true);
+  assert.equal(win.allows("C:\\Photos\\2025.05\\ch1\\page01.png", extensions), true);
+  assert.equal(win.allows("c:\\photos\\2025.05\\ch2\\sub\\page02.jpg", extensions), true);
+  assert.equal(win.allows("C:\\Photos\\2025.05\\ch1\\notes.txt", extensions), false, "non-image rejected");
+  assert.equal(win.allows("C:\\Photos\\2025.05_backup\\a.jpg", extensions), false, "sibling prefix rejected");
+  assert.equal(win.allows("C:\\Photos\\root.jpg", extensions), false, "parent rejected");
+  assert.equal(win.allows("C:\\Photos\\2025.05\\ch1\\..\\..\\secret.jpg", extensions), false, "traversal rejected");
+  win.clear();
+  assert.equal(win.allows("C:\\Photos\\2025.05\\ch1\\page01.png", extensions), false, "cleared with window");
+
+  const posix = new ViewerAccessPolicy("linux");
+  posix.admitFolderTree("/media/Books/Vol1");
+  assert.equal(posix.allows("/media/Books/Vol1/ch1/01.jpg", extensions), true);
+  assert.equal(posix.allows("/media/Books/Vol10/ch1/01.jpg", extensions), false, "sibling prefix rejected on POSIX");
+  assert.equal(posix.allows("/media/Books/vol1/ch1/01.jpg", extensions), false, "case-sensitive on POSIX");
+});
+
 test("desktop state parsing is defensive and restored windows stay visible", () => {
   assert.equal(parseDesktopState("not json").associationWanted, false);
   const state = parseDesktopState(JSON.stringify({

@@ -4,6 +4,7 @@ import test from "node:test";
 import { extensionOf, isAnimatedImageHeader, splitPath } from "../src/shared/formats.ts";
 import {
   compareNames,
+  compareRelativePaths,
   formatBytes,
   indexAfterRemoval,
   indexOfPath,
@@ -44,6 +45,39 @@ test("natural, case-insensitive ordering like a file manager", () => {
   const bySize = sortEntries([entry("a.jpg", 0, 30), entry("b.jpg", 0, 10)], "size", "asc");
   assert.deepEqual(bySize.map((item) => item.name), ["b.jpg", "a.jpg"]);
   assert.equal(indexOfPath(byDate, "c:/photos/C.JPG".replace("C.JPG", "c.jpg")), 2, "Windows paths compare case-insensitively");
+});
+
+test("recursive name sorting orders naturally by folder path then filename without interleaving", () => {
+  const mk = (rel: string): ImageEntry => ({
+    path: `C:\\Comics\\2025.05\\${rel.replace(/\//g, "\\")}`,
+    name: rel.split("/").pop()!,
+    ext: extensionOf(rel),
+    sizeBytes: 100,
+    modifiedAtMs: 0
+  });
+  const unsorted = [
+    mk("ch10/01.jpg"),
+    mk("ch2/img10.jpg"),
+    mk("ch2/img2.jpg"),
+    mk("ch1/02.jpg"),
+    mk("ch1/01.jpg"),
+    mk("cover.jpg"),
+    mk("ch1/extra/01.jpg")
+  ];
+  const sorted = sortEntries(unsorted, "name", "asc", { recursive: true, baseDirectory: "C:\\Comics\\2025.05" });
+  assert.deepEqual(
+    sorted.map((item) => item.path.slice("C:\\Comics\\2025.05\\".length).replace(/\\/g, "/")),
+    [
+      "cover.jpg",
+      "ch1/01.jpg",
+      "ch1/02.jpg",
+      "ch1/extra/01.jpg",
+      "ch2/img2.jpg",
+      "ch2/img10.jpg",
+      "ch10/01.jpg"
+    ]
+  );
+  assert.ok(compareRelativePaths("2025.05/ch2/10.jpg", "2025.05/ch10/1.jpg") < 0);
 });
 
 test("stepping wraps or clamps, removal keeps the position, prefetch is nearest-first", () => {

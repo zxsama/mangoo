@@ -1,8 +1,14 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { DampedMotionAxis, normalizeWheelDelta, type PreviewChannel, type PreviewRenderFilter } from "@mangoo/web/plugin-host";
 
 import type { ImageEntry } from "../shared/navigation.ts";
-import { ViewerImageCache, readyThumbnailUrl, thumbnailUrl, viewerViewportLongPx, type LoadedImage, type RawSource } from "./imageSource.ts";
+import { ViewerImageCache, isAbortError, isDetachedLoadedImage, readyThumbnailUrl, thumbnailUrl, viewerViewportLongPx, type LoadedImage, type RawSource } from "./imageSource.ts";
+import { resolveViewerChannelCssFilter } from "./ViewerStage.tsx";
+
+function prefersReducedMotion(): boolean {
+  return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+}
 
 /**
  * Comic / webtoon mode: every picture of the folder in ONE continuous
@@ -32,8 +38,11 @@ export interface ComicViewProps {
   zoom: number;
   gap: number;
   background: string;
+  renderFilter?: PreviewRenderFilter;
+  channel?: PreviewChannel;
+  premultiply?: boolean;
   onCurrentChange(index: number): void;
-  onZoom(next: number): void;
+  onZoom(next: number, commit?: boolean): void;
   onActivity(): void;
   /** Ask to scroll a picture to the top (set from outside). */
   jump: { index: number; token: number } | null;
@@ -55,6 +64,8 @@ const Page = memo(function Page({
   cache,
   animatedExtensions,
   rawSource,
+  renderFilter = "lanczos3",
+  channelCssFilter,
   urgent,
   aspect,
   onAspect
@@ -63,6 +74,8 @@ const Page = memo(function Page({
   cache: ViewerImageCache;
   animatedExtensions: readonly string[];
   rawSource: RawSource;
+  renderFilter?: PreviewRenderFilter;
+  channelCssFilter?: string;
   /** In (or right next to) the viewport: load before the read-ahead pages. */
   urgent: boolean;
   /** Height / width once known (decoded, else thumbnail); drives the box. */
@@ -88,6 +101,7 @@ const Page = memo(function Page({
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     started.current = null;
     const cached = cache.peek(key);
     if (cached) {
@@ -107,18 +121,27 @@ const Page = memo(function Page({
       }, () => undefined);
       const priority = urgentRef.current ? "interactive" : "resource";
       started.current = priority;
-      cache.load(entry, { viewportLongPx: viewerViewportLongPx(), full: false, animatedExtensions, priority, rawSource: source }).then((loaded) => {
+      cache.load(entry, {
+        viewportLongPx: viewerViewportLongPx(),
+        full: false,
+        animatedExtensions,
+        priority,
+        rawSource: source,
+        signal: controller.signal
+      }).then((loaded) => {
         if (cancelled) return;
         setImage(loaded);
         onAspect(entry.path, loaded.height / Math.max(1, loaded.width), true);
-      }, () => {
-        if (!cancelled) setFailed(true);
+      }, (error) => {
+        if (cancelled || isAbortError(error)) return;
+        setFailed(true);
       });
     };
     const timer = urgentRef.current && retry === 0 ? 0 : window.setTimeout(begin, LOAD_DELAY_MS);
     if (!timer) begin();
     return () => {
       cancelled = true;
+      controller.abort();
       window.clearTimeout(timer);
     };
   }, [key, cache, animatedExtensions, onAspect, retry]);
@@ -130,20 +153,29 @@ const Page = memo(function Page({
     if (!urgent || image || failed || started.current !== "resource") return;
     started.current = "interactive";
     let cancelled = false;
-    cache.load(entry, { viewportLongPx: viewerViewportLongPx(), full: false, animatedExtensions, priority: "interactive", rawSource: source }).then((loaded) => {
+    const controller = new AbortController();
+    cache.load(entry, {
+      viewportLongPx: viewerViewportLongPx(),
+      full: false,
+      animatedExtensions,
+      priority: "interactive",
+      rawSource: source,
+      signal: controller.signal
+    }).then((loaded) => {
       if (cancelled) return;
       setImage(loaded);
       onAspect(entry.path, loaded.height / Math.max(1, loaded.width), true);
     }, () => undefined);
     return () => {
       cancelled = true;
+      controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [urgent]);
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !image || image.kind !== "bitmap") return;
+    if (!canvas || !image || image.kind !== "bitmap" || isDetachedLoadedImage(image)) return;
     const bitmap = image.bitmap;
     if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
       canvas.width = bitmap.width;
@@ -159,6 +191,11 @@ const Page = memo(function Page({
     }
   }, [image]);
 
+  const mediaStyle = {
+    ...(channelCssFilter ? { filter: channelCssFilter } : {}),
+    imageRendering: renderFilter === "nearest" ? ("pixelated" as const) : ("auto" as const)
+  };
+
   // Width comes from CSS (var(--iv-comic-page-width)), height from the aspect:
   // a zoom step changes ONE custom property on the track instead of
   // re-rendering every page, so pages never repaint blank while zooming.
@@ -169,12 +206,11 @@ const Page = memo(function Page({
       data-measured={aspect ? "true" : "false"}
       style={aspect ? { aspectRatio: `1 / ${aspect}` } : undefined}
     >
-      {image?.kind === "bitmap" ? <canvas className="iv-comic-canvas" ref={canvasRef} /> : null}
-      {image?.kind === "animated" ? <img alt="" className="iv-comic-canvas" draggable={false} src={image.url} /> : null}
-      {!image && preview && !failed ? (
+      {preview && !failed ? (
         <img
           alt=""
           className="iv-comic-canvas iv-comic-preview"
+          data-hidden={image ? "true" : "false"}
           draggable={false}
           onError={() => setPreview(null)}
           onLoad={(event) => {
@@ -182,8 +218,11 @@ const Page = memo(function Page({
             if (img.naturalWidth > 0) onAspect(entry.path, img.naturalHeight / img.naturalWidth, false);
           }}
           src={preview}
+          style={channelCssFilter ? { filter: `${channelCssFilter} blur(6px)` } : undefined}
         />
       ) : null}
+      {image?.kind === "bitmap" ? <canvas className="iv-comic-canvas iv-comic-sharp" ref={canvasRef} style={mediaStyle} /> : null}
+      {image?.kind === "animated" ? <img alt="" className="iv-comic-canvas iv-comic-sharp" draggable={false} src={image.url} style={mediaStyle} /> : null}
       {!image && (!preview || failed) ? (
         <span
           className="iv-comic-placeholder"
@@ -202,18 +241,43 @@ const Page = memo(function Page({
 });
 
 export function ComicView(props: ComicViewProps) {
-  const { entries, index, cache, animatedExtensions, rawSource, zoom, gap, onCurrentChange, onZoom, onActivity, jump } = props;
+  const {
+    entries,
+    index,
+    cache,
+    animatedExtensions,
+    rawSource,
+    zoom,
+    gap,
+    renderFilter = "lanczos3",
+    channel = "rgba",
+    premultiply = false,
+    onCurrentChange,
+    onZoom,
+    onActivity,
+    jump
+  } = props;
+  const channelCssFilter = resolveViewerChannelCssFilter(channel, premultiply);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  /** Latest zoom, also advanced by wheel events before React re-renders. */
+  const [liveZoom, setLiveZoom] = useState(zoom);
   const zoomRef = useRef(zoom);
-  /** True while a programmatic scroll settles: not a page change by the user. */
+  const zoomAxisRef = useRef(new DampedMotionAxis({ acceleration: 0.35, accelerationDelta: 420, durationMs: 180 }));
+  const zoomFrameRef = useRef(0);
+  const zoomLastTimeRef = useRef(0);
+  const zoomAnchorYRef = useRef<number | null>(null);
+  const scrollAxisRef = useRef(new DampedMotionAxis({ acceleration: 0.28, accelerationDelta: 480, durationMs: 145 }));
+  const scrollFrameRef = useRef(0);
+  const scrollLastTimeRef = useRef(0);
+  const lastWrittenScrollTopRef = useRef<number | null>(null);
   /** >0 while a programmatic scroll settles (counter: jumps and zoom overlap). */
   const settling = useRef(0);
   useEffect(() => {
+    if (zoomAxisRef.current.active) return;
     zoomRef.current = zoom;
+    setLiveZoom(zoom);
   }, [zoom]);
   const [viewportWidth, setViewportWidth] = useState(0);
-  const pageWidth = Math.max(120, Math.round(viewportWidth * zoom));
+  const pageWidth = Math.max(120, Math.round(viewportWidth * liveZoom));
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -305,6 +369,24 @@ export function ComicView(props: ComicViewProps) {
     }
   }, [indexOf, virtualizer]);
 
+  // Drag glide & damped wheel scroll (declared before scroll/jump hooks that stop both).
+  const glide = useRef(0);
+  const [grabbing, setGrabbing] = useState(false);
+  const stopWheelScroll = useCallback(() => {
+    scrollAxisRef.current.stop();
+    if (scrollFrameRef.current) {
+      window.cancelAnimationFrame(scrollFrameRef.current);
+      scrollFrameRef.current = 0;
+    }
+    scrollLastTimeRef.current = 0;
+    lastWrittenScrollTopRef.current = null;
+  }, []);
+  const stopGlide = useCallback(() => {
+    if (glide.current) window.cancelAnimationFrame(glide.current);
+    glide.current = 0;
+    stopWheelScroll();
+  }, [stopWheelScroll]);
+
   // Current page = the one covering the window's vertical middle.
   const lastReported = useRef(index);
   useEffect(() => {
@@ -313,6 +395,13 @@ export function ComicView(props: ComicViewProps) {
     let frame = 0;
     const onScroll = () => {
       onActivity();
+      if (
+        scrollAxisRef.current.active &&
+        lastWrittenScrollTopRef.current !== null &&
+        Math.abs(element.scrollTop - lastWrittenScrollTopRef.current) > 2
+      ) {
+        stopWheelScroll();
+      }
       if (frame) return;
       frame = window.requestAnimationFrame(() => {
         frame = 0;
@@ -337,15 +426,7 @@ export function ComicView(props: ComicViewProps) {
       element.removeEventListener("scroll", onScroll);
       if (frame) window.cancelAnimationFrame(frame);
     };
-  }, [virtualizer, onCurrentChange, onActivity, entries.length]);
-
-  // Drag glide (declared here: jumps stop it).
-  const glide = useRef(0);
-  const [grabbing, setGrabbing] = useState(false);
-  const stopGlide = useCallback(() => {
-    if (glide.current) window.cancelAnimationFrame(glide.current);
-    glide.current = 0;
-  }, []);
+  }, [virtualizer, onCurrentChange, onActivity, entries.length, stopWheelScroll]);
 
   // Entering the mode, or a jump request (← →, filmstrip, scrub bar).
   // Waits for the first width measurement: before it, every page estimate is
@@ -378,25 +459,123 @@ export function ComicView(props: ComicViewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jump?.token, virtualizer, viewportWidth > 0, entries]);
 
-  // Ctrl+wheel zooms the column width around the pointer's page position.
+  // Damped Ctrl+wheel zoom and damped vertical wheel scroll;
+  // Shift+wheel pans horizontally when zoomed wider than the viewport.
   useEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
+
+    const stepZoom = (frameTime: number) => {
+      zoomFrameRef.current = 0;
+      const elapsedMs = zoomLastTimeRef.current > 0
+        ? Math.max(1, Math.min(50, frameTime - zoomLastTimeRef.current))
+        : 1000 / 120;
+      zoomLastTimeRef.current = frameTime;
+      const step = zoomAxisRef.current.step(elapsedMs);
+      const stillActive = zoomAxisRef.current.active;
+      if (step !== 0) {
+        const factor = Math.exp(-step * 0.0014);
+        const previous = zoomRef.current;
+        const next = Math.min(3, Math.max(0.2, previous * factor));
+        if (next !== previous) {
+          zoomRef.current = next;
+          captureAnchor(zoomAnchorYRef.current ?? undefined);
+          setLiveZoom(next);
+          onZoom(next, !stillActive);
+        } else if (!stillActive) {
+          onZoom(zoomRef.current, true);
+        }
+      } else if (!stillActive) {
+        onZoom(zoomRef.current, true);
+      }
+      if (stillActive) {
+        zoomFrameRef.current = window.requestAnimationFrame(stepZoom);
+      } else {
+        zoomLastTimeRef.current = 0;
+      }
+    };
+
+    const stepScroll = (frameTime: number) => {
+      scrollFrameRef.current = 0;
+      const elapsedMs = scrollLastTimeRef.current > 0
+        ? Math.max(1, Math.min(50, frameTime - scrollLastTimeRef.current))
+        : 1000 / 120;
+      scrollLastTimeRef.current = frameTime;
+      const step = scrollAxisRef.current.step(elapsedMs);
+      if (step !== 0) {
+        const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
+        const targetTop = Math.min(maxTop, Math.max(0, element.scrollTop + step));
+        lastWrittenScrollTopRef.current = targetTop;
+        element.scrollTop = targetTop;
+        if (targetTop <= 0 && step < 0 || targetTop >= maxTop && step > 0) {
+          stopWheelScroll();
+          return;
+        }
+      }
+      if (scrollAxisRef.current.active) {
+        scrollFrameRef.current = window.requestAnimationFrame(stepScroll);
+      } else {
+        scrollLastTimeRef.current = 0;
+        lastWrittenScrollTopRef.current = null;
+      }
+    };
+
     const onWheel = (event: WheelEvent) => {
-      if (!event.ctrlKey) return;
+      onActivity();
+      if (event.ctrlKey) {
+        event.preventDefault();
+        stopWheelScroll();
+        const delta = normalizeWheelDelta(event.deltaY, event.deltaMode, 16, 400);
+        const clamped = Math.max(-240, Math.min(240, delta));
+        const anchorY = event.clientY - element.getBoundingClientRect().top;
+        if (prefersReducedMotion()) {
+          const factor = Math.exp(-clamped * 0.0015);
+          const next = Math.min(3, Math.max(0.2, zoomRef.current * factor));
+          if (next === zoomRef.current) return;
+          zoomRef.current = next;
+          captureAnchor(anchorY);
+          setLiveZoom(next);
+          onZoom(next, true);
+          return;
+        }
+        zoomAnchorYRef.current = anchorY;
+        zoomAxisRef.current.push(clamped);
+        if (!zoomFrameRef.current) {
+          zoomLastTimeRef.current = performance.now();
+          zoomFrameRef.current = window.requestAnimationFrame(stepZoom);
+        }
+        return;
+      }
+      if (event.shiftKey && element.scrollWidth > element.clientWidth + 1 && Math.abs(event.deltaY) > 0) {
+        event.preventDefault();
+        element.scrollLeft += event.deltaY;
+        return;
+      }
+      if (prefersReducedMotion() || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+      const deltaY = normalizeWheelDelta(event.deltaY, event.deltaMode, 16, element.clientHeight || 600);
+      if (Math.abs(deltaY) < 0.5) return;
       event.preventDefault();
-      const factor = Math.exp(-Math.max(-240, Math.min(240, event.deltaY)) * 0.0015);
-      const previous = zoomRef.current;
-      const next = Math.min(3, Math.max(0.2, previous * factor));
-      if (next === previous) return;
-      zoomRef.current = next;
-      // The point under the pointer stays put (restored in the layout effect).
-      captureAnchor(event.clientY - element.getBoundingClientRect().top);
-      onZoom(next);
+      if (glide.current) {
+        window.cancelAnimationFrame(glide.current);
+        glide.current = 0;
+      }
+      scrollAxisRef.current.push(deltaY);
+      if (!scrollFrameRef.current) {
+        scrollLastTimeRef.current = performance.now();
+        scrollFrameRef.current = window.requestAnimationFrame(stepScroll);
+      }
     };
     element.addEventListener("wheel", onWheel, { passive: false });
-    return () => element.removeEventListener("wheel", onWheel);
-  }, [onZoom, captureAnchor]);
+    return () => {
+      element.removeEventListener("wheel", onWheel);
+      if (zoomFrameRef.current) {
+        window.cancelAnimationFrame(zoomFrameRef.current);
+        zoomFrameRef.current = 0;
+      }
+      zoomAxisRef.current.stop();
+      stopWheelScroll();
+    };
+  }, [captureAnchor, onActivity, onZoom, stopWheelScroll]);
 
   // Left-button drag scrolls the strip like a touch screen / reader app; a
   // quick flick keeps gliding (inertia), a press-and-hold stops it.
@@ -461,6 +640,20 @@ export function ComicView(props: ComicViewProps) {
   };
 
   const items = virtualizer.getVirtualItems();
+  // Keep mounted virtual pages pinned so eviction never closes a visible canvas source.
+  const mountedPinSignature = items.map((item) => entries[item.index]?.path ?? "").join("|");
+  useEffect(() => {
+    const keys: string[] = [];
+    for (const item of items) {
+      const entry = entries[item.index];
+      if (!entry) continue;
+      keys.push(ViewerImageCache.key(entry, false, entry.cameraRaw ? rawSource : "developed"));
+    }
+    cache.pin(keys, "comic");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cache, mountedPinSignature, rawSource]);
+  useEffect(() => () => cache.unpinScope("comic"), [cache]);
+
   // The page in the window's middle (and its neighbours) load first.
   const middle = (scrollRef.current?.scrollTop ?? 0) + (scrollRef.current?.clientHeight ?? 0) / 2;
   const centre = items.find((item) => item.start <= middle && item.end > middle)?.index ?? index;
@@ -484,7 +677,6 @@ export function ComicView(props: ComicViewProps) {
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
-      onWheelCapture={stopGlide}
       ref={scrollRef}
       style={{ background: props.background }}
       tabIndex={-1}
@@ -499,7 +691,17 @@ export function ComicView(props: ComicViewProps) {
               key={item.key}
               style={{ transform: `translate(${Math.max(0, (viewportWidth - pageWidth) / 2)}px, ${item.start}px)`, paddingBottom: gap }}
             >
-              <Page animatedExtensions={animatedExtensions} aspect={knownAspects.get(entry.path)} cache={cache} entry={entry} onAspect={onAspect} rawSource={rawSource} urgent={Math.abs(item.index - centre) <= 1} />
+              <Page
+                animatedExtensions={animatedExtensions}
+                aspect={knownAspects.get(entry.path)}
+                cache={cache}
+                channelCssFilter={channelCssFilter}
+                entry={entry}
+                onAspect={onAspect}
+                rawSource={rawSource}
+                renderFilter={renderFilter}
+                urgent={Math.abs(item.index - centre) <= 1}
+              />
             </div>
           );
         })}
@@ -512,5 +714,8 @@ export function ComicView(props: ComicViewProps) {
 export function comicScrollBy(element: HTMLElement | null, fraction: number): void {
   // A drag glide in progress would cancel the smooth scroll every frame.
   element?.dispatchEvent(new Event("iv-comic-stop-glide"));
-  element?.scrollBy({ top: element.clientHeight * fraction, behavior: "smooth" });
+  element?.scrollBy({
+    top: element.clientHeight * fraction,
+    behavior: prefersReducedMotion() ? "auto" : "smooth"
+  });
 }

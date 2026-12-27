@@ -109,6 +109,8 @@
   padding-inline-start: var(--nb-icon-left);
   padding-inline-end: 8px;
   text-align: start;
+  transition: background-color 160ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    color 160ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .nb-tree-row > svg { width: var(--nb-tree-icon-size); height: var(--nb-tree-icon-size); color: var(--nb-item-color, var(--nb-muted)); }
@@ -123,7 +125,11 @@
   color: var(--nb-item-color, var(--nb-folder-ink));
 }
 .nb-tree-disclosure svg, .nb-tree-row > svg { display: block; }
-.nb-tree-disclosure svg { width: var(--nb-tree-chevron-size); height: var(--nb-tree-chevron-size); }
+.nb-tree-disclosure svg {
+  width: var(--nb-tree-chevron-size);
+  height: var(--nb-tree-chevron-size);
+  transition: transform 160ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
 .nb-tree-scope, .nb-tree-stem, .nb-tree-join {
   position: absolute;
   inset-block: 0;
@@ -221,3 +227,9 @@
 .nb-tree-form-actions button { display: inline-grid; place-items: center; min-width: 26px; min-height: 26px; padding: 3px 7px; font-size: 12px; }
 .nb-tree-form-actions button[type="submit"] { color: var(--nb-accent); background: var(--nb-fill); }
 .nb-tree-empty, .nb-tree-message { margin: 8px; color: var(--nb-muted); font-size: 12px; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) {
+  .nb-tree .nb-tree-row,
+  .nb-tree-disclosure svg {
+    transition: none;
+  }
+}

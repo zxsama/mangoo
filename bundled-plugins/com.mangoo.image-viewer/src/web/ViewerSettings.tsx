@@ -1,4 +1,14 @@
-import { icons, SettingRow, SettingsSection, SettingsSegmented, SettingsSwitch } from "@mangoo/web/plugin-host";
+import {
+  DOUBLE_PAGE_DIRECTIONS,
+  PREVIEW_RENDER_FILTERS,
+  SortAscGlyph,
+  SortDescGlyph,
+  icons,
+  SettingRow,
+  SettingsSection,
+  SettingsSegmented,
+  SettingsSwitch
+} from "@mangoo/web/plugin-host";
 
 import type { ImageSortKey } from "../shared/navigation.ts";
 import type { ImageViewerSettingsSection } from "../shared/ipc.ts";
@@ -105,7 +115,15 @@ export function ViewerSettingsForm({ preferences, onChange, showSystem = true, s
         <SettingRow description="关闭时，比窗口小的图片保持原始大小，不会被放大到模糊。" title="放大小图片以适应窗口">
           <SettingsSwitch checked={preferences.upscaleSmall} label="放大小图片以适应窗口" onChange={(upscaleSmall) => onChange({ upscaleSmall })} />
         </SettingRow>
-        <SettingRow description="图片显示得比原始像素更大时如何补出中间的像素。“像素”清晰显示每个像素，适合检查细节和像素画。" title="放大时的插值">
+        <SettingRow description="缩放图片时使用的重采样算法。Lanczos3 细节锐利，漫画优化减少网点摩尔纹并清晰化线条。" title="缩放重采样">
+          <SettingsSegmented
+            label="缩放重采样"
+            onChange={(renderFilter) => onChange({ renderFilter })}
+            options={PREVIEW_RENDER_FILTERS.map((item) => ({ value: item.value, label: item.label }))}
+            value={preferences.renderFilter}
+          />
+        </SettingRow>
+        <SettingRow description="选择双线性或最近邻算法后，图片显示得比原始像素更大时的回退插值。" title="放大时的插值">
           <SettingsSegmented
             label="放大时的插值"
             onChange={(upscaleInterpolation) => onChange({ upscaleInterpolation })}
@@ -155,7 +173,11 @@ export function ViewerSettingsForm({ preferences, onChange, showSystem = true, s
               title={preferences.sortDirection === "asc" ? "升序（点击切换为降序）" : "降序（点击切换为升序）"}
               type="button"
             >
-              <icons.ArrowDownUp aria-hidden="true" size={13} />
+              {preferences.sortDirection === "asc" ? (
+                <SortAscGlyph aria-hidden="true" size={13} />
+              ) : (
+                <SortDescGlyph aria-hidden="true" size={13} />
+              )}
               <span>{preferences.sortDirection === "asc" ? "升序" : "降序"}</span>
             </button>
           </span>
@@ -166,8 +188,36 @@ export function ViewerSettingsForm({ preferences, onChange, showSystem = true, s
         <SettingRow description="相机同时保存 RAW 和 JPEG 时，同名的两个文件只显示为一张图片（显示 RAW，可按 J 切换为内嵌 JPEG）。关闭后两个文件分别显示。" title="合并同名 RAW 与 JPEG">
           <SettingsSwitch checked={preferences.pairRawJpeg} label="合并同名 RAW 与 JPEG" onChange={(pairRawJpeg) => onChange({ pairRawJpeg })} />
         </SettingRow>
-        <SettingRow description="把文件夹里的图片纵向连成一条长图，像在浏览器里看条漫一样滚动阅读。按 M 或工具栏按钮开关，Ctrl+滚轮或 +/- 调整宽度，0 恢复铺满宽度。" title="漫画（条漫）模式">
-          <SettingsSwitch checked={preferences.comicMode} label="漫画（条漫）模式" onChange={(comicMode) => onChange({ comicMode })} />
+        <SettingRow description="切换单页、连续纵向条漫或左右双页跨页阅读模式。可按 M 切换漫画模式，按 D 切换双页模式。" title="阅读模式">
+          <SettingsSegmented
+            label="阅读模式"
+            onChange={(readingMode) => onChange({ readingMode })}
+            options={[
+              { value: "single", label: "单页" },
+              { value: "manga", label: "漫画（条漫）" },
+              { value: "double-page", label: "双页" }
+            ]}
+            value={preferences.readingMode}
+          />
+        </SettingRow>
+        <SettingRow description="双页模式下的左右页排列顺序与点击边缘翻页方向。" title="双页翻页方向">
+          <SettingsSegmented
+            label="双页翻页方向"
+            onChange={(doublePageDirection) => onChange({ doublePageDirection })}
+            options={DOUBLE_PAGE_DIRECTIONS.map((item) => ({
+              value: item.value,
+              label: item.value === "rtl" ? "从右到左" : "从左到右",
+              title: item.label
+            }))}
+            value={preferences.doublePageDirection}
+          />
+        </SettingRow>
+        <SettingRow description="双页模式下将文件夹的第一张图片单独作为封面显示。" title="双页首页单独显示">
+          <SettingsSwitch
+            checked={preferences.doublePageCoverSolo}
+            label="双页首页单独显示"
+            onChange={(doublePageCoverSolo) => onChange({ doublePageCoverSolo })}
+          />
         </SettingRow>
         <SettingRow description="漫画模式下相邻两张图片之间的空隙。条漫一般用“无”，单页漫画可以留一点间距。" title="漫画页间距">
           <SettingsSegmented

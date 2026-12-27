@@ -45,6 +45,13 @@ export function zoneWanted(zone: ChromeZone, x: number, y: number, width: number
   }
 }
 
+const ZONES: readonly ChromeZone[] = ["top", "bottom", "left", "right"];
+
+interface CachedZoneAnchor {
+  element: Element | null;
+  rect: DOMRect | null;
+}
+
 export function useProximityChrome(options: ProximityOptions) {
   const [visible, setVisible] = useState<Record<ChromeZone, boolean>>({ top: false, bottom: false, left: false, right: false });
   const timers = useRef<Partial<Record<ChromeZone, number>>>({});
@@ -68,58 +75,132 @@ export function useProximityChrome(options: ProximityOptions) {
     }, optionsRef.current.hideDelay);
   }, []);
 
-  const evaluate = useCallback((x: number, y: number) => {
-    const { reach, hysteresis, anchors, blockers } = optionsRef.current;
-    const hit = document.elementFromPoint(x, y);
-    const width = window.innerWidth;
-    const height = window.innerHeight;
-    for (const zone of ["top", "bottom", "left", "right"] as const) {
-      // A visible zone gets a larger catch area so small moves never toggle it.
-      const distance = reach[zone] + (visibleRef.current[zone] ? hysteresis : 0);
-      const element = anchors?.[zone]?.() ?? null;
-      const box = element?.getBoundingClientRect();
-      let wanted: boolean;
-      if (box && box.width > 0 && box.height > 0) {
-        const over = x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
-        // Band measured from the element's far edge toward the picture.
-        const near = zone === "top" ? y <= box.bottom + distance
-          : zone === "bottom" ? y >= box.top - distance
-          : zone === "left" ? x <= box.right + distance && y >= box.top - 40 && y <= box.bottom + 40
-          : x >= box.left - distance && y >= box.top - 40 && y <= box.bottom + 40;
-        wanted = over || near;
-      } else {
-        wanted = zoneWanted(zone, x, y, width, height, distance);
-      }
-      const blocker = blockers?.[zone];
-      // The outermost 6px always reveals (window buttons stay reachable even
-      // through a panel docked in the corner).
-      const atVeryEdge = zone === "top" ? y <= 6 : zone === "bottom" ? y >= height - 6 : false;
-      if (wanted && !atVeryEdge && blocker && hit?.closest(blocker) && !(element && hit && element.contains(hit))) wanted = false;
-      setZone(zone, wanted);
-    }
-  }, [setZone]);
-
   useEffect(() => {
-    const onMove = (event: PointerEvent) => evaluate(event.clientX, event.clientY);
+    const cache: Record<ChromeZone, CachedZoneAnchor> = {
+      top: { element: null, rect: null },
+      bottom: { element: null, rect: null },
+      left: { element: null, rect: null },
+      right: { element: null, rect: null }
+    };
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    let dirty = true;
+    let rafId = 0;
+    let pendingPoint: { x: number; y: number; target: Element | null } | null = null;
+    const observed = new Set<Element>();
+
+    const resizeObserver = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(() => {
+          dirty = true;
+        })
+      : null;
+
+    const refreshCache = () => {
+      viewport.width = window.innerWidth;
+      viewport.height = window.innerHeight;
+      const anchors = optionsRef.current.anchors;
+      for (const zone of ZONES) {
+        const prev = cache[zone].element;
+        const element = prev && prev.isConnected ? prev : (anchors?.[zone]?.() ?? null);
+        if (element && resizeObserver && !observed.has(element)) {
+          observed.add(element);
+          resizeObserver.observe(element);
+        }
+        cache[zone] = {
+          element,
+          rect: element ? element.getBoundingClientRect() : null
+        };
+      }
+      dirty = false;
+    };
+
+    const evaluate = (x: number, y: number, hit: Element | null) => {
+      const { reach, hysteresis, anchors, blockers } = optionsRef.current;
+      // Refresh cached rects only when layout changed or an anchor mounted/unmounted.
+      if (
+        dirty ||
+        ZONES.some((zone) => {
+          const entry = cache[zone];
+          if (entry.element && !entry.element.isConnected) return true;
+          if (!entry.element && anchors?.[zone]) return true;
+          return false;
+        })
+      ) {
+        refreshCache();
+      }
+      const { width, height } = viewport;
+      for (const zone of ZONES) {
+        const distance = reach[zone] + (visibleRef.current[zone] ? hysteresis : 0);
+        const { element, rect: box } = cache[zone];
+        let wanted: boolean;
+        if (box && box.width > 0 && box.height > 0) {
+          const over = x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
+          const near = zone === "top" ? y <= box.bottom + distance
+            : zone === "bottom" ? y >= box.top - distance
+            : zone === "left" ? x <= box.right + distance && y >= box.top - 40 && y <= box.bottom + 40
+            : x >= box.left - distance && y >= box.top - 40 && y <= box.bottom + 40;
+          wanted = over || near;
+        } else {
+          wanted = zoneWanted(zone, x, y, width, height, distance);
+        }
+        const blocker = blockers?.[zone];
+        const atVeryEdge = zone === "top" ? y <= 6 : zone === "bottom" ? y >= height - 6 : false;
+        if (wanted && !atVeryEdge && blocker && hit?.closest(blocker) && !(element && element.contains(hit))) {
+          wanted = false;
+        }
+        setZone(zone, wanted);
+      }
+    };
+
+    const onMove = (event: PointerEvent) => {
+      // Never thrash proximity chrome while actively dragging/panning.
+      if (event.buttons !== 0) return;
+      pendingPoint = {
+        x: event.clientX,
+        y: event.clientY,
+        target: event.target instanceof Element ? event.target : null
+      };
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        const point = pendingPoint;
+        pendingPoint = null;
+        if (point) evaluate(point.x, point.y, point.target);
+      });
+    };
+
     const onLeave = (event: PointerEvent) => {
-      const { nativeRegion, anchors } = optionsRef.current;
-      for (const zone of ["top", "bottom", "left", "right"] as const) {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+        pendingPoint = null;
+      }
+      if (dirty) refreshCache();
+      const { nativeRegion } = optionsRef.current;
+      for (const zone of ZONES) {
         if (nativeRegion?.[zone] && visibleRef.current[zone]) {
-          // Entered the zone's drag region (still inside its element): keep it.
-          const box = anchors?.[zone]?.()?.getBoundingClientRect();
+          const box = cache[zone].rect;
           if (box && event.clientX >= box.left - 2 && event.clientX <= box.right + 2 && event.clientY >= box.top - 2 && event.clientY <= box.bottom + 2) continue;
         }
         setZone(zone, false);
       }
     };
+
+    const onResize = () => {
+      dirty = true;
+    };
+
     window.addEventListener("pointermove", onMove, { passive: true });
+    window.addEventListener("resize", onResize, { passive: true });
     document.documentElement.addEventListener("pointerleave", onLeave);
     return () => {
       window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("resize", onResize);
       document.documentElement.removeEventListener("pointerleave", onLeave);
+      if (rafId) window.cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
       for (const timer of Object.values(timers.current)) if (timer) window.clearTimeout(timer);
     };
-  }, [evaluate, setZone]);
+  }, [setZone]);
 
   /** Briefly show a zone (e.g. after a keyboard navigation). */
   const flash = useCallback((zone: ChromeZone) => {

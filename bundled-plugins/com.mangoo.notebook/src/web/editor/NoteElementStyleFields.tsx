@@ -69,9 +69,14 @@ export function NoteElementStyleFields({ styles, inheritedStyles, onChange, onPr
       onCommit={value => update(key, value)} />);
   }
   function color(key: "color" | "background", title: string, fallback: string) {
+    const defaultColor = base[key] ?? fallback;
     return field(key, title, <span className="nb-element-color">
-      <small>{entry[key] ?? base[key] ?? automatic}</small>
-      <ColorPicker key={element + key} id={id + key} label={title} zh={zh} value={entry[key] ?? base[key] ?? fallback}
+      <ColorPicker key={element + key} id={id + key} label={title} zh={zh} showValue
+        value={entry[key] ?? defaultColor}
+        valueText={entry[key] ?? base[key] ?? automatic}
+        resetValue={defaultColor}
+        resetDisabled={entry[key] === undefined}
+        onReset={() => update(key, undefined)}
         onPreview={value => {
           const next = value === null ? null : { ...styles, [element]: { ...entry, [key]: value } };
           if (presentation === "settings") setSampleDraft(next);

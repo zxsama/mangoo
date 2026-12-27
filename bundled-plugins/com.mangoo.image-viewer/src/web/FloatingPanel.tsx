@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { LiquidGlassSurface, icons } from "@mangoo/web/plugin-host";
+import { OverlaySurface, icons, useOptionalOverlayPassiveBlur } from "@mangoo/web/plugin-host";
 
 import {
   MIN_PANEL_HEIGHT,
@@ -60,6 +60,8 @@ export function FloatingPanel({
 }) {
   const storageKey = `mangoo.imageViewer.panel.${id}`;
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
+  const passiveBlur = useOptionalOverlayPassiveBlur();
   const [bounds, setBounds] = useState({ width: window.innerWidth, height: window.innerHeight });
   const [placement, setPlacement] = useState<PanelPlacement>(() => {
     try {
@@ -187,6 +189,36 @@ export function FloatingPanel({
     dockChangeRef.current?.(horizontalDock);
   }, [horizontalDock]);
   useEffect(() => () => dockChangeRef.current?.(null), []);
+
+  // Register floating panel with the shared regional blur controller so it genuinely
+  // blurs images beneath it while staying translucent over OS acrylic blank backgrounds.
+  useLayoutEffect(() => {
+    if (!passiveBlur) return undefined;
+    const surface = surfaceRef.current;
+    if (!surface) return undefined;
+    const unregister = passiveBlur.registerSurface(`iv-float-${id}`, surface);
+    passiveBlur.refreshGeometry();
+    return unregister;
+  }, [id, passiveBlur]);
+
+  useLayoutEffect(() => {
+    if (!passiveBlur) return undefined;
+    passiveBlur.refreshGeometry();
+    if (dragging) return undefined;
+    let rafId = 0;
+    const start = performance.now();
+    const trackTransition = (now: number) => {
+      passiveBlur.refreshGeometry();
+      if (now - start < 240) {
+        rafId = window.requestAnimationFrame(trackTransition);
+      }
+    };
+    rafId = window.requestAnimationFrame(trackTransition);
+    return () => {
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
+    };
+  }, [dragging, measuredHeight, passiveBlur, rect.height, rect.width, rect.x, rect.y]);
+
   return (
     <div
       className={`iv-float${className ? ` ${className}` : ""}`}
@@ -205,7 +237,7 @@ export function FloatingPanel({
         ? { left: rect.x, top: rect.y, width: rect.width, maxHeight: rect.height }
         : { left: rect.x, top: rect.y, width: rect.width, height: rect.height }}
     >
-      <LiquidGlassSurface as="div" className="iv-float-surface" tone="elevated">
+      <OverlaySurface className="iv-float-surface" ref={surfaceRef} surfaceRole="popover">
         <header
           className="iv-float-header"
           onDoubleClick={resetPosition}
@@ -223,7 +255,7 @@ export function FloatingPanel({
           </button>
         </header>
         <div className="iv-float-body">{children}</div>
-      </LiquidGlassSurface>
+      </OverlaySurface>
       {resizable ? (
         <span
           aria-hidden="true"

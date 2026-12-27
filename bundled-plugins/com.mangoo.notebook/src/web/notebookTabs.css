@@ -27,6 +27,8 @@
   padding: 0 4px 0 2px;
   border-radius: 6px 6px 0 0;
   color: var(--text-soft);
+  transition: background-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 .notebook-tab[data-drop-side]::after {
   position: absolute;
@@ -53,6 +55,11 @@
   border-radius: 2px;
   background: var(--accent);
   pointer-events: none;
+  animation: nb-tab-indicator-in 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+@keyframes nb-tab-indicator-in {
+  from { transform: scaleX(0.45); opacity: 0; }
+  to { transform: scaleX(1); opacity: 1; }
 }
 @media (forced-colors: active) {
   .notebook-tab[data-active="true"]::before { background: Highlight; forced-color-adjust: none; }
@@ -120,7 +127,21 @@
   height: var(--titlebar-control-size, 32px);
 }
 .notebook-titlebar-tabs .notebook-tab-select { min-height: 0; }
-.notebook-titlebar-tabs .notebook-tabstrip > .nb-icon { margin: 0; }
+.notebook-titlebar-tabs .notebook-tabstrip > .nb-icon {
+  width: var(--titlebar-control-size, 28px);
+  height: var(--titlebar-control-size, 28px);
+  min-height: var(--titlebar-control-size, 28px);
+  flex-basis: var(--titlebar-control-size, 28px);
+  padding: 0;
+  margin: 0;
+}
 .notebook-titlebar-tabs button { position: relative; cursor: pointer; font-family: inherit; }
 .notebook-titlebar-tabs button:disabled { cursor: default; opacity: .43; }
 .notebook-titlebar-tabs button:focus-visible { outline: 1px solid var(--interactive-focus); outline-offset: -1px; }
+@media (prefers-reduced-motion: reduce) {
+  .notebook-tab,
+  .notebook-tab[data-active="true"]::before {
+    animation: none;
+    transition: none;
+  }
+}

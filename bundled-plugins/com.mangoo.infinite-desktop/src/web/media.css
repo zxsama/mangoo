@@ -24,6 +24,16 @@
   pointer-events: none;
 }
 
+.infd-media-content > .infd-media-poster {
+  z-index: 1;
+  opacity: 1;
+  transition: opacity 200ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.infd-media-content > .infd-media-poster[data-ready="true"] {
+  opacity: 0;
+}
+
 .infd-media-message {
   display: grid;
   justify-items: center;
@@ -42,11 +52,14 @@
 
 .infd-media-content .infd-media-play {
   position: relative;
+  z-index: 2;
   min-width: 0;
   width: 44px;
   height: 44px;
   padding: 0;
   border-radius: 50%;
+  transition: transform 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    opacity 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .infd-media-content :is(.infd-media-play, .infd-media-controls).liquid-glass {
@@ -58,18 +71,22 @@
 
 .infd-media-content .infd-media-controls {
   position: absolute;
+  z-index: 2;
   bottom: 6px;
   width: min(456px, calc(100% - 12px));
   cursor: default;
+  transition: opacity 200ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    transform 200ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .infd-media-content:not(:hover):not(:focus-within) .infd-media-controls[data-playing="true"] {
   opacity: 0;
+  transform: translateY(4px);
   pointer-events: none;
 }
 
 .infd-media-controls .video-playback-controls {
-  grid-template-columns: auto auto minmax(0, 1fr) auto auto minmax(48px, 86px);
+  grid-template-columns: auto auto minmax(0, 1fr) auto auto minmax(48px, 86px) auto;
   padding: 3px 6px;
 }
 
@@ -81,7 +98,7 @@
 @container (max-width: 390px) {
   .infd-media-controls .video-volume-range-control,
   .infd-media-controls .video-playback-time { display: none; }
-  .infd-media-controls .video-playback-controls { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .infd-media-controls .video-playback-controls { grid-template-columns: auto minmax(0, 1fr) auto auto; }
 }
 
 @container (max-width: 162px) {
@@ -93,5 +110,13 @@
     width: 26px;
     min-width: 26px;
     height: 26px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .infd-media-content > .infd-media-poster,
+  .infd-media-content .infd-media-play,
+  .infd-media-content .infd-media-controls {
+    transition: none;
   }
 }

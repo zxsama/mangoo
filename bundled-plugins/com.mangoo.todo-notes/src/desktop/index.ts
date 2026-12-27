@@ -3,7 +3,8 @@ export {
   createTodoNotesHost,
   type TodoCoreSession,
   type TodoNotesHost,
-  type TodoNotesHostOptions
+  type TodoNotesHostOptions,
+  type TodoTrayContribution
 } from "./host.ts";
 export {
   TODO_CHANNELS,

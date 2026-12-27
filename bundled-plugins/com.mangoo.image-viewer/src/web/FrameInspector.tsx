@@ -1,4 +1,10 @@
-import { icons } from "@mangoo/web/plugin-host";
+import {
+  StepFrameNextGlyph,
+  StepFramePrevGlyph,
+  VideoLoopOffGlyph,
+  VideoLoopOnGlyph,
+  icons
+} from "@mangoo/web/plugin-host";
 
 import { PLAYBACK_SPEEDS, formatFrameTime } from "../shared/frames.ts";
 
@@ -55,13 +61,13 @@ export function FrameInspector({
       />
       <div className="iv-frames-row">
         <button aria-label="上一帧" className="iv-frames-button" data-pointer-glow="off" onClick={() => onStep(-1)} title="上一帧（,）" type="button">
-          <icons.ChevronLeft aria-hidden="true" size={14} />
+          <StepFramePrevGlyph aria-hidden="true" size={14} />
         </button>
         <button aria-label={state.playing ? "暂停" : "播放"} className="iv-frames-button iv-frames-primary" data-pointer-glow="off" onClick={onPlayPause} title={state.playing ? "暂停（空格）" : "播放（空格）"} type="button">
           {state.playing ? <icons.Pause aria-hidden="true" size={14} /> : <icons.Play aria-hidden="true" size={14} />}
         </button>
         <button aria-label="下一帧" className="iv-frames-button" data-pointer-glow="off" onClick={() => onStep(1)} title="下一帧（.）" type="button">
-          <icons.ChevronRight aria-hidden="true" size={14} />
+          <StepFrameNextGlyph aria-hidden="true" size={14} />
         </button>
         <span className="iv-frames-spacer" />
         <select aria-label="播放速度" className="iv-frames-select" onChange={(event) => onSpeed(Number(event.target.value))} title="播放速度" value={state.speed}>
@@ -78,7 +84,7 @@ export function FrameInspector({
           title={state.loop ? "循环播放：开" : "循环播放：关"}
           type="button"
         >
-          <icons.RefreshCw aria-hidden="true" size={13} />
+          {state.loop ? <VideoLoopOnGlyph aria-hidden="true" size={14} /> : <VideoLoopOffGlyph aria-hidden="true" size={14} />}
         </button>
       </div>
     </div>

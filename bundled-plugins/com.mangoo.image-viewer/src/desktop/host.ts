@@ -39,6 +39,7 @@ import {
   MAX_COPY_IMAGE_BYTES,
   parsePathList,
   type ImageViewerActionResult,
+  type ImageViewerAdmittedPath,
   type ImageViewerAssociationStatus,
   type ImageViewerExplorerThumbnailStatus,
   type ImageViewerOpenRequest
@@ -280,14 +281,17 @@ export function createImageViewerHost(electron: ElectronModule, options: ImageVi
     return window;
   }
 
-  async function existingFiles(paths: readonly string[]): Promise<string[]> {
+  async function existingEntries(paths: readonly string[]): Promise<ImageViewerAdmittedPath[]> {
     const supported = supportedSet();
-    const result: string[] = [];
+    const result: ImageViewerAdmittedPath[] = [];
     for (const candidate of paths) {
       try {
         const stat = await fs.promises.stat(candidate);
-        if (stat.isFile() && (supported.size === 0 || supported.has(extensionOf(candidate)))) result.push(candidate);
-        else if (stat.isDirectory()) result.push(candidate);
+        if (stat.isDirectory()) {
+          result.push({ path: candidate, isDirectory: true });
+        } else if (stat.isFile() && (supported.size === 0 || supported.has(extensionOf(candidate)))) {
+          result.push({ path: candidate, isDirectory: false });
+        }
       } catch {
         // Missing or unreadable: skipped.
       }
@@ -295,23 +299,24 @@ export function createImageViewerHost(electron: ElectronModule, options: ImageVi
     return result;
   }
 
-  function admit(paths: readonly string[]): void {
-    for (const candidate of paths) {
-      try {
-        if (fs.statSync(candidate).isDirectory()) access.admitFolder(candidate);
-        else access.admitFile(candidate);
-      } catch {
-        access.admitFile(candidate);
-      }
+  function admitEntries(entries: readonly ImageViewerAdmittedPath[]): void {
+    for (const entry of entries) {
+      if (entry.isDirectory) access.admitFolderTree(entry.path);
+      else access.admitFile(entry.path);
     }
   }
 
   async function openInViewer(paths: readonly string[]): Promise<boolean> {
     if (!enabled) return false;
-    const files = await existingFiles(paths);
-    if (files.length === 0) return false;
-    admit(files);
-    const request: ImageViewerOpenRequest = { id: nextRequestId++, paths: files };
+    const entries = await existingEntries(paths);
+    if (entries.length === 0) return false;
+    admitEntries(entries);
+    const directories = entries.filter((entry) => entry.isDirectory).map((entry) => entry.path);
+    const request: ImageViewerOpenRequest = {
+      id: nextRequestId++,
+      paths: entries.map((entry) => entry.path),
+      ...(directories.length > 0 ? { directories } : {})
+    };
     if (viewerWindow && !viewerWindow.isDestroyed()) {
       if (viewerReady) viewerWindow.webContents.send(IMAGE_VIEWER_CHANNELS.openRequest, request);
       else pendingRequest = request;
@@ -638,7 +643,7 @@ export function createImageViewerHost(electron: ElectronModule, options: ImageVi
       ]
     });
     if (result.canceled || result.filePaths.length === 0) return null;
-    admit(result.filePaths);
+    for (const file of result.filePaths) access.admitFile(file);
     return result.filePaths;
   });
 
@@ -646,16 +651,16 @@ export function createImageViewerHost(electron: ElectronModule, options: ImageVi
     const window = BrowserWindow.fromWebContents(event.sender) ?? undefined;
     const result = await dialog.showOpenDialog(window as BrowserWindow, { title: "打开文件夹", properties: ["openDirectory"] });
     if (result.canceled || !result.filePaths[0]) return null;
-    access.admitFolder(result.filePaths[0]);
+    access.admitFolderTree(result.filePaths[0]);
     return result.filePaths[0];
   });
 
   handle(IMAGE_VIEWER_CHANNELS.admitPaths, "viewer", async (_event, value) => {
     const paths = parsePathList(value);
     if (!paths) return [];
-    const files = await existingFiles(paths.filter((candidate) => path.isAbsolute(candidate)));
-    admit(files);
-    return files;
+    const entries = await existingEntries(paths.filter((candidate) => path.isAbsolute(candidate)));
+    admitEntries(entries);
+    return entries;
   });
 
   handle(IMAGE_VIEWER_CHANNELS.trash, "viewer", (_event, file) => guarded(async () => {

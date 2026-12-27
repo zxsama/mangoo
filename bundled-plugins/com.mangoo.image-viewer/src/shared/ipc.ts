@@ -76,11 +76,18 @@ export const IMAGE_VIEWER_PRIVILEGED_CHANNELS: readonly string[] = [
   IMAGE_VIEWER_CHANNELS.openFiles
 ];
 
+export interface ImageViewerAdmittedPath {
+  path: string;
+  isDirectory: boolean;
+}
+
 export interface ImageViewerOpenRequest {
   /** Monotonic per Desktop process; the renderer ignores replays. */
   id: number;
   /** Absolute paths. One file opens its folder; several files form the set. */
   paths: string[];
+  /** Subset of `paths` verified as directories by Desktop fs.stat. */
+  directories?: string[];
 }
 
 export type ImageViewerPlatform = "win32" | "linux" | "darwin" | "other";
@@ -126,7 +133,7 @@ export interface ImageViewerDesktopBridge {
   onOpenRequest(callback: (request: ImageViewerOpenRequest) => void): () => void;
   pickFiles(): Promise<string[] | null>;
   pickFolder(): Promise<string | null>;
-  admitPaths(paths: string[]): Promise<string[]>;
+  admitPaths(paths: string[]): Promise<ImageViewerAdmittedPath[]>;
   /** Absolute path of a dropped File (Electron webUtils), or null. */
   pathForFile(file: File): string | null;
   trash(path: string): Promise<ImageViewerActionResult>;

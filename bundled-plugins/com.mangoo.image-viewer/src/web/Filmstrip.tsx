@@ -1,24 +1,34 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
 import type { ImageEntry } from "../shared/navigation.ts";
-import { thumbnailUrl } from "./imageSource.ts";
+import { readyThumbnailUrl, thumbnailUrl } from "./imageSource.ts";
 
 const ITEM_WIDTH = 76;
 const ITEM_GAP = 6;
 const THUMBNAIL_PX = 160;
 
 const FilmstripThumb = memo(function FilmstripThumb({ entry }: { entry: ImageEntry }) {
-  const [url, setUrl] = useState<string | null>(null);
+  const [url, setUrl] = useState<string | null>(() => readyThumbnailUrl(entry, THUMBNAIL_PX));
   const [failed, setFailed] = useState(false);
+  const entryRef = useRef(entry);
+  entryRef.current = entry;
+
   useEffect(() => {
+    const current = entryRef.current;
+    const ready = readyThumbnailUrl(current, THUMBNAIL_PX);
+    if (ready) {
+      setUrl(ready);
+      setFailed(false);
+      return;
+    }
     let cancelled = false;
     setUrl(null);
     setFailed(false);
     // Defer slightly so a fast scrub through the strip does not decode
     // every thumbnail it passes over.
     const timer = window.setTimeout(() => {
-      thumbnailUrl(entry, THUMBNAIL_PX).then(
+      thumbnailUrl(current, THUMBNAIL_PX).then(
         (value) => {
           if (!cancelled) setUrl(value);
         },
@@ -31,7 +41,7 @@ const FilmstripThumb = memo(function FilmstripThumb({ entry }: { entry: ImageEnt
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [entry]);
+  }, [entry.path, entry.modifiedAtMs, entry.sizeBytes, entry.localFile]);
   if (url) return <img alt="" className="iv-film-image" draggable={false} src={url} />;
   return <span data-button-content className="iv-film-placeholder" data-failed={failed ? "true" : "false"}>{entry.ext.replace(".", "").toUpperCase()}</span>;
 });
@@ -46,10 +56,12 @@ export function Filmstrip({
   onSelect(index: number): void;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const getItemKey = useCallback((at: number) => entries[at]?.path ?? at, [entries]);
   const virtualizer = useVirtualizer({
     count: entries.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ITEM_WIDTH + ITEM_GAP,
+    getItemKey,
     horizontal: true,
     overscan: 8
   });

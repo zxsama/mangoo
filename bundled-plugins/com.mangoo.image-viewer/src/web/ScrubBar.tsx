@@ -1,67 +1,109 @@
 import { memo, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
+import {
+  commitScrubberPreviewFrame,
+  createInitialScrubberPreviewStageState,
+  stepScrubberVisualFraction,
+  type ScrubberPreviewFrameBase
+} from "@mangoo/web/plugin-host";
 
 import type { ImageEntry } from "../shared/navigation.ts";
 import { readyThumbnailUrl, thumbnailUrl } from "./imageSource.ts";
 
-/**
- * Scrub bar: a thin track spanning the window, one position per picture.
- *
- * - Dragging (or clicking) along it shows a floating preview bubble — the
- *   picture's thumbnail, its name and "n / N" — that follows the pointer.
- *   Nothing heavier than that thumbnail loads while scrubbing; the picture
- *   itself opens on release (or after a short pause), so a 50 000-file
- *   folder scrubs as fast as a 20-file one.
- * - Positions map to pixels, not the other way around: with more pictures
- *   than track pixels, each pixel stands for a range and only that range's
- *   first picture is ever requested (the rest are skipped, as asked).
- * - Hover alone previews too, so the track doubles as a "where am I in this
- *   folder" ruler. Keyboard: Home / End / ←→ (±1) / PgUp PgDn (±10%).
- */
-
 /** Same size as the filmstrip's thumbnails: they share one cache. */
 const PREVIEW_PX = 160;
 
-const Preview = memo(function Preview({ entry }: { entry: ImageEntry }) {
-  // Already fetched (filmstrip, earlier scrub): shown in the same frame.
+interface HoverPreviewFrame extends ScrubberPreviewFrameBase {
+  url: string | null;
+  extLabel: string;
+}
+
+/** Dual-slot hover preview stage: outgoing thumbnail stays opaque while the incoming one fades in. */
+const DualSlotPreview = memo(function DualSlotPreview({ entry }: { entry: ImageEntry }) {
   const ready = readyThumbnailUrl(entry, PREVIEW_PX);
-  const [url, setUrl] = useState<string | null>(ready);
+  const [stage, setStage] = useState(() =>
+    createInitialScrubberPreviewStageState<HoverPreviewFrame>()
+  );
+
   useEffect(() => {
+    const extLabel = entry.ext.replace(".", "").toUpperCase();
     if (ready) {
-      setUrl(ready);
+      setStage((current) =>
+        commitScrubberPreviewFrame(current, {
+          key: entry.path,
+          url: ready,
+          extLabel,
+          width: PREVIEW_PX,
+          height: PREVIEW_PX
+        })
+      );
       return;
     }
     let cancelled = false;
-    // Not cached: fetched at once, ahead of the filmstrip's background queue;
-    // only the latest position's answer is shown.
-    thumbnailUrl(entry, PREVIEW_PX, true).then((value) => {
-      if (!cancelled) setUrl(value);
-    }, () => undefined);
+    thumbnailUrl(entry, PREVIEW_PX, true).then(
+      (value) => {
+        if (cancelled) return;
+        setStage((current) =>
+          commitScrubberPreviewFrame(current, {
+            key: entry.path,
+            url: value,
+            extLabel,
+            width: PREVIEW_PX,
+            height: PREVIEW_PX
+          })
+        );
+      },
+      () => undefined
+    );
     return () => {
       cancelled = true;
     };
   }, [entry, ready]);
-  // The previous thumbnail stays until the next one is ready (no blink).
-  const shown = useRef<string | null>(null);
-  if (ready) shown.current = ready;
-  else if (url) shown.current = url;
-  return shown.current
-    ? <img alt="" className="iv-scrub-preview-image" draggable={false} src={shown.current} />
-    : <span className="iv-scrub-preview-placeholder">{entry.ext.replace(".", "").toUpperCase()}</span>;
+
+  const hasAnySlot = Boolean(stage.slots[0] || stage.slots[1]);
+  if (!hasAnySlot) {
+    return (
+      <span className="iv-scrub-preview-placeholder">
+        {entry.ext.replace(".", "").toUpperCase()}
+      </span>
+    );
+  }
+
+  return (
+    <div className="iv-scrub-preview-stage" data-animated={stage.animated ? "true" : "false"}>
+      {([0, 1] as const).map((slotIdx) => {
+        const frame = stage.slots[slotIdx];
+        if (!frame) return null;
+        const active = slotIdx === stage.activeSlot;
+        return (
+          <div className="iv-scrub-preview-slot" data-active={active ? "true" : "false"} key={slotIdx}>
+            {frame.url ? (
+              <img alt="" className="iv-scrub-preview-image" draggable={false} src={frame.url} />
+            ) : (
+              <span className="iv-scrub-preview-placeholder">{frame.extLabel}</span>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 });
 
 export function ScrubBar({
   entries,
   index,
-  onSelect
+  onSelect,
+  onScrubbingChange
 }: {
   entries: readonly ImageEntry[];
   index: number;
   onSelect(index: number): void;
+  onScrubbingChange?(scrubbing: boolean): void;
 }) {
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const fillRef = useRef<HTMLDivElement | null>(null);
+  const thumbRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(0);
-  /** Index under the pointer while hovering / dragging, and its x in px. */
   const [probe, setProbe] = useState<{ index: number; x: number } | null>(null);
   const [dragging, setDragging] = useState(false);
   const frame = useRef(0);
@@ -78,29 +120,22 @@ export function ScrubBar({
     return () => observer.disconnect();
   }, []);
 
-  /**
-   * Pixel -> picture. With more pictures than pixels each pixel column is a
-   * bucket; the bucket's FIRST picture represents it, so positions between
-   * buckets are simply never visited.
-   */
   const indexAt = useCallback((x: number) => {
     if (count <= 1 || width <= 0) return 0;
     const ratio = Math.min(1, Math.max(0, x / width));
     if (count <= width) return Math.round(ratio * (count - 1));
     const columns = Math.max(1, Math.floor(width));
     const column = Math.min(columns - 1, Math.floor(ratio * columns));
-    // The last column is the folder's last picture, so the end is reachable.
     if (column === columns - 1) return count - 1;
     return Math.floor((column * count) / columns);
   }, [count, width]);
 
-  /** Picture -> x, the inverse of indexAt in both modes (thumb under pointer). */
-  const xOf = useCallback((at: number) => {
+  const fractionOf = useCallback((at: number) => {
     if (count <= 1) return 0;
-    if (count <= width) return (at / (count - 1)) * width;
-    if (at >= count - 1) return width;
+    if (count <= width || width <= 0) return at / (count - 1);
+    if (at >= count - 1) return 1;
     const columns = Math.max(1, Math.floor(width));
-    return ((Math.floor((at * columns) / count) + 0.5) / columns) * width;
+    return (Math.floor((at * columns) / count) + 0.5) / columns;
   }, [count, width]);
 
   const probeAt = useCallback((clientX: number) => {
@@ -111,7 +146,6 @@ export function ScrubBar({
     return { index: indexAt(x), x };
   }, [indexAt]);
 
-  /** Coalesce pointer moves to one update per animation frame. */
   const schedule = useCallback((clientX: number) => {
     pending.current = clientX;
     if (frame.current) return;
@@ -123,14 +157,16 @@ export function ScrubBar({
     });
   }, [probeAt]);
 
+  useEffect(() => {
+    onScrubbingChange?.(dragging);
+  }, [dragging, onScrubbingChange]);
+
   useEffect(() => () => {
     if (frame.current) window.cancelAnimationFrame(frame.current);
     if (commitTimer.current) window.clearTimeout(commitTimer.current);
-  }, []);
+    onScrubbingChange?.(false);
+  }, [onScrubbingChange]);
 
-  // While dragging, the main view follows LIVE (it paints the target's
-  // thumbnail at once and sharpens when the picture lands); a short 40 ms
-  // coalescing window keeps a fast sweep from queueing every position.
   useEffect(() => {
     if (!dragging || !probe) return;
     if (commitTimer.current) window.clearTimeout(commitTimer.current);
@@ -138,12 +174,69 @@ export function ScrubBar({
       commitTimer.current = null;
       if (probe.index !== index) onSelect(probe.index);
     }, 40);
-    // A cancelled / finished drag (or a new probe) drops the pending commit.
     return () => {
       if (commitTimer.current) window.clearTimeout(commitTimer.current);
       commitTimer.current = null;
     };
   }, [dragging, probe, index, onSelect]);
+
+  // Exponentially damped thumb and fill glide matching the main preview scrubber.
+  const thumbIndex = dragging && probe ? probe.index : index;
+  const targetFraction = fractionOf(thumbIndex);
+  const visualFractionRef = useRef(targetFraction);
+  const targetFractionRef = useRef(targetFraction);
+  targetFractionRef.current = targetFraction;
+  const draggingRef = useRef(dragging);
+  draggingRef.current = dragging;
+  const widthRef = useRef(width);
+  widthRef.current = width;
+  const dampRafRef = useRef(0);
+  const dampLastTimeRef = useRef(0);
+
+  const applyThumbDom = useCallback((fraction: number) => {
+    const px = fraction * widthRef.current;
+    if (fillRef.current) fillRef.current.style.width = `${px}px`;
+    if (thumbRef.current) thumbRef.current.style.transform = `translateX(${px}px)`;
+  }, []);
+
+  useEffect(() => {
+    const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+    if (reduced || width <= 0) {
+      visualFractionRef.current = targetFraction;
+      applyThumbDom(targetFraction);
+      return;
+    }
+    if (dampRafRef.current) return;
+    dampLastTimeRef.current = performance.now();
+    const tick = (now: number) => {
+      const elapsedMs = Math.max(1, Math.min(64, now - dampLastTimeRef.current));
+      dampLastTimeRef.current = now;
+      const stepped = stepScrubberVisualFraction({
+        current: visualFractionRef.current,
+        target: targetFractionRef.current,
+        elapsedMs,
+        dragging: draggingRef.current,
+        reducedMotion: false
+      });
+      visualFractionRef.current = stepped.value;
+      applyThumbDom(stepped.value);
+      if (stepped.settled) {
+        dampRafRef.current = 0;
+      } else {
+        dampRafRef.current = window.requestAnimationFrame(tick);
+      }
+    };
+    dampRafRef.current = window.requestAnimationFrame(tick);
+  }, [applyThumbDom, targetFraction, width]);
+
+  useEffect(() => () => {
+    if (dampRafRef.current) window.cancelAnimationFrame(dampRafRef.current);
+  }, []);
+
+  // Re-sync thumb position immediately when track resizes.
+  useEffect(() => {
+    applyThumbDom(visualFractionRef.current);
+  }, [applyThumbDom, width]);
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -162,6 +255,14 @@ export function ScrubBar({
     const next = probeAt(event.clientX);
     if (next && next.index !== index) onSelect(next.index);
   };
+  const onWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    if (count < 2) return;
+    const dominant = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
+    if (Math.abs(dominant) < 2) return;
+    event.preventDefault();
+    const nextIndex = Math.min(count - 1, Math.max(0, index + (dominant > 0 ? 1 : -1)));
+    if (nextIndex !== index) onSelect(nextIndex);
+  };
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const step = Math.max(1, Math.round(count / 10));
     const target = event.key === "Home" ? 0
@@ -179,10 +280,7 @@ export function ScrubBar({
 
   if (count < 2) return null;
   const shown = probe ?? null;
-  const thumbIndex = dragging && shown ? shown.index : index;
   const bubbleEntry = shown ? entries[shown.index] : null;
-  // The bubble is portalled to the window (the glass pane clips its overflow),
-  // placed in viewport px above the track.
   const trackBox = shown ? trackRef.current?.getBoundingClientRect() ?? null : null;
   const bubbleLeft = trackBox && shown ? Math.min(Math.max(trackBox.left + shown.x, 78), window.innerWidth - 78) : 0;
   const bubbleBottom = trackBox ? window.innerHeight - trackBox.top + 14 : 0;
@@ -207,18 +305,19 @@ export function ScrubBar({
       }}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      onWheel={onWheel}
       role="slider"
       tabIndex={0}
     >
       <div className="iv-scrub-track" ref={trackRef}>
-        <div className="iv-scrub-fill" style={{ width: `${xOf(thumbIndex)}px` }} />
-        <div className="iv-scrub-thumb" style={{ transform: `translateX(${xOf(thumbIndex)}px)` }} />
+        <div className="iv-scrub-fill" ref={fillRef} style={{ width: `${visualFractionRef.current * width}px` }} />
+        <div className="iv-scrub-thumb" ref={thumbRef} style={{ transform: `translateX(${visualFractionRef.current * width}px)` }} />
         {shown && !dragging ? <div aria-hidden="true" className="iv-scrub-hover" style={{ transform: `translateX(${shown.x}px)` }} /> : null}
       </div>
       {bubbleEntry && host ? createPortal(
         <div aria-hidden="true" className="iv-scrub-bubble" style={{ left: bubbleLeft, bottom: bubbleBottom }}>
           <div className="iv-scrub-preview">
-            <Preview entry={bubbleEntry} />
+            <DualSlotPreview entry={bubbleEntry} />
           </div>
           <div className="iv-scrub-caption">
             <span className="iv-scrub-count">{(shown?.index ?? 0) + 1} / {count}</span>

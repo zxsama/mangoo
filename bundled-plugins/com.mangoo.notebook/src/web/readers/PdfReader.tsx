@@ -54,10 +54,13 @@ export default function PdfReader({ blob, view }: { blob: Blob; view?: { page?: 
   useEffect(() => {
     const element = canvas.current;
     if (!element) return;
-    // Do not leave the previous page or zoom visible while the new render is pending.
-    element.width = 0; element.height = 0;
+    if (!pdf) {
+      element.width = 0; element.height = 0;
+      setRendering(true);
+      return;
+    }
     setRendering(true);
-    if (!pdf || width <= 0) return;
+    if (width <= 0) return;
     setError("");
     let disposed = false;
     let cancel: (() => void) | undefined;
@@ -70,8 +73,8 @@ export default function PdfReader({ blob, view }: { blob: Blob; view?: { page?: 
       const resolution = Math.min(window.devicePixelRatio || 1,
         Math.sqrt(MAX_CANVAS_PIXELS / (viewport.width * viewport.height)),
         MAX_CANVAS_SIDE / viewport.width, MAX_CANVAS_SIDE / viewport.height);
-      // A cancelled PDF.js task can still be settling. Each task owns its canvas;
-      // only a completed, current task may publish pixels to the visible canvas.
+      // Keep the outgoing page visible until the staging canvas finishes rendering,
+      // then publish pixels atomically to avoid blank flicker.
       const staging = document.createElement("canvas");
       staging.width = Math.max(1, Math.floor(viewport.width * resolution));
       staging.height = Math.max(1, Math.floor(viewport.height * resolution));
@@ -84,6 +87,15 @@ export default function PdfReader({ blob, view }: { blob: Blob; view?: { page?: 
         element.width = staging.width; element.height = staging.height;
         element.style.width = `${viewport.width}px`; element.style.height = `${viewport.height}px`;
         element.getContext("2d")?.drawImage(staging, 0, 0);
+        if (
+          typeof element.animate === "function" &&
+          !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+        ) {
+          element.animate(
+            [{ opacity: 0.84 }, { opacity: 1 }],
+            { duration: 170, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+          );
+        }
         setRendering(false);
       } finally { staging.width = 0; staging.height = 0; }
     }).catch(cause => { if (!disposed) { setError(String(cause)); setRendering(false); } });

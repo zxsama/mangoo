@@ -85,11 +85,50 @@ async function decodeBitmap(blob: Blob, signal?: AbortSignal): Promise<ImageBitm
   return (await decodeBlobOnMainThread(blob, signal, async (input) => (await createImageBitmap(input)) as never)) as unknown as ImageBitmap;
 }
 
-function imageElementSize(url: string): Promise<{ width: number; height: number }> {
+function createAbortError(): Error {
+  try {
+    return new DOMException("The operation was aborted.", "AbortError");
+  } catch {
+    const error = new Error("Aborted");
+    error.name = "AbortError";
+    return error;
+  }
+}
+
+export function isAbortError(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && (error as { name?: string }).name === "AbortError");
+}
+
+export function isDetachedLoadedImage(image: LoadedImage | null | undefined): boolean {
+  return Boolean(image && image.kind === "bitmap" && (image.bitmap.width <= 0 || image.bitmap.height <= 0));
+}
+
+function imageElementSize(url: string, signal?: AbortSignal): Promise<{ width: number; height: number }> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError());
+      return;
+    }
     const image = new Image();
-    image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
-    image.onerror = () => reject(new Error("图片无法显示"));
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+      image.onload = null;
+      image.onerror = null;
+    };
+    const onAbort = () => {
+      cleanup();
+      image.src = "";
+      reject(createAbortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    image.onload = () => {
+      cleanup();
+      resolve({ width: image.naturalWidth, height: image.naturalHeight });
+    };
+    image.onerror = () => {
+      cleanup();
+      reject(new Error("图片无法显示"));
+    };
     image.src = url;
   });
 }
@@ -100,10 +139,16 @@ interface CacheRecord {
   used: number;
 }
 
+interface InflightRecord {
+  controller: AbortController;
+  promise: Promise<LoadedImage>;
+  waiters: number;
+}
+
 export class ViewerImageCache {
   private readonly records = new Map<string, CacheRecord>();
-  private readonly inflight = new Map<string, Promise<LoadedImage>>();
-  private readonly pinned = new Set<string>();
+  private readonly inflight = new Map<string, InflightRecord>();
+  private readonly pinScopes = new Map<string, Set<string>>();
   private clock = 0;
   private used = 0;
 
@@ -120,35 +165,167 @@ export class ViewerImageCache {
   peek(key: string): LoadedImage | null {
     const record = this.records.get(key);
     if (!record) return null;
+    if (isDetachedLoadedImage(record.image)) {
+      this.records.delete(key);
+      this.used = Math.max(0, this.used - record.bytes);
+      return null;
+    }
     record.used = ++this.clock;
     return record.image;
   }
 
-  /** Keep these keys resident (the picture on screen and its upgrade). */
-  pin(keys: readonly string[]): void {
-    this.pinned.clear();
-    for (const key of keys) this.pinned.add(key);
+  private isPinned(key: string): boolean {
+    for (const scope of this.pinScopes.values()) {
+      if (scope.has(key)) return true;
+    }
+    return false;
+  }
+
+  /** Keep these keys resident for `scope` without clearing other scopes' pins. */
+  pin(keys: readonly string[], scope = "default"): void {
+    if (keys.length === 0) {
+      this.pinScopes.delete(scope);
+      return;
+    }
+    this.pinScopes.set(scope, new Set(keys));
+  }
+
+  unpinScope(scope: string): void {
+    this.pinScopes.delete(scope);
   }
 
   load(
     entry: ImageEntry,
     options: LoadOptions
   ): Promise<LoadedImage> {
+    if (options.signal?.aborted) return Promise.reject(createAbortError());
     const key = ViewerImageCache.key(entry, options.full, options.rawSource);
     const hit = this.peek(key);
     if (hit) return Promise.resolve(hit);
-    const pending = this.inflight.get(key);
-    if (pending) return pending;
-    const promise = this.fetch(entry, key, options).finally(() => this.inflight.delete(key));
-    this.inflight.set(key, promise);
-    return promise;
+    let record = this.inflight.get(key);
+    if (!record) {
+      const controller = new AbortController();
+      const created: InflightRecord = {
+        controller,
+        waiters: 0,
+        promise: Promise.resolve(null as unknown as LoadedImage)
+      };
+      created.promise = this.fetch(entry, key, options, controller.signal).finally(() => {
+        if (this.inflight.get(key) === created) this.inflight.delete(key);
+      });
+      this.inflight.set(key, created);
+      record = created;
+    }
+    const activeRecord = record;
+    activeRecord.waiters += 1;
+    const callerSignal = options.signal;
+    if (!callerSignal) {
+      return activeRecord.promise.finally(() => {
+        activeRecord.waiters = Math.max(0, activeRecord.waiters - 1);
+      });
+    }
+    return new Promise<LoadedImage>((resolve, reject) => {
+      let settled = false;
+      const releaseWaiter = () => {
+        callerSignal.removeEventListener("abort", onAbort);
+        activeRecord.waiters = Math.max(0, activeRecord.waiters - 1);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        releaseWaiter();
+        if (activeRecord.waiters <= 0) {
+          if (this.inflight.get(key) === activeRecord) this.inflight.delete(key);
+          activeRecord.controller.abort();
+        }
+        reject(createAbortError());
+      };
+      if (callerSignal.aborted) {
+        onAbort();
+        return;
+      }
+      callerSignal.addEventListener("abort", onAbort, { once: true });
+      activeRecord.promise.then(
+        (image) => {
+          if (settled) return;
+          settled = true;
+          releaseWaiter();
+          resolve(image);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          releaseWaiter();
+          reject(error);
+        }
+      );
+    });
+  }
+
+  private async decodeLocalBlob(
+    blob: Blob,
+    entry: ImageEntry,
+    key: string,
+    options: LoadOptions,
+    signal: AbortSignal
+  ): Promise<LoadedImage> {
+    if (signal.aborted) throw createAbortError();
+    if (options.animatedExtensions.includes(entry.ext)) {
+      const header = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
+      if (signal.aborted) throw createAbortError();
+      if (isAnimatedImageHeader(header, entry.ext)) {
+        const url = URL.createObjectURL(blob);
+        try {
+          const size = await imageElementSize(url, signal);
+          if (signal.aborted) {
+            URL.revokeObjectURL(url);
+            throw createAbortError();
+          }
+          const image: LoadedImage = {
+            kind: "animated",
+            key,
+            url,
+            blob,
+            width: size.width,
+            height: size.height,
+            tier: "original",
+            upgradable: false
+          };
+          this.store(key, image, blob.size + size.width * size.height * 4);
+          return image;
+        } catch (error) {
+          URL.revokeObjectURL(url);
+          throw error;
+        }
+      }
+    }
+    const bitmap = await decodeBitmap(blob, signal);
+    if (signal.aborted) {
+      bitmap.close();
+      throw createAbortError();
+    }
+    const image: LoadedImage = {
+      kind: "bitmap",
+      key,
+      bitmap,
+      width: bitmap.width,
+      height: bitmap.height,
+      tier: "original",
+      upgradable: false
+    };
+    this.store(key, image, bitmap.width * bitmap.height * 4);
+    return image;
   }
 
   private async fetch(
     entry: ImageEntry,
     key: string,
-    options: LoadOptions
+    options: LoadOptions,
+    signal: AbortSignal
   ): Promise<LoadedImage> {
+    if (entry.localFile) {
+      return this.decodeLocalBlob(entry.localFile, entry, key, options, signal);
+    }
     const client = createCoreClient();
     // Core sniffs animation itself and then always serves the original bytes
     // (x-mangoo-animated), so a large still PNG still gets an adaptive tier.
@@ -157,14 +334,21 @@ export class ViewerImageCache {
       full: options.full,
       // The picture on screen jumps every queue (filmstrip thumbnails, neighbours).
       requestPriority: options.priority ?? "navigation",
+      signal,
       ...(options.rawSource === "embedded" ? { rawSource: "embedded" as const } : {})
     });
+    if (signal.aborted) throw createAbortError();
     if (resource.animated || (options.animatedExtensions.includes(entry.ext) && resource.tier === "original")) {
       const header = new Uint8Array(await resource.blob.slice(0, 64).arrayBuffer());
+      if (signal.aborted) throw createAbortError();
       if (isAnimatedImageHeader(header, entry.ext)) {
         const url = URL.createObjectURL(resource.blob);
         try {
-          const size = await imageElementSize(url);
+          const size = await imageElementSize(url, signal);
+          if (signal.aborted) {
+            URL.revokeObjectURL(url);
+            throw createAbortError();
+          }
           const image: LoadedImage = {
             kind: "animated", key, url, blob: resource.blob, width: size.width, height: size.height, tier: resource.tier, upgradable: false
           };
@@ -176,7 +360,11 @@ export class ViewerImageCache {
         }
       }
     }
-    const bitmap = await decodeBitmap(resource.blob);
+    const bitmap = await decodeBitmap(resource.blob, signal);
+    if (signal.aborted) {
+      bitmap.close();
+      throw createAbortError();
+    }
     const width = resource.sourceWidth ?? bitmap.width;
     const height = resource.sourceHeight ?? bitmap.height;
     const image: LoadedImage = {
@@ -196,23 +384,26 @@ export class ViewerImageCache {
 
   private store(key: string, image: LoadedImage, bytes: number): void {
     const previous = this.records.get(key);
-    if (previous) this.release(key, previous);
+    if (previous && previous.image !== image) this.release(key, previous);
     this.records.set(key, { image, bytes, used: ++this.clock });
     this.used += bytes;
-    this.evict();
+    this.evict(key);
   }
 
   private release(key: string, record: CacheRecord): void {
     this.records.delete(key);
-    this.used -= record.bytes;
-    if (record.image.kind === "bitmap") record.image.bitmap.close();
-    else URL.revokeObjectURL(record.image.url);
+    this.used = Math.max(0, this.used - record.bytes);
+    if (record.image.kind === "bitmap") {
+      if (record.image.bitmap.width > 0 && record.image.bitmap.height > 0) record.image.bitmap.close();
+    } else {
+      URL.revokeObjectURL(record.image.url);
+    }
   }
 
-  private evict(): void {
+  private evict(protectedKey?: string): void {
     if (this.used <= this.budgetBytes) return;
     const candidates = [...this.records.entries()]
-      .filter(([key]) => !this.pinned.has(key))
+      .filter(([key]) => key !== protectedKey && !this.isPinned(key))
       .sort((left, right) => left[1].used - right[1].used);
     for (const [key, record] of candidates) {
       if (this.used <= this.budgetBytes) break;
@@ -228,6 +419,9 @@ export class ViewerImageCache {
   }
 
   clear(): void {
+    for (const record of this.inflight.values()) record.controller.abort();
+    this.inflight.clear();
+    this.pinScopes.clear();
     for (const [key, record] of [...this.records.entries()]) this.release(key, record);
   }
 }
@@ -281,6 +475,30 @@ export function readyThumbnailUrl(entry: ImageEntry, size: number): string | nul
   return readyThumbnails.get(thumbnailKey(entry, size)) ?? null;
 }
 
+async function createLocalThumbnailBlob(blob: Blob, size: number): Promise<Blob> {
+  if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas === "undefined") return blob;
+  let bitmap: ImageBitmap | null = null;
+  try {
+    bitmap = await createImageBitmap(blob);
+    const longest = Math.max(bitmap.width, bitmap.height, 1);
+    if (longest <= size) return blob;
+    const scale = size / longest;
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = new OffscreenCanvas(width, height);
+    const context = canvas.getContext("2d");
+    if (!context) return blob;
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = "high";
+    context.drawImage(bitmap, 0, 0, width, height);
+    return await canvas.convertToBlob({ type: "image/jpeg", quality: 0.85 });
+  } catch {
+    return blob;
+  } finally {
+    bitmap?.close();
+  }
+}
+
 /**
  * `urgent`: the user is looking at it right now (scrub-bar preview). It skips
  * the "picture first" gate and jumps Core's background queue.
@@ -297,6 +515,7 @@ export function thumbnailUrl(entry: ImageEntry, size: number, urgent = false): P
   }
   const request = () => {
     gatedThumbnails.delete(key);
+    if (entry.localFile) return createLocalThumbnailBlob(entry.localFile, size);
     return createCoreClient().getImageViewerThumbnail(entry.path, { size, requestPriority: urgent ? "interactive" : "background" });
   };
   if (!urgent) gatedThumbnails.add(key);
@@ -327,6 +546,7 @@ export function thumbnailUrl(entry: ImageEntry, size: number, urgent = false): P
 
 /** Encode what is on screen as PNG bytes for the clipboard. */
 export async function encodePng(image: LoadedImage): Promise<Uint8Array> {
+  if (isDetachedLoadedImage(image)) throw new Error("图像数据不可用");
   const bitmap = image.kind === "bitmap" ? image.bitmap : await createImageBitmap(image.blob);
   try {
     const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
@@ -361,6 +581,7 @@ export interface Histogram {
 
 /** RGB + luma histogram from a downscaled copy of the picture. */
 export async function computeHistogram(image: LoadedImage): Promise<Histogram> {
+  if (isDetachedLoadedImage(image)) throw new Error("图像数据不可用");
   const source = image.kind === "bitmap" ? image.bitmap : await createImageBitmap(image.blob);
   try {
     const scale = Math.min(1, 384 / Math.max(source.width, source.height));

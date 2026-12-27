@@ -87,7 +87,6 @@
 }
 
 .app-shell:has(.infd-toolbar[data-fullscreen]) {
-  --shell-titlebar-height: 42px;
   --radius-window: 0px;
 }
 

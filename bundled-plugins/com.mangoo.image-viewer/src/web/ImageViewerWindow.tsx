@@ -1,6 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
   AnchoredOverlay,
+  AnimationFramesGlyph,
+  DEFAULT_PREVIEW_CHANNEL,
+  DirectionLtrGlyph,
+  DirectionRtlGlyph,
+  FitWindowGlyph,
   LiquidGlassButton,
   LiquidGlassLayer,
   LiquidGlassSurface,
@@ -13,19 +19,31 @@ import {
   OverlayInlineStatus,
   OverlayMenuItem,
   OverlayMenuList,
+  PREVIEW_CHANNEL_COMPONENTS,
+  PREVIEW_RENDER_FILTERS,
+  ReadingDoubleGlyph,
+  ReadingMangaGlyph,
+  ReadingSingleGlyph,
   WindowChrome,
   createCoreClient,
   getWindowControls,
   icons,
   pointOverlayAnchor,
+  previewChannelMask,
+  soloPreviewChannelComponent,
+  togglePreviewChannelComponent,
   useOverlayScrollbars,
-  useSecondaryWindowInterfaceStyle
+  useSecondaryWindowInterfaceStyle,
+  type PreviewChannel,
+  type PreviewChannelComponent,
+  type PreviewReadingMode
 } from "@mangoo/web/plugin-host";
 
 import { extensionOf, splitPath } from "../shared/formats.ts";
 import { formatBytes, prefetchOrder, validateFileName } from "../shared/navigation.ts";
 import { formatChord, matchAction, resolveBindings, type ShortcutActionId } from "../shared/shortcuts.ts";
 import {
+  cssTransform,
   fitScale,
   formatZoom,
   identityTransform,
@@ -44,14 +62,133 @@ import { useAnimationFrames } from "./useAnimationFrames.ts";
 import { useProximityChrome } from "./useProximityChrome.ts";
 import { Filmstrip } from "./Filmstrip.tsx";
 import { ComicView, comicScrollBy } from "./ComicView.tsx";
+import { DoublePageView, stepViewerDoublePageIndex } from "./DoublePageView.tsx";
 import { ScrubBar } from "./ScrubBar.tsx";
 import { InfoPanel } from "./InfoPanel.tsx";
 import { viewerBridge } from "./bridge.ts";
-import { readyThumbnailUrl, thumbnailUrl, ViewerImageCache, encodePng, holdThumbnails, viewerViewportLongPx, type LoadedImage, type RawSource } from "./imageSource.ts";
+import { ViewerImageCache, encodePng, holdThumbnails, isAbortError, viewerViewportLongPx, type LoadedImage, type RawSource } from "./imageSource.ts";
 import { useViewerPreferences } from "./preferences.ts";
-import { describeError, hiddenPairOf, useViewerSession } from "./useViewerSession.ts";
-import { ViewerStage, type StageAnimation, type ViewerChannel } from "./ViewerStage.tsx";
+import { describeError, hiddenPairOf, useViewerSession, type LocalDroppedFile } from "./useViewerSession.ts";
+import { ViewerStage, type StageAnimation } from "./ViewerStage.tsx";
 import "./viewer.css";
+
+interface WebkitFileSystemEntry {
+  readonly isFile: boolean;
+  readonly isDirectory: boolean;
+  readonly name: string;
+  readonly fullPath: string;
+}
+
+interface WebkitFileSystemFileEntry extends WebkitFileSystemEntry {
+  readonly isFile: true;
+  file(success: (file: File) => void, error?: (err: unknown) => void): void;
+}
+
+interface WebkitFileSystemDirectoryReader {
+  readEntries(success: (entries: WebkitFileSystemEntry[]) => void, error?: (err: unknown) => void): void;
+}
+
+interface WebkitFileSystemDirectoryEntry extends WebkitFileSystemEntry {
+  readonly isDirectory: true;
+  createReader(): WebkitFileSystemDirectoryReader;
+}
+
+const DEFAULT_LOCAL_IMAGE_EXTENSIONS = [
+  ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".svg", ".ico", ".apng", ".tif", ".tiff"
+];
+
+function prefersReducedMotion(): boolean {
+  return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+}
+
+function readAllDirectoryEntries(reader: WebkitFileSystemDirectoryReader): Promise<WebkitFileSystemEntry[]> {
+  return new Promise((resolve) => {
+    const collected: WebkitFileSystemEntry[] = [];
+    const readNext = () => {
+      reader.readEntries(
+        (batch) => {
+          if (batch.length === 0) {
+            resolve(collected);
+            return;
+          }
+          collected.push(...batch);
+          readNext();
+        },
+        () => resolve(collected)
+      );
+    };
+    readNext();
+  });
+}
+
+function readEntryFile(entry: WebkitFileSystemFileEntry): Promise<File | null> {
+  return new Promise((resolve) => {
+    entry.file(
+      (file) => resolve(file),
+      () => resolve(null)
+    );
+  });
+}
+
+async function collectDroppedLocalFiles(
+  entries: readonly WebkitFileSystemEntry[],
+  fallbackFiles: readonly File[],
+  supportedExtensions: ReadonlySet<string>
+): Promise<{ files: LocalDroppedFile[]; hasDirectory: boolean; directoryLabel: string | null }> {
+  const files: LocalDroppedFile[] = [];
+  let hasDirectory = false;
+  let singleDirLabel: string | null = null;
+  let topLevelDirs = 0;
+
+  const isSupportedImage = (file: File): boolean => {
+    const ext = extensionOf(file.name);
+    if (ext && supportedExtensions.has(ext)) return true;
+    return file.type.startsWith("image/");
+  };
+
+  const walk = async (entry: WebkitFileSystemEntry, prefix: string): Promise<void> => {
+    const rel = entry.fullPath
+      ? entry.fullPath.replace(/^\/+/, "")
+      : (prefix ? `${prefix}/${entry.name}` : entry.name);
+    if (entry.isDirectory) {
+      hasDirectory = true;
+      const children = await readAllDirectoryEntries((entry as WebkitFileSystemDirectoryEntry).createReader());
+      for (const child of children) {
+        await walk(child, rel);
+      }
+      return;
+    }
+    if (entry.isFile) {
+      const file = await readEntryFile(entry as WebkitFileSystemFileEntry);
+      if (file && isSupportedImage(file)) {
+        files.push({ file, relativePath: rel || file.name });
+      }
+    }
+  };
+
+  if (entries.length > 0) {
+    for (const entry of entries) {
+      if (entry.isDirectory) {
+        topLevelDirs += 1;
+        singleDirLabel = entry.name;
+      }
+      await walk(entry, "");
+    }
+  } else {
+    for (const file of fallbackFiles) {
+      if (!isSupportedImage(file)) continue;
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      if (rel.includes("/")) hasDirectory = true;
+      files.push({ file, relativePath: rel });
+    }
+  }
+
+  return {
+    files,
+    hasDirectory,
+    directoryLabel: topLevelDirs === 1 && entries.length === 1 ? singleDirLabel : null
+  };
+}
 
 type ZoomState = FitMode | "custom";
 type Dialog =
@@ -141,13 +278,17 @@ export function ImageViewerWindow() {
     return chord ? formatChord(chord) : undefined;
   }, [bindings]);
   const [framesOpen, setFramesOpen] = useState(false);
-  /** Single-channel view (null = normal RGBA). */
-  const [channel, setChannel] = useState<ViewerChannel | null>(null);
+  /** Active RGBA channel combination ("rgba" = normal). */
+  const [channel, setChannel] = useState<PreviewChannel>(DEFAULT_PREVIEW_CHANNEL);
+  const [doublePageSizes, setDoublePageSizes] = useState<ReadonlyMap<string, { width: number; height: number }>>(
+    () => new Map()
+  );
   /** Comic mode: scroll a picture to the top (← →, filmstrip, scrub bar). */
   const [comicJump, setComicJump] = useState<{ index: number; token: number } | null>(null);
   const comicJumpToken = useRef(0);
-  /** Thumbnail of a picture still loading, painted over the stage meanwhile. */
-  const [standIn, setStandIn] = useState<string | null>(null);
+  const [scrubbing, setScrubbing] = useState(false);
+  const [rapidSwitch, setRapidSwitch] = useState(false);
+  const lastSwitchAtRef = useRef(0);
   /** Camera RAW: developed sensor data or the camera's embedded JPEG. */
   const [rawSource, setRawSource] = useState<RawSource>("developed");
   const isRaw = Boolean(current?.cameraRaw);
@@ -155,6 +296,7 @@ export function ImageViewerWindow() {
   const cache = useMemo(() => new ViewerImageCache(), []);
 
   const [animatedExtensions, setAnimatedExtensions] = useState<string[]>([".gif", ".webp", ".avif"]);
+  const supportedExtensionsRef = useRef<Set<string>>(new Set(DEFAULT_LOCAL_IMAGE_EXTENSIONS));
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [image, setImage] = useState<LoadedImage | null>(null);
   const [imageError, setImageError] = useState<string | null>(null);
@@ -165,6 +307,26 @@ export function ImageViewerWindow() {
   const [zoomState, setZoomState] = useState<ZoomState>(preferences.fitMode);
   const [animate, setAnimate] = useState<StageAnimation>("none");
   const [fullscreen, setFullscreen] = useState(false);
+
+  const imageRef = useRef<LoadedImage | null>(null);
+  imageRef.current = image;
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+  const dprRef = useRef(dpr);
+  dprRef.current = dpr;
+  const zoomStateRef = useRef(zoomState);
+  zoomStateRef.current = zoomState;
+  const preferencesRef = useRef(preferences);
+  preferencesRef.current = preferences;
+  const transformRef = useRef<ViewTransform>(identityTransform());
+  const imageLayerRef = useRef<HTMLDivElement | null>(null);
+  const captureOutgoingRef = useRef<(() => void) | null>(null);
+  const transformAnimRef = useRef(0);
+  const transformAnimTargetRef = useRef<ViewTransform | null>(null);
+  const lastHudAtRef = useRef(0);
+  const lastHudMessageRef = useRef("");
+  const lastActivityAtRef = useRef(0);
+  const chromeVisibleRef = useRef(true);
   /** The OS window is maximized (its floating titlebar drags natively then). */
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
@@ -184,7 +346,12 @@ export function ImageViewerWindow() {
   const [slideshow, setSlideshow] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
+  const [renderMenuOpen, setRenderMenuOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; byKeyboard?: boolean } | null>(null);
+  const lastContextMenuRef = useRef<{ x: number; y: number; byKeyboard?: boolean } | null>(null);
+  if (contextMenu) {
+    lastContextMenuRef.current = contextMenu;
+  }
   const [dialog, setDialog] = useState<Dialog>(null);
   /** The one notice surface: wrap-around, zoom readouts, results, errors. */
   const [toast, setToast] = useState<{ message: string; action?: { label: string; run(): void } } | null>(null);
@@ -192,6 +359,7 @@ export function ImageViewerWindow() {
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
 
   const zoomButtonRef = useRef<HTMLButtonElement | null>(null);
+  const renderButtonRef = useRef<HTMLButtonElement | null>(null);
   const moreButtonRef = useRef<HTMLButtonElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const hideChromeTimer = useRef<number | null>(null);
@@ -227,25 +395,35 @@ export function ImageViewerWindow() {
     toastTimer.current = window.setTimeout(() => setToast(null), duration ?? (action ? 6000 : 2400));
   }, []);
 
-  // The next picture is shown only once the current one has appeared, so fast
-  // key repeat / wheel can never skip pictures that never loaded. A press made
-  // while loading is remembered (one step) and runs as soon as the picture is
-  // up; a load that hangs (offline NAS) stops gating after a short grace.
-  const imageLoadingRef = useRef(false);
-  imageLoadingRef.current = imageLoading;
-  const loadStartedAt = useRef(0);
-  const pendingStep = useRef<number | null>(null);
-  const navigationBlocked = () => imageLoadingRef.current && performance.now() - loadStartedAt.current < 1500;
+  const readingMode: PreviewReadingMode = state.entries.length > 0 ? preferences.readingMode : "single";
+  const comic = readingMode === "manga";
+  const doublePage = readingMode === "double-page";
+  const doublePageRef = useRef(doublePage);
+  doublePageRef.current = doublePage;
 
-  /** Step through the folder, telling the user when it wraps around. */
+  /** Step through the folder, advancing by spread in double-page mode. */
   const navigate = useCallback((delta: number) => {
     const count = state.entries.length;
     if (count < 2) return;
-    if (navigationBlocked()) {
-      pendingStep.current = delta;
+    if (doublePageRef.current) {
+      const target = stepViewerDoublePageIndex({
+        entries: state.entries,
+        index: state.index,
+        direction: delta > 0 ? 1 : -1,
+        coverSolo: preferences.doublePageCoverSolo,
+        readingDirection: preferences.doublePageDirection,
+        loop: preferences.loop,
+        measuredSizes: doublePageSizes
+      });
+      if (target === null) {
+        showToast(delta > 0 ? "已是最后一页" : "已是第一页");
+        return;
+      }
+      if (delta > 0 && target < state.index) showToast("已回到第一页");
+      else if (delta < 0 && target > state.index) showToast("已跳到最后一页");
+      session.goTo(target);
       return;
     }
-    pendingStep.current = null;
     const atEnd = state.index === count - 1 && delta > 0;
     const atStart = state.index === 0 && delta < 0;
     if (atEnd || atStart) {
@@ -253,49 +431,54 @@ export function ImageViewerWindow() {
       else showToast(atEnd ? "已是最后一张" : "已是第一张");
     }
     session.go(delta);
-  }, [preferences.loop, session, showToast, state.entries.length, state.index]);
+  }, [
+    doublePageSizes,
+    preferences.doublePageCoverSolo,
+    preferences.doublePageDirection,
+    preferences.loop,
+    session,
+    showToast,
+    state.entries,
+    state.index
+  ]);
 
-  // Run the remembered step once the picture has appeared.
-  useEffect(() => {
-    if (imageLoading || pendingStep.current === null) return;
-    const delta = pendingStep.current;
-    pendingStep.current = null;
-    navigate(delta);
-  }, [imageLoading, navigate]);
-  // ... or once a hung load stops gating.
-  useEffect(() => {
-    if (!imageLoading) return;
-    const timer = window.setTimeout(() => {
-      if (pendingStep.current === null) return;
-      const delta = pendingStep.current;
-      pendingStep.current = null;
-      navigate(delta);
-    }, 1550);
-    return () => window.clearTimeout(timer);
-  }, [imageLoading, navigate]);
-
-  const comic = preferences.comicMode && state.entries.length > 0;
-  const comicRef = useRef(comic);
-  comicRef.current = comic;
-  /** Comic mode jumps by scrolling the strip; single-picture mode switches. */
+  /** Comic mode jumps by scrolling the strip; single/double-page switches directly. */
   const goToIndex = useCallback((target: number) => {
-    if (preferences.comicMode) {
+    if (preferences.readingMode === "manga") {
       comicJumpToken.current += 1;
       setComicJump({ index: target, token: comicJumpToken.current });
     }
     session.goTo(target);
-  }, [preferences.comicMode, session]);
-  const toggleComic = useCallback(() => {
-    const next = !preferences.comicMode;
-    setPreferences({ comicMode: next });
-    if (next) {
+  }, [preferences.readingMode, session]);
+  const setReadingMode = useCallback((mode: PreviewReadingMode) => {
+    setPreferences({ readingMode: mode });
+    if (mode === "manga") {
       comicJumpToken.current += 1;
       setComicJump({ index: state.index, token: comicJumpToken.current });
     }
-  }, [preferences.comicMode, setPreferences, state.index]);
+  }, [setPreferences, state.index]);
+  const toggleComic = useCallback(() => {
+    setReadingMode(preferences.readingMode === "manga" ? "single" : "manga");
+  }, [preferences.readingMode, setReadingMode]);
+  const toggleDoublePage = useCallback(() => {
+    setReadingMode(preferences.readingMode === "double-page" ? "single" : "double-page");
+  }, [preferences.readingMode, setReadingMode]);
 
   /** Short readouts (zoom level, rotation) use the same notice, briefly. */
-  const flashHud = useCallback((message: string) => showToast(message, undefined, 1100), [showToast]);
+  const flashHud = useCallback((message: string) => {
+    lastHudAtRef.current = performance.now();
+    lastHudMessageRef.current = message;
+    showToast(message, undefined, 1100);
+  }, [showToast]);
+
+  /** Throttled HUD updates during continuous wheel zoom so gestures stay zero-jank. */
+  const flashHudThrottled = useCallback((message: string, force = false) => {
+    const now = performance.now();
+    if (!force && (message === lastHudMessageRef.current || now - lastHudAtRef.current < 64)) return;
+    lastHudAtRef.current = now;
+    lastHudMessageRef.current = message;
+    showToast(message, undefined, 1100);
+  }, [showToast]);
 
   // ------------------------------------------------------------- bootstrap
 
@@ -305,6 +488,7 @@ export function ImageViewerWindow() {
       .then((formats) => {
         // APNGs often keep the .png extension: sniff those too (header check in imageSource).
         setAnimatedExtensions([...new Set([...formats.animatedExtensions, ".png"])]);
+        supportedExtensionsRef.current = new Set(formats.imageExtensions.map((ext) => ext.toLowerCase()));
         setGlobalError(null);
       }, (error) => setGlobalError(describeError(error)));
   }, []);
@@ -312,10 +496,10 @@ export function ImageViewerWindow() {
   useEffect(() => {
     if (!bridge) return;
     let lastId = 0;
-    const accept = (request: { id: number; paths: string[] } | null) => {
+    const accept = (request: { id: number; paths: string[]; directories?: string[] } | null) => {
       if (!request || request.id <= lastId) return;
       lastId = request.id;
-      void session.open(request.paths);
+      void session.open(request.paths, request.directories ? { directories: request.directories } : undefined);
     };
     const unsubscribe = bridge.onOpenRequest(accept);
     void bridge.ready().then(accept);
@@ -348,7 +532,7 @@ export function ImageViewerWindow() {
     };
     window.addEventListener("focus", onFocus);
     // Files copied into the folder while the viewer stays in front show up
-    // too: a cheap non-recursive re-list every few seconds while visible.
+    // too: a periodic re-list every few seconds while visible (preserving recursive mode).
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void session.refresh();
     }, 4000);
@@ -358,251 +542,436 @@ export function ImageViewerWindow() {
     };
   }, [session.refresh]);
 
+  // ------------------------------------------------------------- transforms
+
+  const applyTransformDom = useCallback((next: ViewTransform) => {
+    transformRef.current = next;
+    if (imageLayerRef.current) {
+      imageLayerRef.current.style.transform = cssTransform(next);
+    }
+  }, []);
+
+  const stopTransformAnim = useCallback(() => {
+    if (transformAnimRef.current) {
+      window.cancelAnimationFrame(transformAnimRef.current);
+      transformAnimRef.current = 0;
+    }
+    transformAnimTargetRef.current = null;
+  }, []);
+
+  const commitTransform = useCallback((next: ViewTransform) => {
+    stopTransformAnim();
+    applyTransformDom(next);
+    setTransform(next);
+  }, [applyTransformDom, stopTransformAnim]);
+
+  const withAnimation = useCallback((kind: Exclude<StageAnimation, "none"> = "ease") => {
+    stopTransformAnim();
+    if (prefersReducedMotion()) {
+      setAnimate("none");
+      return;
+    }
+    setAnimate(kind);
+    if (animateTimer.current) window.clearTimeout(animateTimer.current);
+    animateTimer.current = window.setTimeout(() => setAnimate("none"), ANIMATION_MS[kind] + 30);
+  }, [stopTransformAnim]);
+
+  const stopAnimation = useCallback(() => {
+    if (animateTimer.current) window.clearTimeout(animateTimer.current);
+    setAnimate("none");
+  }, []);
+
+  const animateTransformTo = useCallback((target: ViewTransform, durationMs = 190) => {
+    stopTransformAnim();
+    stopAnimation();
+    const start = { ...transformRef.current };
+    if (
+      prefersReducedMotion() ||
+      durationMs <= 0 ||
+      (Math.abs(start.scale - target.scale) < 1e-5 &&
+        Math.abs(start.panX - target.panX) < 0.25 &&
+        Math.abs(start.panY - target.panY) < 0.25 &&
+        start.rotation === target.rotation &&
+        start.flipX === target.flipX &&
+        start.flipY === target.flipY)
+    ) {
+      commitTransform(target);
+      return;
+    }
+    transformAnimTargetRef.current = target;
+    const startTime = performance.now();
+    const step = (now: number) => {
+      const t = Math.min(1, (now - startTime) / durationMs);
+      const eased = 1 - Math.pow(1 - t, 3);
+      applyTransformDom({
+        ...target,
+        scale: start.scale + (target.scale - start.scale) * eased,
+        panX: start.panX + (target.panX - start.panX) * eased,
+        panY: start.panY + (target.panY - start.panY) * eased
+      });
+      if (t < 1) {
+        transformAnimRef.current = window.requestAnimationFrame(step);
+      } else {
+        transformAnimRef.current = 0;
+        transformAnimTargetRef.current = null;
+        applyTransformDom(target);
+        setTransform(target);
+      }
+    };
+    transformAnimRef.current = window.requestAnimationFrame(step);
+  }, [applyTransformDom, commitTransform, stopAnimation, stopTransformAnim]);
+
+  useEffect(() => () => {
+    if (transformAnimRef.current) window.cancelAnimationFrame(transformAnimRef.current);
+    if (animateTimer.current) window.clearTimeout(animateTimer.current);
+  }, []);
+
+  /**
+   * Apply a newly decoded image, computing its initial fit/preserved transform
+   * atomically before paint so the incoming frame never jumps on frame 1.
+   */
+  const applyLoadedImage = useCallback((loaded: LoadedImage) => {
+    const prevPath = imageRef.current?.key.split("\u0000")[0] ?? null;
+    const nextPath = loaded.key.split("\u0000")[0] ?? null;
+    const switching = Boolean(nextPath && prevPath !== nextPath);
+    if (switching) {
+      const now = performance.now();
+      setRapidSwitch(now - lastSwitchAtRef.current < 220);
+      lastSwitchAtRef.current = now;
+      captureOutgoingRef.current?.();
+      stopTransformAnim();
+      stopAnimation();
+      const prefs = preferencesRef.current;
+      const vp = viewportRef.current;
+      const nextSize: Size = { width: loaded.width / dprRef.current, height: loaded.height / dprRef.current };
+      let nextZoomState: ZoomState;
+      let nextTransform: ViewTransform;
+      if (!prefs.keepTransform) {
+        nextZoomState = prefs.fitMode;
+        const scale = vp.width > 0 ? fitScale(nextSize, vp, 0, nextZoomState, prefs.upscaleSmall) : 1;
+        nextTransform = { ...identityTransform(), scale };
+      } else {
+        const prev = transformRef.current;
+        nextZoomState = zoomStateRef.current;
+        const scale =
+          nextZoomState !== "custom" && vp.width > 0
+            ? fitScale(nextSize, vp, prev.rotation, nextZoomState, prefs.upscaleSmall)
+            : prev.scale;
+        nextTransform = { ...prev, scale, panX: 0, panY: 0 };
+      }
+      zoomStateRef.current = nextZoomState;
+      setZoomState(nextZoomState);
+      commitTransform(nextTransform);
+    }
+    setImage(loaded);
+  }, [commitTransform, stopAnimation, stopTransformAnim]);
+
   // ---------------------------------------------------------- image loading
 
   useEffect(() => {
+    if (readingMode !== "single") {
+      holdThumbnails(false);
+      cache.unpinScope("single");
+      return;
+    }
     if (!current) {
       setImage(null);
       setImageError(null);
       setImageLoading(false);
+      cache.unpinScope("single");
       return;
     }
     let cancelled = false;
-    let standInTimer = 0;
+    const controller = new AbortController();
+    const prefetchController = new AbortController();
     setImageError(null);
     const source = effectiveRawSource;
-    const cached = cache.peek(ViewerImageCache.key(current, false, source)) ?? cache.peek(ViewerImageCache.key(current, true, source));
+    const cached =
+      cache.peek(ViewerImageCache.key(current, false, source)) ??
+      cache.peek(ViewerImageCache.key(current, true, source));
     if (cached) {
-      setImage(cached);
+      applyLoadedImage(cached);
       setImageLoading(false);
-      setStandIn(null);
     } else {
-      // Stamped per picture: a hung picture's grace never carries over.
-      loadStartedAt.current = performance.now();
       setImageLoading(true);
-      // Fast browsing (scrub bar, held arrow key): show THIS picture's
-      // thumbnail instead of the previous picture until it is decoded. Only
-      // for a DIFFERENT picture (a RAW/JPEG switch keeps the sharp one), not
-      // in comic mode, and after a short grace so a quick load never flashes
-      // the low-res stand-in.
-      const switching = (image?.key.split("\u0000")[0] ?? null) !== current.path;
-      setStandIn(null);
-      if (switching && !comicRef.current) {
-        const ready = readyThumbnailUrl(current, 160);
-        const urgentThumb = ready ? Promise.resolve(ready) : thumbnailUrl(current, 160, true);
-        standInTimer = window.setTimeout(() => {
-          void urgentThumb.then((url) => {
-            if (!cancelled) setStandIn(url);
-          }, () => undefined);
-        }, ready ? 50 : 0);
-      }
     }
+
+    const pinKeys: string[] = [
+      ViewerImageCache.key(current, false, source),
+      ViewerImageCache.key(current, true, source)
+    ];
+    if (imageRef.current) pinKeys.push(imageRef.current.key);
+    for (const neighborIdx of prefetchOrder(state.entries.length, state.index, 1, preferences.loop)) {
+      const neighbor = state.entries[neighborIdx];
+      if (neighbor) pinKeys.push(ViewerImageCache.key(neighbor, false, neighbor.cameraRaw ? rawSource : "developed"));
+    }
+    cache.pin(pinKeys, "single");
+
     const viewportLongPx = viewerViewportLongPx();
     let visibleLoad: Promise<LoadedImage> | null = null;
     if (!cached) {
-      // The picture on screen first: filmstrip thumbnails wait until it is up.
       holdThumbnails(true);
-      visibleLoad = cache
-        .load(current, { viewportLongPx, full: false, animatedExtensions, rawSource: source });
-      visibleLoad
-        .then((loaded) => {
+      visibleLoad = cache.load(current, {
+        viewportLongPx,
+        full: false,
+        animatedExtensions,
+        rawSource: source,
+        signal: controller.signal
+      });
+      visibleLoad.then(
+        (loaded) => {
           if (cancelled) return;
-          setImage(loaded);
+          applyLoadedImage(loaded);
           setImageLoading(false);
-          setStandIn(null);
           holdThumbnails(false);
-        }, (error) => {
-          if (cancelled) return;
+        },
+        (error) => {
+          if (cancelled || isAbortError(error)) return;
           setImage(null);
           setImageLoading(false);
-          setStandIn(null);
           setImageError(describeError(error));
           holdThumbnails(false);
-        });
+        }
+      );
     } else {
       holdThumbnails(false);
     }
-    cache.pin([ViewerImageCache.key(current, false, source), ViewerImageCache.key(current, true, source)]);
-    // Warm the neighbours only once the visible picture is painted: they
-    // would otherwise share Core's decode slots with it.
-    let prefetch = 0;
+
+    // Warm adjacent neighbors after the visible picture settles.
+    let prefetchTimer = 0;
     const warmNeighbours = () => {
       if (cancelled) return;
-      prefetch = window.setTimeout(() => {
-        for (const index of prefetchOrder(state.entries.length, state.index, 2, preferences.loop)) {
-          const entry = state.entries[index];
-          if (entry) void cache.load(entry, { viewportLongPx, full: false, animatedExtensions, priority: "resource", rawSource: entry.cameraRaw ? rawSource : "developed" }).catch(() => undefined);
+      prefetchTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        for (const idx of prefetchOrder(state.entries.length, state.index, 2, preferences.loop)) {
+          const entry = state.entries[idx];
+          if (entry) {
+            void cache.load(entry, {
+              viewportLongPx,
+              full: false,
+              animatedExtensions,
+              priority: "resource",
+              rawSource: entry.cameraRaw ? rawSource : "developed",
+              signal: prefetchController.signal
+            }).catch(() => undefined);
+          }
         }
-      }, 120);
+      }, 90);
     };
     if (cached) warmNeighbours();
     else visibleLoad?.then(warmNeighbours, warmNeighbours);
+
     return () => {
       cancelled = true;
-      window.clearTimeout(standInTimer);
-      window.clearTimeout(prefetch);
-      // A navigation away never leaves the strip blocked.
+      controller.abort();
+      prefetchController.abort();
+      window.clearTimeout(prefetchTimer);
       holdThumbnails(false);
     };
     // Entries are read for prefetch only; navigation is keyed by `current`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current, cache, animatedExtensions, effectiveRawSource]);
+  }, [current, cache, animatedExtensions, effectiveRawSource, readingMode, applyLoadedImage]);
 
-  // Reset the view for a new picture (unless the user asked to keep it).
-  const imageKey = image?.key.split("\u0000")[0] ?? null;
-  useLayoutEffect(() => {
-    if (!imageKey) return;
-    setAnimate("none");
-    if (!preferences.keepTransform) {
-      setZoomState(preferences.fitMode);
-      setTransform((value) => ({ ...identityTransform(), scale: value.scale }));
-    } else {
-      // Keep zoom, rotation and flips; recentre so the next picture is in view.
-      setTransform((value) => ({ ...value, panX: 0, panY: 0 }));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imageKey]);
-
-  // Fit modes follow the viewport, rotation and picture.
+  // Fit modes follow viewport resizes, rotation, and upscaleSmall preference changes.
   useEffect(() => {
-    if (!imageSize || zoomState === "custom" || viewport.width === 0) return;
-    setTransform((value) => ({
-      ...value,
-      scale: fitScale(imageSize, viewport, value.rotation, zoomState, preferences.upscaleSmall),
-      panX: 0,
-      panY: 0
-    }));
-  }, [imageSize, viewport, zoomState, preferences.upscaleSmall, transform.rotation]);
+    if (readingMode !== "single" || !imageSize || zoomState === "custom" || viewport.width === 0) return;
+    const currentTransform = transformRef.current;
+    const nextScale = fitScale(imageSize, viewport, currentTransform.rotation, zoomState, preferences.upscaleSmall);
+    const animTarget = transformAnimTargetRef.current;
+    if (
+      animTarget &&
+      Math.abs(animTarget.scale - nextScale) < 1e-6 &&
+      animTarget.panX === 0 &&
+      animTarget.panY === 0 &&
+      animTarget.rotation === currentTransform.rotation
+    ) {
+      return;
+    }
+    if (
+      Math.abs(currentTransform.scale - nextScale) < 1e-6 &&
+      currentTransform.panX === 0 &&
+      currentTransform.panY === 0
+    ) {
+      return;
+    }
+    commitTransform({ ...currentTransform, scale: nextScale, panX: 0, panY: 0 });
+  }, [commitTransform, imageSize, preferences.upscaleSmall, readingMode, transform.rotation, viewport, zoomState]);
 
   // Sharpen: zoomed past what the adaptive tier holds -> fetch the original.
   useEffect(() => {
-    if (!current || !image || image.kind !== "bitmap" || !image.upgradable) return;
-    // The scale the picture is (or is about to be) shown at. In a fit mode
-    // use the fit's own target, not transform.scale: on the first frame that
-    // still holds the previous picture's scale, which fetched — for a camera
-    // RAW, developed — the full-size original for nothing. "actual" (100%) or
-    // "fill" on a large picture still upgrades as it should.
+    if (readingMode !== "single" || !current || !image || image.kind !== "bitmap" || !image.upgradable) return;
     const scale = zoomState === "custom" || !imageSize || viewport.width === 0
       ? transform.scale
       : fitScale(imageSize, viewport, transform.rotation, zoomState, preferences.upscaleSmall);
     const needed = scale * image.width;
     if (needed <= image.bitmap.width * 1.1) return;
     let cancelled = false;
-    void cache.load(current, { viewportLongPx: viewerViewportLongPx(), full: true, animatedExtensions, rawSource: effectiveRawSource }).then((full) => {
+    const controller = new AbortController();
+    void cache.load(current, {
+      viewportLongPx: viewerViewportLongPx(),
+      full: true,
+      animatedExtensions,
+      rawSource: effectiveRawSource,
+      signal: controller.signal
+    }).then((full) => {
       if (!cancelled) setImage(full);
     }, () => undefined);
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [current, image, transform.scale, transform.rotation, zoomState, imageSize, viewport, preferences.upscaleSmall, cache, animatedExtensions, effectiveRawSource]);
-
-  // ------------------------------------------------------------- transforms
-
-  // Every zoom is interpolated: the image layer's CSS transition retargets
-  // smoothly when a new wheel notch arrives mid-flight.
-  const withAnimation = useCallback((kind: Exclude<StageAnimation, "none"> = "ease") => {
-    setAnimate(kind);
-    if (animateTimer.current) window.clearTimeout(animateTimer.current);
-    animateTimer.current = window.setTimeout(() => setAnimate("none"), ANIMATION_MS[kind] + 30);
-  }, []);
-  const stopAnimation = useCallback(() => {
-    if (animateTimer.current) window.clearTimeout(animateTimer.current);
-    setAnimate("none");
-  }, []);
-  const transformRef = useRef(transform);
-  transformRef.current = transform;
+  }, [readingMode, current, image, transform.scale, transform.rotation, zoomState, imageSize, viewport, preferences.upscaleSmall, cache, animatedExtensions, effectiveRawSource]);
 
   const center = useMemo(() => ({ x: viewport.width / 2, y: viewport.height / 2 }), [viewport]);
 
   const zoomTo = useCallback((scale: number, anchor = center, animated = true) => {
     if (!imageSize) return;
-    if (animated) withAnimation();
-    else stopAnimation();
+    zoomStateRef.current = "custom";
     setZoomState("custom");
-    setTransform((value) => zoomAt(value, scale, anchor, imageSize, viewport));
-    flashHud(formatZoom(Math.min(32, Math.max(0.02, scale))));
-  }, [center, flashHud, imageSize, stopAnimation, viewport, withAnimation]);
+    const target = zoomAt(transformRef.current, scale, anchor, imageSize, viewport);
+    if (animated) animateTransformTo(target);
+    else {
+      stopTransformAnim();
+      stopAnimation();
+      commitTransform(target);
+    }
+    flashHud(formatZoom(target.scale));
+  }, [animateTransformTo, center, commitTransform, flashHud, imageSize, stopAnimation, stopTransformAnim, viewport]);
 
-  /**
-   * Relative zoom (wheel, trackpad pinch, touch pinch). Wheel notches and
-   * trackpad pinches glide to the new scale; a touch pinch follows the
-   * fingers 1:1. Successive events build on the latest target, never a
-   * stale render.
-   */
-  const zoomBy = useCallback((factor: number, anchor: { x: number; y: number }, kind: "wheel" | "pinch" | "touch" = "wheel") => {
+  const zoomBy = useCallback((factor: number, anchor: { x: number; y: number }, commit = false) => {
     if (!imageSize) return;
-    if (kind === "touch") stopAnimation();
-    else withAnimation(kind);
-    setZoomState("custom");
+    stopTransformAnim();
+    stopAnimation();
+    if (zoomStateRef.current !== "custom") {
+      zoomStateRef.current = "custom";
+      setZoomState("custom");
+    }
     const next = zoomAt(transformRef.current, transformRef.current.scale * factor, anchor, imageSize, viewport);
-    transformRef.current = next;
-    setTransform(next);
-    flashHud(formatZoom(next.scale));
-  }, [flashHud, imageSize, stopAnimation, viewport, withAnimation]);
+    applyTransformDom(next);
+    if (commit) setTransform(next);
+    flashHudThrottled(formatZoom(next.scale), commit);
+  }, [applyTransformDom, flashHudThrottled, imageSize, stopAnimation, stopTransformAnim, viewport]);
 
   const zoomStep = useCallback((direction: 1 | -1) => {
-    zoomTo(nextZoomStop(transform.scale, direction));
-  }, [transform.scale, zoomTo]);
+    zoomTo(nextZoomStop(transformRef.current.scale, direction));
+  }, [zoomTo]);
 
   const setFit = useCallback((mode: FitMode) => {
-    withAnimation();
+    zoomStateRef.current = mode;
     setZoomState(mode);
+    if (imageSize && viewport.width > 0) {
+      const currentTransform = transformRef.current;
+      const scale = fitScale(imageSize, viewport, currentTransform.rotation, mode, preferences.upscaleSmall);
+      animateTransformTo({ ...currentTransform, scale, panX: 0, panY: 0 });
+    }
     flashHud(mode === "fill" ? "填满窗口" : mode === "actual" ? "100%" : "适应窗口");
-  }, [flashHud, withAnimation]);
+  }, [animateTransformTo, flashHud, imageSize, preferences.upscaleSmall, viewport]);
 
   const toggleActualSize = useCallback((anchor = center) => {
-    if (Math.abs(transform.scale - 1) < 0.01) setFit(preferences.fitMode === "actual" ? "fit" : preferences.fitMode);
+    if (Math.abs(transformRef.current.scale - 1) < 0.01) setFit(preferences.fitMode === "actual" ? "fit" : preferences.fitMode);
     else zoomTo(1, anchor);
-  }, [center, preferences.fitMode, setFit, transform.scale, zoomTo]);
+  }, [center, preferences.fitMode, setFit, zoomTo]);
 
   const rotateBy = useCallback((turns: 1 | -1) => {
     withAnimation();
-    setTransform((value) => {
-      const next = rotate(value, turns);
-      flashHud(`旋转 ${next.rotation}°`);
-      return next;
-    });
-  }, [flashHud, withAnimation]);
+    const rotated = rotate(transformRef.current, turns);
+    const mode = zoomStateRef.current;
+    const next =
+      mode !== "custom" && imageSize && viewport.width > 0
+        ? { ...rotated, scale: fitScale(imageSize, viewport, rotated.rotation, mode, preferences.upscaleSmall), panX: 0, panY: 0 }
+        : rotated;
+    commitTransform(next);
+    flashHud(`旋转 ${next.rotation}°`);
+  }, [commitTransform, flashHud, imageSize, preferences.upscaleSmall, viewport, withAnimation]);
 
   const flip = useCallback((axis: "x" | "y") => {
     withAnimation();
-    setTransform((value) => (axis === "x" ? { ...value, flipX: !value.flipX } : { ...value, flipY: !value.flipY }));
-  }, [withAnimation]);
+    const currentTransform = transformRef.current;
+    commitTransform(axis === "x"
+      ? { ...currentTransform, flipX: !currentTransform.flipX }
+      : { ...currentTransform, flipY: !currentTransform.flipY });
+  }, [commitTransform, withAnimation]);
 
-  const pan = useCallback((deltaX: number, deltaY: number, bounded = false) => {
+  const pan = useCallback((deltaX: number, deltaY: number, bounded = false, commit = true) => {
     if (!imageSize) return;
+    stopTransformAnim();
     stopAnimation();
-    const current = transformRef.current;
-    const moved = { ...current, panX: current.panX + deltaX, panY: current.panY + deltaY };
-    const next = bounded ? softClampPan(current, moved, imageSize, viewport) : moved;
-    if (next.panX === current.panX && next.panY === current.panY) return;
-    // A hand-placed picture keeps its place: window resizes no longer refit it.
-    if (!bounded) setZoomState("custom");
-    transformRef.current = next;
-    setTransform(next);
-  }, [imageSize, stopAnimation, viewport]);
+    const currentTransform = transformRef.current;
+    const moved = { ...currentTransform, panX: currentTransform.panX + deltaX, panY: currentTransform.panY + deltaY };
+    const next = bounded ? softClampPan(currentTransform, moved, imageSize, viewport) : moved;
+    if (next.panX === currentTransform.panX && next.panY === currentTransform.panY) return;
+    if (!bounded && zoomStateRef.current !== "custom") {
+      zoomStateRef.current = "custom";
+      setZoomState("custom");
+    }
+    applyTransformDom(next);
+    if (commit) setTransform(next);
+  }, [applyTransformDom, imageSize, stopAnimation, stopTransformAnim, viewport]);
+
+  const commitLiveTransform = useCallback(() => {
+    setTransform(transformRef.current);
+  }, []);
 
   // -------------------------------------------------------------- actions
 
   const openFiles = useCallback(async () => {
     if (!bridge) return;
     const paths = await bridge.pickFiles();
-    if (paths?.length) void session.open(paths);
+    if (paths?.length) void session.open(paths, { directories: [] });
   }, [bridge, session]);
 
   const openFolder = useCallback(async () => {
     if (!bridge) return;
     const folder = await bridge.pickFolder();
-    if (folder) void session.open([folder]);
+    if (folder) void session.open([folder], { directories: [folder], recursive: true });
   }, [bridge, session]);
 
-  const dropFiles = useCallback(async (files: File[]) => {
-    if (!bridge) return;
-    const paths = files.map((file) => bridge.pathForFile(file)).filter((value): value is string => Boolean(value));
-    if (paths.length === 0) return;
-    const admitted = await bridge.admitPaths(paths);
-    if (admitted.length) void session.open(admitted);
-    else showToast("无法打开拖入的文件");
+  const handleMainDragOver = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    if (![...event.dataTransfer.types].includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    event.currentTarget.dataset.dropActive = "true";
+  }, []);
+
+  const handleMainDragLeave = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    delete event.currentTarget.dataset.dropActive;
+  }, []);
+
+  const handleMainDrop = useCallback(async (event: ReactDragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    delete event.currentTarget.dataset.dropActive;
+    // Synchronously snapshot DataTransfer items/files before any async step.
+    const fallbackFiles = [...event.dataTransfer.files];
+    if (bridge) {
+      const paths = fallbackFiles.map((file) => bridge.pathForFile(file)).filter((value): value is string => Boolean(value));
+      if (paths.length === 0) return;
+      const admitted = await bridge.admitPaths(paths);
+      if (admitted.length === 0) {
+        showToast("无法打开拖入的文件");
+        return;
+      }
+      const allPaths = admitted.map((item) => item.path);
+      const directories = admitted.filter((item) => item.isDirectory).map((item) => item.path);
+      void session.open(allPaths, { directories });
+      return;
+    }
+
+    const rawEntries: WebkitFileSystemEntry[] = [];
+    for (const item of [...(event.dataTransfer.items ?? [])]) {
+      const getEntry = (item as DataTransferItem & { webkitGetAsEntry?: () => WebkitFileSystemEntry | null }).webkitGetAsEntry;
+      const entry = typeof getEntry === "function" ? getEntry.call(item) : null;
+      if (entry) rawEntries.push(entry);
+    }
+    const collected = await collectDroppedLocalFiles(rawEntries, fallbackFiles, supportedExtensionsRef.current);
+    if (collected.files.length === 0) {
+      showToast("无法打开拖入的文件");
+      return;
+    }
+    session.openLocalFiles(collected.files, {
+      recursive: collected.hasDirectory,
+      directoryLabel: collected.directoryLabel
+    });
   }, [bridge, session, showToast]);
 
   const toggleFullscreen = useCallback(async () => {
@@ -742,11 +1111,28 @@ export function ImageViewerWindow() {
     if (bridge) void bridge.openSettings(section);
   }, [bridge]);
 
-  const showChannel = useCallback((next: ViewerChannel | null) => {
-    setChannel((value) => {
-      const resolved = value === next ? null : next;
-      showToast(resolved ? `${{ red: "红色", green: "绿色", blue: "蓝色", alpha: "透明" }[resolved]}通道（${resolved[0].toUpperCase()}）` : "全部通道（RGBA）", undefined, 1100);
-      return resolved;
+  const applyChannel = useCallback((next: PreviewChannel) => {
+    setChannel(next);
+    const labelMap: Record<PreviewChannelComponent, string> = { r: "红色", g: "绿色", b: "蓝色", a: "透明" };
+    if (next === "rgba") {
+      showToast("全部通道（RGBA）", undefined, 1100);
+    } else if (next.length === 1) {
+      showToast(`${labelMap[next as PreviewChannelComponent]}通道（${next.toUpperCase()}）`, undefined, 1100);
+    } else {
+      showToast(`通道：${next.toUpperCase()}`, undefined, 1100);
+    }
+  }, [showToast]);
+
+  const toggleSoloChannel = useCallback((component: PreviewChannelComponent) => {
+    setChannel((current) => {
+      const next: PreviewChannel = current === component ? "rgba" : soloPreviewChannelComponent(component);
+      const labelMap: Record<PreviewChannelComponent, string> = { r: "红色", g: "绿色", b: "蓝色", a: "透明" };
+      showToast(
+        next === "rgba" ? "全部通道（RGBA）" : `${labelMap[component]}通道（${component.toUpperCase()}）`,
+        undefined,
+        1100
+      );
+      return next;
     });
   }, [showToast]);
 
@@ -783,12 +1169,32 @@ export function ImageViewerWindow() {
   }, [slideshow, imageLoading, preferences.slideshowSeconds, preferences.loop, state.index, state.entries.length]);
 
   const immersive = fullscreen || slideshow;
-  // Cursor auto-hide in fullscreen / slideshow only.
+  // Cursor auto-hide in fullscreen / slideshow only, throttled to avoid pointermove timer churn.
   const noteActivity = useCallback(() => {
-    setChromeVisible(true);
+    if (!immersive) {
+      if (!chromeVisibleRef.current) {
+        chromeVisibleRef.current = true;
+        setChromeVisible(true);
+      }
+      if (hideChromeTimer.current) {
+        window.clearTimeout(hideChromeTimer.current);
+        hideChromeTimer.current = null;
+      }
+      return;
+    }
+    const now = performance.now();
+    if (!chromeVisibleRef.current) {
+      chromeVisibleRef.current = true;
+      setChromeVisible(true);
+    } else if (now - lastActivityAtRef.current < 150) {
+      return;
+    }
+    lastActivityAtRef.current = now;
     if (hideChromeTimer.current) window.clearTimeout(hideChromeTimer.current);
-    if (!immersive) return;
-    hideChromeTimer.current = window.setTimeout(() => setChromeVisible(false), 2200);
+    hideChromeTimer.current = window.setTimeout(() => {
+      chromeVisibleRef.current = false;
+      setChromeVisible(false);
+    }, 2200);
   }, [immersive]);
 
   useEffect(() => {
@@ -797,7 +1203,7 @@ export function ImageViewerWindow() {
 
   // ------------------------------------------------------------- keyboard
 
-  const overlaysOpen = Boolean(dialog || zoomMenuOpen || contextMenu);
+  const overlaysOpen = Boolean(dialog || zoomMenuOpen || renderMenuOpen || contextMenu);
   // Titlebar, toolbar and edge arrows share one reveal model: shown while the
   // pointer is near them, hidden after a short grace delay once it leaves.
   const chrome = useProximityChrome({
@@ -842,8 +1248,8 @@ export function ImageViewerWindow() {
         const next = key === "0" ? 1 : Math.min(3, Math.max(0.2, preferences.comicZoom * (key === "-" ? 1 / 1.15 : 1.15)));
         setPreferences({ comicZoom: next });
         flashHud(`宽度 ${Math.round(next * 100)}%`);
-      } else if (key === "Escape" && comic && !fullscreen && !slideshow) {
-        toggleComic();
+      } else if (key === "Escape" && (comic || doublePage) && !fullscreen && !slideshow) {
+        setReadingMode("single");
       } else if (key === "Escape") {
         if (slideshow) setSlideshow(false);
         else if (fullscreen) void toggleFullscreen();
@@ -876,6 +1282,7 @@ export function ImageViewerWindow() {
           case "toggleInfo": setPreferences({ showInfo: !preferences.showInfo }); break;
           case "toggleFilmstrip": setPreferences({ showFilmstrip: !preferences.showFilmstrip }); break;
           case "toggleComic": toggleComic(); break;
+          case "toggleDoublePage": toggleDoublePage(); break;
           case "toggleTitlebarPin": setPreferences({ titlebarPinned: !preferences.titlebarPinned }); break;
           case "playPause":
             // First press freezes native playback on the frame being shown.
@@ -894,11 +1301,11 @@ export function ImageViewerWindow() {
           case "rename": requestRename(); break;
           case "delete": requestDelete(); break;
           case "showShortcuts": openSettings("shortcuts"); break;
-          case "channelAll": setChannel(null); showToast("全部通道（RGBA）", undefined, 1100); break;
-          case "channelRed": showChannel("red"); break;
-          case "channelGreen": showChannel("green"); break;
-          case "channelBlue": showChannel("blue"); break;
-          case "channelAlpha": showChannel("alpha"); break;
+          case "channelAll": applyChannel("rgba"); break;
+          case "channelRed": toggleSoloChannel("r"); break;
+          case "channelGreen": toggleSoloChannel("g"); break;
+          case "channelBlue": toggleSoloChannel("b"); break;
+          case "channelAlpha": toggleSoloChannel("a"); break;
           case "toggleRawSource": if (isRaw) toggleRawSource(); else handled = false; break;
           case "closeWindow": window.close(); break;
           default: handled = false;
@@ -912,9 +1319,9 @@ export function ImageViewerWindow() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [
-    animation, bindings, framesOpen, isAnimated, toggleFrames,
-    copyImage, copyPath, flip, fullscreen, imageSize, noteActivity, openFiles, openSettings, overlaysOpen, pan, preferences,
-    isRaw, showChannel, showToast, toggleRawSource, comic, goToIndex, toggleComic, flashHud,
+    animation, applyChannel, bindings, framesOpen, isAnimated, toggleFrames,
+    copyImage, copyPath, doublePage, flip, fullscreen, imageSize, noteActivity, openFiles, openSettings, overlaysOpen, pan, preferences,
+    isRaw, toggleSoloChannel, showToast, toggleRawSource, comic, goToIndex, setReadingMode, toggleComic, toggleDoublePage, flashHud,
     requestDelete, requestRename, rotateBy, session, setFit, setPreferences, slideshow, state.entries.length,
     toggleFullscreen, transform.rotation, transform.scale, viewport, zoomStep, zoomTo
   ]);
@@ -923,6 +1330,7 @@ export function ImageViewerWindow() {
   const openDialog = useCallback((next: Dialog) => {
     setContextMenu(null);
     setZoomMenuOpen(false);
+    setRenderMenuOpen(false);
     setDialog(next);
   }, []);
 
@@ -945,12 +1353,7 @@ export function ImageViewerWindow() {
 
   const stageOverlay = (
     <>
-      {standIn && imageLoading && !comic ? (
-        <div aria-hidden="true" className="iv-stage-standin">
-          <img alt="" draggable={false} src={standIn} />
-        </div>
-      ) : null}
-      {imageLoading ? (
+      {imageLoading && !comic && !doublePage ? (
         <div className="iv-stage-status" data-delay="true">
           <MediaLoadingRing size={22} />
         </div>
@@ -1005,11 +1408,12 @@ export function ImageViewerWindow() {
 
   type MenuItem = { id: string; label?: string; icon?: ReactNode; shortcut?: string; disabled?: boolean; danger?: boolean; checked?: boolean; onSelect?: () => void; separator?: boolean; submenu?: MenuItem[] };
   const channelItems: MenuItem[] = [
-    { id: "ch-all", label: "全部通道（RGBA）", icon: <icons.Layers size={14} />, shortcut: keyOf("channelAll"), checked: channel === null, onSelect: () => setChannel(null) },
-    { id: "ch-r", label: "红色通道（R）", icon: <span className="iv-menu-swatch" data-channel="red" />, shortcut: keyOf("channelRed"), checked: channel === "red", onSelect: () => showChannel("red") },
-    { id: "ch-g", label: "绿色通道（G）", icon: <span className="iv-menu-swatch" data-channel="green" />, shortcut: keyOf("channelGreen"), checked: channel === "green", onSelect: () => showChannel("green") },
-    { id: "ch-b", label: "蓝色通道（B）", icon: <span className="iv-menu-swatch" data-channel="blue" />, shortcut: keyOf("channelBlue"), checked: channel === "blue", onSelect: () => showChannel("blue") },
-    { id: "ch-a", label: "透明通道（A）", icon: <span className="iv-menu-swatch" data-channel="alpha" />, shortcut: keyOf("channelAlpha"), checked: channel === "alpha", onSelect: () => showChannel("alpha") },
+    { id: "ch-all", label: "全部通道（RGBA）", icon: <icons.Layers size={14} />, shortcut: keyOf("channelAll"), checked: channel === "rgba", onSelect: () => applyChannel("rgba") },
+    { id: "ch-rgb", label: "RGB（忽略透明）", icon: <icons.Layers size={14} />, checked: channel === "rgb", onSelect: () => applyChannel("rgb") },
+    { id: "ch-r", label: "红色通道（R）", icon: <span className="iv-menu-swatch" data-channel="r" />, shortcut: keyOf("channelRed"), checked: channel === "r", onSelect: () => toggleSoloChannel("r") },
+    { id: "ch-g", label: "绿色通道（G）", icon: <span className="iv-menu-swatch" data-channel="g" />, shortcut: keyOf("channelGreen"), checked: channel === "g", onSelect: () => toggleSoloChannel("g") },
+    { id: "ch-b", label: "蓝色通道（B）", icon: <span className="iv-menu-swatch" data-channel="b" />, shortcut: keyOf("channelBlue"), checked: channel === "b", onSelect: () => toggleSoloChannel("b") },
+    { id: "ch-a", label: "透明通道（A）", icon: <span className="iv-menu-swatch" data-channel="a" />, shortcut: keyOf("channelAlpha"), checked: channel === "a", onSelect: () => toggleSoloChannel("a") },
     { id: "ch-s", separator: true },
     { id: "ch-pm", label: "预乘 Alpha", icon: <icons.Layers3 size={14} />, checked: preferences.channelPremultiply, onSelect: () => setPreferences({ channelPremultiply: !preferences.channelPremultiply }) }
   ];
@@ -1017,15 +1421,16 @@ export function ImageViewerWindow() {
     { id: "copy", label: "复制图片", icon: <icons.Copy size={14} />, shortcut: keyOf("copyImage"), disabled: !image, onSelect: () => void copyImage() },
     { id: "copy-path", label: "复制文件路径", icon: <icons.Clipboard size={14} />, shortcut: keyOf("copyPath"), disabled: !hasImage, onSelect: () => void copyPath() },
     { id: "s1", separator: true },
-    { id: "rotate-right", label: "向右旋转", icon: <icons.RotateCw size={14} />, shortcut: keyOf("rotateRight"), disabled: !hasImage, onSelect: () => rotateBy(1) },
-    { id: "rotate-left", label: "向左旋转", icon: <icons.RotateCcw size={14} />, shortcut: keyOf("rotateLeft"), disabled: !hasImage, onSelect: () => rotateBy(-1) },
-    { id: "flip-x", label: "水平翻转", icon: <icons.FlipHorizontal size={14} />, shortcut: keyOf("flipHorizontal"), disabled: !hasImage, checked: transform.flipX, onSelect: () => flip("x") },
-    { id: "flip-y", label: "垂直翻转", icon: <icons.FlipVertical size={14} />, shortcut: keyOf("flipVertical"), disabled: !hasImage, checked: transform.flipY, onSelect: () => flip("y") },
-    ...(isAnimated ? [{ id: "frames", label: "逐帧查看动图", icon: <icons.FilmReel size={14} />, shortcut: keyOf("nextFrame"), checked: framesOpen, onSelect: () => toggleFrames() }] : []),
-    { id: "comic", label: "漫画（条漫）模式", icon: <icons.ScrollText size={14} />, shortcut: keyOf("toggleComic"), checked: comic, disabled: state.entries.length < 1, onSelect: toggleComic },
+    { id: "rotate-right", label: "向右旋转", icon: <icons.RotateCw size={14} />, shortcut: keyOf("rotateRight"), disabled: !hasImage || comic || doublePage, onSelect: () => rotateBy(1) },
+    { id: "rotate-left", label: "向左旋转", icon: <icons.RotateCcw size={14} />, shortcut: keyOf("rotateLeft"), disabled: !hasImage || comic || doublePage, onSelect: () => rotateBy(-1) },
+    { id: "flip-x", label: "水平翻转", icon: <icons.FlipHorizontal size={14} />, shortcut: keyOf("flipHorizontal"), disabled: !hasImage || comic || doublePage, checked: transform.flipX, onSelect: () => flip("x") },
+    { id: "flip-y", label: "垂直翻转", icon: <icons.FlipVertical size={14} />, shortcut: keyOf("flipVertical"), disabled: !hasImage || comic || doublePage, checked: transform.flipY, onSelect: () => flip("y") },
+    ...(isAnimated ? [{ id: "frames", label: "逐帧查看动图", icon: <AnimationFramesGlyph size={14} />, shortcut: keyOf("nextFrame"), checked: framesOpen, onSelect: () => toggleFrames() }] : []),
+    { id: "comic", label: "漫画（条漫）模式", icon: <ReadingMangaGlyph size={14} />, shortcut: keyOf("toggleComic"), checked: comic, disabled: state.entries.length < 1, onSelect: toggleComic },
+    { id: "double-page", label: "双页模式", icon: <ReadingDoubleGlyph size={14} />, shortcut: keyOf("toggleDoublePage"), checked: doublePage, disabled: state.entries.length < 1, onSelect: toggleDoublePage },
     { id: "info", label: "图片信息", icon: <icons.Info size={14} />, shortcut: keyOf("toggleInfo"), checked: preferences.showInfo, onSelect: () => setPreferences({ showInfo: !preferences.showInfo }) },
     ...(isRaw ? [{ id: "raw-source", label: effectiveRawSource === "embedded" ? "显示 RAW 原图" : "显示内嵌 JPEG 预览", icon: <icons.Camera size={14} />, shortcut: keyOf("toggleRawSource"), onSelect: toggleRawSource }] : []),
-    { id: "channels", label: channel ? `通道：${{ red: "R", green: "G", blue: "B", alpha: "A" }[channel]}` : "查看通道", icon: <icons.Layers size={14} />, disabled: !image, submenu: channelItems },
+    { id: "channels", label: channel !== "rgba" ? `通道：${channel.toUpperCase()}` : "查看通道", icon: <icons.Layers size={14} />, disabled: !image, submenu: channelItems },
     { id: "s2", separator: true },
     { id: "reveal", label: "在文件夹中显示", icon: <icons.FolderOpen size={14} />, disabled: !hasImage, onSelect: () => void reveal() },
     { id: "open-external", label: "用其他应用打开", icon: <icons.ExternalLink size={14} />, disabled: !hasImage, onSelect: () => void openExternally() },
@@ -1048,6 +1453,10 @@ export function ImageViewerWindow() {
   ];
   const [menuSource, setMenuSource] = useState<"stage" | "more">("stage");
   const [openSubmenu, setOpenSubmenu] = useState<{ item: MenuItem; anchor: HTMLElement } | null>(null);
+  const lastOpenSubmenuRef = useRef<{ item: MenuItem; anchor: HTMLElement } | null>(null);
+  if (contextMenu && openSubmenu?.item.submenu) {
+    lastOpenSubmenuRef.current = openSubmenu;
+  }
   useEffect(() => {
     if (!contextMenu) setOpenSubmenu(null);
   }, [contextMenu]);
@@ -1211,16 +1620,16 @@ export function ImageViewerWindow() {
                 <span data-button-content>{effectiveRawSource === "embedded" ? "内嵌 JPEG" : "RAW"}</span>
               </button>
             ) : null}
-            {channel ? (
+            {channel !== "rgba" ? (
               <button
                 className="iv-title-chip no-drag"
                 data-channel={channel}
                 data-no-drag="true"
-                onClick={() => setChannel(null)}
+                onClick={() => applyChannel("rgba")}
                 title="点击恢复全部通道"
                 type="button"
               >
-                <span data-button-content>{channel[0].toUpperCase()} 通道{preferences.channelPremultiply && channel !== "alpha" ? " · 预乘" : ""}</span>
+                <span data-button-content>{channel.toUpperCase()} 通道{preferences.channelPremultiply && (channel === "r" || channel === "g" || channel === "b") ? " · 预乘" : ""}</span>
               </button>
             ) : null}
           </div>
@@ -1240,7 +1649,7 @@ export function ImageViewerWindow() {
               }}
               shortcut={keyOf("toggleTitlebarPin")}
             >
-              {preferences.titlebarPinned ? <icons.Pin aria-hidden="true" size={15} weight="fill" /> : <icons.Pin aria-hidden="true" size={15} />}
+              {preferences.titlebarPinned ? <icons.Pin aria-hidden="true" size={15} weight="fill" /> : <icons.PinOff aria-hidden="true" size={15} />}
             </IconButton>
             <IconButton
               active={contextMenu !== null && menuSource === "more"}
@@ -1260,46 +1669,91 @@ export function ImageViewerWindow() {
         </LiquidGlassSurface>
 
         <div className="iv-body">
-          <div className="iv-main" data-comic={comic ? "true" : "false"}>
+          <div
+            className="iv-main"
+            data-comic={comic ? "true" : "false"}
+            data-double-page={doublePage ? "true" : "false"}
+            onDragEnter={handleMainDragOver}
+            onDragLeave={handleMainDragLeave}
+            onDragOver={handleMainDragOver}
+            onDrop={(event) => void handleMainDrop(event)}
+          >
             {comic ? (
-              <ComicView
-                animatedExtensions={animatedExtensions}
-                background={preferences.background === "black" ? "#000" : preferences.background === "light" ? "#e9ecef" : preferences.background === "dark" ? "#15181b" : "transparent"}
-                cache={cache}
-                entries={state.entries}
-                gap={preferences.comicGap}
-                index={state.index}
-                jump={comicJump}
-                rawSource={rawSource}
-                onActivity={noteActivity}
-                onCurrentChange={session.goTo}
-                onZoom={(comicZoom) => {
-                  setPreferences({ comicZoom });
-                  flashHud(`宽度 ${Math.round(comicZoom * 100)}%`);
-                }}
-                zoom={preferences.comicZoom}
-              />
+              <div className="iv-mode-host" key="mode-manga">
+                <ComicView
+                  animatedExtensions={animatedExtensions}
+                  background={preferences.background === "black" ? "#000" : preferences.background === "light" ? "#e9ecef" : preferences.background === "dark" ? "#15181b" : "transparent"}
+                  cache={cache}
+                  channel={channel}
+                  entries={state.entries}
+                  gap={preferences.comicGap}
+                  index={state.index}
+                  jump={comicJump}
+                  premultiply={preferences.channelPremultiply}
+                  rawSource={rawSource}
+                  renderFilter={preferences.renderFilter}
+                  onActivity={noteActivity}
+                  onCurrentChange={session.goTo}
+                  onZoom={(comicZoom, commit = true) => {
+                    if (commit) setPreferences({ comicZoom });
+                    flashHudThrottled(`宽度 ${Math.round(comicZoom * 100)}%`, commit);
+                  }}
+                  zoom={preferences.comicZoom}
+                />
+              </div>
+            ) : null}
+            {doublePage ? (
+              <div className="iv-mode-host" key="mode-double-page">
+                <DoublePageView
+                  animatedExtensions={animatedExtensions}
+                  background={preferences.background}
+                  cache={cache}
+                  channel={channel}
+                  coverSolo={preferences.doublePageCoverSolo}
+                  entries={state.entries}
+                  index={state.index}
+                  loop={preferences.loop}
+                  onActivity={noteActivity}
+                  onContextMenu={(x, y) => {
+                    setMenuSource("stage");
+                    setContextMenu({ x, y });
+                  }}
+                  onHud={flashHud}
+                  onMeasuredSizesChange={setDoublePageSizes}
+                  onSelectIndex={session.goTo}
+                  premultiply={preferences.channelPremultiply}
+                  rawSource={rawSource}
+                  readingDirection={preferences.doublePageDirection}
+                  renderFilter={preferences.renderFilter}
+                />
+              </div>
             ) : null}
             <ViewerStage
               animate={animate}
               background={preferences.background}
+              captureOutgoingRef={captureOutgoingRef}
+              fastTransition={scrubbing || rapidSwitch}
               image={image}
+              imageLayerRef={imageLayerRef}
               imageSize={imageSize}
+              liveTransformRef={transformRef}
               onActivity={noteActivity}
               onContextMenu={(x, y) => {
                 setMenuSource("stage");
                 setContextMenu({ x, y });
               }}
-              onDropFiles={(files) => void dropFiles(files)}
+              onGestureEnd={commitLiveTransform}
               onNavigate={navigate}
-              onPan={(dx, dy, bounded) => pan(dx, dy, bounded)}
-              onPinch={(factor, anchor) => zoomBy(factor, anchor, "touch")}
+              onPan={(dx, dy, bounded, commit) => pan(dx, dy, bounded, commit)}
+              onPinch={(factor, anchor, commit) => zoomBy(factor, anchor, commit)}
               onToggleActualSize={toggleActualSize}
               onViewportChange={setViewport}
               onWheelNavigate={navigate}
-              onWheelZoom={(factor, anchor, pinch) => zoomBy(factor, anchor, pinch ? "pinch" : "wheel")}
+              onWheelZoom={(factor, anchor, _pinch, commit) => zoomBy(factor, anchor, commit)}
               overlay={stageOverlay}
+              paused={comic || doublePage}
               interpolation={interpolation}
+              renderFilter={preferences.renderFilter}
               channel={channel}
               premultiply={preferences.channelPremultiply}
               renderLevel={canvasLevel}
@@ -1323,11 +1777,11 @@ export function ImageViewerWindow() {
             {hasImage ? (
             <LiquidGlassSurface aria-label="看图工具栏" as="div" className="iv-toolbar" onPointerEnter={noteActivity} role="toolbar" tone="chrome">
               <IconButton disabled={state.entries.length < 2} label="上一张" onClick={() => navigate(-1)} shortcut={keyOf("previous")}>
-                <icons.ArrowLeft aria-hidden="true" size={15} />
+                <icons.ChevronLeft aria-hidden="true" size={16} />
               </IconButton>
               <span className="iv-toolbar-counter" aria-live="polite">{counter}</span>
               <IconButton disabled={state.entries.length < 2} label="下一张" onClick={() => navigate(1)} shortcut={keyOf("next")}>
-                <icons.ArrowRight aria-hidden="true" size={15} />
+                <icons.ChevronRight aria-hidden="true" size={16} />
               </IconButton>
               <span className="iv-toolbar-divider" />
               <IconButton disabled={!image} label="缩小" onClick={() => zoomStep(-1)} shortcut={keyOf("zoomOut")}>
@@ -1357,13 +1811,25 @@ export function ImageViewerWindow() {
                 onClick={() => (zoomState === "fit" ? zoomTo(1) : setFit("fit"))}
                 shortcut={zoomState === "fit" ? keyOf("actualSize") : keyOf("fit")}
               >
-                {zoomState === "fit" ? <span className="iv-one-to-one" aria-hidden="true">1:1</span> : <icons.Minimize2 aria-hidden="true" size={14} />}
+                {zoomState === "fit" ? <span className="iv-one-to-one" aria-hidden="true">1:1</span> : <FitWindowGlyph aria-hidden="true" size={15} />}
               </IconButton>
               <span className="iv-toolbar-divider" />
               <IconButton active={comic} disabled={state.entries.length < 1} label={comic ? "退出漫画模式" : "漫画（条漫）模式"} onClick={toggleComic} shortcut={keyOf("toggleComic")}>
-                <icons.ScrollText aria-hidden="true" size={15} />
+                <ReadingMangaGlyph aria-hidden="true" size={15} />
               </IconButton>
-              <IconButton disabled={!image || comic} label="向右旋转" onClick={() => rotateBy(1)} shortcut={keyOf("rotateRight")}>
+              <IconButton active={doublePage} disabled={state.entries.length < 1} label={doublePage ? "退出双页模式" : "双页模式"} onClick={toggleDoublePage} shortcut={keyOf("toggleDoublePage")}>
+                <ReadingDoubleGlyph aria-hidden="true" size={15} />
+              </IconButton>
+              <IconButton
+                active={renderMenuOpen || channel !== "rgba"}
+                buttonRef={renderButtonRef}
+                disabled={!hasImage}
+                label="浏览与渲染设置"
+                onClick={() => setRenderMenuOpen((value) => !value)}
+              >
+                <icons.SlidersHorizontal aria-hidden="true" size={15} />
+              </IconButton>
+              <IconButton disabled={!image || comic || doublePage} label="向右旋转" onClick={() => rotateBy(1)} shortcut={keyOf("rotateRight")}>
                 <icons.RotateCw aria-hidden="true" size={15} />
               </IconButton>
               {isRaw ? (
@@ -1384,7 +1850,7 @@ export function ImageViewerWindow() {
               ) : null}
               {isAnimated ? (
                 <IconButton active={framesOpen} label="逐帧查看动图" onClick={() => toggleFrames()} shortcut={keyOf("nextFrame")}>
-                  <icons.FilmReel aria-hidden="true" size={15} />
+                  <AnimationFramesGlyph aria-hidden="true" size={15} />
                 </IconButton>
               ) : null}
               <IconButton active={slideshow} disabled={state.entries.length < 2} label={slideshow ? "停止幻灯片" : "幻灯片放映"} onClick={() => setSlideshow((value) => !value)} shortcut={keyOf("slideshow")}>
@@ -1414,51 +1880,56 @@ export function ImageViewerWindow() {
 
         {preferences.showFilmstrip && state.entries.length > 1 && !slideshow ? (
           <LiquidGlassSurface as="div" className="iv-filmstrip-pane" data-scrub={preferences.showScrubBar ? "true" : "false"} tone="chrome">
-            {preferences.showScrubBar ? <ScrubBar entries={state.entries} index={state.index} onSelect={goToIndex} /> : null}
+            {preferences.showScrubBar ? <ScrubBar entries={state.entries} index={state.index} onScrubbingChange={setScrubbing} onSelect={goToIndex} /> : null}
             <Filmstrip entries={state.entries} index={state.index} onSelect={goToIndex} />
           </LiquidGlassSurface>
         ) : null}
-        <div className="iv-float-layer" style={{ bottom: filmstripShown ? filmstripHeight : 0 }}>
-        {preferences.showInfo && !slideshow ? (
-          <FloatingPanel
-            defaultCorner="top-left"
-            defaultSize={{ width: 344, height: 640 }}
-            icon={<icons.Info aria-hidden="true" size={14} />}
-            bottomObstacle={bottomObstacle}
-            id="info-v4"
-            onDockChange={(side) => reportDock("info", side)}
-            insets={panelInsets}
-            onClose={() => setPreferences({ showInfo: false })}
-            title="图片信息"
-          >
-            <InfoPanel animation={animation.state} entry={current} image={image} />
-          </FloatingPanel>
-        ) : null}
-        {framesOpen && animation.state && !slideshow ? (
-          <FloatingPanel
-            className="iv-frames-panel"
-            defaultSize={{ width: 260, height: 132 }}
-            icon={<icons.FilmReel aria-hidden="true" size={14} />}
-            defaultCorner="bottom-left"
-            bottomObstacle={bottomObstacle}
-            id="frames-v2"
-            onDockChange={(side) => reportDock("frames", side)}
-            insets={panelInsets}
-            onClose={() => toggleFrames(false)}
-            resizable={false}
-            title="动图帧"
-          >
-            <FrameInspector
-              onLoop={animation.setLoop}
-              onPlayPause={animation.playPause}
-              onSeek={animation.seek}
-              onSpeed={animation.setSpeed}
-              onStep={animation.step}
-              state={animation.state}
-            />
-          </FloatingPanel>
-        ) : null}
-        </div>
+        {typeof document !== "undefined"
+          ? createPortal(
+              <div className="iv-float-layer" style={{ bottom: filmstripShown ? filmstripHeight : 0 }}>
+                {preferences.showInfo && !slideshow ? (
+                  <FloatingPanel
+                    defaultCorner="top-left"
+                    defaultSize={{ width: 344, height: 640 }}
+                    icon={<icons.Info aria-hidden="true" size={14} />}
+                    bottomObstacle={bottomObstacle}
+                    id="info-v4"
+                    onDockChange={(side) => reportDock("info", side)}
+                    insets={panelInsets}
+                    onClose={() => setPreferences({ showInfo: false })}
+                    title="图片信息"
+                  >
+                    <InfoPanel animation={animation.state} entry={current} image={image} />
+                  </FloatingPanel>
+                ) : null}
+                {framesOpen && animation.state && !slideshow ? (
+                  <FloatingPanel
+                    className="iv-frames-panel"
+                    defaultSize={{ width: 260, height: 132 }}
+                    icon={<AnimationFramesGlyph aria-hidden="true" size={14} />}
+                    defaultCorner="bottom-left"
+                    bottomObstacle={bottomObstacle}
+                    id="frames-v2"
+                    onDockChange={(side) => reportDock("frames", side)}
+                    insets={panelInsets}
+                    onClose={() => toggleFrames(false)}
+                    resizable={false}
+                    title="动图帧"
+                  >
+                    <FrameInspector
+                      onLoop={animation.setLoop}
+                      onPlayPause={animation.playPause}
+                      onSeek={animation.seek}
+                      onSpeed={animation.setSpeed}
+                      onStep={animation.step}
+                      state={animation.state}
+                    />
+                  </FloatingPanel>
+                ) : null}
+              </div>,
+              document.body
+            )
+          : null}
       </div>
 
       <AnchoredOverlay
@@ -1496,111 +1967,252 @@ export function ImageViewerWindow() {
         </OverlayMenuList>
       </AnchoredOverlay>
 
-
-      {contextMenu ? (
-        <AnchoredOverlay
-          anchor={pointOverlayAnchor(contextMenu.x, contextMenu.y)}
-          ariaLabel={menuSource === "more" ? "更多" : "图片操作"}
-          className={`context-menu iv-menu${contextMenu.byKeyboard ? "" : " iv-menu-pointer"}`}
-          id="image-viewer-context-menu"
-          onDismiss={() => setContextMenu(null)}
-          open
-          placement="bottom-start"
-          preferredWidth={230}
-          role="group"
-          rootId="context-menu"
-        >
-          <OverlayMenuList ariaLabel={menuSource === "more" ? "更多" : "图片操作"}>
-            {activeMenuItems.map((item) =>
-              item.separator ? (
-                <div className="overlay-menu-separator" key={item.id} role="separator" />
-              ) : (
-                <OverlayMenuItem
-                  checked={item.checked}
-                  danger={item.danger}
-                  disabled={item.disabled}
-                  icon={item.icon}
-                  key={item.id}
-                  onClick={(event) => {
-                    if (item.submenu) {
-                      setOpenSubmenu({ item, anchor: event.currentTarget });
-                      return;
-                    }
-                    setContextMenu(null);
-                    item.onSelect?.();
-                  }}
-                  onKeyDown={(event) => {
-                    if (item.submenu && event.key === "ArrowRight") {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      setOpenSubmenu({ item, anchor: event.currentTarget });
-                    }
-                  }}
-                  onPointerEnter={(event) => {
-                    // Hovering opens the submenu; hovering a sibling closes it.
-                    if (item.submenu) setOpenSubmenu({ item, anchor: event.currentTarget });
-                    else setOpenSubmenu(null);
-                  }}
-                  role="menuitem"
-                  shortcut={item.submenu ? undefined : item.checked ? <icons.Check aria-hidden="true" size={13} /> : item.shortcut}
-                  submenu={Boolean(item.submenu)}
-                >
-                  {item.label}
-                </OverlayMenuItem>
-              )
-            )}
-          </OverlayMenuList>
-        </AnchoredOverlay>
-      ) : null}
-      {contextMenu && openSubmenu?.item.submenu ? (
-        <AnchoredOverlay
-          anchor={openSubmenu.anchor}
-          ariaLabel={openSubmenu.item.label ?? ""}
-          className={`context-menu iv-menu${contextMenu.byKeyboard ? "" : " iv-menu-pointer"}`}
-          id="image-viewer-context-submenu"
-          onDismiss={() => setOpenSubmenu(null)}
-          open
-          parentId="image-viewer-context-menu"
-          placement="right-start"
-          preferredWidth={210}
-          restoreFocusTarget={openSubmenu.anchor}
-          role="group"
-          rootId="context-menu"
-          surfaceRole="nested"
-        >
-          <OverlayMenuList ariaLabel={openSubmenu.item.label ?? ""}>
-            {openSubmenu.item.submenu.map((item) =>
-              item.separator ? (
-                <div className="overlay-menu-separator" key={item.id} role="separator" />
-              ) : (
-                <OverlayMenuItem
-                  checked={item.checked}
-                  disabled={item.disabled}
-                  icon={item.icon}
-                  key={item.id}
+      <AnchoredOverlay
+        anchor={renderButtonRef.current}
+        ariaLabel="浏览与渲染设置"
+        className="overlay-titlebar-popover iv-menu iv-render-popover"
+        id="image-viewer-render"
+        onDismiss={() => setRenderMenuOpen(false)}
+        open={renderMenuOpen}
+        placement="top-end"
+        preferredWidth={240}
+        restoreFocusTarget={renderButtonRef.current}
+        role="group"
+        rootId="preview-render"
+      >
+        <div className="iv-render-group">
+          <div className="iv-render-group-label">浏览模式</div>
+          <div aria-label="浏览模式" className="iv-render-mode-icons" role="radiogroup">
+            {(
+              [
+                { value: "single", label: "单页模式", Icon: ReadingSingleGlyph },
+                { value: "manga", label: "漫画模式", Icon: ReadingMangaGlyph },
+                { value: "double-page", label: "双页模式", Icon: ReadingDoubleGlyph }
+              ] as const
+            ).map(({ value, label, Icon }) => {
+              const selected = preferences.readingMode === value;
+              return (
+                <button
+                  aria-checked={selected}
+                  aria-label={label}
+                  className="iv-render-mode-btn"
+                  data-selected={selected ? "true" : "false"}
+                  key={value}
                   onClick={() => {
-                    setContextMenu(null);
-                    item.onSelect?.();
+                    setReadingMode(value);
+                    setRenderMenuOpen(false);
                   }}
-                  onKeyDown={(event) => {
-                    if (event.key === "ArrowLeft") {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      const anchor = openSubmenu.anchor;
-                      setOpenSubmenu(null);
-                      anchor.focus();
-                    }
-                  }}
-                  role="menuitem"
-                  shortcut={item.checked ? <icons.Check aria-hidden="true" size={13} /> : item.shortcut}
+                  role="radio"
+                  title={label}
+                  type="button"
                 >
-                  {item.label}
+                  <Icon aria-hidden="true" size={16} />
+                </button>
+              );
+            })}
+          </div>
+          {preferences.readingMode === "double-page" ? (
+            <div className="iv-double-page-options">
+              <div aria-label="翻页方向" className="iv-double-page-dir" role="radiogroup">
+                <button
+                  aria-checked={preferences.doublePageDirection === "rtl"}
+                  className="iv-double-page-dir-btn"
+                  onClick={() => {
+                    setPreferences({ doublePageDirection: "rtl" });
+                    setRenderMenuOpen(false);
+                  }}
+                  role="radio"
+                  type="button"
+                >
+                  <DirectionRtlGlyph aria-hidden="true" size={13} />
+                  <span>从右到左</span>
+                </button>
+                <button
+                  aria-checked={preferences.doublePageDirection === "ltr"}
+                  className="iv-double-page-dir-btn"
+                  onClick={() => {
+                    setPreferences({ doublePageDirection: "ltr" });
+                    setRenderMenuOpen(false);
+                  }}
+                  role="radio"
+                  type="button"
+                >
+                  <DirectionLtrGlyph aria-hidden="true" size={13} />
+                  <span>从左到右</span>
+                </button>
+              </div>
+              <OverlayMenuList ariaLabel="双页选项" className="overlay-titlebar-menu" role="menu">
+                <OverlayMenuItem
+                  aria-checked={preferences.doublePageCoverSolo}
+                  checked={preferences.doublePageCoverSolo}
+                  onClick={() => {
+                    setPreferences({ doublePageCoverSolo: !preferences.doublePageCoverSolo });
+                    setRenderMenuOpen(false);
+                  }}
+                  role="menuitemcheckbox"
+                  selected={preferences.doublePageCoverSolo}
+                >
+                  首页单独显示
                 </OverlayMenuItem>
-              )
-            )}
+              </OverlayMenuList>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="iv-render-group">
+          <div className="iv-render-group-label">缩放插值</div>
+          <OverlayMenuList ariaLabel="缩放插值" className="overlay-titlebar-menu" role="listbox">
+            {PREVIEW_RENDER_FILTERS.map((option) => {
+              const selected = preferences.renderFilter === option.value;
+              return (
+                <OverlayMenuItem
+                  aria-selected={selected}
+                  checked={selected}
+                  key={option.value}
+                  onClick={() => {
+                    setPreferences({ renderFilter: option.value });
+                    setRenderMenuOpen(false);
+                  }}
+                  role="option"
+                  selected={selected}
+                >
+                  {option.label}
+                </OverlayMenuItem>
+              );
+            })}
           </OverlayMenuList>
-        </AnchoredOverlay>
-      ) : null}
+        </div>
+
+        <div className="iv-render-group">
+          <div className="iv-render-group-label">通道</div>
+          <div aria-label="通道" className="iv-channel-buttons" role="group">
+            {PREVIEW_CHANNEL_COMPONENTS.map(({ key, label }) => {
+              const active = previewChannelMask(channel)[key];
+              return (
+                <button
+                  aria-label={`${label} 通道（左键切换，右键单独显示）`}
+                  aria-pressed={active}
+                  className="iv-channel-btn"
+                  data-channel={key}
+                  key={key}
+                  onClick={() => applyChannel(togglePreviewChannelComponent(channel, key))}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    applyChannel(soloPreviewChannelComponent(key, channel));
+                  }}
+                  title={`左键切换 ${label} 通道，右键单独显示 / 反选 ${label} 通道`}
+                  type="button"
+                >
+                  <span data-button-content>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </AnchoredOverlay>
+
+
+      <AnchoredOverlay
+        anchor={contextMenu ? pointOverlayAnchor(contextMenu.x, contextMenu.y) : null}
+        ariaLabel={menuSource === "more" ? "更多" : "图片操作"}
+        className={`context-menu iv-menu${(contextMenu ?? lastContextMenuRef.current)?.byKeyboard ? "" : " iv-menu-pointer"}`}
+        id="image-viewer-context-menu"
+        onDismiss={() => setContextMenu(null)}
+        open={Boolean(contextMenu)}
+        placement="bottom-start"
+        preferredWidth={230}
+        role="group"
+        rootId="context-menu"
+      >
+        <OverlayMenuList ariaLabel={menuSource === "more" ? "更多" : "图片操作"}>
+          {activeMenuItems.map((item) =>
+            item.separator ? (
+              <div className="overlay-menu-separator" key={item.id} role="separator" />
+            ) : (
+              <OverlayMenuItem
+                checked={item.checked}
+                danger={item.danger}
+                disabled={item.disabled}
+                icon={item.icon}
+                key={item.id}
+                onClick={(event) => {
+                  if (item.submenu) {
+                    setOpenSubmenu({ item, anchor: event.currentTarget });
+                    return;
+                  }
+                  setContextMenu(null);
+                  item.onSelect?.();
+                }}
+                onKeyDown={(event) => {
+                  if (item.submenu && event.key === "ArrowRight") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setOpenSubmenu({ item, anchor: event.currentTarget });
+                  }
+                }}
+                onPointerEnter={(event) => {
+                  // Hovering opens the submenu; hovering a sibling closes it.
+                  if (item.submenu) setOpenSubmenu({ item, anchor: event.currentTarget });
+                  else setOpenSubmenu(null);
+                }}
+                role="menuitem"
+                shortcut={item.submenu ? undefined : item.checked ? <icons.Check aria-hidden="true" size={13} /> : item.shortcut}
+                submenu={Boolean(item.submenu)}
+              >
+                {item.label}
+              </OverlayMenuItem>
+            )
+          )}
+        </OverlayMenuList>
+      </AnchoredOverlay>
+      <AnchoredOverlay
+        anchor={contextMenu && openSubmenu?.item.submenu ? openSubmenu.anchor : null}
+        ariaLabel={(openSubmenu ?? lastOpenSubmenuRef.current)?.item.label ?? ""}
+        className={`context-menu iv-menu${(contextMenu ?? lastContextMenuRef.current)?.byKeyboard ? "" : " iv-menu-pointer"}`}
+        id="image-viewer-context-submenu"
+        onDismiss={() => setOpenSubmenu(null)}
+        open={Boolean(contextMenu && openSubmenu?.item.submenu)}
+        parentId="image-viewer-context-menu"
+        placement="right-start"
+        preferredWidth={210}
+        restoreFocusTarget={(openSubmenu ?? lastOpenSubmenuRef.current)?.anchor ?? null}
+        role="group"
+        rootId="context-menu"
+        surfaceRole="nested"
+      >
+        <OverlayMenuList ariaLabel={(openSubmenu ?? lastOpenSubmenuRef.current)?.item.label ?? ""}>
+          {((openSubmenu ?? lastOpenSubmenuRef.current)?.item.submenu ?? []).map((item) =>
+            item.separator ? (
+              <div className="overlay-menu-separator" key={item.id} role="separator" />
+            ) : (
+              <OverlayMenuItem
+                checked={item.checked}
+                disabled={item.disabled}
+                icon={item.icon}
+                key={item.id}
+                onClick={() => {
+                  setContextMenu(null);
+                  item.onSelect?.();
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "ArrowLeft") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const anchor = (openSubmenu ?? lastOpenSubmenuRef.current)?.anchor;
+                    setOpenSubmenu(null);
+                    anchor?.focus();
+                  }
+                }}
+                role="menuitem"
+                shortcut={item.checked ? <icons.Check aria-hidden="true" size={13} /> : item.shortcut}
+              >
+                {item.label}
+              </OverlayMenuItem>
+            )
+          )}
+        </OverlayMenuList>
+      </AnchoredOverlay>
 
       <ModalSurface
         ariaDescribedBy="image-viewer-delete-description"

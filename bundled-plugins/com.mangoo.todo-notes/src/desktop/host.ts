@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { PluginRecordOperation } from "@mangoo/core-client/node";
-import type { BrowserWindow, IpcMainInvokeEvent, Rectangle, Tray } from "electron";
+import type { BrowserWindow, IpcMainInvokeEvent, MenuItemConstructorOptions, Rectangle, Tray } from "electron";
 import { createCoreClient } from "@mangoo/core-client/node";
 
 import {
@@ -57,6 +57,13 @@ export interface TodoCoreSession {
   sessionToken: string;
 }
 
+export interface TodoTrayContribution {
+  tooltip: string;
+  menuItems: MenuItemConstructorOptions[];
+  onClick(): void;
+  onDoubleClick(): void;
+}
+
 export interface TodoNotesHostOptions {
   /** Directory for `todo-notes.json` (Electron userData). */
   userDataDir: string;
@@ -74,6 +81,8 @@ export interface TodoNotesHostOptions {
   openMainWindow(): Promise<void>;
   /** Quit the whole application (tray "退出 Mangoo"). */
   quitApplication(): void;
+  /** When set, the host owns the shared OS tray icon and consumes `trayContribution()`. */
+  onTrayContributionChanged?: () => void;
   /** Whether a non-plugin sender is a privileged Host window for `channel`. */
   authorizeHostWindow(event: IpcMainInvokeEvent, channel: string): boolean;
   /** Extra renderer switches (e.g. the visual harness flag). */
@@ -88,6 +97,8 @@ export interface TodoNotesHost {
   refresh(): Promise<void>;
   /** The tray keeps Mangoo running after its last window closes. */
   keepsAppAlive(): boolean;
+  /** Menu items and tooltip contributed to a host-owned unified tray icon. */
+  trayContribution(): TodoTrayContribution | null;
   ownsWindow(window: BrowserWindow | null | undefined): boolean;
   isEnabled(): boolean;
   /** Show the TODO window (tray, plugin panel, second launch). */
@@ -260,7 +271,7 @@ export function createTodoNotesHost(electron: ElectronModule, options: TodoNotes
     for (const event of ["move", "resize", "maximize", "unmaximize"] as const) window.on(event as "move", schedulePersist);
     window.on("close", (event) => {
       persistTodoWindow();
-      if (!quitting && enabled && settings().closeToTray && tray) {
+      if (!quitting && enabled && settings().closeToTray && hasTray()) {
         event.preventDefault();
         window.hide();
       }
@@ -684,11 +695,21 @@ export function createTodoNotesHost(electron: ElectronModule, options: TodoNotes
 
   // ------------------------------------------------------------------ tray
 
-  function trayMenu() {
+  function wantsTray(): boolean {
+    return !quitting && enabled && settings().trayIcon && Boolean(options.trayIconPath);
+  }
+
+  function hasTray(): boolean {
+    return options.onTrayContributionChanged
+      ? wantsTray()
+      : Boolean(tray && !tray.isDestroyed());
+  }
+
+  function todoMenuItems(): MenuItemConstructorOptions[] {
     const count = todayCount(items, toDateKey(new Date()));
     const hidden = settings().stickiesHidden;
     const pinnedCount = pinnedIds().length;
-    return Menu.buildFromTemplate([
+    return [
       { label: count > 0 ? `今天待办 ${count} 项` : "今天没有待办", enabled: false },
       { type: "separator" },
       { label: "打开便笺", click: () => void openTodoWindow() },
@@ -699,14 +720,41 @@ export function createTodoNotesHost(electron: ElectronModule, options: TodoNotes
         click: () => setStickiesHidden(!hidden)
       },
       { type: "separator" },
-      { label: "便笺设置…", click: () => void openSettingsWindow("capture") },
+      { label: "便笺设置…", click: () => void openSettingsWindow("capture") }
+    ];
+  }
+
+  function trayTooltip(): string {
+    const count = todayCount(items, toDateKey(new Date()));
+    return count > 0 ? `${DISPLAY_NAME} · 今天 ${count} 项待办` : DISPLAY_NAME;
+  }
+
+  function trayContribution(): TodoTrayContribution | null {
+    if (!wantsTray()) return null;
+    return {
+      tooltip: trayTooltip(),
+      menuItems: todoMenuItems(),
+      onClick: () => toggleTodoWindow(),
+      onDoubleClick: () => void openTodoWindow()
+    };
+  }
+
+  function trayMenu() {
+    return Menu.buildFromTemplate([
+      ...todoMenuItems(),
       { label: "打开 Mangoo", click: () => void options.openMainWindow() },
       { label: "退出 Mangoo", click: () => options.quitApplication() }
     ]);
   }
 
   function updateTray(): void {
-    const wanted = enabled && settings().trayIcon && Boolean(options.trayIconPath);
+    if (options.onTrayContributionChanged) {
+      if (tray && !tray.isDestroyed()) tray.destroy();
+      tray = null;
+      options.onTrayContributionChanged();
+      return;
+    }
+    const wanted = wantsTray();
     if (!wanted) {
       if (tray && !tray.isDestroyed()) tray.destroy();
       tray = null;
@@ -729,8 +777,7 @@ export function createTodoNotesHost(electron: ElectronModule, options: TodoNotes
       tray.on("click", () => toggleTodoWindow());
       tray.on("double-click", () => void openTodoWindow());
     }
-    const count = todayCount(items, toDateKey(new Date()));
-    tray.setToolTip(count > 0 ? `${DISPLAY_NAME} · 今天 ${count} 项待办` : DISPLAY_NAME);
+    tray.setToolTip(trayTooltip());
     tray.setContextMenu(trayMenu());
   }
 
@@ -1106,8 +1153,9 @@ export function createTodoNotesHost(electron: ElectronModule, options: TodoNotes
     },
     refresh,
     keepsAppAlive() {
-      return started && enabled && Boolean(tray && !tray.isDestroyed());
+      return started && enabled && hasTray();
     },
+    trayContribution,
     ownsWindow(window) {
       if (!window) return false;
       if (todoWindow && window === todoWindow) return true;

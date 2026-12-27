@@ -166,11 +166,13 @@ function MediaPlayer({ context, id, owner, title, poster, fail }: {
 }) {
   const video = useRef<HTMLVideoElement>(null);
   const [state, setState] = useState(EMPTY_VIDEO_PLAYBACK_SNAPSHOT);
+  const [firstFrameReady, setFirstFrameReady] = useState(false);
   const resume = useRef(true);
   const position = useRef(context.positions.get(owner) ?? 0);
   const onFailure = useRef(fail);
   onFailure.current = fail;
   useEffect(() => {
+    setFirstFrameReady(false);
     const ctrl = new AbortController();
     const player = video.current!;
     const failed = () => { if (!ctrl.signal.aborted) onFailure.current(); };
@@ -195,7 +197,7 @@ function MediaPlayer({ context, id, owner, title, poster, fail }: {
   function sync() {
     const p = video.current;
     if (p) setState({ autoplayBlocked: false, playing: !p.paused, currentTime: p.currentTime,
-      duration: p.duration, muted: p.muted, volume: p.volume });
+      duration: p.duration, muted: p.muted, volume: p.volume, loop: p.loop });
   }
   function play() {
     void video.current?.play().catch(error => {
@@ -203,18 +205,28 @@ function MediaPlayer({ context, id, owner, title, poster, fail }: {
     });
   }
   return <>
-    <video ref={video} poster={poster || undefined} aria-label={title} playsInline onError={fail} draggable={false}
+    <video ref={video} loop={state.loop} poster={poster || undefined} aria-label={title} playsInline onError={fail} draggable={false}
       onPlay={sync} onPause={sync} onTimeUpdate={sync} onVolumeChange={sync} onDurationChange={sync}
+      onLoadedData={() => setFirstFrameReady(true)}
+      onCanPlay={() => setFirstFrameReady(true)}
       onLoadedMetadata={() => {
         const p = video.current!;
         if (position.current > 0 && position.current < p.duration) p.currentTime = position.current;
         if (resume.current) play();
       }} />
+    {poster && <img src={poster} alt="" aria-hidden="true" draggable={false} decoding="async"
+      className="infd-media-poster" data-ready={firstFrameReady ? "true" : "false"} />}
     <LiquidGlassSurface tone="elevated" data-media-control="" data-playing={state.playing} className="infd-media-controls"
       onPointerDown={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
       <VideoPlaybackControls state={state} disabled={!video.current?.currentSrc}
         onTogglePlayback={() => video.current?.paused ? play() : video.current?.pause()}
         onSeek={time => { if (video.current) video.current.currentTime = time; }}
+        onToggleLoop={() => {
+          const p = video.current;
+          if (!p) return;
+          p.loop = !p.loop;
+          sync();
+        }}
         onToggleMuted={() => { if (video.current) video.current.muted = !video.current.muted; }}
         onVolumeChange={volume => { if (video.current) { video.current.volume = volume; video.current.muted = false; } }} />
     </LiquidGlassSurface>

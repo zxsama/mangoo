@@ -1,7 +1,3 @@
-.infd-menu.overlay-surface[data-overlay-layer-kind] {
-  animation: none;
-  transform: none;
-}
 .infd-menu .overlay-menu-list {
   grid-template-columns: minmax(0, 1fr);
 }

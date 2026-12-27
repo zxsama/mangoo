@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  DEFAULT_DOUBLE_PAGE_COVER_SOLO,
+  DEFAULT_DOUBLE_PAGE_DIRECTION,
+  DEFAULT_PREVIEW_READING_MODE,
+  DEFAULT_PREVIEW_RENDER_FILTER,
+  isDoublePageDirection,
+  isPreviewReadingMode,
+  type DoublePageDirection,
+  type PreviewReadingMode,
+  type PreviewRenderFilter
+} from "@mangoo/web/plugin-host";
 
 import type { ImageSortDirection, ImageSortKey } from "../shared/navigation.ts";
 import type { FitMode } from "../shared/viewTransform.ts";
@@ -29,6 +40,8 @@ export interface ViewerPreferences {
   titlebarPinned: boolean;
   /** Show the frame panel automatically for animated images. */
   framesAutoOpen: boolean;
+  /** Primary resampling algorithm (shared GPU Lanczos3/Manga or bilinear/nearest). */
+  renderFilter: PreviewRenderFilter;
   /** Interpolation when the picture is shown larger than its pixels. */
   upscaleInterpolation: Interpolation;
   /** Interpolation when the picture is shown smaller than its pixels. */
@@ -37,7 +50,13 @@ export interface ViewerPreferences {
   channelPremultiply: boolean;
   /** Show a camera RAW and its same-name JPEG as one picture. */
   pairRawJpeg: boolean;
-  /** Comic / webtoon reading: the folder as one vertical strip. */
+  /** Reading mode: single picture, continuous comic strip, or double-page spread. */
+  readingMode: PreviewReadingMode;
+  /** Double-page spread direction (rtl for manga, ltr for books). */
+  doublePageDirection: DoublePageDirection;
+  /** Show page 1 alone as a cover in double-page mode. */
+  doublePageCoverSolo: boolean;
+  /** Legacy mirror of readingMode === "manga". */
   comicMode: boolean;
   /** Comic column width relative to the window (1 = fill). */
   comicZoom: number;
@@ -65,10 +84,14 @@ export const DEFAULT_VIEWER_PREFERENCES: ViewerPreferences = {
   keepTransform: true,
   titlebarPinned: false,
   framesAutoOpen: true,
+  renderFilter: DEFAULT_PREVIEW_RENDER_FILTER,
   upscaleInterpolation: "nearest",
   downscaleInterpolation: "smooth",
   channelPremultiply: false,
   pairRawJpeg: true,
+  readingMode: DEFAULT_PREVIEW_READING_MODE,
+  doublePageDirection: DEFAULT_DOUBLE_PAGE_DIRECTION,
+  doublePageCoverSolo: DEFAULT_DOUBLE_PAGE_COVER_SOLO,
   comicMode: false,
   comicZoom: 1,
   comicGap: 0,
@@ -78,8 +101,6 @@ export const DEFAULT_VIEWER_PREFERENCES: ViewerPreferences = {
 
 export const SLIDESHOW_INTERVALS = [2, 3, 4, 6, 10, 20];
 
-// v3: keep zoom/rotation by default. v2: wheel default changed to navigate.
-// Older values migrate below, minus the settings whose default changed.
 const STORAGE_KEY = "mangoo.imageViewer.preferences.v3";
 const LEGACY_STORAGE_KEYS: Array<[key: string, dropped: string[]]> = [
   ["mangoo.imageViewer.preferences.v2", ["keepTransform"]],
@@ -95,6 +116,11 @@ export function normalizeViewerPreferences(value: unknown): ViewerPreferences {
   const d = DEFAULT_VIEWER_PREFERENCES;
   const bool = (key: keyof ViewerPreferences) => (typeof raw[key] === "boolean" ? (raw[key] as boolean) : (d[key] as boolean));
   const seconds = Number(raw.slideshowSeconds);
+  const rawReadingMode = isPreviewReadingMode(raw.readingMode)
+    ? raw.readingMode
+    : typeof raw.comicMode === "boolean"
+      ? (raw.comicMode ? "manga" : "single")
+      : d.readingMode;
   return {
     background: oneOf(raw.background, ["interface", "black", "dark", "checker", "light"] as const, d.background),
     fitMode: oneOf(raw.fitMode, ["fit", "fill", "actual"] as const, d.fitMode),
@@ -112,7 +138,11 @@ export function normalizeViewerPreferences(value: unknown): ViewerPreferences {
     keepTransform: bool("keepTransform"),
     titlebarPinned: bool("titlebarPinned"),
     framesAutoOpen: bool("framesAutoOpen"),
-    // The old "pixelated past 200%" switch maps to the upscale choice.
+    renderFilter: oneOf(
+      raw.renderFilter,
+      ["lanczos3", "manga", "bilinear", "nearest"] as const,
+      d.renderFilter
+    ),
     upscaleInterpolation: oneOf(
       raw.upscaleInterpolation,
       ["smooth", "nearest"] as const,
@@ -121,7 +151,15 @@ export function normalizeViewerPreferences(value: unknown): ViewerPreferences {
     downscaleInterpolation: oneOf(raw.downscaleInterpolation, ["smooth", "nearest"] as const, d.downscaleInterpolation),
     channelPremultiply: bool("channelPremultiply"),
     pairRawJpeg: bool("pairRawJpeg"),
-    comicMode: bool("comicMode"),
+    readingMode: rawReadingMode,
+    doublePageDirection: isDoublePageDirection(raw.doublePageDirection)
+      ? raw.doublePageDirection
+      : d.doublePageDirection,
+    doublePageCoverSolo:
+      typeof raw.doublePageCoverSolo === "boolean"
+        ? raw.doublePageCoverSolo
+        : d.doublePageCoverSolo,
+    comicMode: rawReadingMode === "manga",
     comicZoom: Number.isFinite(Number(raw.comicZoom)) ? Math.min(3, Math.max(0.2, Number(raw.comicZoom))) : d.comicZoom,
     comicGap: [0, 8, 24].includes(Number(raw.comicGap)) ? Number(raw.comicGap) : d.comicGap,
     showScrubBar: bool("showScrubBar"),
@@ -148,25 +186,57 @@ function readPreferences(): ViewerPreferences {
   }
 }
 
+const PREFERENCES_PERSIST_DEBOUNCE_MS = 250;
+
 export function useViewerPreferences(): [ViewerPreferences, (change: Partial<ViewerPreferences>) => void] {
   const [preferences, setPreferences] = useState(readPreferences);
+  const pendingPersistRef = useRef<ViewerPreferences | null>(null);
+  const persistTimerRef = useRef<number | null>(null);
+
+  const flushPersist = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    const pending = pendingPersistRef.current;
+    if (!pending) return;
+    pendingPersistRef.current = null;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(pending));
+    } catch {
+      // Storage full or disabled: keep the in-memory preference.
+    }
+  }, []);
+
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key === STORAGE_KEY) setPreferences(readPreferences());
     };
     window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, []);
+    window.addEventListener("pagehide", flushPersist);
+    window.addEventListener("beforeunload", flushPersist);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("pagehide", flushPersist);
+      window.removeEventListener("beforeunload", flushPersist);
+      flushPersist();
+    };
+  }, [flushPersist]);
+
   const update = useCallback((change: Partial<ViewerPreferences>) => {
     setPreferences((current) => {
-      const next = normalizeViewerPreferences({ ...current, ...change });
-      try {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Storage full or disabled: keep the in-memory preference.
+      const merged: Partial<ViewerPreferences> = { ...current, ...change };
+      if ("readingMode" in change && change.readingMode !== undefined) {
+        merged.comicMode = change.readingMode === "manga";
+      } else if ("comicMode" in change && change.comicMode !== undefined) {
+        merged.readingMode = change.comicMode ? "manga" : current.readingMode === "manga" ? "single" : current.readingMode;
       }
+      const next = normalizeViewerPreferences(merged);
+      pendingPersistRef.current = next;
+      if (persistTimerRef.current !== null) window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = window.setTimeout(flushPersist, PREFERENCES_PERSIST_DEBOUNCE_MS);
       return next;
     });
-  }, []);
+  }, [flushPersist]);
   return [preferences, update];
 }

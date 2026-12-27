@@ -247,7 +247,7 @@ export function InfoPanel({ entry, image, animation }: { entry: ImageEntry | nul
 
   useEffect(() => {
     setError(null);
-    if (!entry) {
+    if (!entry || entry.localFile) {
       setMetadata(null);
       return;
     }
@@ -330,7 +330,9 @@ export function InfoPanel({ entry, image, animation }: { entry: ImageEntry | nul
         </dl>
       </Fold>
       <Fold icon={<icons.Camera aria-hidden="true" size={13} />} id="exif" title="EXIF">
-        {!metadata ? (
+        {entry.localFile ? (
+          <p className="iv-exif-empty">这张图片没有 EXIF 信息。</p>
+        ) : !metadata ? (
           <p className="iv-exif-empty">正在读取…</p>
         ) : !exif ? (
           <p className="iv-exif-empty">这张图片没有 EXIF 信息。</p>

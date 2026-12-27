@@ -392,6 +392,9 @@ button.todo-group-title {
   border-radius: var(--radius-panel);
   background: rgba(255, 255, 255, 0.045);
   cursor: default;
+  transition: background-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    border-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    box-shadow 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .todo-card[data-selected="true"] {
@@ -472,7 +475,7 @@ button.todo-group-title {
   gap: 6px;
   height: 24px;
   color: var(--text-muted);
-  transition: opacity 120ms ease;
+  transition: opacity 160ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .todo-card-status .todo-flag {
@@ -496,7 +499,7 @@ button.todo-group-title {
   display: flex;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 120ms ease;
+  transition: opacity 160ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .todo-card:hover .todo-card-actions,
@@ -830,7 +833,8 @@ button.todo-group-title {
   stroke: var(--todo-check-ring);
   /* With r=8.2 the thicker ring keeps the original outer radii (9.4 / 9.5). */
   stroke-width: 2.4;
-  transition: fill 120ms ease, stroke 120ms ease;
+  transition: fill 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    stroke 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .todo-check[data-size="small"] .todo-check-ring {
@@ -1243,11 +1247,11 @@ button.todo-group-title {
   background: var(--glass-readable-surface-strong, rgba(28, 32, 36, 0.94));
   box-shadow: var(--glass-shadow-tight);
   pointer-events: auto;
-  animation: todo-notice-in 160ms ease;
+  animation: todo-notice-in 210ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 @keyframes todo-notice-in {
-  from { opacity: 0; transform: translateY(6px); }
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
 }
 
 /* --------------------------------------------------------------- dialogs */
@@ -1573,7 +1577,8 @@ button.todo-group-title {
   border-radius: calc(var(--radius-control) - 2px);
   background: transparent;
   cursor: pointer;
-  transition: color 120ms ease, background-color 120ms ease;
+  transition: color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    background-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .todo-segment[data-selected="true"] {
@@ -1803,7 +1808,8 @@ html:has(.todo-settings-window) #root {
   overflow: hidden;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 140ms ease;
+  transition: opacity 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    height 200ms var(--motion-ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
 }
 
 .todo-sticky[data-expanded="true"] .todo-sticky-footer {
@@ -1842,11 +1848,11 @@ html:has(.todo-settings-window) #root {
   padding: 2px 14px 14px;
   overflow-y: auto;
   user-select: text;
-  animation: todo-sticky-reveal 160ms ease;
+  animation: todo-sticky-reveal 200ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 @keyframes todo-sticky-reveal {
-  from { opacity: 0; }
+  from { opacity: 0; transform: translateY(3px); }
 }
 
 .todo-sticky-subtasks {
@@ -2423,4 +2429,37 @@ html:has(.todo-settings-window) #root {
   flex: 0 0 auto;
   width: 12px;
   margin: 0 2px;
+}
+
+.todo-view-chip,
+.todo-menu-chip,
+.todo-chip,
+.todo-pill,
+.todo-prop,
+.todo-capture,
+.todo-search {
+  transition: background-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    border-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .todo-card,
+  .todo-card-status,
+  .todo-card-actions,
+  .todo-check-ring,
+  .todo-notice,
+  .todo-segment,
+  .todo-sticky-footer,
+  .todo-sticky-details,
+  .todo-view-chip,
+  .todo-menu-chip,
+  .todo-chip,
+  .todo-pill,
+  .todo-prop,
+  .todo-capture,
+  .todo-search {
+    animation: none;
+    transition: none;
+  }
 }

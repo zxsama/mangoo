@@ -21,9 +21,22 @@ export interface ViewerSessionState {
   directory: string | null;
   /** "folder": browsing a whole folder. "selection": the files the user opened. */
   mode: "folder" | "selection";
+  /** True when the session includes nested subfolders (recursive folder drop / pick). */
+  recursive: boolean;
   loading: boolean;
   error: string | null;
   truncated: boolean;
+}
+
+export interface OpenPathsOptions {
+  /** Paths among `paths` already verified as directories (e.g. via fs.stat). */
+  directories?: readonly string[];
+  recursive?: boolean;
+}
+
+export interface LocalDroppedFile {
+  file: File;
+  relativePath: string;
 }
 
 const EMPTY: ViewerSessionState = {
@@ -31,6 +44,7 @@ const EMPTY: ViewerSessionState = {
   index: -1,
   directory: null,
   mode: "folder",
+  recursive: false,
   loading: false,
   error: null,
   truncated: false
@@ -88,8 +102,13 @@ export function useViewerSession(sortKey: ImageSortKey, sortDirection: ImageSort
   const apply = useCallback((entries: ImageEntry[], focusPath: string | null, extra: Partial<ViewerSessionState>) => {
     allEntries.current = entries;
     const mode = extra.mode ?? stateRef.current.mode;
+    const recursive = extra.recursive ?? stateRef.current.recursive;
+    const baseDirectory = extra.directory !== undefined ? extra.directory : stateRef.current.directory;
     const visible = sortRef.current.pairRawJpeg && mode === "folder" ? collapseRawPairs(entries, openedPath.current) : entries;
-    const sorted = sortEntries(visible, sortRef.current.sortKey, sortRef.current.sortDirection);
+    const sorted = sortEntries(visible, sortRef.current.sortKey, sortRef.current.sortDirection, {
+      recursive,
+      baseDirectory
+    });
     let found = focusPath ? indexOfPath(sorted, focusPath) : -1;
     if (found < 0 && focusPath) {
       // The focused file is a hidden pair member: focus its RAW.
@@ -106,56 +125,157 @@ export function useViewerSession(sortKey: ImageSortKey, sortDirection: ImageSort
     }));
   }, []);
 
-  /** Open a request: one file (its folder), one folder, or a set of files. */
-  const open = useCallback(async (paths: readonly string[]) => {
+  /** Open a request: one file (its folder), one folder (recursive), or mixed files/folders. */
+  const open = useCallback(async (paths: readonly string[], options?: OpenPathsOptions) => {
     if (paths.length === 0) return;
     const token = ++requestToken.current;
     setState((current) => ({ ...current, loading: true, error: null }));
     const client = createCoreClient();
+    const knownDirectories = options?.directories;
+    const isKnownDir = (candidate: string): boolean | null => {
+      if (knownDirectories === undefined) return null;
+      return knownDirectories.some((directory) => samePath(directory, candidate));
+    };
     try {
       openedPath.current = null;
       if (paths.length === 1) {
-        const listing = await client.getImageViewerFolder(paths[0]);
+        const target = paths[0];
+        const dirFlag = isKnownDir(target);
+        let recursive = options?.recursive ?? (dirFlag === true);
+        let listing = await client.getImageViewerFolder(target, { recursive });
         if (token !== requestToken.current) return;
+        // Fallback for callers that did not supply `directories`: Core resolves
+        // a directory path to itself, so re-list recursively if needed.
+        if (dirFlag === null && options?.recursive === undefined && samePath(listing.directory, target) && !recursive) {
+          recursive = true;
+          listing = await client.getImageViewerFolder(target, { recursive: true });
+          if (token !== requestToken.current) return;
+        }
         const entries = listing.entries.map(toEntry);
-        const isFile = indexOfPath(entries, paths[0]) >= 0 || extensionOf(paths[0]) !== "";
-        openedPath.current = isFile ? paths[0] : null;
-        if (isFile && indexOfPath(entries, paths[0]) < 0) entries.push(fallbackEntry(paths[0]));
-        apply(entries, isFile ? paths[0] : null, { directory: listing.directory, mode: "folder", truncated: listing.truncated });
+        const isFile = dirFlag === true
+          ? false
+          : dirFlag === false
+            ? true
+            : !samePath(listing.directory, target) && (indexOfPath(entries, target) >= 0 || extensionOf(target) !== "");
+        openedPath.current = isFile ? target : null;
+        if (isFile && indexOfPath(entries, target) < 0) entries.push(fallbackEntry(target));
+        apply(entries, isFile ? target : null, {
+          directory: listing.directory,
+          mode: "folder",
+          recursive,
+          truncated: listing.truncated
+        });
         return;
       }
-      const byDirectory = new Map<string, string[]>();
-      for (const path of paths) {
-        const { directory } = splitPath(path);
-        byDirectory.set(directory, [...(byDirectory.get(directory) ?? []), path]);
+
+      const dirPaths: string[] = [];
+      const filePaths: string[] = [];
+      for (const candidate of paths) {
+        const dirFlag = isKnownDir(candidate);
+        if (dirFlag === true || (dirFlag === null && extensionOf(candidate) === "")) {
+          dirPaths.push(candidate);
+        } else {
+          filePaths.push(candidate);
+        }
       }
+
       const entries: ImageEntry[] = [];
+      const pushUnique = (entry: ImageEntry) => {
+        if (!entries.some((existing) => samePath(existing.path, entry.path))) {
+          entries.push(entry);
+        }
+      };
+
+      let truncated = false;
+      for (const directory of dirPaths) {
+        try {
+          const listing = await client.getImageViewerFolder(directory, { recursive: true });
+          if (token !== requestToken.current) return;
+          if (listing.truncated) truncated = true;
+          for (const item of listing.entries) pushUnique(toEntry(item));
+        } catch {
+          // Skip unreadable dropped directory while preserving other items.
+        }
+      }
+
+      const byDirectory = new Map<string, string[]>();
+      for (const file of filePaths) {
+        const { directory } = splitPath(file);
+        byDirectory.set(directory, [...(byDirectory.get(directory) ?? []), file]);
+      }
       for (const [directory, selected] of byDirectory) {
         try {
-          const listing = await client.getImageViewerFolder(directory);
-          for (const path of selected) {
-            const match = listing.entries.find((entry) => samePath(entry.path, path));
-            entries.push(match ? toEntry(match) : fallbackEntry(path));
+          const listing = await client.getImageViewerFolder(directory, { recursive: false });
+          if (token !== requestToken.current) return;
+          for (const file of selected) {
+            const match = listing.entries.find((entry) => samePath(entry.path, file));
+            pushUnique(match ? toEntry(match) : fallbackEntry(file));
           }
         } catch {
-          entries.push(...selected.map(fallbackEntry));
+          for (const file of selected) pushUnique(fallbackEntry(file));
         }
       }
       if (token !== requestToken.current) return;
-      apply(entries, paths[0], { directory: byDirectory.size === 1 ? [...byDirectory.keys()][0] : null, mode: "selection", truncated: false });
+
+      const hasDirectories = dirPaths.length > 0;
+      const singleFolder = dirPaths.length === 1 && filePaths.length === 0;
+      const focusPath = filePaths.length > 0 && isKnownDir(paths[0]) !== true ? filePaths[0] : null;
+      apply(entries, focusPath, {
+        directory: singleFolder ? dirPaths[0] : (!hasDirectories && byDirectory.size === 1 ? [...byDirectory.keys()][0] : null),
+        mode: singleFolder ? "folder" : "selection",
+        recursive: hasDirectories,
+        truncated
+      });
     } catch (error) {
       if (token !== requestToken.current) return;
       setState((current) => ({ ...current, loading: false, error: describeError(error) }));
     }
   }, [apply]);
 
+  /** Open browser-dropped local File objects (web fallback without Desktop bridge). */
+  const openLocalFiles = useCallback((
+    items: readonly LocalDroppedFile[],
+    options?: { recursive?: boolean; directoryLabel?: string | null }
+  ) => {
+    if (items.length === 0) return;
+    requestToken.current += 1;
+    openedPath.current = null;
+    const entries: ImageEntry[] = [];
+    const seen = new Set<string>();
+    for (const item of items) {
+      const normalized = item.relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+      const dedupeKey = normalized.toLowerCase();
+      if (!normalized || seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      const name = splitPath(normalized).name || item.file.name;
+      entries.push({
+        path: normalized,
+        name,
+        ext: extensionOf(name),
+        sizeBytes: item.file.size,
+        modifiedAtMs: item.file.lastModified,
+        relativePath: normalized,
+        localFile: item.file
+      });
+    }
+    apply(entries, null, {
+      directory: options?.directoryLabel ?? null,
+      mode: "selection",
+      recursive: Boolean(options?.recursive),
+      truncated: false
+    });
+  }, [apply]);
+
   /** Re-list the folder (files added/removed outside), keeping the current picture. */
   const refresh = useCallback(async () => {
     const current = stateRef.current;
-    if (current.mode !== "folder" || !current.directory || current.loading) return;
+    if (current.mode !== "folder" || !current.directory || current.loading || current.entries[0]?.localFile) return;
     const focus = current.entries[current.index]?.path ?? null;
     try {
-      const listing = await createCoreClient().getImageViewerFolder(current.directory, { requestPriority: "background" });
+      const listing = await createCoreClient().getImageViewerFolder(current.directory, {
+        recursive: current.recursive,
+        requestPriority: "background"
+      });
       const entries = listing.entries.map(toEntry);
       const known = allEntries.current;
       const unchanged = entries.length === known.length
@@ -165,7 +285,10 @@ export function useViewerSession(sortKey: ImageSortKey, sortDirection: ImageSort
         // The picture on screen vanished: keep the position, like deleting.
         allEntries.current = entries;
         const visible = sortRef.current.pairRawJpeg && current.mode === "folder" ? collapseRawPairs(entries, openedPath.current) : entries;
-        const sorted = sortEntries(visible, sortRef.current.sortKey, sortRef.current.sortDirection);
+        const sorted = sortEntries(visible, sortRef.current.sortKey, sortRef.current.sortDirection, {
+          recursive: current.recursive,
+          baseDirectory: current.directory
+        });
         setState((value) => ({ ...value, entries: sorted, index: indexAfterRemoval(sorted.length, value.index), truncated: listing.truncated }));
         return;
       }
@@ -236,7 +359,7 @@ export function useViewerSession(sortKey: ImageSortKey, sortDirection: ImageSort
 
   const current = state.index >= 0 ? state.entries[state.index] ?? null : null;
   return useMemo(
-    () => ({ state, current, open, refresh, go, goTo, removeCurrent, removePaths, replaceCurrent, renamePaths }),
-    [state, current, open, refresh, go, goTo, removeCurrent, removePaths, replaceCurrent, renamePaths]
+    () => ({ state, current, open, openLocalFiles, refresh, go, goTo, removeCurrent, removePaths, replaceCurrent, renamePaths }),
+    [state, current, open, openLocalFiles, refresh, go, goTo, removeCurrent, removePaths, replaceCurrent, renamePaths]
   );
 }
