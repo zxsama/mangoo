@@ -57,16 +57,41 @@ export function selectPreviewRenderLane(input: {
  * a future disagreement degrades to a slightly-wrong scale rather than a
  * visibly broken frame.
  */
+export const MAX_PREVIEW_CANVAS_EDGE_PX = 8192;
+export const MAX_PREVIEW_CANVAS_PIXELS = 33_554_432;
+
+export function boundedCanvasBackingSize(
+  width: number,
+  height: number
+): { backingWidth: number; backingHeight: number } {
+  const safeWidth = Math.max(1, Math.round(width));
+  const safeHeight = Math.max(1, Math.round(height));
+  let scale = 1;
+  const maxEdge = Math.max(safeWidth, safeHeight);
+  if (maxEdge > MAX_PREVIEW_CANVAS_EDGE_PX) {
+    scale = Math.min(scale, MAX_PREVIEW_CANVAS_EDGE_PX / maxEdge);
+  }
+  const pixels = safeWidth * safeHeight;
+  if (pixels > MAX_PREVIEW_CANVAS_PIXELS) {
+    scale = Math.min(scale, Math.sqrt(MAX_PREVIEW_CANVAS_PIXELS / pixels));
+  }
+  return {
+    backingWidth: Math.max(1, Math.round(safeWidth * scale)),
+    backingHeight: Math.max(1, Math.round(safeHeight * scale))
+  };
+}
+
 export function canvasPaintTarget(
   bitmap: { width: number; height: number },
   natural: { naturalWidth: number; naturalHeight: number } | null
 ): { backingWidth: number; backingHeight: number; cssWidth: number; cssHeight: number } {
+  const bounded = boundedCanvasBackingSize(bitmap.width, bitmap.height);
   const hasNatural = !!natural && natural.naturalWidth > 0 && natural.naturalHeight > 0;
   const bitmapLongEdge = Math.max(bitmap.width, bitmap.height);
   if (!hasNatural || bitmapLongEdge <= 0) {
     return {
-      backingWidth: bitmap.width,
-      backingHeight: bitmap.height,
+      backingWidth: bounded.backingWidth,
+      backingHeight: bounded.backingHeight,
       cssWidth: bitmap.width,
       cssHeight: bitmap.height
     };
@@ -76,8 +101,8 @@ export function canvasPaintTarget(
   // no-op (scale === 1).
   const scale = Math.max(natural.naturalWidth, natural.naturalHeight) / bitmapLongEdge;
   return {
-    backingWidth: bitmap.width,
-    backingHeight: bitmap.height,
+    backingWidth: bounded.backingWidth,
+    backingHeight: bounded.backingHeight,
     cssWidth: Math.max(1, Math.round(bitmap.width * scale)),
     cssHeight: Math.max(1, Math.round(bitmap.height * scale))
   };

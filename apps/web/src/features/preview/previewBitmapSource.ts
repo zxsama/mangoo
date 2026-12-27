@@ -4,14 +4,20 @@ import { createCoreClient } from "../../core/client";
 import {
   configureOriginalPreviewBuffer,
   mediaCacheEpochToken,
-  registerMediaCacheResetListener
+  mediaFileContentSignature,
+  registerMediaCacheResetListener,
+  registerMediaFileInvalidationListener
 } from "../../core/mediaResources";
 import {
-  PreviewBitmapPool,
+  invalidatePreviewBitmapsForMedia,
+  previewBitmapPool,
   PREVIEW_BITMAP_POOL_BUDGET_RATIO,
   previewBitmapKey,
+  registerPreviewBitmapInvalidationListener,
   type PoolableBitmap
 } from "./previewBitmapPool";
+
+export { invalidatePreviewBitmapsForMedia, previewBitmapPool } from "./previewBitmapPool";
 
 export type DecodeRequestMessage = { id: number; blob: Blob };
 export type DecodeResponseMessage =
@@ -39,20 +45,133 @@ export type PreviewBitmapRequestOptions = {
 };
 
 const ORIGINAL_TIER = "original";
+const MAX_INTERACTIVE_PREVIEW_FETCHES = 4;
+
+/**
+ * Latest-wins concurrency gate for interactive preview requests. Callers that
+ * abort while queued never dispatch a network request, preventing obsolete
+ * scrub targets from queuing behind each other or surfacing abort errors.
+ */
+export function createLatestWinsFetchGate(maxConcurrent = MAX_INTERACTIVE_PREVIEW_FETCHES) {
+  let active = 0;
+  const waiting: Array<{
+    signal?: AbortSignal;
+    start: () => void;
+    cancel: () => void;
+  }> = [];
+
+  const pump = () => {
+    while (active < maxConcurrent && waiting.length > 0) {
+      const next = waiting.pop()!;
+      if (next.signal?.aborted) {
+        next.cancel();
+        continue;
+      }
+      active += 1;
+      next.start();
+    }
+  };
+
+  return {
+    run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+      if (signal?.aborted) {
+        return Promise.reject(new DOMException("aborted", "AbortError"));
+      }
+      if (active < maxConcurrent) {
+        active += 1;
+        return task().finally(() => {
+          active = Math.max(0, active - 1);
+          pump();
+        });
+      }
+      return new Promise<T>((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+          const index = waiting.indexOf(entry);
+          if (index >= 0) waiting.splice(index, 1);
+          entry.cancel();
+        };
+        const entry = {
+          signal,
+          cancel: () => {
+            if (settled) return;
+            settled = true;
+            signal?.removeEventListener("abort", onAbort);
+            reject(new DOMException("aborted", "AbortError"));
+          },
+          start: () => {
+            if (settled) {
+              active = Math.max(0, active - 1);
+              pump();
+              return;
+            }
+            settled = true;
+            signal?.removeEventListener("abort", onAbort);
+            task().then(resolve, reject).finally(() => {
+              active = Math.max(0, active - 1);
+              pump();
+            });
+          }
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        waiting.push(entry);
+      });
+    },
+    queuedCount(): number {
+      return waiting.length;
+    }
+  };
+}
+
+const interactivePreviewFetchGate = createLatestWinsFetchGate();
+
+const MAX_INVALIDATED_KEY_HISTORY = 128;
+const invalidatedBitmapKeys = new Set<string>();
+const invalidatedMediaSignatures = new Set<string>();
+
+function rememberBoundedKey(target: Set<string>, value: string): void {
+  target.delete(value);
+  target.add(value);
+  if (target.size > MAX_INVALIDATED_KEY_HISTORY) {
+    const oldest = target.keys().next().value;
+    if (oldest !== undefined) {
+      target.delete(oldest);
+    }
+  }
+}
+
+function isInvalidatedBitmapKey(key: string): boolean {
+  if (invalidatedBitmapKeys.has(key)) {
+    return true;
+  }
+  const first = key.indexOf(":");
+  if (first < 0) return false;
+  const second = key.indexOf(":", first + 1);
+  if (second < 0) return false;
+  const third = key.indexOf(":", second + 1);
+  if (third < 0) return false;
+  const epoch = key.slice(0, first);
+  const mediaId = key.slice(first + 1, second);
+  const contentSignature = key.slice(third + 1);
+  return invalidatedMediaSignatures.has(`${epoch}:${mediaId}:${contentSignature}`);
+}
 
 /**
  * Pools a bitmap whose requester aborted before the decode landed. Returns
- * false when there is nowhere to put it (unknown key, or the library moved on),
- * in which case the caller must close it.
+ * false when there is nowhere to put it (unknown key, invalidated, or the
+ * library moved on), in which case the caller must close it.
  */
 function adoptAbandonedBitmap(key: string | null, bitmap: PoolableBitmap): boolean {
   if (!key) {
     return false;
   }
-  // The key embeds the epoch it was minted under, so a key from a previous
-  // library simply will not match anything the pool is asked for again — but
-  // pooling it would still hold memory nothing reads, so drop it explicitly.
   if (!key.startsWith(`${mediaCacheEpochToken()}:`)) {
+    return false;
+  }
+  if (isInvalidatedBitmapKey(key)) {
+    return false;
+  }
+  if (previewBitmapPool.has(key)) {
     return false;
   }
   previewBitmapPool.set(key, bitmap);
@@ -234,6 +353,9 @@ async function decodeBlob(
   signal?: AbortSignal,
   abandonKey?: string
 ): Promise<PoolableBitmap> {
+  if (blob.size === 0) {
+    throw new Error("empty preview image");
+  }
   const worker = workerHolder.get();
   if (worker) {
     return worker.decode(blob, signal, abandonKey);
@@ -244,8 +366,6 @@ async function decodeBlob(
     async (input) => (await createImageBitmap(input)) as unknown as PoolableBitmap
   );
 }
-
-export const previewBitmapPool = new PreviewBitmapPool(0);
 
 /** Splits the user's preview-buffer budget; see the pool module for the ratio. */
 export function configurePreviewBitmapBudget(previewBufferBytes: number): void {
@@ -305,11 +425,21 @@ export function pinPreviewFrame(key: string | null): void {
   previewBitmapPool.pin(key);
 }
 
+export function pinPreviewBitmapKey(key: string): void {
+  previewBitmapPool.pinKey(key);
+}
+
+export function unpinPreviewBitmapKey(key: string): void {
+  previewBitmapPool.unpinKey(key);
+}
+
 export function readPooledPreviewFrame(
   media: MediaRecord,
   tier: string
 ): PoolableBitmap | null {
-  return previewBitmapPool.get(previewBitmapKey(mediaCacheEpochToken(), media.id, tier));
+  return previewBitmapPool.get(
+    previewBitmapKey(mediaCacheEpochToken(), media.id, tier, mediaFileContentSignature(media))
+  );
 }
 
 // Sharpest first: an already-upgraded original beats a tier, and a bigger tier
@@ -324,15 +454,17 @@ const TIER_PREFERENCE = [ORIGINAL_TIER, "preview_3072", "preview_2048", "preview
  */
 export function isPooledPreviewFrame(media: MediaRecord): boolean {
   const epoch = mediaCacheEpochToken();
+  const contentSignature = mediaFileContentSignature(media);
   return TIER_PREFERENCE.some(
-    (tier) => previewBitmapPool.peek(previewBitmapKey(epoch, media.id, tier)) !== null
+    (tier) => previewBitmapPool.peek(previewBitmapKey(epoch, media.id, tier, contentSignature)) !== null
   );
 }
 
 export function readAnyPooledPreviewFrame(media: MediaRecord): PooledPreviewFrame | null {
   const epoch = mediaCacheEpochToken();
+  const contentSignature = mediaFileContentSignature(media);
   for (const tier of TIER_PREFERENCE) {
-    const key = previewBitmapKey(epoch, media.id, tier);
+    const key = previewBitmapKey(epoch, media.id, tier, contentSignature);
     const bitmap = previewBitmapPool.get(key);
     if (bitmap) {
       return { bitmap, tier, key };
@@ -341,88 +473,226 @@ export function readAnyPooledPreviewFrame(media: MediaRecord): PooledPreviewFram
   return null;
 }
 
+type InFlightPreviewRequest = {
+  dedupKey: string;
+  epoch: number;
+  mediaId: number;
+  contentSignature: string;
+  controller: AbortController;
+  promise: Promise<PooledPreviewFrame>;
+  waiters: number;
+};
+
+const inFlightPreviewRequests = new Map<string, InFlightPreviewRequest>();
+
+function attachCallerToInFlight(
+  entry: InFlightPreviewRequest,
+  signal?: AbortSignal
+): Promise<PooledPreviewFrame> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("aborted", "AbortError"));
+  }
+  entry.waiters += 1;
+  return new Promise<PooledPreviewFrame>((resolve, reject) => {
+    let settled = false;
+    const releaseWaiter = (abortIfEmpty: boolean) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (abortIfEmpty && entry.waiters === 0) {
+        entry.controller.abort();
+        if (inFlightPreviewRequests.get(entry.dedupKey) === entry) {
+          inFlightPreviewRequests.delete(entry.dedupKey);
+        }
+      }
+    };
+    const onAbort = () => {
+      releaseWaiter(true);
+      reject(new DOMException("aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    entry.promise.then(
+      (value) => {
+        releaseWaiter(false);
+        resolve(value);
+      },
+      (error) => {
+        releaseWaiter(false);
+        reject(error);
+      }
+    );
+  });
+}
+
 export async function requestPreviewBitmap(
   media: MediaRecord,
   options: PreviewBitmapRequestOptions = {}
 ): Promise<PooledPreviewFrame> {
+  if (options.signal?.aborted) {
+    throw new DOMException("aborted", "AbortError");
+  }
+  if (media.size === 0) {
+    throw new Error("empty preview image");
+  }
   const epoch = mediaCacheEpochToken();
+  const contentSignature = mediaFileContentSignature(media);
   if (options.original) {
-    const pooledOriginal = previewBitmapPool.get(
-      previewBitmapKey(epoch, media.id, ORIGINAL_TIER)
-    );
+    const originalKey = previewBitmapKey(epoch, media.id, ORIGINAL_TIER, contentSignature);
+    const pooledOriginal = previewBitmapPool.get(originalKey);
     if (pooledOriginal) {
-      return { bitmap: pooledOriginal, tier: ORIGINAL_TIER, key: previewBitmapKey(epoch, media.id, ORIGINAL_TIER) };
+      return { bitmap: pooledOriginal, tier: ORIGINAL_TIER, key: originalKey };
+    }
+  } else {
+    const wantedViewport = options.viewportLongPx ?? 0;
+    const warmed = warmedViewportByMediaId.get(media.id);
+    if (
+      warmed?.viewportLongPx === wantedViewport &&
+      warmed.contentSignature === contentSignature
+    ) {
+      const warmFrame = readAnyPooledPreviewFrame(media);
+      if (warmFrame) {
+        return warmFrame;
+      }
     }
   }
 
-  const resource = await client.getPreviewResource(media.id, {
-    requestPriority: options.resourcePriority === "ahead" ? "resource" : "interactive",
-    // Complete the bounded network response even if this view moves on. The
-    // caller signal still cancels decode/paint below, while Core and the browser
-    // avoid surfacing a scenario-phase ERR_ABORTED request.
-    signal: undefined,
-    viewportLongPx: options.original ? undefined : options.viewportLongPx
-  });
-
-  const key = previewBitmapKey(epoch, media.id, resource.tier);
-  const pooled = previewBitmapPool.get(key);
-  if (pooled) {
-    return { bitmap: pooled, tier: resource.tier, key };
+  const dedupKey = `${epoch}:${media.id}:${contentSignature}:${options.original ? ORIGINAL_TIER : (options.viewportLongPx ?? 0)}`;
+  const existingRequest = inFlightPreviewRequests.get(dedupKey);
+  if (existingRequest && !existingRequest.controller.signal.aborted) {
+    return attachCallerToInFlight(existingRequest, options.signal);
   }
 
-  const bitmap = await decodeBlob(resource.blob, options.signal, key);
-  // A library switch during the decode invalidates this frame entirely: the
-  // epoch moved, so pooling it under the old key would strand memory nothing
-  // will ever read.
-  if (mediaCacheEpochToken() !== epoch) {
-    bitmap.close();
-    throw new DOMException("aborted", "AbortError");
-  }
-  previewBitmapPool.set(key, bitmap);
-  return { bitmap, tier: resource.tier, key };
+  const controller = new AbortController();
+  const fetchResource = () =>
+    client.getPreviewResource(media.id, {
+      requestPriority: options.resourcePriority === "ahead" ? "resource" : "interactive",
+      signal: undefined,
+      version: contentSignature,
+      viewportLongPx: options.original ? undefined : options.viewportLongPx
+    });
+
+  const sharedPromise = (async (): Promise<PooledPreviewFrame> => {
+    const resource = options.resourcePriority === "ahead"
+      ? await fetchResource()
+      : await interactivePreviewFetchGate.run(fetchResource, controller.signal);
+    if (resource.blob.size === 0) {
+      throw new Error("empty preview image");
+    }
+
+    const key = previewBitmapKey(epoch, media.id, resource.tier, contentSignature);
+    const pooled = previewBitmapPool.get(key);
+    if (pooled) {
+      if (!options.original) {
+        warmedViewportByMediaId.set(media.id, {
+          viewportLongPx: options.viewportLongPx ?? 0,
+          contentSignature
+        });
+      }
+      return { bitmap: pooled, tier: resource.tier, key };
+    }
+
+    const bitmap = await decodeBlob(resource.blob, controller.signal, key);
+    if (mediaCacheEpochToken() !== epoch || controller.signal.aborted) {
+      bitmap.close();
+      throw new DOMException("aborted", "AbortError");
+    }
+    const liveBitmap = previewBitmapPool.set(key, bitmap);
+    if (!options.original) {
+      warmedViewportByMediaId.set(media.id, {
+        viewportLongPx: options.viewportLongPx ?? 0,
+        contentSignature
+      });
+    }
+    return { bitmap: liveBitmap, tier: resource.tier, key };
+  })();
+
+  const entry: InFlightPreviewRequest = {
+    dedupKey,
+    epoch,
+    mediaId: media.id,
+    contentSignature,
+    controller,
+    promise: sharedPromise,
+    waiters: 0
+  };
+  inFlightPreviewRequests.set(dedupKey, entry);
+  void sharedPromise
+    .catch(() => undefined)
+    .finally(() => {
+      if (inFlightPreviewRequests.get(dedupKey) === entry) {
+        inFlightPreviewRequests.delete(dedupKey);
+      }
+    });
+
+  return attachCallerToInFlight(entry, options.signal);
 }
 
 /**
- * Remembers which `viewportLongPx` produced each media's pooled frame, so the
- * prefetch short-circuit can tell "already warm" from "warm at the WRONG tier".
- *
- * Without this, resizing the window (say 1280 -> 3840) left neighbours pooled
- * at `preview_2048` while the canvas started asking for `preview_3072`: every
- * navigation missed, and `readAnyPooledPreviewFrame` reported the stale entry
- * as warm so prefetch refused to fix it for the rest of the session.
+ * Remembers which `viewportLongPx` and `contentSignature` produced each media's
+ * pooled frame so prefetch can distinguish a valid warm frame from a stale tier
+ * or pre-edit file version.
  */
-const warmedViewportByMediaId = new Map<number, number>();
+const warmedViewportByMediaId = new Map<
+  number,
+  { viewportLongPx: number; contentSignature: string }
+>();
 
 export function prefetchPreviewBitmap(
   media: MediaRecord,
   options: PreviewBitmapRequestOptions = {}
 ): void {
-  // Already decoded and pooled AT THIS VIEWPORT: skip the HTTP round trip.
-  //
-  // `requestPreviewBitmap` cannot check the pool before fetching, because the
-  // tier is part of the cache key and only the response reveals it. Without
-  // this guard every navigation re-requested every neighbour's bytes even
-  // though the pool already held their bitmaps — measured 350 preview requests
-  // across a 31-image walk, cut to 54.
-  //
-  // The viewport is part of the condition so a window resize re-warms at the
-  // new tier instead of being suppressed forever by a stale entry.
-  const wantedViewport = options.viewportLongPx ?? 0;
-  if (warmedViewportByMediaId.get(media.id) === wantedViewport && isPooledPreviewFrame(media)) {
+  if (media.size === 0) {
     return;
   }
-  warmedViewportByMediaId.set(media.id, wantedViewport);
+  const wantedViewport = options.viewportLongPx ?? 0;
+  const contentSignature = mediaFileContentSignature(media);
+  const warmed = warmedViewportByMediaId.get(media.id);
+  if (
+    warmed?.viewportLongPx === wantedViewport &&
+    warmed.contentSignature === contentSignature &&
+    isPooledPreviewFrame(media)
+  ) {
+    return;
+  }
+  warmedViewportByMediaId.set(media.id, { viewportLongPx: wantedViewport, contentSignature });
   void requestPreviewBitmap(media, { ...options, resourcePriority: "ahead" }).catch(
     () => undefined
   );
 }
 
 export function releasePreviewBitmaps(): void {
+  for (const entry of inFlightPreviewRequests.values()) {
+    entry.controller.abort();
+  }
   previewBitmapPool.clear();
   warmedViewportByMediaId.clear();
+  inFlightPreviewRequests.clear();
+  invalidatedBitmapKeys.clear();
+  invalidatedMediaSignatures.clear();
   workerHolder.peek()?.rejectAll(new Error("library switched"));
 }
+
+registerPreviewBitmapInvalidationListener((mediaId, evictedKeys) => {
+  warmedViewportByMediaId.delete(mediaId);
+  for (const key of evictedKeys) {
+    rememberBoundedKey(invalidatedBitmapKeys, key);
+  }
+  for (const [dedupKey, entry] of [...inFlightPreviewRequests.entries()]) {
+    if (entry.mediaId === mediaId) {
+      rememberBoundedKey(
+        invalidatedMediaSignatures,
+        `${entry.epoch}:${entry.mediaId}:${entry.contentSignature}`
+      );
+      entry.controller.abort();
+      inFlightPreviewRequests.delete(dedupKey);
+    }
+  }
+});
 
 // A library switch must release every decoded frame: ImageBitmaps do not free
 // themselves, and the next library reuses the same file ids.
 registerMediaCacheResetListener(releasePreviewBitmaps);
+registerMediaFileInvalidationListener(invalidatePreviewBitmapsForMedia);

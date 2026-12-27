@@ -8,6 +8,15 @@ import {
   type PreviewChannel,
   type PreviewRenderFilter
 } from "./previewRenderSettings";
+import {
+  DEFAULT_DOUBLE_PAGE_COVER_SOLO,
+  DEFAULT_DOUBLE_PAGE_DIRECTION,
+  DEFAULT_PREVIEW_READING_MODE,
+  isDoublePageDirection,
+  isPreviewReadingMode,
+  type DoublePageDirection,
+  type PreviewReadingMode
+} from "./previewReadingMode";
 
 const PREVIEW_PREFERENCES_STORAGE_KEY = "mangoo.preview.preferences";
 
@@ -40,9 +49,16 @@ export interface PreviewPreferences {
   // Global and persisted; see previewRenderSettings.ts for what each maps to.
   previewRenderFilter: PreviewRenderFilter;
   previewChannel: PreviewChannel;
+  // Whether the preview bottom fast scrubber bar is enabled.
+  previewScrubberEnabled: boolean;
   // Whether the preview scrubber stays visible instead of auto-hiding.
   // BandiView calls the equivalent `lockControlBar`.
   previewScrubberPinned: boolean;
+  // Whether switching media preserves the relative zoom and viewport position.
+  previewPreservePosition: boolean;
+  previewReadingMode: PreviewReadingMode;
+  previewDoublePageDirection: DoublePageDirection;
+  previewDoublePageCoverSolo: boolean;
 }
 
 export const PREVIEW_PREFERENCE_LIMITS = {
@@ -57,7 +73,12 @@ export const DEFAULT_PREVIEW_PREFERENCES: PreviewPreferences = {
   thumbnailGenerationMode: DEFAULT_THUMBNAIL_GENERATION_MODE,
   previewRenderFilter: DEFAULT_PREVIEW_RENDER_FILTER,
   previewChannel: DEFAULT_PREVIEW_CHANNEL,
-  previewScrubberPinned: false
+  previewScrubberEnabled: true,
+  previewScrubberPinned: false,
+  previewPreservePosition: true,
+  previewReadingMode: DEFAULT_PREVIEW_READING_MODE,
+  previewDoublePageDirection: DEFAULT_DOUBLE_PAGE_DIRECTION,
+  previewDoublePageCoverSolo: DEFAULT_DOUBLE_PAGE_COVER_SOLO
 };
 
 export function readStoredPreviewPreferences(): PreviewPreferences {
@@ -116,9 +137,27 @@ export function normalizePreviewPreferences(
     previewChannel: PREVIEW_CHANNELS.some((option) => option.value === value.previewChannel)
       ? (value.previewChannel as PreviewChannel)
       : DEFAULT_PREVIEW_CHANNEL,
+    previewScrubberEnabled:
+      typeof value.previewScrubberEnabled === "boolean"
+        ? value.previewScrubberEnabled
+        : DEFAULT_PREVIEW_PREFERENCES.previewScrubberEnabled,
     // `=== true` rather than a truthiness check: a stored string like "yes"
     // must normalise to false, not sneak through as truthy.
-    previewScrubberPinned: value.previewScrubberPinned === true
+    previewScrubberPinned: value.previewScrubberPinned === true,
+    previewPreservePosition:
+      typeof value.previewPreservePosition === "boolean"
+        ? value.previewPreservePosition
+        : DEFAULT_PREVIEW_PREFERENCES.previewPreservePosition,
+    previewReadingMode: isPreviewReadingMode(value.previewReadingMode)
+      ? value.previewReadingMode
+      : DEFAULT_PREVIEW_READING_MODE,
+    previewDoublePageDirection: isDoublePageDirection(value.previewDoublePageDirection)
+      ? value.previewDoublePageDirection
+      : DEFAULT_DOUBLE_PAGE_DIRECTION,
+    previewDoublePageCoverSolo:
+      typeof value.previewDoublePageCoverSolo === "boolean"
+        ? value.previewDoublePageCoverSolo
+        : DEFAULT_DOUBLE_PAGE_COVER_SOLO
   };
 }
 

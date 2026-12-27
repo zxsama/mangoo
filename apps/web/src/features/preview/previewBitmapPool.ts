@@ -15,6 +15,14 @@ export type PoolableBitmap = {
   close(): void;
 };
 
+/**
+ * Closed/detached ImageBitmaps report zero dimensions in the browser.
+ * Guarding against zero-sized bitmaps prevents Canvas2D/WebGL InvalidStateError crashes.
+ */
+export function isDetachedBitmap(bitmap: PoolableBitmap | null | undefined): boolean {
+  return !bitmap || !Number.isFinite(bitmap.width) || !Number.isFinite(bitmap.height) || bitmap.width <= 0 || bitmap.height <= 0;
+}
+
 // Bitmaps are RGBA8 in GPU/CPU memory regardless of how well the source file
 // compressed. This is the ONLY correct unit for this budget: the sibling
 // `originalPreviewBlobCache` counts compressed bytes, and a 3 MB JPEG is 130 MB
@@ -32,10 +40,30 @@ export const PREVIEW_BITMAP_POOL_BUDGET_RATIO = 0.75;
  * can never serve the previous library's frame for a reused file id — the same
  * "串图" guard the thumbnail caches already use. The tier is part of the key
  * because a media item legitimately has both a `preview_2048` frame and a
- * sharper `original` one.
+ * sharper `original` one. When supplied, `contentSignature` isolates edited
+ * versions of the same file id so newly saved pixels never hit a stale bitmap.
  */
-export function previewBitmapKey(epoch: number, mediaId: number, tier: string): string {
-  return `${epoch}:${mediaId}:${tier}`;
+export function previewBitmapKey(
+  epoch: number,
+  mediaId: number,
+  tier: string,
+  contentSignature?: string | null
+): string {
+  return contentSignature
+    ? `${epoch}:${mediaId}:${tier}:${contentSignature}`
+    : `${epoch}:${mediaId}:${tier}`;
+}
+
+export function isPreviewBitmapKeyForMedia(key: string, mediaId: number): boolean {
+  const firstColon = key.indexOf(":");
+  if (firstColon < 0) {
+    return false;
+  }
+  const secondColon = key.indexOf(":", firstColon + 1);
+  if (secondColon < 0) {
+    return false;
+  }
+  return key.slice(firstColon + 1, secondColon) === String(mediaId);
 }
 
 /** Non-finite (NaN/Infinity) dimensions are treated as 0, never propagated. */
@@ -63,9 +91,10 @@ export class PreviewBitmapPool {
   // Insertion order IS recency order: JS Map preserves it, and re-inserting
   // moves a key to the end. Same technique the thumbnail object-URL cache uses.
   private readonly entries = new Map<string, PoolEntry>();
+  private readonly pinnedCounts = new Map<string, number>();
   private budgetBytes: number;
   private currentBytes = 0;
-  private pinnedKey: string | null = null;
+  private singlePinnedKey: string | null = null;
 
   constructor(budgetBytes: number) {
     this.budgetBytes = sanitizeBudgetBytes(budgetBytes);
@@ -88,9 +117,40 @@ export class PreviewBitmapPool {
     this.evictUntilWithinBudget();
   }
 
-  /** Marks the frame currently painted on the canvas, which is never evicted. */
+  /** Marks the frame currently painted on a single-slot canvas so it is never evicted. */
   pin(key: string | null): void {
-    this.pinnedKey = key;
+    if (this.singlePinnedKey === key) {
+      return;
+    }
+    const previous = this.singlePinnedKey;
+    this.singlePinnedKey = key;
+    if (key !== null) {
+      this.pinKey(key);
+    }
+    if (previous !== null) {
+      this.unpinKey(previous);
+    }
+  }
+
+  /** Ref-counted pin for multi-page preview stages (Manga Scroll, Double-Page). */
+  pinKey(key: string): void {
+    this.pinnedCounts.set(key, (this.pinnedCounts.get(key) ?? 0) + 1);
+  }
+
+  unpinKey(key: string): void {
+    const count = this.pinnedCounts.get(key);
+    if (!count) {
+      return;
+    }
+    if (count <= 1) {
+      this.pinnedCounts.delete(key);
+    } else {
+      this.pinnedCounts.set(key, count - 1);
+    }
+  }
+
+  isPinned(key: string): boolean {
+    return (this.pinnedCounts.get(key) ?? 0) > 0;
   }
 
   has(key: string): boolean {
@@ -103,6 +163,15 @@ export class PreviewBitmapPool {
     if (!entry) {
       return null;
     }
+    if (isDetachedBitmap(entry.bitmap)) {
+      this.entries.delete(key);
+      this.currentBytes = Math.max(0, this.currentBytes - entry.bytes);
+      this.pinnedCounts.delete(key);
+      if (key === this.singlePinnedKey) {
+        this.singlePinnedKey = null;
+      }
+      return null;
+    }
     this.entries.delete(key);
     this.entries.set(key, entry);
     return entry.bitmap;
@@ -110,16 +179,28 @@ export class PreviewBitmapPool {
 
   /** Read WITHOUT touching recency. Use this for "is it warm?" probes. */
   peek(key: string): PoolableBitmap | null {
-    return this.entries.get(key)?.bitmap ?? null;
+    const entry = this.entries.get(key);
+    if (!entry || isDetachedBitmap(entry.bitmap)) {
+      return null;
+    }
+    return entry.bitmap;
   }
 
-  set(key: string, bitmap: PoolableBitmap): void {
+  set(key: string, bitmap: PoolableBitmap): PoolableBitmap {
     const existing = this.entries.get(key);
     if (existing && existing.bitmap === bitmap) {
       // Re-setting the exact same object under its own key must be a no-op:
       // `delete()` below would close() the bitmap the caller is still holding
       // and then store the now-closed object under the same key.
-      return;
+      return existing.bitmap;
+    }
+    if (existing && this.isPinned(key) && !isDetachedBitmap(existing.bitmap)) {
+      // Never close an actively pinned bitmap that a mounted canvas holds.
+      // Touch recency, discard the redundant incoming decode, and return the live entry.
+      this.entries.delete(key);
+      this.entries.set(key, existing);
+      bitmap.close();
+      return existing.bitmap;
     }
     this.delete(key);
     const bytes = decodedBitmapBytes(bitmap);
@@ -128,6 +209,7 @@ export class PreviewBitmapPool {
     // Protect the entry just admitted — it is what the caller is about to
     // paint/hold, so the eviction sweep must never be allowed to close it.
     this.evictUntilWithinBudget(key);
+    return bitmap;
   }
 
   delete(key: string): void {
@@ -137,15 +219,23 @@ export class PreviewBitmapPool {
     }
     this.entries.delete(key);
     this.currentBytes -= entry.bytes;
-    if (key === this.pinnedKey) {
-      // Otherwise the stale pin lingers and silently confers eviction
-      // immunity on whatever gets stored under this key next, without
-      // anyone calling pin() again.
-      this.pinnedKey = null;
+    this.pinnedCounts.delete(key);
+    if (key === this.singlePinnedKey) {
+      this.singlePinnedKey = null;
     }
-    // An ImageBitmap that is dropped without close() leaks GPU memory until GC
-    // decides otherwise, which on a browsing session is never.
     entry.bitmap.close();
+  }
+
+  /** Closes and evicts every pooled frame belonging to `mediaId`. */
+  deleteByMediaId(mediaId: number): string[] {
+    const evictedKeys: string[] = [];
+    for (const key of [...this.entries.keys()]) {
+      if (isPreviewBitmapKeyForMedia(key, mediaId)) {
+        this.delete(key);
+        evictedKeys.push(key);
+      }
+    }
+    return evictedKeys;
   }
 
   /** Releases every frame, pinned included. This is the library-switch path. */
@@ -154,36 +244,45 @@ export class PreviewBitmapPool {
       entry.bitmap.close();
     }
     this.entries.clear();
+    this.pinnedCounts.clear();
     this.currentBytes = 0;
-    this.pinnedKey = null;
+    this.singlePinnedKey = null;
   }
 
-  /**
-   * Sweeps oldest-to-newest, closing unprotected entries until back within
-   * budget. Two keys are protected: the pinned frame (on screen right now —
-   * closing it would blank the canvas), and `protectedKey`, the entry the
-   * caller just admitted via `set()` (closing it would hand back a bitmap
-   * the caller is about to draw with, which is already closed).
-   *
-   * `configure()` deliberately passes no `protectedKey`: a budget shrink is
-   * free to evict everything down to the pinned frame (or to nothing, if
-   * unpinned) — there is no "entry just admitted" to protect there.
-   *
-   * A pinned entry plus a newly admitted entry can together exceed the
-   * budget on their own (e.g. one 60 MB pinned frame and one fresh 60 MB
-   * neighbour against a 100 MB budget) — that is the case `pin()` exists to
-   * survive, and the sweep must leave the budget over rather than close
-   * either of them.
-   */
   private evictUntilWithinBudget(protectedKey: string | null = null): void {
     for (const key of [...this.entries.keys()]) {
       if (this.currentBytes <= this.budgetBytes) {
         return;
       }
-      if (key === this.pinnedKey || key === protectedKey) {
+      if (this.isPinned(key) || key === protectedKey) {
         continue;
       }
       this.delete(key);
+    }
+  }
+}
+
+export const previewBitmapPool = new PreviewBitmapPool(0);
+
+type PreviewBitmapInvalidationListener = (mediaId: number, evictedKeys: string[]) => void;
+const previewBitmapInvalidationListeners = new Set<PreviewBitmapInvalidationListener>();
+
+export function registerPreviewBitmapInvalidationListener(
+  listener: PreviewBitmapInvalidationListener
+): () => void {
+  previewBitmapInvalidationListeners.add(listener);
+  return () => {
+    previewBitmapInvalidationListeners.delete(listener);
+  };
+}
+
+export function invalidatePreviewBitmapsForMedia(mediaId: number): void {
+  const evictedKeys = previewBitmapPool.deleteByMediaId(mediaId);
+  for (const listener of [...previewBitmapInvalidationListeners]) {
+    try {
+      listener(mediaId, evictedKeys);
+    } catch {
+      // Keep running remaining invalidation listeners.
     }
   }
 }
