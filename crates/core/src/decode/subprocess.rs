@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 /// Polling cadence for [`wait_with_timeout`]. Deliberately dependency-free so
 /// the worker doesn't pull in tokio/wait_timeout just to bound a subprocess.
-const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Outcome of [`wait_with_timeout`]. The exit-status case is mapped onto
 /// `std::process::Output` by callers that piped streams.
@@ -30,8 +30,32 @@ pub fn wait_with_timeout(
             return Ok(ChildWaitOutcome::Exited(status));
         }
         if Instant::now() >= deadline {
-            // Best-effort kill + reap. If the child already exited between the
-            // try_wait above and the kill, both calls succeed cleanly.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(ChildWaitOutcome::TimedOut);
+        }
+        std::thread::sleep(CHILD_WAIT_POLL_INTERVAL);
+    }
+}
+
+/// Like [`wait_with_timeout`], but invokes `checkpoint` between polls so a
+/// cancelled or preempted worker kills and reaps the subprocess immediately.
+pub fn wait_with_timeout_and_checkpoint(
+    child: &mut Child,
+    timeout: Duration,
+    mut checkpoint: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<ChildWaitOutcome> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(ChildWaitOutcome::Exited(status));
+        }
+        if let Err(err) = checkpoint() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             return Ok(ChildWaitOutcome::TimedOut);

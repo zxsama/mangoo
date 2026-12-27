@@ -13,8 +13,8 @@ pub(crate) use activity::{BrowseActivity, BrowseStatus};
 use inventory::OrderedFiles;
 
 use crate::db::{
-    Database, ExternalFileIdentity, FileUpsert, FolderUpsert, RootRecord, ScanFileUpsert,
-    ScanWriteBatch, SyncRootBindingToken, TaskScanProgress,
+    Database, ExternalFileIdentity, ExternalFolderIdentity, FileUpsert, FolderUpsert, RootRecord,
+    ScanFileUpsert, ScanWriteBatch, SyncRootBindingToken, TaskScanProgress,
 };
 use crate::decode::formats::{lowercase_extension as extension, media_kind_for_entry};
 
@@ -368,6 +368,20 @@ fn commit_scan_batch_with_optional_task_guard(
     batch: ScanWriteBatch,
     options: &ScanOptions<'_>,
 ) -> anyhow::Result<crate::db::ScanWriteBatchResult> {
+    commit_scan_batch_with_folder_identities_and_optional_task_guard(
+        database,
+        batch,
+        Vec::new(),
+        options,
+    )
+}
+
+fn commit_scan_batch_with_folder_identities_and_optional_task_guard(
+    database: &mut Database,
+    batch: ScanWriteBatch,
+    folder_identities: Vec<Option<ExternalFolderIdentity>>,
+    options: &ScanOptions<'_>,
+) -> anyhow::Result<crate::db::ScanWriteBatchResult> {
     crate::debug_log!(
         "scan batch commit ({} folders, {} files){}",
         batch.folders.len(),
@@ -380,10 +394,10 @@ fn commit_scan_batch_with_optional_task_guard(
     );
     let guard = options.task_attempt_guard;
     match options.writer.as_ref() {
-        Some(writer) => {
-            writer.write_authoritative_blocking(move |db| commit_scan_batch(db, batch, guard))
-        }
-        None => commit_scan_batch(database, batch, guard),
+        Some(writer) => writer.write_authoritative_blocking(move |db| {
+            commit_scan_batch(db, batch, folder_identities, guard)
+        }),
+        None => commit_scan_batch(database, batch, folder_identities, guard),
     }
 }
 
@@ -394,6 +408,7 @@ fn commit_scan_batch_with_optional_task_guard(
 fn commit_scan_batch(
     database: &mut Database,
     mut batch: ScanWriteBatch,
+    folder_identities: Vec<Option<ExternalFolderIdentity>>,
     guard: Option<TaskAttemptGuard>,
 ) -> anyhow::Result<crate::db::ScanWriteBatchResult> {
     // Check on the writer so a completed watch update wins over observations
@@ -409,13 +424,14 @@ fn commit_scan_batch(
         }
     }
     if let Some(guard) = guard {
-        return database.commit_scan_batch_for_task_attempt(
+        return database.commit_scan_batch_with_folder_identities_for_task_attempt(
             batch,
+            folder_identities,
             guard.task_id,
             guard.attempt_generation,
         );
     }
-    database.commit_scan_batch(batch)
+    database.commit_scan_batch_with_folder_identities(batch, folder_identities)
 }
 
 struct EntryInfo {
@@ -566,16 +582,31 @@ fn scan_tree(
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
+            let folder_identities = chunk
+                .iter()
+                .map(|(path, _)| {
+                    (!volume.is_empty())
+                        .then(|| crate::library_path::local_file_identity(path).ok())
+                        .flatten()
+                        .filter(|value| !value.is_empty())
+                        .map(|folder_identity| ExternalFolderIdentity {
+                            volume_identity: volume.clone(),
+                            folder_identity: folder_identity.into_bytes(),
+                            path: path.clone(),
+                        })
+                })
+                .collect::<Vec<_>>();
             observe_scan_batch(options, folders.len(), 0);
             check_scan_cancelled(options)?;
             ensure_root_enabled(database, root.id)?;
-            let result = commit_scan_batch_with_optional_task_guard(
+            let result = commit_scan_batch_with_folder_identities_and_optional_task_guard(
                 database,
                 ScanWriteBatch {
                     folders,
                     files: Vec::new(),
                     scan_generation: generation,
                 },
+                folder_identities,
                 options,
             )?;
             for ((path, _), id) in chunk.iter().zip(result.folder_ids) {
@@ -1105,9 +1136,9 @@ mod tests {
         }
         assert!(files.truncated);
         assert_eq!(files.entries.len(), FIRST_PAGE_FILES);
-        for (i, (name, index)) in files.entries.keys().enumerate() {
-            assert_eq!(name, &format!("{i:06}.jpg"));
-            assert_eq!(*index, i % 3);
+        for (i, (name, index)) in files.staged_keys().enumerate() {
+            assert_eq!(name, format!("{i:06}.jpg"));
+            assert_eq!(index, i % 3);
         }
     }
 

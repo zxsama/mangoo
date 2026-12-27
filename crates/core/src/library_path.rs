@@ -857,6 +857,31 @@ impl MarkerDirectoryGuard {
         self.verify_unchanged()
     }
 
+    pub fn replace_child(
+        &self,
+        source: &fs::File,
+        temporary: &std::ffi::OsStr,
+        target: &std::ffi::OsStr,
+    ) -> io::Result<()> {
+        validate_marker_leaf(temporary)?;
+        validate_marker_leaf(target)?;
+        self.verify_unchanged()?;
+        let current = self.open_marker(temporary, true)?;
+        if identity_from_handle(&current)? != identity_from_handle(source)? {
+            return Err(io::Error::other("path-changed"));
+        }
+        drop(current);
+        #[cfg(windows)]
+        {
+            nt_rename_information(None, source, target, true)?;
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(self.path.join(temporary), self.path.join(target))?;
+        }
+        self.verify_unchanged()
+    }
+
     pub fn sync_all(&self) -> io::Result<()> {
         self.handle.sync_all()
     }

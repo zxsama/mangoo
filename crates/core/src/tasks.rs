@@ -11,7 +11,7 @@ use crate::db::{
 use crate::library_manager::{ReadDatabaseCache, ReadDatabaseLease};
 use crate::scan::{ScanOptions, TaskAttemptGuard};
 use crate::thumbnails::{
-    generate_image_thumbnail_bytes_with_checkpoint, generate_video_thumbnail_bytes,
+    generate_image_thumbnail_bytes_with_checkpoint, generate_video_thumbnail_bytes_with_checkpoint,
     ThumbnailDecision, ThumbnailPolicy, GENERATED_FORMAT, GRID_320_PROFILE,
 };
 
@@ -397,24 +397,14 @@ fn start_managed_worker_with_ffmpeg(
                 }
                 maybe_task_id = receiver.recv(), if !receiver_closed => {
                     match maybe_task_id {
-                        Some(task_id) => {
-                            // A viewport change can wake many jobs together. Refill the
-                            // worker slots once per burst instead of once per file.
-                            let burst = std::iter::once(task_id)
-                                .chain(std::iter::from_fn(|| receiver.try_recv().ok()))
-                                .take(64);
-                            for id in burst {
-                                dispatch_worker_task_with_concurrency(
-                                    &mut worker_database,
-                                    &writer,
-                                    id,
-                                    ffmpeg_available,
-                                    &thumbnail_permits,
-                                    &non_thumbnail_permit,
-                                    &task_completion_sender,
-                                    &mut in_flight_thumbnail_task_ids,
-                                    &mut in_flight_non_thumbnail_task_ids,
-                                );
+                        Some(_task_id) => {
+                            // Coalesce burst wakeups and always dispatch from SQLite's
+                            // priority queues so scrolled-past channel IDs never consume
+                            // worker permits ahead of the active viewport.
+                            for _ in 0..256 {
+                                if receiver.try_recv().is_err() {
+                                    break;
+                                }
                             }
                             schedule_pending_worker_tasks_with_concurrency(
                                 &mut worker_database,
@@ -1553,7 +1543,9 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
             if !ffmpeg_available {
                 return Err(anyhow::anyhow!(FFMPEG_NOT_AVAILABLE_ERROR));
             }
-            generate_video_thumbnail_bytes(&source_path)?
+            generate_video_thumbnail_bytes_with_checkpoint(&source_path, || {
+                run_thumbnail_processing_checkpoint(database, writer, task_id, attempt_generation)
+            })?
         }
         Some(other) => {
             return Err(anyhow::anyhow!(
@@ -1575,6 +1567,7 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
     // Captured from the decode this task already ran; persisted to media in the
     // publish transaction below so the layout engine gets real aspect ratios.
     let source_dimensions = Some((generated.source_width, generated.source_height));
+    let source_duration_ms = generated.duration_ms;
     // Copy the scalar outputs before `generated.data` is moved into the blob so
     // the moved-into-writer closure and the inline path can both build the state
     // row without borrowing `generated` after the move.
@@ -1620,28 +1613,31 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
             );
             let fingerprint = source_fingerprint.clone();
             writer.write_blocking(move |db| {
-                db.publish_thumbnail_and_succeed_task_if_source_fingerprint_and_task_attempt_current(
+                db.publish_thumbnail_with_metadata(
                     state,
                     blob,
                     source_dimensions,
+                    source_duration_ms,
                     &fingerprint,
                     task_id,
                     attempt_generation,
+                    None,
                 )
             })?
         }
         None => {
             // No writer (in-memory tests): publish inline on the per-task
             // connection exactly as before.
-            database
-                .publish_thumbnail_and_succeed_task_if_source_fingerprint_and_task_attempt_current(
-                    state,
-                    blob,
-                    source_dimensions,
-                    &source_fingerprint,
-                    task_id,
-                    attempt_generation,
-                )?
+            database.publish_thumbnail_with_metadata(
+                state,
+                blob,
+                source_dimensions,
+                source_duration_ms,
+                &source_fingerprint,
+                task_id,
+                attempt_generation,
+                None,
+            )?
         }
     };
     if !published {
@@ -1785,6 +1781,8 @@ fn run_decoder_thumbnail_task(
         updated_at: now,
     };
     let key = generated.identity.cache_key();
+    let decoder_dimensions = (source.width.is_none() || source.height.is_none())
+        .then_some((generated.width, generated.height));
     let publish = move |db: &mut Database| {
         let _source_pin = source_pin;
         generated
@@ -1796,9 +1794,10 @@ fn run_decoder_thumbnail_task(
                 if let Some(token) = root_token.as_ref() {
                     db.require_sync_root_binding_token(token)?;
                 }
-                db.publish_thumbnail_with_decoder(
+                db.publish_thumbnail_with_metadata(
                     state,
                     blob,
+                    decoder_dimensions,
                     None,
                     &fingerprint,
                     task_id,

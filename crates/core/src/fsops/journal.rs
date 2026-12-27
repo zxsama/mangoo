@@ -2065,23 +2065,33 @@ fn apply_success_to_index(
     match (intent.kind, entity_kind) {
         (FileOperationKind::Rename, EntityKind::File) => {
             let name = target_name(intent)?;
+            let name_sort_key = crate::db::natural_sort_key(&name);
             let ext = extension_from_name(&name);
             let kind = intent
                 .target_path
                 .as_deref()
                 .and_then(|path| crate::decode::formats::media_kind_for_entry(path, &ext));
             transaction.execute(
-                "UPDATE files SET name = ?1, ext = ?2, status = 'active' WHERE id = ?3",
-                params![name, ext, entity_id],
+                "UPDATE files SET name = ?1, name_sort_key = ?2, ext = ?3, status = 'active' WHERE id = ?4",
+                params![name, name_sort_key, ext, entity_id],
             )?;
             crate::db::set_media_presentation_in_transaction(transaction, entity_id, kind, false)?;
         }
         (FileOperationKind::Rename, EntityKind::Folder) => {
             let name = target_name(intent)?;
+            let name_sort_key = crate::db::natural_sort_key(&name);
             transaction.execute(
-                "UPDATE folders SET name = ?1, status = 'active' WHERE id = ?2",
-                params![name, entity_id],
+                "UPDATE folders SET name = ?1, name_sort_key = ?2, status = 'active' WHERE id = ?3",
+                params![name, name_sort_key, entity_id],
             )?;
+            if let Some(root_id) = intent.root_id {
+                crate::db::refresh_folder_subtree_identities_in_transaction(
+                    transaction,
+                    root_id,
+                    entity_id,
+                )
+                .map_err(FsOpsError::from)?;
+            }
             sync_descendant_fts(transaction, entity_id)?;
         }
         (FileOperationKind::Move, EntityKind::File) => {
@@ -2098,6 +2108,14 @@ fn apply_success_to_index(
                 "UPDATE folders SET parent_id = ?1, status = 'active' WHERE id = ?2",
                 params![target_folder_id, entity_id],
             )?;
+            if let Some(root_id) = intent.root_id {
+                crate::db::refresh_folder_subtree_identities_in_transaction(
+                    transaction,
+                    root_id,
+                    entity_id,
+                )
+                .map_err(FsOpsError::from)?;
+            }
             sync_descendant_fts(transaction, entity_id)?;
         }
         (
@@ -2108,14 +2126,91 @@ fn apply_success_to_index(
                 "UPDATE files SET status = 'deleted' WHERE id = ?1",
                 [entity_id],
             )?;
-            transaction.execute("DELETE FROM media_fts WHERE rowid = ?1", [entity_id])?;
+            crate::db::delete_media_fts_for_file_in_transaction_pub(transaction, entity_id)?;
             crate::db::cleanup_inactive_thumbnail_artifacts_in_transaction(transaction)?;
         }
-        (
-            FileOperationKind::DeleteRecycle | FileOperationKind::DeletePermanent,
-            EntityKind::Folder,
-        ) => {
+        (FileOperationKind::DeletePermanent, EntityKind::Folder) => {
             let descendant_files = collect_descendant_file_ids(transaction, entity_id)?;
+            transaction.execute(
+                r#"WITH RECURSIVE subtree(id) AS (
+                     SELECT id FROM folders WHERE id = ?1
+                     UNION ALL
+                     SELECT folders.id FROM folders JOIN subtree ON folders.parent_id = subtree.id
+                   )
+                   DELETE FROM folder_metadata WHERE folder_id IN (SELECT id FROM subtree)"#,
+                [entity_id],
+            )?;
+            transaction.execute(
+                r#"WITH RECURSIVE subtree(id) AS (
+                     SELECT id FROM folders WHERE id = ?1
+                     UNION ALL
+                     SELECT folders.id FROM folders JOIN subtree ON folders.parent_id = subtree.id
+                   )
+                   DELETE FROM folder_tags WHERE folder_id IN (SELECT id FROM subtree)"#,
+                [entity_id],
+            )?;
+            crate::db::purge_folder_subtree_identities_in_transaction(transaction, entity_id)
+                .map_err(FsOpsError::from)?;
+            transaction.execute(
+                r#"WITH RECURSIVE subtree(id) AS (
+                     SELECT id FROM folders WHERE id = ?1
+                     UNION ALL
+                     SELECT folders.id FROM folders JOIN subtree ON folders.parent_id = subtree.id
+                   )
+                   UPDATE folders SET status = 'deleted', icon = NULL, color = NULL
+                   WHERE id IN (SELECT id FROM subtree)"#,
+                [entity_id],
+            )?;
+            transaction.execute(
+                r#"WITH RECURSIVE subtree(id) AS (
+                     SELECT id FROM folders WHERE id = ?1
+                     UNION ALL
+                     SELECT folders.id FROM folders JOIN subtree ON folders.parent_id = subtree.id
+                   )
+                   UPDATE files SET status = 'deleted' WHERE folder_id IN (SELECT id FROM subtree)"#,
+                [entity_id],
+            )?;
+            crate::db::cleanup_inactive_thumbnail_artifacts_in_transaction(transaction)?;
+            for file_id in descendant_files {
+                crate::db::delete_media_fts_for_file_in_transaction_pub(transaction, file_id)?;
+            }
+        }
+        (FileOperationKind::DeleteRecycle, EntityKind::Folder) => {
+            let descendant_files = collect_descendant_file_ids(transaction, entity_id)?;
+            if let (Some(root_id), Some(source_identity)) =
+                (intent.root_id, intent.source_identity.as_deref())
+            {
+                if !source_identity.is_empty() {
+                    let root_path: Option<String> = transaction
+                        .query_row("SELECT path FROM roots WHERE id = ?1", [root_id], |row| {
+                            row.get(0)
+                        })
+                        .optional()?;
+                    let folder_uuid: Option<Vec<u8>> = transaction
+                        .query_row(
+                            "SELECT folder_uuid FROM folders WHERE id = ?1",
+                            [entity_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if let (Some(root_path), Some(folder_uuid)) = (root_path, folder_uuid) {
+                        if let Ok(volume_identity) =
+                            crate::library_path::local_file_identity(Path::new(&root_path))
+                        {
+                            if !volume_identity.is_empty() {
+                                crate::sync::identity::record_folder_identity(
+                                    transaction,
+                                    volume_identity.as_bytes(),
+                                    source_identity.as_bytes(),
+                                    &folder_uuid,
+                                    &intent.source_path.to_string_lossy(),
+                                )
+                                .map_err(FsOpsError::from)?;
+                            }
+                        }
+                    }
+                }
+            }
             transaction.execute(
                 r#"WITH RECURSIVE subtree(id) AS (
                      SELECT id FROM folders WHERE id = ?1
@@ -2136,7 +2231,7 @@ fn apply_success_to_index(
             )?;
             crate::db::cleanup_inactive_thumbnail_artifacts_in_transaction(transaction)?;
             for file_id in descendant_files {
-                transaction.execute("DELETE FROM media_fts WHERE rowid = ?1", [file_id])?;
+                crate::db::delete_media_fts_for_file_in_transaction_pub(transaction, file_id)?;
             }
         }
     }
@@ -2169,7 +2264,7 @@ fn remove_target_index_conflicts(
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for duplicate_id in duplicate_ids {
-                transaction.execute("DELETE FROM media_fts WHERE rowid = ?1", [duplicate_id])?;
+                crate::db::delete_media_fts_for_file_in_transaction_pub(transaction, duplicate_id)?;
                 transaction.execute("DELETE FROM files WHERE id = ?1", [duplicate_id])?;
                 removed = true;
             }
@@ -2199,8 +2294,13 @@ fn remove_target_index_conflicts(
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for duplicate_id in duplicate_ids {
                 for file_id in collect_descendant_file_ids(transaction, duplicate_id)? {
-                    transaction.execute("DELETE FROM media_fts WHERE rowid = ?1", [file_id])?;
+                    crate::db::delete_media_fts_for_file_in_transaction_pub(transaction, file_id)?;
                 }
+                crate::db::purge_folder_subtree_identities_in_transaction(
+                    transaction,
+                    duplicate_id,
+                )
+                .map_err(FsOpsError::from)?;
                 transaction.execute("DELETE FROM folders WHERE id = ?1", [duplicate_id])?;
                 removed = true;
             }
@@ -2293,12 +2393,12 @@ fn publish_group_state_in_transaction(
             }
         } else {
             operation.status = "succeeded".to_owned();
-            operation.phase = Some("completed".to_owned());
+            operation.phase = Some("已完成".to_owned());
         }
         PublishMode::Terminal
     } else {
         operation.status = "running".to_owned();
-        operation.phase = Some("working".to_owned());
+        operation.phase = Some("处理中".to_owned());
         PublishMode::Progress
     };
     Ok(
@@ -2467,12 +2567,12 @@ fn new_group_operation(
         origin: "user".to_owned(),
         presentation: "important".to_owned(),
         status: "pending".to_owned(),
-        phase: Some("queued".to_owned()),
+        phase: Some("排队中".to_owned()),
         title: match kind {
-            FileOperationKind::Rename => "Rename files",
-            FileOperationKind::Move => "Move files",
-            FileOperationKind::DeleteRecycle => "Move files to recycle bin",
-            FileOperationKind::DeletePermanent => "Delete files",
+            FileOperationKind::Rename => "重命名文件",
+            FileOperationKind::Move => "移动文件",
+            FileOperationKind::DeleteRecycle => "移至回收站",
+            FileOperationKind::DeletePermanent => "永久删除文件",
         }
         .to_owned(),
         summary: None,

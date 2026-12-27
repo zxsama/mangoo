@@ -7,6 +7,7 @@ mod fsops;
 mod host_registry;
 mod library_manager;
 mod library_path;
+mod manga_translator;
 mod plugin_configuration;
 mod plugin_shared;
 mod plugins;

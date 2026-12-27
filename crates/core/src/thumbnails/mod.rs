@@ -8,11 +8,17 @@ use image::ImageReader;
 use sha2::{Digest, Sha256};
 
 pub use crate::decode::ffmpeg::ffmpeg_available;
-use crate::decode::subprocess::{wait_with_timeout, ChildWaitOutcome};
+#[cfg(test)]
+use crate::decode::subprocess::wait_with_timeout;
+use crate::decode::subprocess::{wait_with_timeout_and_checkpoint, ChildWaitOutcome};
+use crate::decode::video::{
+    probe_video_metadata, select_video_poster_seek_secs, VideoProbeMetadata,
+};
 
 /// Wall-clock cap for the ffmpeg subprocess used to extract a video poster.
 /// A malformed input or a stalled decoder must not pin the thumbnail worker.
 const FFMPEG_THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(30);
+const FFPROBE_THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,11 +163,10 @@ pub struct GeneratedThumbnail {
     /// pipeline already performs. Persisted to `media.width/height` so the
     /// scan ingest path can leave dimensions `pending` and the layout engine
     /// (justified rows / masonry) gets real aspect ratios without a second
-    /// decode pass. For video these are the aspect-preserving poster
-    /// dimensions, so the ratio is exact even though the absolute resolution
-    /// is the poster's.
+    /// decode pass.
     pub source_width: i64,
     pub source_height: i64,
+    pub duration_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +326,7 @@ pub(crate) fn custom_thumbnail(bytes: &[u8]) -> anyhow::Result<GeneratedThumbnai
                 data,
                 source_width: width.into(),
                 source_height: height.into(),
+                duration_ms: None,
             });
         }
         let edge = rgba.width().max(rgba.height()) * 3 / 4;
@@ -331,10 +337,20 @@ pub(crate) fn custom_thumbnail(bytes: &[u8]) -> anyhow::Result<GeneratedThumbnai
     }
 }
 
+fn ensure_non_empty_source(source_path: &Path, stage: &str) -> anyhow::Result<()> {
+    if let Ok(metadata) = fs::metadata(source_path) {
+        if metadata.len() == 0 {
+            anyhow::bail!("{stage} decode failed: empty file (0 bytes)");
+        }
+    }
+    Ok(())
+}
+
 pub fn generate_image_thumbnail_bytes_with_checkpoint(
     source_path: &Path,
     mut checkpoint: impl FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<GeneratedThumbnail> {
+    ensure_non_empty_source(source_path, "thumbnail")?;
     let ext = crate::decode::formats::lowercase_extension(source_path);
     // `target_max_px: None` on purpose. `source_width`/`source_height` below are
     // persisted straight into `media.width/height` and drive both the grid's
@@ -383,11 +399,13 @@ pub fn generate_image_thumbnail_bytes_with_checkpoint(
         data: bytes.to_vec(),
         source_width: source_width as i64,
         source_height: source_height as i64,
+        duration_ms: None,
     })
 }
 
 #[allow(dead_code)]
 pub fn generate_preview_placeholder(source_path: &Path) -> anyhow::Result<PreviewPlaceholder> {
+    ensure_non_empty_source(source_path, "placeholder")?;
     let reader = ImageReader::open(source_path)
         .map_err(|error| anyhow::anyhow!("placeholder decode failed: {error}"))?
         .with_guessed_format()
@@ -431,6 +449,7 @@ pub fn generate_preview_webp(
     source_path: &Path,
     max_px: u32,
 ) -> anyhow::Result<GeneratedPreviewTier> {
+    ensure_non_empty_source(source_path, "preview")?;
     let ext = crate::decode::formats::lowercase_extension(source_path);
     let decoded = crate::decode::shared_registry()
         .decode(&crate::decode::DecodeRequest {
@@ -481,46 +500,97 @@ pub fn generate_preview_webp_from(
     })
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn generate_video_thumbnail(
     cache_root: &Path,
     cache_key: &str,
     source_path: &Path,
 ) -> anyhow::Result<GeneratedThumbnail> {
+    generate_video_thumbnail_with_checkpoint(cache_root, cache_key, source_path, || Ok(()))
+}
+
+pub fn generate_video_thumbnail_with_checkpoint(
+    cache_root: &Path,
+    cache_key: &str,
+    source_path: &Path,
+    mut checkpoint: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<GeneratedThumbnail> {
     if !is_safe_cache_key(cache_key) {
         return Err(anyhow::anyhow!("unsafe thumbnail cache key: {cache_key}"));
     }
+    ensure_non_empty_source(source_path, "thumbnail")?;
     let cache_path = cache_root.join(cache_key);
     if let Some(parent) = cache_path.parent() {
         fs::create_dir_all(parent)?;
     }
 
-    // Clips shorter than the normal one-second seek need the first frame.
-    // Both attempts share a single deadline.
     let started = std::time::Instant::now();
-    if !write_video_frame(source_path, &cache_path, true, FFMPEG_THUMBNAIL_TIMEOUT)?
-        && !write_video_frame(
+    let probed = probe_video_metadata(source_path, FFPROBE_THUMBNAIL_TIMEOUT);
+    checkpoint()?;
+    let target_dims = probed
+        .map(|meta| target_dimensions(meta.width, meta.height, GRID_320_SHORT_SIDE_PX as u32));
+    let seek_candidates: Vec<Option<f64>> = match probed.and_then(|meta| meta.duration_secs) {
+        Some(duration) => match select_video_poster_seek_secs(Some(duration)) {
+            Some(secs) => vec![Some(secs), None],
+            None => vec![None],
+        },
+        None => vec![Some(3.0), Some(1.0), None],
+    };
+
+    let mut extracted = false;
+    for seek_secs in seek_candidates {
+        let remaining = FFMPEG_THUMBNAIL_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            let _ = fs::remove_file(&cache_path);
+            anyhow::bail!(
+                "thumbnail decode failed: ffmpeg timed out after {}s",
+                FFMPEG_THUMBNAIL_TIMEOUT.as_secs()
+            );
+        }
+        if write_video_frame(
             source_path,
             &cache_path,
-            false,
-            FFMPEG_THUMBNAIL_TIMEOUT.saturating_sub(started.elapsed()),
-        )?
-    {
+            seek_secs,
+            target_dims,
+            remaining,
+            &mut checkpoint,
+        )? {
+            extracted = true;
+            break;
+        }
+    }
+    if !extracted {
         anyhow::bail!("thumbnail decode failed: ffmpeg returned no video frame");
     }
-    read_video_poster(&cache_path)
+    read_video_poster(&cache_path, probed)
 }
 
 fn write_video_frame(
     source_path: &Path,
     cache_path: &Path,
-    seek: bool,
+    seek_secs: Option<f64>,
+    target_dims: Option<(u32, u32)>,
     timeout: Duration,
+    checkpoint: &mut impl FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
     let mut command = Command::new("ffmpeg");
-    command.args(["-hide_banner", "-loglevel", "error"]);
-    if seek {
-        command.args(["-ss", "00:00:01.0"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
     }
+    command.args(["-hide_banner", "-loglevel", "error"]);
+    if let Some(secs) = seek_secs {
+        command.args(["-ss", &format!("{secs:.3}")]);
+    }
+    let filter = match target_dims {
+        Some((width, height)) => format!("scale={width}:{height}:flags=area,setsar=1"),
+        // Short-side 320px without upscaling when ffprobe metadata is unavailable.
+        None => {
+            "scale='if(gt(a,1),-2,min(320,iw))':'if(gt(a,1),min(320,ih),-2)',setsar=1".to_string()
+        }
+    };
     let mut child = command
         .args(crate::decode::video::INPUT_OPTIONS)
         .arg("-i")
@@ -529,7 +599,7 @@ fn write_video_frame(
             "-frames:v",
             "1",
             "-vf",
-            "scale='if(gt(a,1),320,-2)':'if(gt(a,1),-2,320)'",
+            filter.as_str(),
             "-f",
             "image2",
             "-codec:v",
@@ -537,18 +607,19 @@ fn write_video_frame(
             "-y",
         ])
         .arg(cache_path)
-        // Never let ffmpeg block on stdin: a malformed `-` input or a
-        // ffmpeg build that prompts for confirmation would otherwise hang
-        // the worker forever. We pipe stdout/stderr so we can capture
-        // diagnostics; both are drained after the child exits below.
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| anyhow::anyhow!("thumbnail decode failed: ffmpeg spawn: {error}"))?;
 
-    let outcome = wait_with_timeout(&mut child, timeout)
-        .map_err(|error| anyhow::anyhow!("thumbnail decode failed: ffmpeg wait: {error}"))?;
+    let outcome = match wait_with_timeout_and_checkpoint(&mut child, timeout, checkpoint) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let _ = fs::remove_file(cache_path);
+            return Err(error);
+        }
+    };
 
     let status = match outcome {
         ChildWaitOutcome::Exited(status) => status,
@@ -561,8 +632,6 @@ fn write_video_frame(
         }
     };
 
-    // The child has exited. Drain stderr for diagnostics; stdout is unused
-    // because ffmpeg writes the frame to `cache_path` directly.
     let mut stderr_buf = Vec::new();
     if let Some(mut stderr) = child.stderr.take() {
         let _ = stderr.read_to_end(&mut stderr_buf);
@@ -574,13 +643,10 @@ fn write_video_frame(
 
     if !status.success() {
         let _ = fs::remove_file(cache_path);
-        let stderr = String::from_utf8_lossy(&stderr_buf);
-        if seek
-            && (stderr.contains("WebPAnimEncoderAssemble")
-                || stderr.contains("Output file is empty"))
-        {
+        if seek_secs.is_some() {
             return Ok(false);
         }
+        let stderr = String::from_utf8_lossy(&stderr_buf);
         let code_display = match status.code() {
             Some(code) => code.to_string(),
             None => "signal".to_string(),
@@ -591,11 +657,13 @@ fn write_video_frame(
         ));
     }
 
-    // Some encoders exit successfully with no output after seeking past EOF.
     Ok(fs::metadata(cache_path).is_ok_and(|file| file.len() > 0))
 }
 
-fn read_video_poster(cache_path: &Path) -> anyhow::Result<GeneratedThumbnail> {
+fn read_video_poster(
+    cache_path: &Path,
+    probed: Option<VideoProbeMetadata>,
+) -> anyhow::Result<GeneratedThumbnail> {
     let dimensions = ImageReader::open(cache_path)
         .map_err(|error| anyhow::anyhow!("thumbnail decode failed: ffmpeg output open: {error}"))?
         .with_guessed_format()
@@ -606,24 +674,41 @@ fn read_video_poster(cache_path: &Path) -> anyhow::Result<GeneratedThumbnail> {
         })?;
 
     let data = fs::read(cache_path)?;
+    let (source_width, source_height) = probed
+        .map(|meta| (meta.width as i64, meta.height as i64))
+        .unwrap_or((dimensions.0 as i64, dimensions.1 as i64));
+    let duration_ms = probed
+        .and_then(|meta| meta.duration_secs)
+        .map(|secs| (secs * 1000.0).round() as i64);
     Ok(GeneratedThumbnail {
         width: dimensions.0 as i64,
         height: dimensions.1 as i64,
         byte_size: data.len() as i64,
         data,
-        // ffmpeg's scale filter preserves aspect ratio, so the poster's
-        // dimensions carry the source ratio exactly (the absolute resolution
-        // is the poster's, not the original video's).
-        source_width: dimensions.0 as i64,
-        source_height: dimensions.1 as i64,
+        source_width,
+        source_height,
+        duration_ms,
     })
 }
 
+#[allow(dead_code)]
 pub fn generate_video_thumbnail_bytes(source_path: &Path) -> anyhow::Result<GeneratedThumbnail> {
+    generate_video_thumbnail_bytes_with_checkpoint(source_path, || Ok(()))
+}
+
+pub fn generate_video_thumbnail_bytes_with_checkpoint(
+    source_path: &Path,
+    checkpoint: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<GeneratedThumbnail> {
     let temp_root = tempfile::Builder::new()
         .prefix("mangoo-video-thumbnail-")
         .tempdir()?;
-    generate_video_thumbnail(temp_root.path(), "aa/bb/temp.webp", source_path)
+    generate_video_thumbnail_with_checkpoint(
+        temp_root.path(),
+        "aa/bb/temp.webp",
+        source_path,
+        checkpoint,
+    )
 }
 
 fn target_dimensions(width: u32, height: u32, short_side_px: u32) -> (u32, u32) {
@@ -1162,6 +1247,33 @@ mod tests {
             error.to_string().starts_with("thumbnail decode failed:"),
             "expected prefix on error: {error}"
         );
+
+        fs::remove_dir_all(&cache_root).expect("cleanup cache root");
+        fs::remove_dir_all(&source_dir).expect("cleanup source dir");
+    }
+
+    #[test]
+    fn generate_thumbnails_fast_fail_on_empty_source() {
+        let cache_root = unique_temp_dir();
+        fs::create_dir_all(&cache_root).expect("create cache root");
+        let source_dir = unique_temp_dir();
+        fs::create_dir_all(&source_dir).expect("create source dir");
+
+        let empty_jpg = source_dir.join("2798.jpg");
+        fs::write(&empty_jpg, b"").expect("write empty jpg");
+        let image_err = generate_image_thumbnail(&cache_root, "aa/bb/empty.webp", &empty_jpg)
+            .expect_err("empty image should fail");
+        assert!(image_err.to_string().contains("empty file (0 bytes)"));
+
+        let preview_err =
+            generate_preview_webp(&empty_jpg, 2048).expect_err("empty preview should fail");
+        assert!(preview_err.to_string().contains("empty file (0 bytes)"));
+
+        let empty_mp4 = source_dir.join("empty.mp4");
+        fs::write(&empty_mp4, b"").expect("write empty mp4");
+        let video_err = generate_video_thumbnail(&cache_root, "aa/bb/empty-video.webp", &empty_mp4)
+            .expect_err("empty video should fail");
+        assert!(video_err.to_string().contains("empty file (0 bytes)"));
 
         fs::remove_dir_all(&cache_root).expect("cleanup cache root");
         fs::remove_dir_all(&source_dir).expect("cleanup source dir");

@@ -411,11 +411,9 @@ mod tests {
             uuid::Uuid::now_v7()
         ));
         let registry = Arc::new(crate::host_registry::HostRegistry::open(&path).unwrap());
-        let template = include_str!(
-            "../../../../../bundled-plugins/com.mangoo.fake-sync/plugin.template.json"
-        );
+        let template = crate::plugins::contributions::TEST_CONFIGURABLE_SYNC_MANIFEST;
         let manifest: Value = serde_json::from_str(template).unwrap();
-        let id = "com.mangoo.fake-sync";
+        let id = "com.mangoo.test-sync";
         let permissions = manifest["requestedPermissions"].to_string();
         registry
             .register_bundled_plugin(crate::host_registry::RegisterBundledPlugin {

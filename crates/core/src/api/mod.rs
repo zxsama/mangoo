@@ -23,6 +23,7 @@ use crate::library_manager::{ActiveSnapshot, LibraryManager, LibraryRuntimeResou
 use crate::roots::reachability::{refresh_root_reachability, RootReachability};
 
 mod image_viewer;
+mod manga_translator;
 mod notebook;
 mod playback;
 mod plugin_data;
@@ -149,6 +150,7 @@ impl Drop for NotificationOutboxTestActivity {
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) playback_sessions: Arc<playback::PlaybackSessions>,
+    pub(crate) manga_translator: Arc<crate::manga_translator::MangaTranslatorService>,
     // Runtime-owned equivalent: notification_outbox_wake: Arc<tokio::sync::Notify>
     active: Arc<std::sync::RwLock<ActiveSnapshot>>,
     request_gate: Arc<tokio::sync::RwLock<()>>,
@@ -191,8 +193,17 @@ impl AppState {
         task_queue: crate::tasks::TaskSender,
     ) -> Self {
         let runtime = LibraryRuntimeResources::from_database_with_task_queue(database, task_queue);
+        let secret_store: Arc<dyn crate::plugins::secret_store::SecretStore> =
+            Arc::new(crate::plugins::secret_store::MemorySecretStore::default());
+        let manga_translator = Arc::new(crate::manga_translator::MangaTranslatorService::new(
+            std::env::temp_dir()
+                .join("mangoo-test-plugin-data")
+                .join(uuid::Uuid::new_v4().to_string()),
+            Some(Arc::clone(&secret_store)),
+        ));
         Self {
             playback_sessions: Arc::new(playback::PlaybackSessions::default()),
+            manga_translator,
             active: Arc::new(std::sync::RwLock::new(ActiveSnapshot {
                 library_uuid: None,
                 context_revision: 0,
@@ -205,9 +216,7 @@ impl AppState {
             plugin_auth_flows: Arc::new(crate::plugins::auth_flow::AuthFlowRegistry::default()),
             plugin_auth_workers: Arc::new(AsyncMutex::new(HashMap::new())),
             plugin_auth_begin_gate: Arc::new(AsyncMutex::new(())),
-            secret_store: Some(Arc::new(
-                crate::plugins::secret_store::MemorySecretStore::default(),
-            )),
+            secret_store: Some(secret_store),
             notification_outbox_test_probe: None,
         }
     }
@@ -216,8 +225,17 @@ impl AppState {
         // LibraryRuntimeResources obtains database.notification_outbox_wake()
         let runtime = LibraryRuntimeResources::from_database(None, 1, database, None, None)
             .expect("construct library runtime");
+        let secret_store: Arc<dyn crate::plugins::secret_store::SecretStore> =
+            Arc::new(crate::plugins::secret_store::MemorySecretStore::default());
+        let manga_translator = Arc::new(crate::manga_translator::MangaTranslatorService::new(
+            std::env::temp_dir()
+                .join("mangoo-test-plugin-data")
+                .join(uuid::Uuid::new_v4().to_string()),
+            Some(Arc::clone(&secret_store)),
+        ));
         Self {
             playback_sessions: Arc::new(playback::PlaybackSessions::default()),
+            manga_translator,
             active: Arc::new(std::sync::RwLock::new(ActiveSnapshot {
                 library_uuid: None,
                 context_revision: 0,
@@ -230,9 +248,7 @@ impl AppState {
             plugin_auth_flows: Arc::new(crate::plugins::auth_flow::AuthFlowRegistry::default()),
             plugin_auth_workers: Arc::new(AsyncMutex::new(HashMap::new())),
             plugin_auth_begin_gate: Arc::new(AsyncMutex::new(())),
-            secret_store: Some(Arc::new(
-                crate::plugins::secret_store::MemorySecretStore::default(),
-            )),
+            secret_store: Some(secret_store),
             #[cfg(test)]
             notification_outbox_test_probe: None,
         }
@@ -286,8 +302,13 @@ impl AppState {
             Arc::clone(&active),
             Arc::clone(&request_gate),
         ));
+        let manga_translator = Arc::new(crate::manga_translator::MangaTranslatorService::new(
+            manager.host_plugin_data_dir(crate::plugins::MANGA_TRANSLATOR_PLUGIN_ID),
+            secret_store.clone(),
+        ));
         let state = Self {
             playback_sessions: Arc::new(playback::PlaybackSessions::default()),
+            manga_translator,
             active,
             request_gate,
             plugin_ui_gate: Arc::new(tokio::sync::RwLock::new(())),
@@ -477,6 +498,7 @@ pub fn router_with_state(state: AppState, config: ApiConfig) -> Router {
     let api_router = routes::router(state.clone())
         .merge(playback::authenticated_router(state.clone()))
         .merge(image_viewer::router(state.clone()))
+        .merge(manga_translator::router(state.clone()))
         .merge(plugin_data::router(state.clone()))
         .merge(notebook::router(state.clone()))
         .layer(middleware::from_fn_with_state(
@@ -1432,6 +1454,8 @@ async fn attach_library_context(
     let is_library_control = request.uri().path().starts_with("/api/libraries")
         || request.uri().path().starts_with("/api/sync")
         || request.uri().path().starts_with("/api/plugins")
+        || request.uri().path().starts_with("/api/database")
+        || request.uri().path().starts_with("/api/backups")
         || request.uri().path().starts_with("/api/host/workspace-leases/")
         // The standalone viewer opens OS files outside any Library and is
         // gated by its Host-engine plugin capability instead.

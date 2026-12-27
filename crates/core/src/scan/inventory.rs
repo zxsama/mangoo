@@ -1,4 +1,5 @@
 use super::{EntryInfo, FIRST_PAGE_FILES};
+use crate::db::natural_sort_key;
 use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -6,6 +7,13 @@ use std::ops::Range;
 pub(super) const MAX_STAGED_FILES: usize = 32_768;
 const BOOKMARK_STEP: usize = 128;
 type Key = (String, usize);
+
+fn original_name(sort_key: &str) -> &str {
+    sort_key
+        .rsplit_once('\0')
+        .map(|(_, name)| name)
+        .unwrap_or(sort_key)
+}
 
 #[derive(Default)]
 pub(super) struct OrderedFiles {
@@ -19,6 +27,7 @@ pub(super) struct OrderedFiles {
 
 impl OrderedFiles {
     pub fn stage(&mut self, key: Key, entry: Option<EntryInfo>, cold: bool, network: bool) {
+        let key = (natural_sort_key(&key.0), key.1);
         self.incomplete_times |= entry.is_none();
         if let Some(db) = &self.spill {
             if insert(db, &key, entry.as_ref()).is_err() {
@@ -82,6 +91,13 @@ impl OrderedFiles {
         self.spill.is_some()
     }
 
+    #[cfg(test)]
+    pub fn staged_keys(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.entries
+            .keys()
+            .map(|(sort_key, dir)| (original_name(sort_key), *dir))
+    }
+
     pub fn publish(
         &mut self,
         mut request: impl FnMut(&mut InventoryLookup<'_>) -> rusqlite::Result<Vec<Range<usize>>>,
@@ -116,7 +132,7 @@ impl OrderedFiles {
                             if jumped[rank] {
                                 continue;
                             }
-                            if !accept(rank, &key.0, key.1, entry)? {
+                            if !accept(rank, original_name(&key.0), key.1, entry)? {
                                 return Ok(count);
                             }
                             record_jump.execute(key)?;
@@ -128,7 +144,7 @@ impl OrderedFiles {
                 }
                 let key: Key = (row.get(0)?, row.get(1)?);
                 if !jumped.get(position).copied().unwrap_or(false) {
-                    if !accept(position, &key.0, key.1, read_entry(row)?)? {
+                    if !accept(position, original_name(&key.0), key.1, read_entry(row)?)? {
                         break;
                     }
                     count += 1;
@@ -138,7 +154,7 @@ impl OrderedFiles {
             }
         } else {
             for ((name, dir), entry) in &mut self.entries {
-                if !accept(count as usize, name, *dir, entry.take())? {
+                if !accept(count as usize, original_name(name), *dir, entry.take())? {
                     break;
                 }
                 self.last_published = Some((name.clone(), *dir));
@@ -151,6 +167,7 @@ impl OrderedFiles {
     // On watch invalidation, skip only entries actually published. A newly
     // added file may sort before the last published name.
     pub fn was_published(&self, key: Key) -> rusqlite::Result<bool> {
+        let key = (natural_sort_key(&key.0), key.1);
         let in_prefix = self
             .last_published
             .as_ref()

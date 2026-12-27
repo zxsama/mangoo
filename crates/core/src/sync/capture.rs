@@ -423,6 +423,17 @@ fn persist_local_event(
     Ok(())
 }
 
+pub fn is_catalog_capture_active(transaction: &Transaction<'_>) -> anyhow::Result<bool> {
+    let active: Option<i64> = transaction
+        .query_row(
+            "SELECT capture_enabled FROM sync_local_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(active == Some(1))
+}
+
 pub fn capture_catalog_mutation_if_initialized(
     transaction: &Transaction<'_>,
     origin: MutationOrigin,

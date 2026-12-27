@@ -401,8 +401,8 @@ mod tests {
                 ),
             ),
             (
-                "com.mangoo.fake-sync",
-                include_str!("../../../bundled-plugins/com.mangoo.fake-sync/plugin.template.json"),
+                "com.mangoo.test-sync",
+                crate::plugins::contributions::TEST_CONFIGURABLE_SYNC_MANIFEST,
             ),
         ] {
             registry
@@ -432,7 +432,7 @@ mod tests {
     #[test]
     fn generic_configuration_two_providers_noop_change_replay_and_disabled_signout() {
         let (registry, path) = fixture();
-        let id = "com.mangoo.fake-sync";
+        let id = "com.mangoo.test-sync";
         registry
             .set_plugin_account_secret(id, Some("retained-secret"), "authenticated", 4)
             .unwrap();
@@ -520,7 +520,7 @@ mod tests {
         let due = registry.due_credential_retirements(10).unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].secret_ref, "retained-secret");
-        assert_eq!(due[0].namespace, "fake-sync");
+        assert_eq!(due[0].namespace, "test-sync");
         registry
             .sign_out_plugin_account(id, after.generation)
             .unwrap()
@@ -552,7 +552,7 @@ mod tests {
     fn generic_account_invalidation_during_switch_survives_restart_and_retires_both_refs() {
         for configure in [false, true] {
             let (registry, path) = fixture();
-            let id = "com.mangoo.fake-sync";
+            let id = "com.mangoo.test-sync";
             registry.set_plugin_intent(id, true, true).unwrap();
             registry
                 .record_plugin_runtime_ready(id, "switch-session", &["sync-provider.v1".into()])
@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn generic_configuration_rejects_changed_epoch_declaration_and_environment() {
         let (registry, path) = fixture();
-        let id = "com.mangoo.fake-sync";
+        let id = "com.mangoo.test-sync";
         let initial = registry.plugin_configuration(id).unwrap();
         let request = BTreeMap::from([("workspace".into(), Some("changed".into()))]);
         let expired = registry
@@ -710,9 +710,9 @@ mod tests {
     #[test]
     fn generic_configuration_multifield_environment_lock_is_field_scoped() {
         let mut declaration: PluginContributions = serde_json::from_value(
-            serde_json::from_str::<serde_json::Value>(include_str!(
-                "../../../bundled-plugins/com.mangoo.fake-sync/plugin.template.json"
-            ))
+            serde_json::from_str::<serde_json::Value>(
+                crate::plugins::contributions::TEST_CONFIGURABLE_SYNC_MANIFEST,
+            )
             .unwrap()["contributions"]
                 .clone(),
         )
@@ -736,7 +736,7 @@ mod tests {
     #[test]
     fn generic_primary_credential_recovery_preserves_adopted_and_retires_unadopted() {
         let (registry, path) = fixture();
-        let id = "com.mangoo.fake-sync";
+        let id = "com.mangoo.test-sync";
         let account = format!("{id}-account");
         registry.set_plugin_intent(id, true, true).unwrap();
         registry

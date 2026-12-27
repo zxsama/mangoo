@@ -440,10 +440,9 @@ mod tests {
     use super::*;
     #[test]
     fn generic_authorization_pins_second_provider_url_redirect_session_epoch_and_expiry() {
-        let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../bundled-plugins/com.mangoo.fake-sync/plugin.template.json"
-        ))
-        .unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_str(crate::plugins::contributions::TEST_CONFIGURABLE_SYNC_MANIFEST)
+                .unwrap();
         let declaration: super::super::contributions::PluginAuthenticationContribution =
             serde_json::from_value(manifest["contributions"]["authentication"].clone()).unwrap();
         let auth=crate::sync::provider::AuthBegin{authorization_url:"https://auth.example.test/authorize?workspace=fixture&state=s&redirect_uri=https%3A%2F%2Fauth.example.test%2Freturn".into(),flow_id:"provider-flow".into(),completion_mode:"manual-response-uri".into(),redirect_uri:Some("https://auth.example.test/return".into())};
@@ -451,7 +450,7 @@ mod tests {
         let expires = crate::host_registry::unix_timestamp_millis() + 60_000;
         registry
             .register_pending(
-                "com.mangoo.fake-sync",
+                "com.mangoo.test-sync",
                 "flow",
                 "session",
                 3,
@@ -461,7 +460,7 @@ mod tests {
             )
             .unwrap();
         let pending = registry
-            .pending("com.mangoo.fake-sync", "flow", "session", 3)
+            .pending("com.mangoo.test-sync", "flow", "session", 3)
             .unwrap();
         assert_eq!(pending.authorization_url, auth.authorization_url);
         assert_eq!(
@@ -487,13 +486,13 @@ mod tests {
         }
         assert!(registry.pending("other", "flow", "session", 3).is_err());
         assert!(registry
-            .pending("com.mangoo.fake-sync", "wrong", "session", 3)
+            .pending("com.mangoo.test-sync", "wrong", "session", 3)
             .is_err());
         assert!(registry
-            .pending("com.mangoo.fake-sync", "flow", "stale", 3)
+            .pending("com.mangoo.test-sync", "flow", "stale", 3)
             .is_err());
         assert!(registry
-            .pending("com.mangoo.fake-sync", "flow", "session", 4)
+            .pending("com.mangoo.test-sync", "flow", "session", 4)
             .is_err());
         let mut invalid = auth.clone();
         invalid.redirect_uri = Some("https://auth.example.test/wrong".into());
@@ -505,13 +504,13 @@ mod tests {
         assert!(registry
             .register_pending("p", "f", "s", 1, &invalid, &declaration, expires)
             .is_err());
-        registry.cancel_pending("com.mangoo.fake-sync", Some("flow"));
+        registry.cancel_pending("com.mangoo.test-sync", Some("flow"));
         assert!(registry
-            .pending("com.mangoo.fake-sync", "flow", "session", 3)
+            .pending("com.mangoo.test-sync", "flow", "session", 3)
             .is_err());
         registry
             .register_pending(
-                "com.mangoo.fake-sync",
+                "com.mangoo.test-sync",
                 "flow",
                 "session",
                 3,
@@ -521,7 +520,7 @@ mod tests {
             )
             .unwrap();
         assert!(registry
-            .pending("com.mangoo.fake-sync", "flow", "session", 3)
+            .pending("com.mangoo.test-sync", "flow", "session", 3)
             .is_err());
     }
     fn binding() -> AuthFlowBinding {

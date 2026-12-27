@@ -7,9 +7,10 @@ use anyhow::Context;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::checkpoint::{
-    CatalogProjectionSnapshot, CatalogRecoverySnapshot, Checkpoint, FileSnapshot, FolderSnapshot,
-    HostMetadataSnapshot, MetadataSnapshot, RootProjectionSnapshot, SqlValueSnapshot, StreamVector,
-    TableSnapshot, TagSnapshot, CHECKPOINT_SCHEMA_VERSION,
+    CatalogProjectionSnapshot, CatalogRecoverySnapshot, Checkpoint, FileSnapshot,
+    FolderMetadataSnapshot, FolderSnapshot, HostMetadataSnapshot, MetadataSnapshot,
+    RootProjectionSnapshot, SqlValueSnapshot, StreamVector, TableSnapshot, TagSnapshot,
+    CHECKPOINT_SCHEMA_VERSION,
 };
 use super::codec::{canonical_bytes, decode_event, seal_event, sha256, REDUCER_VERSION};
 use super::reducer::{legalize_locations, LocationRevision, ProtocolState};
@@ -19,7 +20,59 @@ use super::types::{
     Version,
 };
 
-#[derive(Debug, Clone)]
+enum CheckpointSnapshot {
+    /// Dedicated read-only WAL connection pinned to the MVCC frame at the fence.
+    /// Avoids copying multi-GB thumbnail/preview blob and FTS cache tables.
+    WalReader(std::sync::Mutex<Option<Connection>>),
+    /// In-memory copy of non-cache tables for in-memory or non-WAL databases.
+    InMemory(std::sync::Mutex<Option<Connection>>),
+}
+
+impl std::fmt::Debug for CheckpointSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WalReader(_) => f.write_str("CheckpointSnapshot::WalReader"),
+            Self::InMemory(_) => f.write_str("CheckpointSnapshot::InMemory"),
+        }
+    }
+}
+
+impl CheckpointSnapshot {
+    fn take_connection(&self) -> anyhow::Result<(Connection, bool)> {
+        match self {
+            Self::WalReader(slot) => {
+                let conn = slot
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("checkpoint snapshot mutex poisoned"))?
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("checkpoint snapshot already consumed"))?;
+                Ok((conn, true))
+            }
+            Self::InMemory(slot) => {
+                let conn = slot
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("checkpoint snapshot mutex poisoned"))?
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("checkpoint snapshot already consumed"))?;
+                Ok((conn, false))
+            }
+        }
+    }
+}
+
+impl Drop for CheckpointSnapshot {
+    fn drop(&mut self) {
+        if let Self::WalReader(slot) = self {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(conn) = guard.take() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct CheckpointFence {
     pub checkpoint_uuid: CheckpointUuid,
     pub library_uuid: LibraryUuid,
@@ -28,11 +81,162 @@ pub struct CheckpointFence {
     pub catalog_vector: StreamVector,
     pub host_vector: StreamVector,
     pub host_metadata: HostMetadataSnapshot,
-    snapshot_path: PathBuf,
+    snapshot: CheckpointSnapshot,
 }
 
-/// Captures a short, transactionally-consistent fence. Building and fsync are
-/// deliberately performed after this transaction so WAL readers are not held.
+/// Non-cache tables copied when fencing an in-memory or non-WAL database.
+/// Cache tables (`thumb_blobs`, `preview_blobs`, `thumbs`, `preview_failures`,
+/// `decoder_presentations`, `media_fts`, `media_fts_trigram`, `notebook_fts`)
+/// are deliberately excluded.
+const CHECKPOINT_NON_CACHE_TABLES: &[&str] = &[
+    "roots",
+    "folders",
+    "folder_metadata",
+    "folder_tags",
+    "files",
+    "user_metadata",
+    "tags",
+    "file_tags",
+    "custom_thumbnails",
+    "plugin_records",
+    "sync_local_state",
+    "sync_actor_epochs",
+    "sync_actor_frontiers",
+    "sync_events",
+    "sync_outbox",
+    "sync_segments",
+    "sync_inbox_segments",
+    "sync_field_versions",
+    "sync_set_adds",
+    "sync_set_removals",
+    "sync_location_revisions",
+    "sync_location_heads",
+    "sync_location_supersedes",
+    "sync_tombstone_tokens",
+    "sync_tombstone_removals",
+    "asset_content_revisions",
+    "asset_content_heads",
+    "asset_content_supersedes",
+    "sync_conflicts",
+    "sync_publication_intents",
+    "sync_checkpoints",
+    "sync_checkpoint_watermarks",
+    "sync_bulk_operations",
+    "sync_bulk_items",
+    "sync_local_file_identities",
+    "sync_local_folder_identities",
+    "sync_identity_conflicts",
+    "sync_root_descriptors",
+    "sync_root_local_bindings",
+    "sync_root_reconciliation_applied",
+    "sync_root_publish_cutovers",
+    "sync_file_seed_progress",
+    "media_chunks",
+    "media_packs",
+    "media_manifests",
+    "media_content_manifest_links",
+    "media_publication_jobs",
+    "media_publication_objects",
+    "media_materialization_jobs",
+    "media_verified_ranges",
+    "media_remote_objects",
+    "media_reachability",
+];
+
+fn copy_table_preserving_rowid(
+    source: &Connection,
+    target: &Connection,
+    table: &str,
+) -> anyhow::Result<()> {
+    let create_sql: Option<String> = source
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
+            [table],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(create_sql) = create_sql else {
+        return Ok(());
+    };
+    target.execute_batch(&create_sql)?;
+
+    let mut info_stmt = source.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+    let mut columns: Vec<(String, String, i64)> = Vec::new();
+    for row in info_stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(5)?,
+        ))
+    })? {
+        columns.push(row?);
+    }
+    drop(info_stmt);
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let pk_cols: Vec<&(String, String, i64)> = columns.iter().filter(|c| c.2 > 0).collect();
+    let has_ipk = pk_cols.len() == 1 && pk_cols[0].1.eq_ignore_ascii_case("INTEGER");
+
+    let mut select_names = Vec::with_capacity(columns.len() + usize::from(!has_ipk));
+    if !has_ipk {
+        select_names.push("rowid".to_owned());
+    }
+    for (name, _, _) in &columns {
+        select_names.push(format!("\"{name}\""));
+    }
+    let col_list = select_names.join(",");
+    let placeholders = (0..select_names.len())
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let mut read_stmt = source.prepare(&format!(
+        "SELECT {col_list} FROM \"{table}\" ORDER BY rowid"
+    ))?;
+    let mut write_stmt = target.prepare(&format!(
+        "INSERT INTO \"{table}\"({col_list}) VALUES ({placeholders})"
+    ))?;
+    let col_count = select_names.len();
+    let mut rows = read_stmt.query([])?;
+    let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(col_count);
+    while let Some(row) = rows.next()? {
+        values.clear();
+        for idx in 0..col_count {
+            values.push(row.get::<_, rusqlite::types::Value>(idx)?);
+        }
+        write_stmt.execute(rusqlite::params_from_iter(values.iter()))?;
+    }
+    Ok(())
+}
+
+fn copy_non_cache_tables_to_memory(source: &Connection) -> anyhow::Result<Connection> {
+    let target = Connection::open_in_memory()?;
+    target.execute_batch("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;")?;
+    for table in CHECKPOINT_NON_CACHE_TABLES {
+        copy_table_preserving_rowid(source, &target, table)?;
+    }
+    // Copy only non-cache media metadata columns (excluding preview placeholders).
+    target
+        .execute_batch("CREATE TABLE media (file_id INTEGER PRIMARY KEY, kind TEXT NOT NULL);")?;
+    let mut read_media = source.prepare("SELECT file_id, kind FROM media ORDER BY file_id")?;
+    let mut write_media = target.prepare("INSERT INTO media(file_id, kind) VALUES (?1, ?2)")?;
+    for row in read_media.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (file_id, kind) = row?;
+        write_media.execute(params![file_id, kind])?;
+    }
+    drop(read_media);
+    drop(write_media);
+    target.execute_batch("COMMIT; PRAGMA query_only = ON;")?;
+    Ok(target)
+}
+
+/// Captures a short, transactionally-consistent fence without copying cache
+/// tables (`thumb_blobs`, `preview_blobs`, `thumbs`, FTS indexes). For
+/// file-backed WAL databases a dedicated read-only connection pins the MVCC
+/// snapshot directly; in-memory and non-WAL databases copy only non-cache tables.
 pub fn capture_checkpoint_fence(
     connection: &Connection,
     host_vector: StreamVector,
@@ -77,19 +281,35 @@ pub fn capture_checkpoint_fence(
         ],
     )?;
     transaction.commit()?;
-    // A private SQLite backup is the immutable fence image. It is created
-    // after the short fence transaction and lets the keyset builder release
-    // the live WAL immediately while guaranteeing that every later query sees
-    // exactly the same projection/truth/event snapshot.
-    let snapshot_path =
-        std::env::temp_dir().join(format!("mangoo-checkpoint-{}.sqlite", checkpoint_uuid));
-    let mut snapshot = Connection::open(&snapshot_path)?;
-    rusqlite::backup::Backup::new(connection, &mut snapshot)?.run_to_completion(
-        64,
-        std::time::Duration::from_millis(1),
-        None,
-    )?;
-    drop(snapshot);
+
+    let snapshot = if let Some(path) = connection
+        .path()
+        .filter(|path| !path.is_empty() && *path != ":memory:")
+    {
+        let journal_mode: String = connection
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap_or_default();
+        if journal_mode.eq_ignore_ascii_case("wal") {
+            let reader = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            reader.busy_timeout(std::time::Duration::from_secs(5))?;
+            reader.pragma_update(None, "query_only", "ON")?;
+            reader.execute_batch("BEGIN DEFERRED; SELECT 1 FROM sync_local_state LIMIT 1;")?;
+            CheckpointSnapshot::WalReader(std::sync::Mutex::new(Some(reader)))
+        } else {
+            CheckpointSnapshot::InMemory(std::sync::Mutex::new(Some(
+                copy_non_cache_tables_to_memory(connection)?,
+            )))
+        }
+    } else {
+        CheckpointSnapshot::InMemory(std::sync::Mutex::new(Some(
+            copy_non_cache_tables_to_memory(connection)?,
+        )))
+    };
+
     Ok(CheckpointFence {
         checkpoint_uuid,
         library_uuid: LibraryUuid(uuid::Uuid::from_slice(&library)?),
@@ -98,7 +318,7 @@ pub fn capture_checkpoint_fence(
         catalog_vector,
         host_vector,
         host_metadata,
-        snapshot_path,
+        snapshot,
     })
 }
 
@@ -108,7 +328,7 @@ pub fn build_checkpoint(
     spool_dir: &Path,
 ) -> anyhow::Result<PathBuf> {
     fs::create_dir_all(spool_dir)?;
-    let snapshot = Connection::open(&fence.snapshot_path)?;
+    let (snapshot, is_wal_reader) = fence.snapshot.take_connection()?;
     let mut state = ProtocolState::default();
     let mut events = Vec::new();
     // Older initial seeds contain deterministic bootstrap events that were not
@@ -180,6 +400,10 @@ pub fn build_checkpoint(
     let index_root = spool_dir.parent().unwrap_or(spool_dir).join("indexes");
     let media_index_shards =
         capture_media_index_shards(&snapshot, fence.checkpoint_uuid, &index_root)?;
+    if is_wal_reader {
+        let _ = snapshot.execute_batch("COMMIT");
+    }
+    drop(snapshot);
     let checkpoint = Checkpoint::build(
         fence.checkpoint_uuid,
         fence.library_uuid,
@@ -215,8 +439,6 @@ pub fn build_checkpoint(
     }
     super::fault::hit("checkpoint.after-descriptor-watermarks");
     transaction.commit()?;
-    drop(snapshot);
-    let _ = fs::remove_file(&fence.snapshot_path);
     Ok(final_path)
 }
 
@@ -257,6 +479,16 @@ fn complete_portable_projection(
         .collect::<std::collections::HashSet<_>>();
     let mut membership_ids = projection
         .memberships
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    let mut folder_metadata_ids = projection
+        .folder_metadata
+        .iter()
+        .map(|v| v.folder_uuid)
+        .collect::<std::collections::HashSet<_>>();
+    let mut folder_membership_ids = projection
+        .folder_memberships
         .iter()
         .copied()
         .collect::<std::collections::HashSet<_>>();
@@ -323,6 +555,47 @@ fn complete_portable_projection(
                 status: "active".into(),
             });
         }
+        if let Some(entity) = state.entities.get(&root.root_folder_uuid) {
+            if !entity.is_deleted() {
+                if folder_metadata_ids.insert(root.root_folder_uuid)
+                    && ["rating", "favorite", "note", "links"]
+                        .iter()
+                        .any(|field| entity.fields.contains_key(*field))
+                {
+                    projection.folder_metadata.push(FolderMetadataSnapshot {
+                        folder_uuid: root.root_folder_uuid,
+                        rating: entity
+                            .fields
+                            .get("rating")
+                            .and_then(|field| field.value.as_i64())
+                            .filter(|rating| (1..=5).contains(rating)),
+                        favorite: entity
+                            .fields
+                            .get("favorite")
+                            .and_then(|field| field.value.as_bool())
+                            .unwrap_or(false),
+                        note: entity
+                            .fields
+                            .get("note")
+                            .and_then(|field| field.value.as_str())
+                            .map(ToOwned::to_owned),
+                        links: entity
+                            .fields
+                            .get("links")
+                            .map(|field| crate::db::links_from_sync_value(&field.value))
+                            .unwrap_or_default(),
+                        updated_at: 0,
+                    });
+                }
+                for tag in entity.live_set_members("tags") {
+                    if folder_membership_ids.insert((root.root_folder_uuid, tag)) {
+                        projection
+                            .folder_memberships
+                            .push((root.root_folder_uuid, tag));
+                    }
+                }
+            }
+        }
     }
     for (uuid, entity) in &state.entities {
         if entity.is_deleted() {
@@ -379,7 +652,7 @@ fn complete_portable_projection(
                 });
             }
             if metadata_ids.insert(*uuid)
-                && ["rating", "favorite", "note"]
+                && ["rating", "favorite", "note", "links"]
                     .iter()
                     .any(|field| entity.fields.contains_key(*field))
             {
@@ -399,6 +672,11 @@ fn complete_portable_projection(
                         .get("note")
                         .and_then(|field| field.value.as_str())
                         .map(ToOwned::to_owned),
+                    links: entity
+                        .fields
+                        .get("links")
+                        .map(|field| crate::db::links_from_sync_value(&field.value))
+                        .unwrap_or_default(),
                     updated_at: 0,
                 });
             }
@@ -412,16 +690,52 @@ fn complete_portable_projection(
             .get("entity-kind")
             .and_then(|field| field.value.as_str())
             == Some("folder")
-            && folder_ids.insert(*uuid)
         {
-            projection.folders.push(FolderSnapshot {
-                uuid: *uuid,
-                root_uuid,
-                parent_uuid: Some(parent),
-                name: location.display_name.clone(),
-                mtime: None,
-                status: "active".into(),
-            });
+            if folder_ids.insert(*uuid) {
+                projection.folders.push(FolderSnapshot {
+                    uuid: *uuid,
+                    root_uuid,
+                    parent_uuid: Some(parent),
+                    name: location.display_name.clone(),
+                    mtime: None,
+                    status: "active".into(),
+                });
+            }
+            if folder_metadata_ids.insert(*uuid)
+                && ["rating", "favorite", "note", "links"]
+                    .iter()
+                    .any(|field| entity.fields.contains_key(*field))
+            {
+                projection.folder_metadata.push(FolderMetadataSnapshot {
+                    folder_uuid: *uuid,
+                    rating: entity
+                        .fields
+                        .get("rating")
+                        .and_then(|field| field.value.as_i64())
+                        .filter(|rating| (1..=5).contains(rating)),
+                    favorite: entity
+                        .fields
+                        .get("favorite")
+                        .and_then(|field| field.value.as_bool())
+                        .unwrap_or(false),
+                    note: entity
+                        .fields
+                        .get("note")
+                        .and_then(|field| field.value.as_str())
+                        .map(ToOwned::to_owned),
+                    links: entity
+                        .fields
+                        .get("links")
+                        .map(|field| crate::db::links_from_sync_value(&field.value))
+                        .unwrap_or_default(),
+                    updated_at: 0,
+                });
+            }
+            for tag in entity.live_set_members("tags") {
+                if folder_membership_ids.insert((*uuid, tag)) {
+                    projection.folder_memberships.push((*uuid, tag));
+                }
+            }
         }
     }
     for (uuid, entity) in &state.entities {
@@ -457,6 +771,10 @@ fn complete_portable_projection(
         .metadata
         .sort_by_key(|metadata| metadata.asset_uuid);
     projection.memberships.sort();
+    projection
+        .folder_metadata
+        .sort_by_key(|metadata| metadata.folder_uuid);
+    projection.folder_memberships.sort();
     Ok(())
 }
 
@@ -963,6 +1281,15 @@ fn bootstrap_projection_events(
                 },
             )?;
         }
+        if !item.links.is_empty() {
+            push(
+                item.asset_uuid,
+                Operation::SetField {
+                    field: "links".into(),
+                    value: serde_json::json!(&item.links),
+                },
+            )?;
+        }
     }
     for (asset, tag) in &projection.memberships {
         if existing
@@ -974,6 +1301,70 @@ fn bootstrap_projection_events(
         }
         push(
             *asset,
+            Operation::SetAdd {
+                set: "tags".into(),
+                member_uuid: *tag,
+            },
+        )?;
+    }
+    for item in &projection.folder_metadata {
+        let existing_entity = existing.entities.get(&item.folder_uuid);
+        let has_field =
+            |name: &str| existing_entity.is_some_and(|truth| truth.fields.contains_key(name));
+        let has_any_metadata = ["rating", "favorite", "note", "links"]
+            .iter()
+            .any(|field| has_field(field));
+        if let Some(rating) = item.rating.filter(|rating| (1..=5).contains(rating)) {
+            if !has_field("rating") {
+                push(
+                    item.folder_uuid,
+                    Operation::SetField {
+                        field: "rating".into(),
+                        value: serde_json::json!(rating),
+                    },
+                )?;
+            }
+        }
+        if (item.favorite || !has_any_metadata) && !has_field("favorite") {
+            push(
+                item.folder_uuid,
+                Operation::SetField {
+                    field: "favorite".into(),
+                    value: serde_json::json!(item.favorite),
+                },
+            )?;
+        }
+        if let Some(note) = &item.note {
+            if !has_field("note") {
+                push(
+                    item.folder_uuid,
+                    Operation::SetField {
+                        field: "note".into(),
+                        value: serde_json::json!(note),
+                    },
+                )?;
+            }
+        }
+        if !item.links.is_empty() && !has_field("links") {
+            push(
+                item.folder_uuid,
+                Operation::SetField {
+                    field: "links".into(),
+                    value: serde_json::json!(&item.links),
+                },
+            )?;
+        }
+    }
+    for (folder, tag) in &projection.folder_memberships {
+        if existing
+            .entities
+            .get(folder)
+            .is_some_and(|truth| truth.live_set_members("tags").contains(tag))
+        {
+            continue;
+        }
+        push(
+            *folder,
             Operation::SetAdd {
                 set: "tags".into(),
                 member_uuid: *tag,
@@ -1415,8 +1806,36 @@ fn capture_projection(connection: &Connection) -> anyhow::Result<CatalogProjecti
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let metadata = connection.prepare("SELECT f.asset_uuid,u.rating,u.favorite,u.note,u.updated_at FROM user_metadata u JOIN files f ON f.id=u.file_id ORDER BY f.asset_uuid")?.query_map([], |r| Ok(MetadataSnapshot { asset_uuid:super::types::EntityUuid(uuid::Uuid::from_slice(&r.get::<_,Vec<u8>>(0)?).map_err(sql_uuid)?),rating:r.get(1)?,favorite:r.get::<_,i64>(2)?!=0,note:r.get(3)?,updated_at:r.get(4)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let metadata = connection.prepare("SELECT f.asset_uuid,u.rating,u.favorite,u.note,u.links_json,u.updated_at FROM user_metadata u JOIN files f ON f.id=u.file_id ORDER BY f.asset_uuid")?.query_map([], |r| Ok(MetadataSnapshot { asset_uuid:super::types::EntityUuid(uuid::Uuid::from_slice(&r.get::<_,Vec<u8>>(0)?).map_err(sql_uuid)?),rating:r.get(1)?,favorite:r.get::<_,i64>(2)?!=0,note:r.get(3)?,links:crate::db::parse_links_json(r.get::<_,Option<String>>(4)?.as_deref()),updated_at:r.get(5)? }))?.collect::<Result<Vec<_>,_>>()?;
     let memberships = connection.prepare("SELECT f.asset_uuid,t.tag_uuid FROM file_tags x JOIN files f ON f.id=x.file_id JOIN tags t ON t.id=x.tag_id ORDER BY f.asset_uuid,t.tag_uuid")?.query_map([], |r| Ok((super::types::EntityUuid(uuid::Uuid::from_slice(&r.get::<_,Vec<u8>>(0)?).map_err(sql_uuid)?),super::types::EntityUuid(uuid::Uuid::from_slice(&r.get::<_,Vec<u8>>(1)?).map_err(sql_uuid)?))))?.collect::<Result<Vec<_>,_>>()?;
+    let folder_metadata = connection
+        .prepare("SELECT f.folder_uuid,m.rating,m.favorite,m.note,m.links_json,m.updated_at FROM folder_metadata m JOIN folders f ON f.id=m.folder_id ORDER BY f.folder_uuid")?
+        .query_map([], |r| {
+            Ok(FolderMetadataSnapshot {
+                folder_uuid: super::types::EntityUuid(
+                    uuid::Uuid::from_slice(&r.get::<_, Vec<u8>>(0)?).map_err(sql_uuid)?,
+                ),
+                rating: r.get(1)?,
+                favorite: r.get::<_, i64>(2)? != 0,
+                note: r.get(3)?,
+                links: crate::db::parse_links_json(r.get::<_, Option<String>>(4)?.as_deref()),
+                updated_at: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let folder_memberships = connection
+        .prepare("SELECT f.folder_uuid,t.tag_uuid FROM folder_tags x JOIN folders f ON f.id=x.folder_id JOIN tags t ON t.id=x.tag_id ORDER BY f.folder_uuid,t.tag_uuid")?
+        .query_map([], |r| {
+            Ok((
+                super::types::EntityUuid(
+                    uuid::Uuid::from_slice(&r.get::<_, Vec<u8>>(0)?).map_err(sql_uuid)?,
+                ),
+                super::types::EntityUuid(
+                    uuid::Uuid::from_slice(&r.get::<_, Vec<u8>>(1)?).map_err(sql_uuid)?,
+                ),
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(CatalogProjectionSnapshot {
         roots,
         folders,
@@ -1424,6 +1843,8 @@ fn capture_projection(connection: &Connection) -> anyhow::Result<CatalogProjecti
         tags,
         metadata,
         memberships,
+        folder_metadata,
+        folder_memberships,
     })
 }
 
@@ -1642,10 +2063,35 @@ fn restore_projection(
         )?;
     }
     for item in &checkpoint.projection.metadata {
-        transaction.execute("INSERT INTO user_metadata(file_id,rating,favorite,note,updated_at) SELECT id,?1,?2,?3,?4 FROM files WHERE asset_uuid=?5",params![item.rating,item.favorite as i64,item.note,item.updated_at,item.asset_uuid.0.as_bytes().as_slice()])?;
+        let links_json = crate::db::encode_links_json(&item.links)?;
+        transaction.execute("INSERT INTO user_metadata(file_id,rating,favorite,note,links_json,updated_at) SELECT id,?1,?2,?3,?4,?5 FROM files WHERE asset_uuid=?6",params![item.rating,item.favorite as i64,item.note,links_json,item.updated_at,item.asset_uuid.0.as_bytes().as_slice()])?;
     }
     for (asset, tag) in &checkpoint.projection.memberships {
         transaction.execute("INSERT INTO file_tags(file_id,tag_id) SELECT f.id,t.id FROM files f,tags t WHERE f.asset_uuid=?1 AND t.tag_uuid=?2",params![asset.0.as_bytes().as_slice(),tag.0.as_bytes().as_slice()])?;
+    }
+    for item in &checkpoint.projection.folder_metadata {
+        let links_json = crate::db::encode_links_json(&item.links)?;
+        let rating = item.rating.filter(|rating| (1..=5).contains(rating));
+        transaction.execute(
+            "INSERT OR REPLACE INTO folder_metadata(folder_id,rating,favorite,note,links_json,updated_at) SELECT id,?1,?2,?3,?4,?5 FROM folders WHERE folder_uuid=?6",
+            params![
+                rating,
+                item.favorite as i64,
+                item.note,
+                links_json,
+                item.updated_at,
+                item.folder_uuid.0.as_bytes().as_slice()
+            ],
+        )?;
+    }
+    for (folder, tag) in &checkpoint.projection.folder_memberships {
+        transaction.execute(
+            "INSERT OR IGNORE INTO folder_tags(folder_id,tag_id) SELECT f.id,t.id FROM folders f,tags t WHERE f.folder_uuid=?1 AND t.tag_uuid=?2",
+            params![
+                folder.0.as_bytes().as_slice(),
+                tag.0.as_bytes().as_slice()
+            ],
+        )?;
     }
     for file in checkpoint
         .projection
@@ -1724,12 +2170,38 @@ fn validate_browse_projection(
             .filter(|(asset, _)| actual.files.iter().any(|file| file.uuid == *asset))
             .copied()
             .collect(),
+        folder_metadata: checkpoint
+            .projection
+            .folder_metadata
+            .iter()
+            .filter(|metadata| {
+                actual
+                    .folders
+                    .iter()
+                    .any(|folder| folder.uuid == metadata.folder_uuid)
+            })
+            .cloned()
+            .collect(),
+        folder_memberships: checkpoint
+            .projection
+            .folder_memberships
+            .iter()
+            .filter(|(folder, _)| actual.folders.iter().any(|item| item.uuid == *folder))
+            .copied()
+            .collect(),
     };
     // Applying a field stamps the receiving clock; it is not portable truth.
     for metadata in actual
         .metadata
         .iter_mut()
         .chain(expected.metadata.iter_mut())
+    {
+        metadata.updated_at = 0;
+    }
+    for metadata in actual
+        .folder_metadata
+        .iter_mut()
+        .chain(expected.folder_metadata.iter_mut())
     {
         metadata.updated_at = 0;
     }
@@ -2119,6 +2591,7 @@ mod tests {
                 rating: Some(4),
                 favorite: true,
                 note: Some("portable note".into()),
+                links: Vec::new(),
                 updated_at: 0,
             });
             original.memberships.push((assets[index], tag));
@@ -2544,6 +3017,142 @@ mod tests {
     }
 
     #[test]
+    fn wal_checkpoint_fence_isolates_post_fence_writes_and_round_trips_links_without_copying_blobs()
+    {
+        let dir = std::env::temp_dir().join(format!("mangoo-wal-fence-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("catalog.sqlite");
+        let database = Database::open(&db_path).unwrap();
+        database.apply_migrations().unwrap();
+        let root_id = database
+            .add_root(NewRoot {
+                path: "D:/ManagedWal".into(),
+                display_name: "ManagedWal".into(),
+            })
+            .unwrap();
+        let folder_id = database
+            .upsert_folder(crate::db::FolderUpsert {
+                root_id,
+                parent_id: None,
+                name: String::new(),
+                path_hash: "wal-root".into(),
+                mtime: Some(1),
+            })
+            .unwrap();
+        let file_id = database
+            .upsert_file(crate::db::FileUpsert {
+                root_id,
+                folder_id,
+                name: "hero.png".into(),
+                ext: ".png".into(),
+                size: 100,
+                mtime: 10,
+                ctime: Some(10),
+                file_key: None,
+            })
+            .unwrap();
+        database.upsert_media_kind(file_id, "image").unwrap();
+        database
+            .initialize_sync_identity(
+                uuid::Uuid::now_v7(),
+                uuid::Uuid::now_v7(),
+                uuid::Uuid::now_v7(),
+            )
+            .unwrap();
+        database.enable_fake_sync_capture_for_test().unwrap();
+
+        let saved_links = vec![crate::db::MediaLinkRecord {
+            url: "https://example.com/hero".into(),
+            label: Some("Source".into()),
+        }];
+        database
+            .upsert_user_metadata_partial(
+                file_id,
+                crate::db::UserMetadataPatch {
+                    links: Some(saved_links.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Populate a large blob in thumb_blobs to confirm checkpointing never copies cache blobs.
+        let big_blob = vec![0xAB_u8; 2 * 1024 * 1024];
+        database
+            .connection_for_fsops()
+            .execute(
+                "INSERT INTO thumb_blobs(file_id,profile,data,width,height,byte_size,output_format,created_at,updated_at) VALUES (?1,'grid_320',?2,320,320,?3,'image/webp',1,1)",
+                params![file_id, big_blob, big_blob.len() as i64],
+            )
+            .unwrap();
+
+        let tag = database.create_tag("wal-before", None).unwrap();
+        let tag_uuid: Vec<u8> = connection_for_tag(&database, tag.id);
+        let connection = database.connection_for_fsops();
+        let library: Vec<u8> = connection
+            .query_row(
+                "SELECT library_uuid FROM sync_local_state WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let fence = capture_checkpoint_fence(
+            connection,
+            StreamVector::new(),
+            test_host(uuid::Uuid::from_slice(&library).unwrap()),
+        )
+        .unwrap();
+        assert!(matches!(fence.snapshot, CheckpointSnapshot::WalReader(_)));
+
+        // Mutate after fencing on the WAL writer.
+        connection
+            .execute("UPDATE tags SET name='wal-after' WHERE id=?1", [tag.id])
+            .unwrap();
+
+        let spool = dir.join("spool");
+        build_checkpoint(connection, &fence, &spool).unwrap();
+        let checkpoint = load_and_validate_checkpoint(connection, fence.checkpoint_uuid).unwrap();
+        assert_eq!(
+            checkpoint
+                .projection
+                .tags
+                .iter()
+                .find(|v| v.uuid.0.as_bytes() == tag_uuid.as_slice())
+                .unwrap()
+                .name,
+            "wal-before"
+        );
+        assert_eq!(checkpoint.projection.metadata.len(), 1);
+        assert_eq!(checkpoint.projection.metadata[0].links, saved_links);
+
+        // Verify staging restore round-trips links into user_metadata.
+        let staging = dir.join("staging.sqlite");
+        materialize_staging_catalog(
+            &checkpoint,
+            &staging,
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+            &dir.join("restored-media"),
+        )
+        .unwrap();
+        let restored_db = Database::open(&staging).unwrap();
+        let restored_file_id: i64 = restored_db
+            .connection_for_fsops()
+            .query_row("SELECT id FROM files WHERE name='hero.png'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let restored_meta = restored_db
+            .get_user_metadata(restored_file_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored_meta.links, saved_links);
+
+        drop(restored_db);
+        drop(database);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn checkpoint_uses_external_bounded_media_indexes_and_restores_chunk_locations() {
         let database = database();
         let connection = database.connection_for_fsops();
@@ -2656,6 +3265,146 @@ mod tests {
         drop(restored);
         drop(database);
         std::fs::remove_dir_all(library_dir).unwrap();
+    }
+
+    #[test]
+    fn folder_metadata_and_tags_sync_capture_and_checkpoint_round_trip() {
+        let dir = std::env::temp_dir().join(format!("mangoo-folder-sync-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media_root = dir.join("media");
+        let album_dir = media_root.join("Trips");
+        std::fs::create_dir_all(&album_dir).unwrap();
+
+        let db_path = dir.join("catalog.sqlite");
+        let mut database = Database::open(&db_path).unwrap();
+        database.apply_migrations().unwrap();
+        let root_id = database
+            .add_root(crate::db::NewRoot {
+                path: media_root.to_string_lossy().into_owned(),
+                display_name: "Media".into(),
+            })
+            .unwrap();
+        let root = database.get_root(root_id).unwrap().unwrap();
+        crate::scan::scan_root(&mut database, &root).unwrap();
+        let folder_id = database
+            .get_folder_id_by_path(root_id, &media_root, &album_dir)
+            .unwrap()
+            .unwrap();
+        let folder_uuid: Vec<u8> = database
+            .connection_for_fsops()
+            .query_row(
+                "SELECT folder_uuid FROM folders WHERE id = ?1",
+                [folder_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        database
+            .initialize_sync_identity(
+                uuid::Uuid::now_v7(),
+                uuid::Uuid::now_v7(),
+                uuid::Uuid::now_v7(),
+            )
+            .unwrap();
+        database.enable_fake_sync_capture_for_test().unwrap();
+
+        let tag_a = database.create_tag("Travel", Some("#10b981")).unwrap();
+        let tag_b = database.create_tag("2026", Some("#3b82f6")).unwrap();
+        let saved_links = vec![crate::db::MediaLinkRecord {
+            url: "https://example.com/trips".into(),
+            label: Some("Itinerary".into()),
+        }];
+        let updated = database
+            .upsert_folder_metadata_partial(
+                folder_id,
+                crate::db::UserMetadataPatch {
+                    rating: Some(Some(4)),
+                    favorite: Some(true),
+                    note: Some(Some("Synced folder note".into())),
+                    links: Some(saved_links.clone()),
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.rating, Some(4));
+        assert!(updated.favorite);
+        assert_eq!(updated.note.as_deref(), Some("Synced folder note"));
+        assert_eq!(updated.links, saved_links);
+
+        let applied_tags = database
+            .set_folder_tags(folder_id, &[tag_a.id, tag_b.id])
+            .unwrap();
+        assert_eq!(applied_tags, vec![tag_a.id, tag_b.id]);
+
+        let connection = database.connection_for_fsops();
+        let captured_events: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sync_events WHERE entity_uuid = ?1",
+                [folder_uuid.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            captured_events >= 6,
+            "expected SetField + SetAdd events on folder_uuid, got {captured_events}"
+        );
+
+        let library: Vec<u8> = connection
+            .query_row(
+                "SELECT library_uuid FROM sync_local_state WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fence = capture_checkpoint_fence(
+            connection,
+            StreamVector::new(),
+            test_host(uuid::Uuid::from_slice(&library).unwrap()),
+        )
+        .unwrap();
+        let spool = dir.join("spool");
+        build_checkpoint(connection, &fence, &spool).unwrap();
+        let checkpoint = load_and_validate_checkpoint(connection, fence.checkpoint_uuid).unwrap();
+        assert_eq!(checkpoint.projection.folder_metadata.len(), 1);
+        assert_eq!(checkpoint.projection.folder_metadata[0].rating, Some(4));
+        assert!(checkpoint.projection.folder_metadata[0].favorite);
+        assert_eq!(
+            checkpoint.projection.folder_metadata[0].note.as_deref(),
+            Some("Synced folder note")
+        );
+        assert_eq!(checkpoint.projection.folder_metadata[0].links, saved_links);
+        assert_eq!(checkpoint.projection.folder_memberships.len(), 2);
+
+        let staging = dir.join("staging.sqlite");
+        materialize_staging_catalog(
+            &checkpoint,
+            &staging,
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+            &dir.join("restored-media"),
+        )
+        .unwrap();
+        let restored_db = Database::open(&staging).unwrap();
+        let restored_folder_id: i64 = restored_db
+            .connection_for_fsops()
+            .query_row(
+                "SELECT id FROM folders WHERE folder_uuid = ?1",
+                [folder_uuid.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let restored_meta = restored_db
+            .get_folder_metadata(restored_folder_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored_meta.rating, Some(4));
+        assert!(restored_meta.favorite);
+        assert_eq!(restored_meta.note.as_deref(), Some("Synced folder note"));
+        assert_eq!(restored_meta.links, saved_links);
+        assert_eq!(restored_meta.tag_ids.len(), 2);
+
+        drop(restored_db);
+        drop(database);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn test_host(library_uuid: uuid::Uuid) -> HostMetadataSnapshot {

@@ -12,6 +12,7 @@ pub mod exif;
 pub mod ffmpeg;
 pub mod formats;
 pub mod image_crate;
+pub(crate) mod image_transform;
 pub mod psd;
 pub mod raw_finish;
 pub mod raw_preview;

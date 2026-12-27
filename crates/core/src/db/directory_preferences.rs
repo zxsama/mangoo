@@ -9,6 +9,7 @@ const MAX_DIRECTORY_DEPTH: i64 = 4096;
 pub enum DirectorySortOrder {
     NameAsc,
     NameDesc,
+    Manual,
 }
 
 impl DirectorySortOrder {
@@ -16,6 +17,7 @@ impl DirectorySortOrder {
         match self {
             Self::NameAsc => "name_asc",
             Self::NameDesc => "name_desc",
+            Self::Manual => "manual",
         }
     }
 
@@ -23,8 +25,43 @@ impl DirectorySortOrder {
         match value {
             "name_asc" => Ok(Self::NameAsc),
             "name_desc" => Ok(Self::NameDesc),
+            "manual" => Ok(Self::Manual),
             _ => anyhow::bail!("invalid stored directory sort order"),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderReorderPlacement {
+    Before,
+    After,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReorderFolderChildrenRequest {
+    pub moved_folder_id: i64,
+    pub anchor_folder_id: i64,
+    pub placement: FolderReorderPlacement,
+}
+
+#[derive(Debug)]
+pub enum FolderReorderError {
+    NotFound(String),
+    Invalid(String),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for FolderReorderError {
+    fn from(value: anyhow::Error) -> Self {
+        Self::Other(value)
+    }
+}
+
+impl From<rusqlite::Error> for FolderReorderError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Other(value.into())
     }
 }
 
@@ -208,7 +245,9 @@ impl Database {
                 explicit_rule = rule.clone();
             }
             if effective.is_none() {
-                if let Some(rule) = rule.filter(|rule| depth == 0 || rule.recursive) {
+                if let Some(rule) = rule.filter(|rule| {
+                    depth == 0 || (rule.recursive && rule.order != DirectorySortOrder::Manual)
+                }) {
                     effective = Some((
                         rule.order,
                         DirectorySortSource {
@@ -223,7 +262,9 @@ impl Database {
             explicit_rule = root_rule.clone();
         }
         if effective.is_none() {
-            if let Some(rule) = root_rule.filter(|rule| folder_id.is_none() || rule.recursive) {
+            if let Some(rule) = root_rule.filter(|rule| {
+                folder_id.is_none() || (rule.recursive && rule.order != DirectorySortOrder::Manual)
+            }) {
                 effective = Some((
                     rule.order,
                     DirectorySortSource {
@@ -235,7 +276,7 @@ impl Database {
         }
         let (effective_order, source) = effective
             .map(|(order, source)| (order, Some(source)))
-            .unwrap_or((DirectorySortOrder::NameAsc, None));
+            .unwrap_or((DirectorySortOrder::NameDesc, None));
         Ok(Some(DirectorySortState {
             root_id,
             folder_id,
@@ -252,6 +293,12 @@ impl Database {
         target: DirectoryTarget,
         rule: Option<DirectorySortRule>,
     ) -> anyhow::Result<Option<DirectorySortMutationResult>> {
+        let rule = rule.map(|mut item| {
+            if item.order == DirectorySortOrder::Manual {
+                item.recursive = false;
+            }
+            item
+        });
         // Reserve the writer before reading the previous rule. A deferred WAL
         // snapshot cannot safely upgrade after a concurrent startup/fsops write.
         let transaction =
@@ -262,7 +309,34 @@ impl Database {
         if matches!(target, DirectoryTarget::Folder(_)) && old.folder_id.is_none() {
             return Ok(None);
         }
-        if old.explicit_rule == rule {
+        // Applying a recursive sort ("全部") overrides any previously pinned
+        // descendant folder rules so the entire subtree follows this order.
+        let cleared_descendants = if rule.as_ref().is_some_and(|r| r.recursive) {
+            match target {
+                DirectoryTarget::Root(root_id) => transaction.execute(
+                    "DELETE FROM directory_sort_rules
+                     WHERE folder_id IN (
+                         SELECT id FROM folders
+                         WHERE root_id = ?1 AND parent_id IS NOT NULL
+                     )",
+                    [root_id],
+                )?,
+                DirectoryTarget::Folder(folder_id) => transaction.execute(
+                    "WITH RECURSIVE descendants(id) AS (
+                         SELECT id FROM folders WHERE parent_id = ?1
+                         UNION ALL
+                         SELECT f.id FROM folders f
+                         JOIN descendants d ON f.parent_id = d.id
+                     )
+                     DELETE FROM directory_sort_rules
+                     WHERE folder_id IN (SELECT id FROM descendants)",
+                    [folder_id],
+                )?,
+            }
+        } else {
+            0
+        };
+        if old.explicit_rule == rule && cleared_descendants == 0 {
             transaction.commit()?;
             return Ok(Some(DirectorySortMutationResult {
                 state: old,
@@ -270,21 +344,79 @@ impl Database {
             }));
         }
         let invalidate_descendants = old.explicit_rule.as_ref().is_some_and(|r| r.recursive)
-            || rule.as_ref().is_some_and(|r| r.recursive);
+            || rule.as_ref().is_some_and(|r| r.recursive)
+            || cleared_descendants > 0;
         let (table, column, id) = match target {
             DirectoryTarget::Root(id) => ("roots", "root_id", id),
             DirectoryTarget::Folder(id) => ("folders", "folder_id", id),
         };
-        if let Some(rule) = rule {
-            transaction.execute(&format!(
-                "INSERT INTO directory_sort_rules({column},sort_order,recursive) VALUES(?1,?2,?3)
-                 ON CONFLICT({column}) DO UPDATE SET sort_order=excluded.sort_order,recursive=excluded.recursive"
-            ), (id, rule.order.as_str(), rule.recursive))?;
-        } else {
-            transaction.execute(
-                &format!("DELETE FROM directory_sort_rules WHERE {column}=?1"),
-                [id],
-            )?;
+        let was_manual = old
+            .explicit_rule
+            .as_ref()
+            .is_some_and(|r| r.order == DirectorySortOrder::Manual);
+        let becomes_manual = rule
+            .as_ref()
+            .is_some_and(|r| r.order == DirectorySortOrder::Manual);
+        if was_manual && !becomes_manual {
+            match target {
+                DirectoryTarget::Root(root_id) => {
+                    transaction.execute(
+                        "UPDATE folders
+                         SET manual_sort_order = NULL
+                         WHERE parent_id IN (
+                             SELECT id FROM folders WHERE root_id = ?1 AND parent_id IS NULL
+                         ) AND manual_sort_order IS NOT NULL",
+                        [root_id],
+                    )?;
+                }
+                DirectoryTarget::Folder(folder_id) => {
+                    transaction.execute(
+                        "UPDATE folders
+                         SET manual_sort_order = NULL
+                         WHERE parent_id = ?1 AND manual_sort_order IS NOT NULL",
+                        [folder_id],
+                    )?;
+                }
+            }
+        }
+        if cleared_descendants > 0 {
+            match target {
+                DirectoryTarget::Root(root_id) => {
+                    transaction.execute(
+                        "UPDATE folders
+                         SET manual_sort_order = NULL
+                         WHERE root_id = ?1 AND parent_id IS NOT NULL AND manual_sort_order IS NOT NULL",
+                        [root_id],
+                    )?;
+                }
+                DirectoryTarget::Folder(folder_id) => {
+                    transaction.execute(
+                        "WITH RECURSIVE descendants(id) AS (
+                             SELECT id FROM folders WHERE parent_id = ?1
+                             UNION ALL
+                             SELECT f.id FROM folders f
+                             JOIN descendants d ON f.parent_id = d.id
+                         )
+                         UPDATE folders
+                         SET manual_sort_order = NULL
+                         WHERE id IN (SELECT id FROM descendants) AND manual_sort_order IS NOT NULL",
+                        [folder_id],
+                    )?;
+                }
+            }
+        }
+        if old.explicit_rule != rule {
+            if let Some(rule) = rule {
+                transaction.execute(&format!(
+                    "INSERT INTO directory_sort_rules({column},sort_order,recursive) VALUES(?1,?2,?3)
+                     ON CONFLICT({column}) DO UPDATE SET sort_order=excluded.sort_order,recursive=excluded.recursive"
+                ), (id, rule.order.as_str(), rule.recursive))?;
+            } else {
+                transaction.execute(
+                    &format!("DELETE FROM directory_sort_rules WHERE {column}=?1"),
+                    [id],
+                )?;
+            }
         }
         transaction.execute(
             &format!(
@@ -303,8 +435,157 @@ impl Database {
         }))
     }
 
-    /// One page-seeded bulk traversal. Unrelated siblings are never counted.
-    fn page_folder_counts(&self, ids: &[i64]) -> anyhow::Result<HashMap<i64, (i64, i64)>> {
+    /// Manually reorder a direct child folder relative to a sibling under `parent_folder_id`.
+    /// Persists a `manual` directory sort rule on the owning target (Root for root sentinels,
+    /// Folder otherwise) until overridden by an explicit sort change or reset.
+    pub fn reorder_folder_children(
+        &self,
+        parent_folder_id: i64,
+        moved_folder_id: i64,
+        anchor_folder_id: i64,
+        placement: FolderReorderPlacement,
+    ) -> Result<DirectorySortMutationResult, FolderReorderError> {
+        if moved_folder_id == anchor_folder_id {
+            return Err(FolderReorderError::Invalid(
+                "moved and anchor folders must differ".into(),
+            ));
+        }
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        let parent_meta = transaction
+            .query_row(
+                "SELECT f.root_id, f.parent_id
+                 FROM folders f
+                 JOIN roots r ON r.id = f.root_id AND r.enabled = 1 AND r.pending_delete_at IS NULL
+                 WHERE f.id = ?1 AND f.status = 'active'",
+                [parent_folder_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()?;
+        let Some((root_id, parent_of_parent)) = parent_meta else {
+            return Err(FolderReorderError::NotFound(format!(
+                "folder not found: {parent_folder_id}"
+            )));
+        };
+        let target = if parent_of_parent.is_none() {
+            DirectoryTarget::Root(root_id)
+        } else {
+            DirectoryTarget::Folder(parent_folder_id)
+        };
+        let old = self
+            .directory_sort_state(target)?
+            .ok_or_else(|| FolderReorderError::NotFound("directory not found".into()))?;
+        let order_sql = match old.effective_order {
+            DirectorySortOrder::NameAsc => {
+                "SELECT id FROM folders WHERE parent_id = ?1 AND status = 'active'
+                 ORDER BY name_sort_key ASC, id ASC"
+            }
+            DirectorySortOrder::NameDesc => {
+                "SELECT id FROM folders WHERE parent_id = ?1 AND status = 'active'
+                 ORDER BY name_sort_key DESC, id DESC"
+            }
+            DirectorySortOrder::Manual => {
+                "SELECT id FROM folders WHERE parent_id = ?1 AND status = 'active'
+                 ORDER BY CASE WHEN manual_sort_order IS NULL THEN 1 ELSE 0 END ASC,
+                          COALESCE(manual_sort_order, 0) ASC,
+                          name_sort_key DESC,
+                          id DESC"
+            }
+        };
+        let mut child_ids = {
+            let mut stmt = transaction.prepare(order_sql)?;
+            let rows = stmt.query_map([parent_folder_id], |row| row.get::<_, i64>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let Some(moved_pos) = child_ids.iter().position(|id| *id == moved_folder_id) else {
+            return Err(FolderReorderError::Invalid(
+                "moved folder is not an active direct child of the parent folder".into(),
+            ));
+        };
+        if !child_ids.contains(&anchor_folder_id) {
+            return Err(FolderReorderError::Invalid(
+                "anchor folder is not an active direct child of the parent folder".into(),
+            ));
+        }
+        child_ids.remove(moved_pos);
+        let anchor_idx = child_ids
+            .iter()
+            .position(|id| *id == anchor_folder_id)
+            .ok_or_else(|| FolderReorderError::Invalid("anchor folder vanished".into()))?;
+        let insert_idx = match placement {
+            FolderReorderPlacement::Before => anchor_idx,
+            FolderReorderPlacement::After => anchor_idx + 1,
+        };
+        child_ids.insert(insert_idx, moved_folder_id);
+        {
+            let mut update_stmt = transaction
+                .prepare_cached("UPDATE folders SET manual_sort_order = ?1 WHERE id = ?2")?;
+            for (idx, child_id) in child_ids.iter().enumerate() {
+                update_stmt.execute(((idx as i64) + 1, *child_id))?;
+            }
+        }
+        let invalidate_descendants = old.explicit_rule.as_ref().is_some_and(|r| r.recursive);
+        let (table, column, id) = match target {
+            DirectoryTarget::Root(id) => ("roots", "root_id", id),
+            DirectoryTarget::Folder(id) => ("folders", "folder_id", id),
+        };
+        transaction.execute(
+            &format!(
+                "INSERT INTO directory_sort_rules({column},sort_order,recursive) VALUES(?1,'manual',0)
+                 ON CONFLICT({column}) DO UPDATE SET sort_order='manual',recursive=0"
+            ),
+            [id],
+        )?;
+        transaction.execute(
+            &format!(
+                "UPDATE {table} SET directory_sort_revision=directory_sort_revision+1,
+                 directory_sort_subtree_revision=directory_sort_subtree_revision+?2 WHERE id=?1"
+            ),
+            (id, i64::from(invalidate_descendants)),
+        )?;
+        let state = self
+            .directory_sort_state(target)?
+            .context("directory vanished during reorder write")?;
+        transaction.commit()?;
+        Ok(DirectorySortMutationResult {
+            state,
+            invalidate_descendants,
+        })
+    }
+
+    /// Direct PK lookup for leaf folders with no active children: avoids the recursive CTE.
+    fn leaf_folder_counts(
+        &self,
+        root_id: i64,
+        ids: &[i64],
+    ) -> anyhow::Result<HashMap<i64, (i64, i64)>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let placeholders = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT folder_id, media_count, file_count FROM folder_file_counts WHERE root_id = ?1 AND folder_id IN ({placeholders})"
+        );
+        let mut statement = self.connection.prepare(&sql)?;
+        let params = std::iter::once(root_id).chain(ids.iter().copied());
+        let rows = statement.query_map(params_from_iter(params), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let counts = rows
+            .map(|row| row.map(|(id, media, files)| (id, (media, files))))
+            .collect::<Result<_, _>>()
+            .map_err(anyhow::Error::from)?;
+        Ok(counts)
+    }
+
+    /// One page-seeded bulk traversal for branch folders. Unrelated siblings are never counted.
+    fn page_folder_counts(&self, ids: &[i64]) -> anyhow::Result<HashMap<i64, (i64, i64, i64)>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -315,10 +596,11 @@ impl Database {
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         })?;
         let counts = rows
-            .map(|row| row.map(|(id, media, files)| (id, (media, files))))
+            .map(|row| row.map(|(id, media, files, children)| (id, (media, files, children))))
             .collect::<Result<_, _>>()
             .map_err(anyhow::Error::from)?;
         #[cfg(test)]
@@ -339,64 +621,143 @@ impl Database {
             .directory_sort_state(DirectoryTarget::Folder(folder_id))?
             .context("folder not found")?;
         let limit = limit.clamp(1, 500);
+        let query_order =
+            if include_descendants && sort_state.effective_order == DirectorySortOrder::Manual {
+                DirectorySortOrder::NameDesc
+            } else {
+                sort_state.effective_order
+            };
         let cursor_prefix = format!(
             "v2:folder:{folder_id}:{}:{}:{}:",
             u8::from(include_descendants),
-            sort_state.effective_order.as_str(),
+            query_order.as_str(),
             sort_state.revision
         );
-        let cursor = cursor
-            .as_deref()
-            .map(|cursor| decode_directory_cursor(cursor, &cursor_prefix))
-            .transpose()?;
-        let sql = folder_children_sql(
-            sort_state.effective_order,
-            cursor.is_some(),
-            include_descendants,
-        );
-        let mut statement = self.connection.prepare(&sql)?;
-        let rows = statement.query_map(
-            rusqlite::params![
-                folder_id,
-                cursor.as_ref().map(|c| c.name.as_str()),
-                cursor.as_ref().map(|c| c.id),
-                limit + 1
-            ],
-            |row| {
-                Ok(FolderRecord {
-                    id: row.get(0)?,
-                    root_id: row.get(1)?,
-                    parent_id: row.get(2)?,
-                    name: row.get(3)?,
-                    status: row.get(4)?,
-                    has_children: row.get(5)?,
-                    icon: row.get(6)?,
-                    color: row.get(7)?,
-                    media_count: 0,
-                    file_count: 0,
+        let (mut folders, next_cursor) = if query_order == DirectorySortOrder::Manual {
+            let cursor = cursor
+                .as_deref()
+                .map(|cursor| decode_manual_directory_cursor(cursor, &cursor_prefix))
+                .transpose()?;
+            let sql = manual_folder_children_sql(cursor.is_some());
+            let cursor_sort_key = cursor.as_ref().map(|c| natural_sort_key(&c.name));
+            let mut statement = self.connection.prepare(&sql)?;
+            let rows = if let Some(c) = cursor.as_ref() {
+                let is_null = i64::from(c.manual_order.is_none());
+                let ord = c.manual_order.unwrap_or(0);
+                statement.query_map(
+                    rusqlite::params![
+                        folder_id,
+                        cursor_sort_key.as_deref(),
+                        c.id,
+                        limit + 1,
+                        is_null,
+                        ord
+                    ],
+                    map_folder_row_with_manual,
+                )?
+            } else {
+                statement.query_map(
+                    rusqlite::params![folder_id, limit + 1],
+                    map_folder_row_with_manual,
+                )?
+            };
+            let mut records = rows.collect::<Result<Vec<_>, _>>()?;
+            #[cfg(test)]
+            trace_directory_statement(&statement, "page-items");
+            drop(statement);
+            let next_cursor = if records.len() > limit as usize {
+                records.pop();
+                records.last().map(|(folder, manual_order)| {
+                    let order_token = manual_order
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "null".to_string());
+                    format!(
+                        "{cursor_prefix}{order_token}:{}:{}",
+                        folder.id,
+                        hex_encode(folder.name.as_bytes())
+                    )
                 })
-            },
-        )?;
-        let mut folders = rows.collect::<Result<Vec<_>, _>>()?;
-        #[cfg(test)]
-        trace_directory_statement(&statement, "page-items");
-        drop(statement);
-        let next_cursor = if folders.len() > limit as usize {
-            folders.pop();
-            folders.last().map(|folder| {
-                format!(
-                    "{cursor_prefix}{}:{}",
-                    folder.id,
-                    hex_encode(folder.name.as_bytes())
-                )
-            })
+            } else {
+                None
+            };
+            let items = records.into_iter().map(|(folder, _)| folder).collect();
+            (items, next_cursor)
         } else {
-            None
+            let cursor = cursor
+                .as_deref()
+                .map(|cursor| decode_directory_cursor(cursor, &cursor_prefix))
+                .transpose()?;
+            let sql = folder_children_sql(query_order, cursor.is_some(), include_descendants);
+            let cursor_sort_key = cursor.as_ref().map(|c| natural_sort_key(&c.name));
+            let mut statement = self.connection.prepare(&sql)?;
+            let rows = statement.query_map(
+                rusqlite::params![
+                    folder_id,
+                    cursor_sort_key.as_deref(),
+                    cursor.as_ref().map(|c| c.id),
+                    limit + 1
+                ],
+                |row| {
+                    Ok(FolderRecord {
+                        id: row.get(0)?,
+                        root_id: row.get(1)?,
+                        parent_id: row.get(2)?,
+                        name: row.get(3)?,
+                        status: row.get(4)?,
+                        has_children: row.get(5)?,
+                        child_folder_count: 0,
+                        icon: row.get(6)?,
+                        color: row.get(7)?,
+                        media_count: 0,
+                        file_count: 0,
+                    })
+                },
+            )?;
+            let mut folders = rows.collect::<Result<Vec<_>, _>>()?;
+            #[cfg(test)]
+            trace_directory_statement(&statement, "page-items");
+            drop(statement);
+            let next_cursor = if folders.len() > limit as usize {
+                folders.pop();
+                folders.last().map(|folder| {
+                    format!(
+                        "{cursor_prefix}{}:{}",
+                        folder.id,
+                        hex_encode(folder.name.as_bytes())
+                    )
+                })
+            } else {
+                None
+            };
+            (folders, next_cursor)
         };
-        let counts = self.page_folder_counts(&folders.iter().map(|f| f.id).collect::<Vec<_>>())?;
+        let mut leaf_ids = Vec::new();
+        let mut branch_ids = Vec::new();
+        for folder in &folders {
+            if folder.has_children {
+                branch_ids.push(folder.id);
+            } else {
+                leaf_ids.push(folder.id);
+            }
+        }
+        let leaf_counts = if let Some(first) = folders.first() {
+            self.leaf_folder_counts(first.root_id, &leaf_ids)?
+        } else {
+            HashMap::new()
+        };
+        let branch_counts = self.page_folder_counts(&branch_ids)?;
         for folder in &mut folders {
-            (folder.media_count, folder.file_count) =
-                counts.get(&folder.id).copied().unwrap_or((0, 0));
+            if folder.has_children {
+                (
+                    folder.media_count,
+                    folder.file_count,
+                    folder.child_folder_count,
+                ) = branch_counts.get(&folder.id).copied().unwrap_or((0, 0, 0));
+            } else {
+                (folder.media_count, folder.file_count) =
+                    leaf_counts.get(&folder.id).copied().unwrap_or((0, 0));
+                folder.child_folder_count = 0;
+            }
         }
         transaction.commit()?;
         Ok(FolderChildrenPage {
@@ -412,11 +773,11 @@ pub(super) fn page_folder_counts_sql(count: usize) -> String {
     let seeds = std::iter::repeat_n("(?)", count)
         .collect::<Vec<_>>()
         .join(",");
-    format!("WITH RECURSIVE page_roots(id) AS (VALUES {seeds}), scope(owner,id) AS (
-        SELECT id,id FROM page_roots
-        UNION ALL SELECT scope.owner, child.id FROM scope JOIN folders child ON child.parent_id=scope.id AND child.status='active'
+    format!("WITH RECURSIVE page_roots(id) AS (VALUES {seeds}), scope(owner,id,depth) AS (
+        SELECT id,id,0 FROM page_roots
+        UNION ALL SELECT scope.owner, child.id, scope.depth + 1 FROM scope JOIN folders child ON child.parent_id=scope.id AND child.status='active'
     )
-    SELECT scope.owner,COALESCE(SUM(counts.media_count),0),COALESCE(SUM(counts.file_count),0)
+    SELECT scope.owner,COALESCE(SUM(counts.media_count),0),COALESCE(SUM(counts.file_count),0),SUM(CASE WHEN scope.depth = 1 THEN 1 ELSE 0 END)
     FROM scope LEFT JOIN folder_file_counts counts ON counts.folder_id=scope.id
     GROUP BY scope.owner")
 }
@@ -437,7 +798,7 @@ pub(super) fn folder_children_sql(
         ">"
     };
     let cursor_clause = if has_cursor {
-        format!("AND (folders.name, folders.id) {comparison} (?2, ?3)")
+        format!("AND (folders.name_sort_key, folders.id) {comparison} (?2, ?3)")
     } else {
         String::new()
     };
@@ -452,7 +813,7 @@ pub(super) fn folder_children_sql(
           EXISTS(SELECT 1 FROM folders child WHERE child.parent_id=folders.id AND child.status='active'),folders.icon,folders.color
         FROM folders {join} JOIN roots ON roots.id=folders.root_id AND roots.enabled=1 AND roots.pending_delete_at IS NULL
         WHERE folders.status='active' {parent} {cursor_clause}
-        ORDER BY folders.name {direction}, folders.id {direction} LIMIT ?4")
+        ORDER BY folders.name_sort_key {direction}, folders.id {direction} LIMIT ?4")
 }
 
 fn decode_directory_cursor(cursor: &str, prefix: &str) -> anyhow::Result<FolderCursor> {
@@ -463,6 +824,91 @@ fn decode_directory_cursor(cursor: &str, prefix: &str) -> anyhow::Result<FolderC
     let id = id.parse::<i64>().context("invalid folder cursor")?;
     let name = hex_decode_to_string(name).map_err(|_| anyhow::anyhow!("invalid folder cursor"))?;
     Ok(FolderCursor { name, id })
+}
+
+struct ManualFolderCursor {
+    manual_order: Option<i64>,
+    id: i64,
+    name: String,
+}
+
+fn decode_manual_directory_cursor(
+    cursor: &str,
+    prefix: &str,
+) -> anyhow::Result<ManualFolderCursor> {
+    let suffix = cursor
+        .strip_prefix(prefix)
+        .context("invalid folder cursor: parent or sort revision changed")?;
+    let (order_token, rest) = suffix.split_once(':').context("invalid folder cursor")?;
+    let manual_order = if order_token == "null" {
+        None
+    } else {
+        Some(
+            order_token
+                .parse::<i64>()
+                .context("invalid folder cursor")?,
+        )
+    };
+    let (id, name) = rest.split_once(':').context("invalid folder cursor")?;
+    let id = id.parse::<i64>().context("invalid folder cursor")?;
+    let name = hex_decode_to_string(name).map_err(|_| anyhow::anyhow!("invalid folder cursor"))?;
+    Ok(ManualFolderCursor {
+        manual_order,
+        id,
+        name,
+    })
+}
+
+fn map_folder_row_with_manual(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(FolderRecord, Option<i64>)> {
+    Ok((
+        FolderRecord {
+            id: row.get(0)?,
+            root_id: row.get(1)?,
+            parent_id: row.get(2)?,
+            name: row.get(3)?,
+            status: row.get(4)?,
+            has_children: row.get(5)?,
+            child_folder_count: 0,
+            icon: row.get(6)?,
+            color: row.get(7)?,
+            media_count: 0,
+            file_count: 0,
+        },
+        row.get(8)?,
+    ))
+}
+
+fn manual_folder_children_sql(has_cursor: bool) -> String {
+    if has_cursor {
+        "SELECT folders.id,folders.root_id,folders.parent_id,folders.name,folders.status,
+           EXISTS(SELECT 1 FROM folders child WHERE child.parent_id=folders.id AND child.status='active'),folders.icon,folders.color,folders.manual_sort_order
+         FROM folders JOIN roots ON roots.id=folders.root_id AND roots.enabled=1 AND roots.pending_delete_at IS NULL
+         WHERE folders.status='active' AND folders.parent_id=?1
+           AND (
+             (CASE WHEN folders.manual_sort_order IS NULL THEN 1 ELSE 0 END) > ?5
+             OR (
+               (CASE WHEN folders.manual_sort_order IS NULL THEN 1 ELSE 0 END) = ?5
+               AND (
+                 COALESCE(folders.manual_sort_order, 0) > ?6
+                 OR (
+                   COALESCE(folders.manual_sort_order, 0) = ?6
+                   AND (folders.name_sort_key, folders.id) < (?2, ?3)
+                 )
+               )
+             )
+           )
+         ORDER BY CASE WHEN folders.manual_sort_order IS NULL THEN 1 ELSE 0 END ASC, COALESCE(folders.manual_sort_order, 0) ASC, folders.name_sort_key DESC, folders.id DESC LIMIT ?4"
+            .to_string()
+    } else {
+        "SELECT folders.id,folders.root_id,folders.parent_id,folders.name,folders.status,
+           EXISTS(SELECT 1 FROM folders child WHERE child.parent_id=folders.id AND child.status='active'),folders.icon,folders.color,folders.manual_sort_order
+         FROM folders JOIN roots ON roots.id=folders.root_id AND roots.enabled=1 AND roots.pending_delete_at IS NULL
+         WHERE folders.status='active' AND folders.parent_id=?1
+         ORDER BY CASE WHEN folders.manual_sort_order IS NULL THEN 1 ELSE 0 END ASC, COALESCE(folders.manual_sort_order, 0) ASC, folders.name_sort_key DESC, folders.id DESC LIMIT ?2"
+            .to_string()
+    }
 }
 
 #[cfg(test)]

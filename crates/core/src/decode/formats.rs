@@ -51,6 +51,15 @@ pub fn is_camera_raw(ext: &str) -> bool {
     CAMERA_RAW_EXTENSIONS.contains(&ext)
 }
 
+pub fn is_audio_extension(ext: &str) -> bool {
+    let normalized = ext.trim().trim_start_matches('.');
+    !normalized.is_empty()
+        && FILE_FORMATS
+            .audio
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(normalized))
+}
+
 /// Extensions indexed as `media.kind = "video"`.
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     ".3g2", ".3gp", ".3gpp", ".asf", ".avi", ".divx", ".f4v", ".flv", ".m2p", ".m2t", ".m2ts",

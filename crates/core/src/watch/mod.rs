@@ -344,6 +344,9 @@ fn handle_event(state: &mut WatcherState, event: Event) -> anyhow::Result<()> {
             RenameMode::Both if event.paths.len() >= 2 => {
                 let from = event.paths.first().cloned().expect("rename from path");
                 let to = event.paths.last().cloned().expect("rename to path");
+                if try_handle_folder_rename(state, &from, &to)? {
+                    return Ok(());
+                }
                 handle_remove_path(state, &from)?;
                 handle_create_path(state, &to)?;
                 return Ok(());
@@ -416,6 +419,54 @@ fn retire_internal_storage(
         Ok(())
     })?;
     Ok(true)
+}
+
+fn try_handle_folder_rename(
+    state: &mut WatcherState,
+    from: &Path,
+    to: &Path,
+) -> anyhow::Result<bool> {
+    let (Some(from_root), Some(to_root)) = (root_for_path(state, from), root_for_path(state, to))
+    else {
+        return Ok(false);
+    };
+    if from_root.id != to_root.id {
+        return Ok(false);
+    }
+    state.database.invalidate_storage_classification();
+    if state
+        .database
+        .internal_storage_directory(&to_root.path, to)?
+        .is_some()
+        || state.database.is_owned_collection_path(&to_root.path, to)?
+    {
+        return Ok(false);
+    }
+    crate::sync::file_policy::require_no_links(&to_root.path, to)?;
+    let metadata = match fs::symlink_metadata(to) {
+        Ok(metadata) => metadata,
+        Err(_) => return Ok(false),
+    };
+    if !metadata.is_dir() {
+        return Ok(false);
+    }
+    let root_id = to_root.id;
+    let root_path = to_root.path.clone();
+    let root_token = to_root.token;
+    let from_path = from.to_path_buf();
+    let to_path = to.to_path_buf();
+    let relocated = state
+        .writer
+        .write_blocking(move |db| match root_token.as_ref() {
+            Some(token) => db.relocate_folder_by_path_for_root_token(
+                token, root_id, &root_path, &from_path, &to_path,
+            ),
+            None => db.relocate_folder_by_path(root_id, &root_path, &from_path, &to_path),
+        })?;
+    if relocated {
+        state.database.browse.watch_changed(root_id, None);
+    }
+    Ok(relocated)
 }
 
 fn handle_create_path(state: &mut WatcherState, path: &Path) -> anyhow::Result<()> {
@@ -1789,6 +1840,126 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn watcher_rename_both_relocates_folder_in_place_preserving_metadata() {
+        let temp_root = unique_temp_dir("folder-rename-both");
+        let source_dir = temp_root.join("Original");
+        let nested_dir = source_dir.join("Nested");
+        fs::create_dir_all(&nested_dir).expect("create source dirs");
+        fs::write(nested_dir.join("pic.png"), b"png").expect("write child file");
+
+        let db_dir = unique_temp_dir("folder-rename-both-db");
+        fs::create_dir_all(&db_dir).expect("create db dir");
+        let db_path = db_dir.join("watch.sqlite");
+        let mut database = Database::open(&db_path).expect("open database");
+        database.apply_migrations().expect("apply migrations");
+        let root_id = add_root(&database, &temp_root, "watch-root");
+        let root = test_root(&database, root_id);
+        crate::scan::scan_root(&mut database, &root).expect("initial scan");
+
+        let source_folder_id = database
+            .get_folder_id_by_path(root_id, &temp_root, &source_dir)
+            .expect("lookup source folder")
+            .expect("source folder exists");
+        let nested_folder_id = database
+            .get_folder_id_by_path(root_id, &temp_root, &nested_dir)
+            .expect("lookup nested folder")
+            .expect("nested folder exists");
+        let original_uuid: Vec<u8> = database
+            .connection_for_fsops()
+            .query_row(
+                "SELECT folder_uuid FROM folders WHERE id = ?1",
+                [source_folder_id],
+                |row| row.get(0),
+            )
+            .expect("original uuid");
+
+        let tag = database
+            .create_tag("Favorites", Some("#ff5500"))
+            .expect("create tag");
+        database
+            .upsert_folder_metadata_partial(
+                source_folder_id,
+                crate::db::UserMetadataPatch {
+                    rating: Some(Some(5)),
+                    favorite: Some(true),
+                    note: Some(Some("Keep across OS rename".to_owned())),
+                    links: Some(vec![crate::db::MediaLinkRecord {
+                        url: "https://example.com/album".to_owned(),
+                        label: Some("Album".to_owned()),
+                    }]),
+                },
+            )
+            .expect("set folder metadata");
+        database
+            .set_folder_tags(source_folder_id, &[tag.id])
+            .expect("set folder tags");
+        database
+            .connection_for_fsops()
+            .execute(
+                "UPDATE folders SET icon = 'star', color = '#3366ff' WHERE id = ?1",
+                [source_folder_id],
+            )
+            .expect("set folder appearance");
+
+        let (task_sender, _task_receiver) = tokio::sync::mpsc::channel(8);
+        let mut state = test_watcher_state(database, task_sender, root_id, temp_root.clone());
+
+        let renamed_dir = temp_root.join("Renamed");
+        fs::rename(&source_dir, &renamed_dir).expect("os rename dir");
+
+        let rename_event = Event {
+            kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            paths: vec![source_dir.clone(), renamed_dir.clone()],
+            attrs: Default::default(),
+        };
+        handle_event(&mut state, rename_event).expect("handle rename event");
+
+        let inspector = Database::open(&db_path).expect("open inspector db");
+        let relocated_id = inspector
+            .get_folder_id_by_path(root_id, &temp_root, &renamed_dir)
+            .expect("lookup renamed folder")
+            .expect("renamed folder exists");
+        assert_eq!(relocated_id, source_folder_id);
+        let relocated_uuid: Vec<u8> = inspector
+            .connection_for_fsops()
+            .query_row(
+                "SELECT folder_uuid FROM folders WHERE id = ?1",
+                [relocated_id],
+                |row| row.get(0),
+            )
+            .expect("relocated uuid");
+        assert_eq!(relocated_uuid, original_uuid);
+
+        let details = inspector
+            .get_folder_details(relocated_id)
+            .expect("get folder details")
+            .expect("folder details present");
+        assert_eq!(details.name, "Renamed");
+        assert_eq!(details.icon.as_deref(), Some("star"));
+        assert_eq!(details.color.as_deref(), Some("#3366ff"));
+        assert_eq!(details.metadata.rating, Some(5));
+        assert!(details.metadata.favorite);
+        assert_eq!(
+            details.metadata.note.as_deref(),
+            Some("Keep across OS rename")
+        );
+        assert_eq!(details.metadata.tag_ids, vec![tag.id]);
+        assert_eq!(details.metadata.links.len(), 1);
+        assert_eq!(details.metadata.links[0].url, "https://example.com/album");
+
+        let nested_after = inspector
+            .get_folder_id_by_path(root_id, &temp_root, &renamed_dir.join("Nested"))
+            .expect("lookup nested after rename")
+            .expect("nested still indexed under renamed parent");
+        assert_eq!(nested_after, nested_folder_id);
+
+        drop(inspector);
+        drop(state);
+        let _ = fs::remove_dir_all(&temp_root);
+        let _ = fs::remove_dir_all(&db_dir);
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {

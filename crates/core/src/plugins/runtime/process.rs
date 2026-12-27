@@ -63,6 +63,9 @@ impl ChildProcess {
             _job: job,
         })
     }
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
     pub fn take_stdio(&mut self) -> std::io::Result<(ChildStdin, ChildStdout, ChildStderr)> {
         Ok((
             self.child

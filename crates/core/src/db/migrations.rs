@@ -102,3 +102,11 @@ pub const REMOTE_MEDIA_INDEX_MIGRATION: &str =
     include_str!("../../migrations/0053_remote_media_index.sql");
 pub const FILE_SIZE_ORDER_MIGRATION: &str =
     include_str!("../../migrations/0054_file_size_order.sql");
+pub const NATURAL_NAME_SORT_MIGRATION: &str =
+    include_str!("../../migrations/0055_natural_name_sort.sql");
+pub const METADATA_LINKS_INDEXES_AND_SEARCH_MIGRATION: &str =
+    include_str!("../../migrations/0056_metadata_links_indexes_and_search.sql");
+pub const FOLDER_METADATA_MIGRATION: &str =
+    include_str!("../../migrations/0057_folder_metadata.sql");
+pub const FOLDER_MANUAL_SORT_MIGRATION: &str =
+    include_str!("../../migrations/0058_folder_manual_sort.sql");

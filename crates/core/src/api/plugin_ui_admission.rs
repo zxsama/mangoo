@@ -464,6 +464,10 @@ mod tests {
             ));
             let state = AppState {
                 playback_sessions: Arc::new(Default::default()),
+                manga_translator: Arc::new(crate::manga_translator::MangaTranslatorService::new(
+                    base.join("manga-translator"),
+                    secret_store.clone(),
+                )),
                 active,
                 request_gate,
                 plugin_ui_gate: Arc::new(tokio::sync::RwLock::new(())),

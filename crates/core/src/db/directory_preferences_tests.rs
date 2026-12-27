@@ -1,5 +1,5 @@
 use super::directory_preferences::{
-    folder_children_sql, page_folder_counts_sql, DirectorySortOrder,
+    folder_children_sql, page_folder_counts_sql, DirectorySortOrder, FolderReorderPlacement,
 };
 use super::*;
 
@@ -169,17 +169,17 @@ fn folder(db: &Database, root_id: i64, parent_id: Option<i64>, name: &str) -> i6
 #[test]
 fn directory_preferences_keyset_pages_bind_parent_order_revision_and_mode() {
     let db = wide_fixture(1205);
-    let mut ascending = Vec::new();
+    let mut descending = Vec::new();
     let mut cursor = None;
     loop {
         let page = db.list_folder_children_page(1, 500, cursor, false).unwrap();
-        ascending.extend(page.items.iter().map(|f| f.id));
+        descending.extend(page.items.iter().map(|f| f.id));
         cursor = page.next_cursor;
         if cursor.is_none() {
             break;
         }
     }
-    assert_eq!(ascending, (2..=1206).collect::<Vec<_>>());
+    assert_eq!(descending, (2..=1206).rev().collect::<Vec<_>>());
     let first = db.list_folder_children_page(1, 500, None, false).unwrap();
     let old_cursor = first.next_cursor.unwrap();
     assert!(db
@@ -191,7 +191,7 @@ fn directory_preferences_keyset_pages_bind_parent_order_revision_and_mode() {
     let result = db
         .update_directory_sort(
             DirectoryTarget::Root(1),
-            rule(DirectorySortOrder::NameDesc, true),
+            rule(DirectorySortOrder::NameAsc, true),
         )
         .unwrap()
         .unwrap();
@@ -199,18 +199,18 @@ fn directory_preferences_keyset_pages_bind_parent_order_revision_and_mode() {
     assert!(db
         .list_folder_children_page(1, 500, Some(old_cursor.clone()), false)
         .is_err());
-    let mut descending = Vec::new();
+    let mut ascending = Vec::new();
     let mut cursor = None;
     loop {
         let page = db.list_folder_children_page(1, 500, cursor, false).unwrap();
-        descending.extend(page.items.iter().map(|f| f.id));
+        ascending.extend(page.items.iter().map(|f| f.id));
         cursor = page.next_cursor;
         if cursor.is_none() {
             break;
         }
     }
-    ascending.reverse();
-    assert_eq!(descending, ascending);
+    descending.reverse();
+    assert_eq!(ascending, descending);
     db.update_directory_sort(DirectoryTarget::Root(1), None)
         .unwrap();
     assert!(
@@ -226,9 +226,13 @@ fn directory_preferences_keyset_pages_bind_parent_order_revision_and_mode() {
         }
     }
     let all = db.list_folder_children_page(1, 500, None, true).unwrap();
-    let mut expected: Vec<_> = all.items.iter().map(|f| (f.name.clone(), f.id)).collect();
-    let actual = expected.clone();
-    expected.sort();
+    let actual: Vec<_> = all.items.iter().map(|f| (f.name.clone(), f.id)).collect();
+    let mut expected = actual.clone();
+    expected.sort_by(|left, right| {
+        natural_sort_key(&right.0)
+            .cmp(&natural_sort_key(&left.0))
+            .then_with(|| right.1.cmp(&left.1))
+    });
     assert_eq!(actual, expected);
     let mut pages = Vec::new();
     let mut cursor = None;
@@ -242,12 +246,16 @@ fn directory_preferences_keyset_pages_bind_parent_order_revision_and_mode() {
     }
     assert_eq!(pages.len(), 1217);
     let mut sorted = pages.clone();
-    sorted.sort();
+    sorted.sort_by(|left, right| {
+        natural_sort_key(&right.0)
+            .cmp(&natural_sort_key(&left.0))
+            .then_with(|| right.1.cmp(&left.1))
+    });
     sorted.dedup();
     assert_eq!(pages, sorted);
     db.update_directory_sort(
         DirectoryTarget::Root(1),
-        rule(DirectorySortOrder::NameDesc, false),
+        rule(DirectorySortOrder::NameAsc, false),
     )
     .unwrap();
     let mut reverse_pages = Vec::new();
@@ -446,26 +454,41 @@ fn directory_preferences_root_without_sentinel_reopens_and_guards_removal() {
 #[test]
 fn directory_preferences_page_counts_exact_and_queries_indexed() {
     let db = wide_fixture(10_000);
-    let nested = folder(&db, 1, Some(2), "nested");
-    folder(&db, 1, Some(3), "empty");
+    let nested = folder(&db, 1, Some(10_001), "nested");
+    folder(&db, 1, Some(10_000), "z_empty");
     db.connection.execute("INSERT INTO files(root_id,folder_id,name,ext,size,mtime,browse_visible) VALUES(1,?1,'hidden','',0,0,0)",[nested]).unwrap();
     db.connection.execute("INSERT INTO files(root_id,folder_id,name,ext,size,mtime,browse_visible,status) VALUES(1,?1,'gone','',0,0,1,'missing')",[nested]).unwrap();
     let page = db.list_folder_children_page(1, 2, None, false).unwrap();
     assert_eq!(
-        (page.items[0].media_count, page.items[0].file_count),
-        (1, 2)
+        (
+            page.items[0].media_count,
+            page.items[0].file_count,
+            page.items[0].child_folder_count
+        ),
+        (1, 2, 1)
     );
     assert_eq!(
-        (page.items[1].media_count, page.items[1].file_count),
-        (1, 1)
+        (
+            page.items[1].media_count,
+            page.items[1].file_count,
+            page.items[1].child_folder_count
+        ),
+        (1, 1, 1)
     );
     let descendant_page = db.list_folder_children_page(1, 500, None, true).unwrap();
     let empty = descendant_page
         .items
         .iter()
-        .find(|f| f.name == "empty")
+        .find(|f| f.name == "z_empty")
         .unwrap();
-    assert_eq!((empty.media_count, empty.file_count), (0, 0));
+    assert_eq!(
+        (
+            empty.media_count,
+            empty.file_count,
+            empty.child_folder_count
+        ),
+        (0, 0, 0)
+    );
     for order in [DirectorySortOrder::NameAsc, DirectorySortOrder::NameDesc] {
         let sql = format!(
             "EXPLAIN QUERY PLAN {}",
@@ -475,17 +498,18 @@ fn directory_preferences_page_counts_exact_and_queries_indexed() {
             .connection
             .prepare(&sql)
             .unwrap()
-            .query_map(rusqlite::params![1, "folder005000", 5001, 201], |row| {
-                row.get::<_, String>(3)
-            })
+            .query_map(
+                rusqlite::params![1, natural_sort_key("folder005000"), 5001, 201],
+                |row| row.get::<_, String>(3),
+            )
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         println!("directory-keyset-plan {order:?}: {plan:?}");
-        assert!(plan
-            .iter()
-            .any(|line| line.contains("idx_folders_parent_status_name_id")
-                && (line.contains("name>") || line.contains("name<"))));
+        assert!(plan.iter().any(
+            |line| line.contains("idx_folders_parent_status_natural_name_id")
+                && (line.contains("name_sort_key>") || line.contains("name_sort_key<"))
+        ));
         assert!(!plan.iter().any(|line| line.contains("TEMP B-TREE")));
     }
     let sql = format!("EXPLAIN QUERY PLAN {}", page_folder_counts_sql(2));
@@ -521,6 +545,246 @@ fn directory_preferences_page_counts_exact_and_queries_indexed() {
             .unwrap(),
         1
     );
+}
+
+#[test]
+fn directory_preferences_natural_order_and_recursive_override_descendant_rules() {
+    let db = wide_fixture(0);
+    let parent = folder(&db, 1, Some(1), "parent");
+    let child = folder(&db, 1, Some(parent), "child");
+    let deep = folder(&db, 1, Some(child), "deep");
+    for name in [
+        "Chapter 10",
+        "chapter 2",
+        "Chapter 1",
+        "B-folder",
+        "a-folder",
+    ] {
+        folder(&db, 1, Some(deep), name);
+    }
+
+    let first = db.list_folder_children_page(deep, 2, None, false).unwrap();
+    let second = db
+        .list_folder_children_page(deep, 10, first.next_cursor, false)
+        .unwrap();
+    let names: Vec<_> = first
+        .items
+        .into_iter()
+        .chain(second.items)
+        .map(|item| item.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "Chapter 10",
+            "chapter 2",
+            "Chapter 1",
+            "B-folder",
+            "a-folder",
+        ]
+    );
+
+    // Explicit child rule is cleared when an ancestor applies a recursive rule ("全部").
+    db.update_directory_sort(
+        DirectoryTarget::Folder(child),
+        rule(DirectorySortOrder::NameDesc, false),
+    )
+    .unwrap();
+    assert_eq!(
+        db.directory_sort_state(DirectoryTarget::Folder(child))
+            .unwrap()
+            .unwrap()
+            .effective_order,
+        DirectorySortOrder::NameDesc
+    );
+
+    let mutation = db
+        .update_directory_sort(
+            DirectoryTarget::Folder(parent),
+            rule(DirectorySortOrder::NameAsc, true),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(mutation.invalidate_descendants);
+    let child_state = db
+        .directory_sort_state(DirectoryTarget::Folder(child))
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_state.explicit_rule, None);
+    assert_eq!(child_state.effective_order, DirectorySortOrder::NameAsc);
+    assert_eq!(
+        db.directory_sort_state(DirectoryTarget::Folder(deep))
+            .unwrap()
+            .unwrap()
+            .effective_order,
+        DirectorySortOrder::NameAsc
+    );
+
+    // Re-applying the same recursive rule on parent after a child diverges must
+    // still clear the descendant override and invalidate descendants.
+    db.update_directory_sort(
+        DirectoryTarget::Folder(child),
+        rule(DirectorySortOrder::NameDesc, false),
+    )
+    .unwrap();
+    let before_revision = db
+        .directory_sort_state(DirectoryTarget::Folder(child))
+        .unwrap()
+        .unwrap()
+        .revision;
+    let reapplied = db
+        .update_directory_sort(
+            DirectoryTarget::Folder(parent),
+            rule(DirectorySortOrder::NameAsc, true),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(reapplied.invalidate_descendants);
+    let after_state = db
+        .directory_sort_state(DirectoryTarget::Folder(child))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_state.explicit_rule, None);
+    assert_eq!(after_state.effective_order, DirectorySortOrder::NameAsc);
+    assert_ne!(after_state.revision, before_revision);
+}
+
+#[test]
+fn directory_preferences_manual_reorder_persists_paginates_and_is_overridden_by_sort_menu() {
+    let db = Database::open_in_memory().unwrap();
+    db.apply_migrations().unwrap();
+    db.connection
+        .execute_batch(
+            "BEGIN;
+             INSERT INTO roots(id,path,display_name,created_at) VALUES(1,'manual-sort','manual-sort',0);
+             INSERT INTO folders(id,root_id,parent_id,name,path_hash) VALUES(1,1,NULL,'','root');
+             COMMIT;",
+        )
+        .unwrap();
+    let a = folder(&db, 1, Some(1), "alpha");
+    let b = folder(&db, 1, Some(1), "bravo");
+    let c = folder(&db, 1, Some(1), "charlie");
+    let d = folder(&db, 1, Some(1), "delta");
+    let sub1 = folder(&db, 1, Some(a), "sub-1");
+    let sub2 = folder(&db, 1, Some(a), "sub-2");
+    let sub3 = folder(&db, 1, Some(a), "sub-3");
+
+    // Default order is name_desc: delta, charlie, bravo, alpha.
+    let initial = db.list_folder_children_page(1, 10, None, false).unwrap();
+    assert_eq!(
+        initial.sort_state.effective_order,
+        DirectorySortOrder::NameDesc
+    );
+    assert_eq!(
+        initial.items.iter().map(|f| f.id).collect::<Vec<_>>(),
+        vec![d, c, b, a]
+    );
+
+    // Drag alpha before charlie -> delta, alpha, charlie, bravo.
+    let reordered = db
+        .reorder_folder_children(1, a, c, FolderReorderPlacement::Before)
+        .unwrap();
+    assert_eq!(reordered.state.effective_order, DirectorySortOrder::Manual);
+    assert_eq!(reordered.state.folder_id, None);
+    assert!(!reordered.invalidate_descendants);
+
+    // Newly created unranked sibling appears after manually ordered folders (in name_desc order).
+    let e = folder(&db, 1, Some(1), "echo");
+
+    // Verify manual pagination across small pages matches full order.
+    let mut paged = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = db.list_folder_children_page(1, 2, cursor, false).unwrap();
+        assert_eq!(page.sort_state.effective_order, DirectorySortOrder::Manual);
+        paged.extend(page.items.iter().map(|f| f.id));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(paged, vec![d, a, c, b, e]);
+
+    // Manual order on root does not leak to child directories.
+    assert_eq!(
+        db.directory_sort_state(DirectoryTarget::Folder(a))
+            .unwrap()
+            .unwrap()
+            .effective_order,
+        DirectorySortOrder::NameDesc
+    );
+
+    // Reorder children inside an ordinary folder: default is [sub3, sub2, sub1].
+    // Drag sub1 before sub3 -> [sub1, sub3, sub2].
+    let sub_reordered = db
+        .reorder_folder_children(a, sub1, sub3, FolderReorderPlacement::Before)
+        .unwrap();
+    assert_eq!(
+        sub_reordered.state.effective_order,
+        DirectorySortOrder::Manual
+    );
+    assert_eq!(sub_reordered.state.folder_id, Some(a));
+    let sub_page = db.list_folder_children_page(a, 10, None, false).unwrap();
+    assert_eq!(
+        sub_page.items.iter().map(|f| f.id).collect::<Vec<_>>(),
+        vec![sub1, sub3, sub2]
+    );
+
+    // Overriding via right-click sort menu replaces manual order and clears manual_sort_order.
+    db.update_directory_sort(
+        DirectoryTarget::Root(1),
+        rule(DirectorySortOrder::NameAsc, false),
+    )
+    .unwrap()
+    .unwrap();
+    let asc_page = db.list_folder_children_page(1, 10, None, false).unwrap();
+    assert_eq!(
+        asc_page.sort_state.effective_order,
+        DirectorySortOrder::NameAsc
+    );
+    assert_eq!(
+        asc_page.items.iter().map(|f| f.id).collect::<Vec<_>>(),
+        vec![a, b, c, d, e]
+    );
+    let remaining_root_manual: i64 = db
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM folders WHERE parent_id = 1 AND manual_sort_order IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_root_manual, 0);
+
+    // Recursive sort on root overrides nested folder's manual sort too.
+    db.update_directory_sort(
+        DirectoryTarget::Root(1),
+        rule(DirectorySortOrder::NameDesc, true),
+    )
+    .unwrap()
+    .unwrap();
+    let sub_after_recursive = db.list_folder_children_page(a, 10, None, false).unwrap();
+    assert_eq!(
+        sub_after_recursive.sort_state.effective_order,
+        DirectorySortOrder::NameDesc
+    );
+    assert_eq!(
+        sub_after_recursive
+            .items
+            .iter()
+            .map(|f| f.id)
+            .collect::<Vec<_>>(),
+        vec![sub3, sub2, sub1]
+    );
+    let remaining_sub_manual: i64 = db
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM folders WHERE parent_id = ?1 AND manual_sort_order IS NOT NULL",
+            [a],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_sub_manual, 0);
 }
 
 fn wide_fixture(count: i64) -> Database {

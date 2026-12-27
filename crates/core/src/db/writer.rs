@@ -475,6 +475,9 @@ fn run_writer_actor(
             database.wal_size_bytes()
         );
         if let Some(reply) = shutdown_reply {
+            if let Err(error) = database.run_shutdown_maintenance() {
+                tracing::warn!(%error, "writer shutdown database maintenance failed");
+            }
             let _ = reply.send(());
             break;
         }

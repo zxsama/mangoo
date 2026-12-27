@@ -147,6 +147,45 @@ pub(crate) fn record_identity_with_stamp(
     Ok(())
 }
 
+pub(crate) fn record_folder_identity(
+    transaction: &Transaction<'_>,
+    volume_identity: &[u8],
+    folder_identity: &[u8],
+    folder_uuid: &[u8],
+    path: &str,
+) -> anyhow::Result<()> {
+    if volume_identity.is_empty() || folder_identity.is_empty() {
+        return Ok(());
+    }
+    let parsed_uuid = Uuid::from_slice(folder_uuid)?;
+    let uuid_bytes = parsed_uuid.as_bytes().as_slice();
+    transaction
+        .prepare_cached(
+            "DELETE FROM sync_local_folder_identities
+             WHERE (folder_uuid = ?1 AND (volume_identity != ?2 OR folder_identity != ?3))
+                OR (volume_identity = ?2 AND folder_identity = ?3 AND folder_uuid != ?1)",
+        )?
+        .execute(params![uuid_bytes, volume_identity, folder_identity])?;
+    transaction
+        .prepare_cached(
+            "INSERT INTO sync_local_folder_identities(volume_identity, folder_identity, folder_uuid, last_path, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(folder_uuid) DO UPDATE SET
+                 volume_identity = excluded.volume_identity,
+                 folder_identity = excluded.folder_identity,
+                 last_path = excluded.last_path,
+                 last_seen_at = excluded.last_seen_at",
+        )?
+        .execute(params![
+            volume_identity,
+            folder_identity,
+            uuid_bytes,
+            path,
+            now_ms()
+        ])?;
+    Ok(())
+}
+
 pub fn resolve_external_rename(
     transaction: &Transaction<'_>,
     volume: &[u8],

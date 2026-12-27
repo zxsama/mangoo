@@ -15,14 +15,15 @@ use std::time::{Duration, Instant};
 use crate::api::AppState;
 use crate::db::notification_outbox::NotificationOutboxEvent;
 use crate::db::{
-    Database, DirectorySortMutationResult, DirectorySortRule, DirectorySortState, DirectoryTarget,
-    FolderChildrenPage, FolderRecord, MarkRootForPurge, MediaPageQuery, MediaRecord, NewRoot,
-    NotificationOrigin, PreviewBlobRecord, PreviewFailureRecord, RootRecord, SearchQuery, TagError,
-    TagRecord, TaskRecord, ThumbBlobMetadata, ThumbnailCacheClearResult,
-    ThumbnailCacheEnqueueResult, ThumbnailCacheRefreshMode, ThumbnailCacheScope,
-    ThumbnailCacheSnapshot, ThumbnailCacheStats, ThumbnailFailureRecord, ThumbnailRecord,
-    ThumbnailScopeLeaverPolicy, ThumbnailTaskPriority, UserMetadataPatch, UserMetadataRecord,
-    THUMBNAIL_BULK_PRIORITY,
+    Database, DirectorySortMutationResult, DirectorySortOrder, DirectorySortRule,
+    DirectorySortState, DirectoryTarget, FolderChildrenPage, FolderDetailsResponse,
+    FolderMetadataRecord, FolderRecord, FolderReorderError, MarkRootForPurge, MediaPageQuery,
+    MediaRecord, NewRoot, NotificationOrigin, PreviewBlobRecord, PreviewFailureRecord,
+    ReorderFolderChildrenRequest, RootRecord, SearchQuery, TagError, TagRecord, TaskRecord,
+    ThumbBlobMetadata, ThumbnailCacheClearResult, ThumbnailCacheEnqueueResult,
+    ThumbnailCacheRefreshMode, ThumbnailCacheScope, ThumbnailCacheSnapshot, ThumbnailCacheStats,
+    ThumbnailFailureRecord, ThumbnailRecord, ThumbnailScopeLeaverPolicy, ThumbnailTaskPriority,
+    UserMetadataPatch, UserMetadataRecord, THUMBNAIL_BULK_PRIORITY,
 };
 use crate::fsops::{
     self, DeleteRequest, FileOperationRecord, FsOpsError, FsOpsErrorCode, MoveRequest,
@@ -102,6 +103,13 @@ pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/notebooks/{libraryId}/notes/{noteId}/attachments",
     "/api/notebooks/{libraryId}/notes/{noteId}/attachments/{attachmentId}",
     "/api/health",
+    "/api/database/status",
+    "/api/database/optimize",
+    "/api/backups/config",
+    "/api/backups",
+    "/api/backups/run",
+    "/api/backups/{backupId}",
+    "/api/backups/{backupId}/restore",
     "/api/libraries",
     "/api/libraries/active",
     "/api/libraries/preflight",
@@ -168,12 +176,17 @@ pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/folders/{folderId}/sort",
     "/api/roots/{rootId}",
     "/api/folders/{folderId}/appearance",
+    "/api/folders/{folderId}/details",
+    "/api/folders/{folderId}/metadata",
+    "/api/folders/{folderId}/tags",
     "/api/folders/{folderId}/web-links",
     "/api/folders/{folderId}/children",
+    "/api/folders/{folderId}/children/reorder",
     "/api/folders/{folderId}/ancestors",
     "/api/browse/status",
     "/api/media",
     "/api/media/{fileId}",
+    "/api/media/{fileId}/details",
     "/api/media/{fileId}/position",
     "/api/media/{fileId}/thumbnail",
     "/api/media/{fileId}/custom-thumbnail",
@@ -186,6 +199,7 @@ pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/thumbnails/cache/cancel-bulk",
     "/api/media/{fileId}/preview",
     "/api/media/{fileId}/text-preview",
+    "/api/media/{fileId}/image-transform",
     "/api/media/{fileId}/playback-sessions",
     "/api/playback-sessions/{sessionId}",
     "/api/playback-sessions/{sessionId}/renew",
@@ -241,6 +255,15 @@ pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/image-viewer/image",
     "/api/image-viewer/thumbnail",
     "/api/image-viewer/metadata",
+    "/api/manga-translator/config",
+    "/api/manga-translator/models",
+    "/api/manga-translator/models/{modelId}/download",
+    "/api/manga-translator/models/{modelId}",
+    "/api/manga-translator/pages/{fileId}",
+    "/api/manga-translator/pages/{fileId}/translate",
+    "/api/manga-translator/folder-jobs",
+    "/api/manga-translator/folder-jobs/current",
+    "/api/manga-translator/cache",
     "/api/plugin-data/{pluginId}/records",
     "/api/plugin-data/{pluginId}/records/{recordId}",
     "/api/plugin-data/{pluginId}/batch",
@@ -686,6 +709,23 @@ struct FileTagsResponse {
     tag_ids: Vec<i64>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderTagsResponse {
+    folder_id: i64,
+    tag_ids: Vec<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TransformImageRequestBody {
+    rotation: u16,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+    #[serde(default)]
+    expected_content_version: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RenameRequestBody {
@@ -780,6 +820,8 @@ struct ThumbnailResponse {
     output_format: String,
     width: Option<i64>,
     height: Option<i64>,
+    source_width: Option<i64>,
+    source_height: Option<i64>,
     byte_size: Option<i64>,
     served_by: Option<String>,
     asset: Option<ThumbnailAsset>,
@@ -821,6 +863,19 @@ type ApiResult<T> = Result<T, CoreError>;
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(get_health))
+        .route("/api/database/status", get(get_database_status))
+        .route("/api/database/optimize", post(optimize_databases))
+        .route(
+            "/api/backups/config",
+            get(get_backup_config).put(update_backup_config),
+        )
+        .route("/api/backups", get(list_backups))
+        .route("/api/backups/run", post(run_backups))
+        .route(
+            "/api/backups/:backup_id",
+            axum::routing::delete(delete_backup),
+        )
+        .route("/api/backups/:backup_id/restore", post(restore_backup))
         .route("/api/libraries", get(list_libraries).post(create_library))
         .route("/api/libraries/active", get(get_active_library))
         .route("/api/libraries/preflight", post(preflight_library))
@@ -1037,10 +1092,20 @@ pub fn router(state: AppState) -> Router {
             "/api/folders/:folder_id/appearance",
             axum::routing::patch(update_folder_appearance),
         )
+        .route("/api/folders/:folder_id/details", get(get_folder_details))
+        .route(
+            "/api/folders/:folder_id/metadata",
+            get(get_folder_metadata).put(update_folder_metadata),
+        )
+        .route("/api/folders/:folder_id/tags", put(set_folder_tags))
         .route("/api/folders/:folder_id/web-links", post(create_web_link))
         .route(
             "/api/folders/:folder_id/children",
             get(list_folder_children),
+        )
+        .route(
+            "/api/folders/:folder_id/children/reorder",
+            post(reorder_folder_children),
         )
         .route(
             "/api/folders/:folder_id/ancestors",
@@ -1049,6 +1114,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/browse/status", get(get_browse_status))
         .route("/api/media", get(list_media))
         .route("/api/media/:file_id", get(get_media))
+        .route("/api/media/:file_id/details", get(get_media_details))
         .route("/api/media/:file_id/position", get(get_media_position))
         .route("/api/media/:file_id/thumbnail", get(get_thumbnail))
         .route("/api/media/:file_id/custom-thumbnail", put(set_custom_thumbnail)
@@ -1073,7 +1139,13 @@ pub fn router(state: AppState) -> Router {
             post(cancel_bulk_thumbnail_cache),
         )
         .route("/api/media/:file_id/preview", get(get_preview))
-        .route("/api/media/:file_id/text-preview", get(get_text_preview))
+        .route(
+            "/api/media/:file_id/text-preview",
+            get(get_text_preview)
+                .put(save_text_preview)
+                .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
+        .route("/api/media/:file_id/image-transform", post(transform_image))
         .route(
             "/api/media/:file_id/metadata",
             get(get_user_metadata).put(update_user_metadata),
@@ -7156,6 +7228,278 @@ async fn get_health() -> Json<HealthResponse> {
     })
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DatabaseStatusResponse {
+    active_library_uuid: Option<String>,
+    active_library_name: Option<String>,
+    active_library: Option<crate::db::backup::DatabaseHealthStats>,
+    host: Option<crate::db::backup::DatabaseHealthStats>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OptimizeDatabaseRequest {
+    #[serde(default)]
+    reclaim_space: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DatabaseOptimizeAllResponse {
+    active_library: Option<crate::db::backup::DatabaseOptimizeResult>,
+    host: Option<crate::db::backup::DatabaseOptimizeResult>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupConfigResponse {
+    enabled: bool,
+    interval_hours: i64,
+    max_backups_per_library: i64,
+    backup_scope: String,
+    include_host_registry: bool,
+    custom_directory: Option<String>,
+    resolved_directory: String,
+    last_auto_check_at: Option<i64>,
+    updated_at: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListBackupsQuery {
+    library_uuid: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupListResponse {
+    items: Vec<crate::db::backup::BackupRecord>,
+    resolved_directory: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunBackupRequest {
+    scope: Option<String>,
+    include_host_registry: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteBackupResponse {
+    deleted: bool,
+}
+
+fn backup_config_response(
+    manager: &crate::library_manager::LibraryManager,
+    config: crate::db::backup::BackupConfigRecord,
+) -> BackupConfigResponse {
+    let resolved_directory = manager
+        .resolve_backup_directory(&config)
+        .to_string_lossy()
+        .into_owned();
+    BackupConfigResponse {
+        enabled: config.enabled,
+        interval_hours: config.interval_hours,
+        max_backups_per_library: config.max_backups_per_library,
+        backup_scope: config.backup_scope,
+        include_host_registry: config.include_host_registry,
+        custom_directory: config.custom_directory,
+        resolved_directory,
+        last_auto_check_at: config.last_auto_check_at,
+        updated_at: config.updated_at,
+    }
+}
+
+async fn get_database_status(
+    State(state): State<AppState>,
+) -> ApiResult<Json<DatabaseStatusResponse>> {
+    let (active_library_uuid, active_library_name, host) =
+        if let Some(manager) = state.library_manager.as_ref() {
+            let active_uuid = manager.active_snapshot().library_uuid;
+            let active_name = match active_uuid.as_deref() {
+                Some(uuid) => manager.registry().library(uuid)?.map(|item| item.name),
+                None => None,
+            };
+            let registry = Arc::clone(manager.registry());
+            let host_stats = tokio::task::spawn_blocking(move || registry.database_health_stats())
+                .await
+                .map_err(|error| CoreError::internal(error.to_string()))??;
+            (active_uuid, active_name, Some(host_stats))
+        } else {
+            (None, None, None)
+        };
+
+    let active_library = if state.resources().is_ok() {
+        Some(run_read_database(state, |database| Ok(database.database_health_stats()?)).await?)
+    } else {
+        None
+    };
+
+    Ok(Json(DatabaseStatusResponse {
+        active_library_uuid,
+        active_library_name,
+        active_library,
+        host,
+    }))
+}
+
+async fn optimize_databases(
+    State(state): State<AppState>,
+    payload: Option<Json<OptimizeDatabaseRequest>>,
+) -> ApiResult<Json<DatabaseOptimizeAllResponse>> {
+    let reclaim_space = payload.map(|Json(req)| req.reclaim_space).unwrap_or(false);
+    let active_library = if let Ok(resources) = state.resources() {
+        let result = resources
+            .writer
+            .write_authoritative(move |database| database.optimize_database(reclaim_space))
+            .await?;
+        Some(result)
+    } else {
+        None
+    };
+
+    let host = if let Some(manager) = state.library_manager.as_ref() {
+        let registry = Arc::clone(manager.registry());
+        let result = tokio::task::spawn_blocking(move || registry.optimize_database(reclaim_space))
+            .await
+            .map_err(|error| CoreError::internal(error.to_string()))??;
+        Some(result)
+    } else {
+        None
+    };
+
+    Ok(Json(DatabaseOptimizeAllResponse {
+        active_library,
+        host,
+    }))
+}
+
+async fn get_backup_config(State(state): State<AppState>) -> ApiResult<Json<BackupConfigResponse>> {
+    let manager = state.library_manager.as_ref().ok_or_else(|| {
+        CoreError::bad_request("Host registry is not available in single-library mode".to_owned())
+    })?;
+    let config = manager.registry().backup_config()?;
+    Ok(Json(backup_config_response(manager, config)))
+}
+
+async fn update_backup_config(
+    State(state): State<AppState>,
+    Json(patch): Json<crate::db::backup::BackupConfigPatch>,
+) -> ApiResult<Json<BackupConfigResponse>> {
+    let manager = state.library_manager.as_ref().ok_or_else(|| {
+        CoreError::bad_request("Host registry is not available in single-library mode".to_owned())
+    })?;
+    let config = manager
+        .registry()
+        .update_backup_config(patch)
+        .map_err(|error| CoreError::bad_request(error.to_string()))?;
+    Ok(Json(backup_config_response(manager, config)))
+}
+
+async fn list_backups(
+    State(state): State<AppState>,
+    Query(query): Query<ListBackupsQuery>,
+) -> ApiResult<Json<BackupListResponse>> {
+    let manager = state.library_manager.as_ref().ok_or_else(|| {
+        CoreError::bad_request("Host registry is not available in single-library mode".to_owned())
+    })?;
+    let config = manager.registry().backup_config()?;
+    let resolved_directory = manager
+        .resolve_backup_directory(&config)
+        .to_string_lossy()
+        .into_owned();
+    let registry = Arc::clone(manager.registry());
+    let library_uuid = query.library_uuid;
+    let items =
+        tokio::task::spawn_blocking(move || registry.list_backup_records(library_uuid.as_deref()))
+            .await
+            .map_err(|error| CoreError::internal(error.to_string()))??;
+    Ok(Json(BackupListResponse {
+        items,
+        resolved_directory,
+    }))
+}
+
+async fn run_backups(
+    State(state): State<AppState>,
+    payload: Option<Json<RunBackupRequest>>,
+) -> ApiResult<Json<crate::library_manager::CoreBackupRunResult>> {
+    let manager = state.library_manager.as_ref().ok_or_else(|| {
+        CoreError::bad_request("Host registry is not available in single-library mode".to_owned())
+    })?;
+    let request = payload.map(|Json(req)| req).unwrap_or_default();
+    if let Some(scope) = request.scope.as_deref() {
+        if scope != "all" && scope != "active" {
+            return Err(CoreError::bad_request(
+                "scope must be 'all' or 'active'".to_owned(),
+            ));
+        }
+    }
+    let result = manager
+        .run_core_backup(
+            "manual",
+            request.scope.as_deref(),
+            request.include_host_registry,
+        )
+        .await?;
+    Ok(Json(result))
+}
+
+async fn delete_backup(
+    State(state): State<AppState>,
+    Path(backup_id): Path<String>,
+) -> ApiResult<Json<DeleteBackupResponse>> {
+    let manager = state.library_manager.as_ref().ok_or_else(|| {
+        CoreError::bad_request("Host registry is not available in single-library mode".to_owned())
+    })?;
+    let deleted = manager.delete_core_backup(&backup_id).await?;
+    if !deleted {
+        return Err(CoreError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("Backup {backup_id} not found"),
+            code: Some("backup_not_found".to_owned()),
+        });
+    }
+    Ok(Json(DeleteBackupResponse { deleted }))
+}
+
+async fn restore_backup(
+    State(state): State<AppState>,
+    Path(backup_id): Path<String>,
+) -> ApiResult<Json<crate::library_manager::CoreBackupRestoreResult>> {
+    let manager = state.library_manager.as_ref().ok_or_else(|| {
+        CoreError::bad_request("Host registry is not available in single-library mode".to_owned())
+    })?;
+    let result = manager
+        .restore_core_backup(&backup_id)
+        .await
+        .map_err(|error| {
+            let text = error.to_string();
+            if text.contains("backup-not-found") {
+                CoreError {
+                    status: StatusCode::NOT_FOUND,
+                    message: "找不到指定的备份记录".to_owned(),
+                    code: Some("backup_not_found".to_owned()),
+                }
+            } else if text.contains("host-backup-restore-unsupported") {
+                CoreError::bad_request(
+                    "暂不支持在线恢复全局配置库，请仅选择资源库核心备份".to_owned(),
+                )
+            } else if text.contains("backup file not found") {
+                CoreError {
+                    status: StatusCode::NOT_FOUND,
+                    message: "备份文件已从磁盘移除，无法恢复".to_owned(),
+                    code: Some("backup_file_missing".to_owned()),
+                }
+            } else {
+                CoreError::internal(text)
+            }
+        })?;
+    Ok(Json(result))
+}
+
 async fn list_roots(State(state): State<AppState>) -> ApiResult<Json<ListResponse<RootRecord>>> {
     let reach = state
         .root_reachability()
@@ -7371,6 +7715,11 @@ async fn update_root_sort(
 ) -> ApiResult<Json<DirectorySortMutationResult>> {
     let Json(rule) =
         body.map_err(|_| CoreError::bad_request("invalid directory sort rule".into()))?;
+    if rule.order == DirectorySortOrder::Manual {
+        return Err(CoreError::bad_request(
+            "manual sort is managed via folder reorder".into(),
+        ));
+    }
     write_directory_sort(state, DirectoryTarget::Root(id), Some(rule)).await
 }
 
@@ -7395,6 +7744,11 @@ async fn update_folder_sort(
 ) -> ApiResult<Json<DirectorySortMutationResult>> {
     let Json(rule) =
         body.map_err(|_| CoreError::bad_request("invalid directory sort rule".into()))?;
+    if rule.order == DirectorySortOrder::Manual {
+        return Err(CoreError::bad_request(
+            "manual sort is managed via folder reorder".into(),
+        ));
+    }
     write_directory_sort(state, DirectoryTarget::Folder(id), Some(rule)).await
 }
 
@@ -7403,6 +7757,33 @@ async fn reset_folder_sort(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<DirectorySortMutationResult>> {
     write_directory_sort(state, DirectoryTarget::Folder(id), None).await
+}
+
+async fn reorder_folder_children(
+    State(state): State<AppState>,
+    Path(folder_id): Path<i64>,
+    body: Result<Json<ReorderFolderChildrenRequest>, JsonRejection>,
+) -> ApiResult<Json<DirectorySortMutationResult>> {
+    let Json(input) =
+        body.map_err(|_| CoreError::bad_request("invalid folder reorder payload".into()))?;
+    let result = state
+        .writer()
+        .expect("active library writer")
+        .write_authoritative(move |database| {
+            Ok(database.reorder_folder_children(
+                folder_id,
+                input.moved_folder_id,
+                input.anchor_folder_id,
+                input.placement,
+            ))
+        })
+        .await?
+        .map_err(|error| match error {
+            FolderReorderError::NotFound(message) => CoreError::not_found(message),
+            FolderReorderError::Invalid(message) => CoreError::bad_request(message),
+            FolderReorderError::Other(err) => CoreError::from(err),
+        })?;
+    Ok(Json(result))
 }
 
 async fn update_folder_appearance(
@@ -7523,6 +7904,16 @@ async fn list_media(
     }))
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaDetailsResponse {
+    file_id: i64,
+    created_at: Option<i64>,
+    exif: Option<crate::decode::exif::ExifSummary>,
+    video_info: Option<crate::decode::video::VideoDetailsSummary>,
+    audio_info: Option<crate::decode::video::AudioDetailsSummary>,
+}
+
 async fn get_media(
     State(state): State<AppState>,
     Path(file_id): Path<i64>,
@@ -7534,6 +7925,75 @@ async fn get_media(
     })
     .await?;
     Ok(Json(item))
+}
+
+async fn get_media_details(
+    State(state): State<AppState>,
+    Path(file_id): Path<i64>,
+) -> ApiResult<Json<MediaDetailsResponse>> {
+    let (file, resolved) = run_read_database(state.clone(), move |database| {
+        let file = database
+            .get_media(file_id)?
+            .ok_or_else(|| CoreError::not_found(format!("media item not found: {file_id}")))?;
+        let resolved = database.resolve_file_source_path_with_root_token(file_id)?;
+        if let Some((_, Some(token))) = &resolved {
+            database.require_sync_root_binding_token(token)?;
+        }
+        Ok((file, resolved))
+    })
+    .await?;
+    let Some((path, token)) = resolved else {
+        return Ok(Json(MediaDetailsResponse {
+            file_id,
+            created_at: None,
+            exif: None,
+            video_info: None,
+            audio_info: None,
+        }));
+    };
+    if let Some(token) = &token {
+        state.require_current_root_token(token)?;
+    }
+    let is_image = file.kind.as_deref() == Some("image");
+    let is_video = file.kind.as_deref() == Some("video");
+    let ext = file.ext.to_ascii_lowercase();
+    let is_audio = file.kind.as_deref() == Some("audio")
+        || (!is_image && !is_video && crate::decode::formats::is_audio_extension(&ext));
+    let (created_at, exif, video_info, audio_info) = tokio::task::spawn_blocking(move || {
+        let created_at = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.created().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs() as i64);
+        let exif = if is_image {
+            crate::decode::exif::read_exif_summary(&path, &ext)
+        } else {
+            None
+        };
+        let video_info = if is_video {
+            crate::decode::video::probe_video_details(&path, Duration::from_secs(3))
+        } else {
+            None
+        };
+        let audio_info = if is_audio {
+            crate::decode::video::probe_audio_details(&path, Duration::from_secs(3))
+        } else {
+            None
+        };
+        (created_at, exif, video_info, audio_info)
+    })
+    .await
+    .map_err(|_| CoreError::internal("failed to read media details".to_string()))?;
+    if let Some(token) = &token {
+        state.require_current_root_token(token)?;
+    }
+    Ok(Json(MediaDetailsResponse {
+        file_id,
+        created_at,
+        exif,
+        video_info,
+        audio_info,
+    }))
 }
 
 async fn get_media_position(
@@ -7721,7 +8181,12 @@ async fn get_thumbnail_responses(
         if let Some((id, attempt, task_priority)) = snapshot.pending_wakeup() {
             enqueue_thumbnail_task_wakeup(&state, id, attempt, task_priority, true).await?;
         }
-        items.push(thumbnail_response(snapshot.thumbnail, snapshot.blob));
+        items.push(thumbnail_response(
+            snapshot.thumbnail,
+            snapshot.blob,
+            snapshot.source_width,
+            snapshot.source_height,
+        ));
     }
     if let Some((receiver, deadline)) = changes {
         let ids = first_ready_batch(&items, receiver, deadline).await;
@@ -7736,7 +8201,12 @@ async fn get_thumbnail_responses(
                 .collect();
             for item in &mut items {
                 if let Some(snapshot) = by_file.remove(&item.file_id) {
-                    *item = thumbnail_response(snapshot.thumbnail, snapshot.blob);
+                    *item = thumbnail_response(
+                        snapshot.thumbnail,
+                        snapshot.blob,
+                        snapshot.source_width,
+                        snapshot.source_height,
+                    );
                 }
             }
         }
@@ -8239,6 +8709,313 @@ async fn get_text_preview(
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         Json(response),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SaveTextPreviewRequest {
+    text: String,
+    expected_content_version: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveTextPreviewResponse {
+    media: MediaRecord,
+    preview: crate::decode::text::TextPreviewResponse,
+}
+
+async fn save_text_preview(
+    State(state): State<AppState>,
+    Path(file_id): Path<i64>,
+    Json(payload): Json<SaveTextPreviewRequest>,
+) -> ApiResult<impl IntoResponse> {
+    use axum::http::header;
+    if payload.expected_content_version.trim().is_empty() {
+        return Err(CoreError::bad_request(
+            "expectedContentVersion must not be empty".into(),
+        ));
+    }
+    let expected_version = payload.expected_content_version.clone();
+    let (path, token) = run_read_database(state.clone(), move |db| {
+        let file = db
+            .get_media(file_id)?
+            .ok_or_else(|| CoreError::not_found("File unavailable".into()))?;
+        if file.kind.is_some() || !crate::decode::text::supported(&file.name, &file.ext) {
+            return Err(unsupported_text());
+        }
+        if file.content_version != expected_version {
+            return Err(CoreError::coded(
+                StatusCode::CONFLICT,
+                "content_version_mismatch",
+                "File changed since it was loaded".into(),
+            ));
+        }
+        let root = db
+            .get_root(file.root_id)?
+            .ok_or_else(|| CoreError::not_found("File unavailable".into()))?;
+        let (path, token) = db
+            .resolve_file_source_path_with_root_token(file_id)?
+            .ok_or_else(|| CoreError::not_found("File unavailable".into()))?;
+        if db.is_owned_collection_path(std::path::Path::new(&root.path), &path)? {
+            return Err(CoreError::not_found("File unavailable".into()));
+        }
+        if let Some(token) = &token {
+            db.require_sync_root_binding_token(token)?;
+        }
+        Ok((path, token))
+    })
+    .await?;
+    if let Some(token) = &token {
+        state.require_current_root_token(token)?;
+    }
+    let write_path = path.clone();
+    let text = payload.text;
+    let saved =
+        tokio::task::spawn_blocking(move || crate::decode::text::save_atomic(&write_path, &text))
+            .await
+            .map_err(|_| CoreError::internal("Document save failed".into()))?
+            .map_err(|error| match error {
+                crate::decode::text::TextSaveError::TooLarge => CoreError::coded(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "text_preview_too_large",
+                    "Text file exceeds the 512 KiB editing limit".into(),
+                ),
+                crate::decode::text::TextSaveError::UnsupportedOriginal => unsupported_text(),
+                crate::decode::text::TextSaveError::InvalidText => {
+                    CoreError::bad_request("Text contains disallowed control characters".into())
+                }
+                crate::decode::text::TextSaveError::Conflict => CoreError::coded(
+                    StatusCode::CONFLICT,
+                    "content_version_mismatch",
+                    "File changed on disk while saving".into(),
+                ),
+                crate::decode::text::TextSaveError::Locked => CoreError::coded(
+                    StatusCode::CONFLICT,
+                    "file_locked",
+                    "File is locked or read-only".into(),
+                ),
+                crate::decode::text::TextSaveError::NotFound => {
+                    CoreError::not_found("Document unavailable".into())
+                }
+                crate::decode::text::TextSaveError::Io(error) => {
+                    tracing::warn!(%error, "Failed to save text preview");
+                    CoreError::internal("Document save failed".into())
+                }
+            })?;
+    if let Some(token) = &token {
+        state.require_current_root_token(token)?;
+    }
+    let crate::decode::text::SavedTextFile {
+        preview,
+        size,
+        mtime,
+        ctime,
+        file_key,
+        fingerprint,
+    } = saved;
+    let db_path = path.clone();
+    let media = run_authoritative_database(state, move |db| {
+        db.record_updated_text_file(
+            file_id,
+            size,
+            mtime,
+            ctime,
+            &file_key,
+            &fingerprint,
+            &db_path,
+        )?
+        .ok_or_else(|| CoreError::not_found("File unavailable".into()))
+    })
+    .await?;
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(SaveTextPreviewResponse { media, preview }),
+    ))
+}
+
+async fn transform_image(
+    State(state): State<AppState>,
+    Path(file_id): Path<i64>,
+    payload: Result<Json<TransformImageRequestBody>, JsonRejection>,
+) -> ApiResult<impl IntoResponse> {
+    use axum::http::header;
+    let Json(payload) = payload.map_err(|_| {
+        CoreError::coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_transform",
+            "Invalid image transform request payload".into(),
+        )
+    })?;
+    let spec = crate::decode::image_transform::TransformSpec {
+        rotation: payload.rotation,
+        flip_horizontal: payload.flip_horizontal,
+        flip_vertical: payload.flip_vertical,
+    };
+    spec.validate().map_err(|_| {
+        CoreError::coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_transform",
+            "rotation must be one of 0, 90, 180, or 270".into(),
+        )
+    })?;
+    let expected_version = match payload.expected_content_version {
+        Some(value) if value.trim().is_empty() => {
+            return Err(CoreError::bad_request(
+                "expectedContentVersion must not be empty when provided".into(),
+            ));
+        }
+        other => other,
+    };
+
+    let (file, path, token) = run_read_database(state.clone(), move |db| {
+        let file = db
+            .get_media(file_id)?
+            .ok_or_else(|| CoreError::not_found("File unavailable".into()))?;
+        if file.kind.as_deref() != Some("image")
+            || !crate::decode::image_transform::supports_extension(&file.ext)
+        {
+            return Err(CoreError::coded(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_image_format",
+                "Image format does not support in-place transform save".into(),
+            ));
+        }
+        if let Some(expected) = expected_version.as_deref() {
+            if file.content_version != expected {
+                return Err(CoreError::coded(
+                    StatusCode::CONFLICT,
+                    "content_conflict",
+                    "File changed since it was loaded".into(),
+                ));
+            }
+        }
+        let root = db
+            .get_root(file.root_id)?
+            .ok_or_else(|| CoreError::not_found("File unavailable".into()))?;
+        let (path, token) = db
+            .resolve_file_source_path_with_root_token(file_id)?
+            .ok_or_else(|| CoreError::not_found("File unavailable".into()))?;
+        if db.is_owned_collection_path(std::path::Path::new(&root.path), &path)? {
+            return Err(CoreError::not_found("File unavailable".into()));
+        }
+        if let Some(token) = &token {
+            db.require_sync_root_binding_token(token)?;
+        }
+        Ok((file, path, token))
+    })
+    .await?;
+
+    if spec.is_identity() {
+        return Ok((
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            Json(file),
+        ));
+    }
+
+    if let Some(token) = &token {
+        state.require_current_root_token(token)?;
+    }
+
+    let write_path = path.clone();
+    let ext = file.ext.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        crate::decode::image_transform::transform_and_save_atomic(&write_path, &ext, spec)
+    })
+    .await
+    .map_err(|_| CoreError::internal("Image transform failed".into()))?
+    .map_err(|error| match error {
+        crate::decode::image_transform::ImageTransformError::InvalidTransform => CoreError::coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_transform",
+            "rotation must be one of 0, 90, 180, or 270".into(),
+        ),
+        crate::decode::image_transform::ImageTransformError::UnsupportedFormat => CoreError::coded(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_image_format",
+            "Image format does not support in-place transform save".into(),
+        ),
+        crate::decode::image_transform::ImageTransformError::AnimatedUnsupported => {
+            CoreError::coded(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "animated_image_unsupported",
+                "Animated or multi-page images cannot be transformed in place".into(),
+            )
+        }
+        crate::decode::image_transform::ImageTransformError::TooLarge => CoreError::coded(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "image_too_large",
+            "Image exceeds the in-place transform size or pixel budget".into(),
+        ),
+        crate::decode::image_transform::ImageTransformError::Conflict => CoreError::coded(
+            StatusCode::CONFLICT,
+            "content_conflict",
+            "File changed on disk while saving".into(),
+        ),
+        crate::decode::image_transform::ImageTransformError::Locked => CoreError::coded(
+            StatusCode::CONFLICT,
+            "file_locked",
+            "File is locked or read-only".into(),
+        ),
+        crate::decode::image_transform::ImageTransformError::NotFound => {
+            CoreError::not_found("File unavailable".into())
+        }
+        crate::decode::image_transform::ImageTransformError::DecodeFailed(detail) => {
+            CoreError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "image_decode_failed",
+                format!("Failed to decode image: {detail}"),
+            )
+        }
+        crate::decode::image_transform::ImageTransformError::Io(error) => {
+            tracing::warn!(%error, "Failed to save transformed image");
+            CoreError::internal("Image transform save failed".into())
+        }
+    })?;
+
+    if let Some(token) = &token {
+        state.require_current_root_token(token)?;
+    }
+
+    let crate::decode::image_transform::SavedImageFile {
+        width,
+        height,
+        size,
+        mtime,
+        ctime,
+        file_key,
+        fingerprint,
+    } = saved;
+    let db_path = path.clone();
+    let media = run_authoritative_database(state, move |db| {
+        db.record_updated_image_file(
+            file_id,
+            width,
+            height,
+            size,
+            mtime,
+            ctime,
+            &file_key,
+            &fingerprint,
+            &db_path,
+        )?
+        .ok_or_else(|| CoreError::not_found("File unavailable".into()))
+    })
+    .await?;
+
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(media),
     ))
 }
 
@@ -10726,6 +11503,61 @@ async fn remove_file_tag(
     Ok(Json(FileTagsResponse { file_id, tag_ids }))
 }
 
+async fn get_folder_details(
+    State(state): State<AppState>,
+    Path(folder_id): Path<i64>,
+) -> ApiResult<Json<FolderDetailsResponse>> {
+    let record = run_read_database(state, move |database| {
+        database
+            .get_folder_details(folder_id)?
+            .ok_or_else(|| CoreError::not_found(format!("folder not found: {folder_id}")))
+    })
+    .await?;
+    Ok(Json(record))
+}
+
+async fn get_folder_metadata(
+    State(state): State<AppState>,
+    Path(folder_id): Path<i64>,
+) -> ApiResult<Json<FolderMetadataRecord>> {
+    let record = run_read_database(state, move |database| {
+        database
+            .get_folder_metadata(folder_id)?
+            .ok_or_else(|| CoreError::not_found(format!("folder not found: {folder_id}")))
+    })
+    .await?;
+    Ok(Json(record))
+}
+
+async fn update_folder_metadata(
+    State(state): State<AppState>,
+    Path(folder_id): Path<i64>,
+    Json(payload): Json<serde_json::Value>,
+) -> ApiResult<Json<FolderMetadataRecord>> {
+    let patch = parse_user_metadata_patch(&payload)?;
+    let record = run_authoritative_database(state, move |database| {
+        database
+            .upsert_folder_metadata_partial(folder_id, patch)
+            .map_err(map_metadata_error)
+    })
+    .await?;
+    Ok(Json(record))
+}
+
+async fn set_folder_tags(
+    State(state): State<AppState>,
+    Path(folder_id): Path<i64>,
+    Json(payload): Json<SetFileTagsRequestBody>,
+) -> ApiResult<Json<FolderTagsResponse>> {
+    let tag_ids = run_authoritative_database(state, move |database| {
+        database
+            .set_folder_tags(folder_id, &payload.tag_ids)
+            .map_err(map_tag_error)
+    })
+    .await?;
+    Ok(Json(FolderTagsResponse { folder_id, tag_ids }))
+}
+
 fn file_filters(query: &SearchMediaQuery) -> ApiResult<crate::db::FileFilters> {
     if query.file_group.len() > 8
         || query.extension.len() > 128
@@ -10770,7 +11602,15 @@ async fn search_media(
     State(state): State<AppState>,
     ExtraQuery(query): ExtraQuery<SearchMediaQuery>,
 ) -> ApiResult<Json<ListResponse<MediaRecord>>> {
-    let sort = parse_search_sort(query.sort.as_deref())?.to_string();
+    let has_text_query = query
+        .q
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let sort = match query.sort.as_deref() {
+        Some(value) => parse_search_sort(Some(value))?.to_string(),
+        None if has_text_query => "relevance".to_string(),
+        None => "mtime_desc".to_string(),
+    };
     let kind = parse_media_kind(query.kind.as_deref())?.map(str::to_string);
     if let Some(min_rating) = query.min_rating {
         if !(1..=5).contains(&min_rating) {
@@ -10841,6 +11681,8 @@ fn accepted() -> AcceptedResponse {
 fn thumbnail_response(
     thumbnail: ThumbnailRecord,
     blob: Option<ThumbBlobMetadata>,
+    source_width: Option<i64>,
+    source_height: Option<i64>,
 ) -> ThumbnailResponse {
     let ready_blob = if thumbnail.state.as_str() == "ready" {
         blob.as_ref()
@@ -10886,6 +11728,8 @@ fn thumbnail_response(
         output_format,
         width,
         height,
+        source_width,
+        source_height,
         byte_size,
         served_by,
         asset,
@@ -11128,7 +11972,7 @@ fn map_tag_error(error: TagError) -> CoreError {
         TagError::UnknownTagId(tag_id) => CoreError::not_found(format!("tag not found: {tag_id}")),
         TagError::Other(error) => {
             let message = error.to_string();
-            if message.contains("media item not found") {
+            if message.contains("media item not found") || message.contains("folder not found") {
                 CoreError::not_found(message)
             } else {
                 error.into()
@@ -11139,8 +11983,11 @@ fn map_tag_error(error: TagError) -> CoreError {
 
 fn map_metadata_error(error: anyhow::Error) -> CoreError {
     let message = error.to_string();
-    if message.contains("media item not found") {
+    if message.contains("media item not found") || message.contains("folder not found") {
         return CoreError::not_found(message);
+    }
+    if message.contains("invalid metadata links") {
+        return CoreError::bad_request(message);
     }
     error.into()
 }
@@ -11198,11 +12045,6 @@ fn parse_user_metadata_patch(value: &serde_json::Value) -> ApiResult<UserMetadat
                 .ok_or_else(|| CoreError::bad_request("note must be a string or null".to_string()))?
                 .trim()
                 .to_string();
-            if note.chars().count() > 2048 {
-                return Err(CoreError::bad_request(
-                    "note must be 2048 characters or fewer".to_string(),
-                ));
-            }
             if note.is_empty() {
                 None
             } else {
@@ -11210,6 +12052,58 @@ fn parse_user_metadata_patch(value: &serde_json::Value) -> ApiResult<UserMetadat
             }
         };
         patch.note = Some(note);
+    }
+
+    if let Some(links_value) = object.get("links") {
+        let links = if links_value.is_null() {
+            Vec::new()
+        } else {
+            let items = links_value.as_array().ok_or_else(|| {
+                CoreError::bad_request("links must be an array or null".to_string())
+            })?;
+            if items.len() > crate::db::MAX_MEDIA_LINKS {
+                return Err(CoreError::bad_request(format!(
+                    "links must contain {} items or fewer",
+                    crate::db::MAX_MEDIA_LINKS
+                )));
+            }
+            let mut raw_links = Vec::with_capacity(items.len());
+            for item in items {
+                let entry = item.as_object().ok_or_else(|| {
+                    CoreError::bad_request("each link must be an object".to_string())
+                })?;
+                if entry.keys().any(|key| key != "url" && key != "label") {
+                    return Err(CoreError::bad_request(
+                        "link objects may only contain url and label".to_string(),
+                    ));
+                }
+                let url = entry
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        CoreError::bad_request("each link must include a string url".to_string())
+                    })?
+                    .to_string();
+                let label = match entry.get("label") {
+                    None => None,
+                    Some(value) if value.is_null() => None,
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .ok_or_else(|| {
+                                CoreError::bad_request(
+                                    "link label must be a string or null".to_string(),
+                                )
+                            })?
+                            .to_string(),
+                    ),
+                };
+                raw_links.push(crate::db::MediaLinkRecord { url, label });
+            }
+            crate::db::validate_and_normalize_media_links(raw_links)
+                .map_err(CoreError::bad_request)?
+        };
+        patch.links = Some(links);
     }
 
     Ok(patch)
@@ -11863,6 +12757,10 @@ mod tests {
             ));
             let state = AppState {
                 playback_sessions: Arc::new(Default::default()),
+                manga_translator: Arc::new(crate::manga_translator::MangaTranslatorService::new(
+                    base.join("manga-translator"),
+                    None,
+                )),
                 active,
                 request_gate,
                 plugin_ui_gate: Arc::new(tokio::sync::RwLock::new(())),
@@ -13246,6 +14144,172 @@ mod tests {
                 assert_eq!(body["truncated"], false);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn save_text_preview_persists_edits_preserves_encoding_and_checks_version() {
+        let root = tempfile::tempdir().unwrap();
+        let mut database = test_database();
+        let root_id = database
+            .add_root(NewRoot {
+                path: root.path().to_string_lossy().into_owned(),
+                display_name: "Editable Documents".into(),
+            })
+            .unwrap();
+        database
+            .connection_for_fsops()
+            .execute(
+                "UPDATE roots SET file_collection_version=1 WHERE id=?1",
+                [root_id],
+            )
+            .unwrap();
+        fs::write(root.path().join("empty.txt"), b"").unwrap();
+        fs::write(root.path().join("bom.txt"), [0xEF, 0xBB, 0xBF, b'h', b'i']).unwrap();
+        fs::write(root.path().join("bin.bin"), b"raw").unwrap();
+        let record = database.get_root(root_id).unwrap().unwrap();
+        crate::scan::scan_root(&mut database, &record).unwrap();
+
+        let id_for = |name: &str| {
+            database
+                .connection_for_fsops()
+                .query_row("SELECT id FROM files WHERE name=?1", [name], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        let empty_id = id_for("empty.txt");
+        let bom_id = id_for("bom.txt");
+        let bin_id = id_for("bin.bin");
+        let empty_version = database
+            .get_media(empty_id)
+            .unwrap()
+            .unwrap()
+            .content_version;
+        let bom_version = database.get_media(bom_id).unwrap().unwrap().content_version;
+        let bin_version = database.get_media(bin_id).unwrap().unwrap().content_version;
+
+        let app = router(AppState::new(database));
+
+        // 1. Save into an empty 0-byte text file.
+        let save_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/media/{empty_id}/text-preview"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "text": "第一行\n第二行",
+                            "expectedContentVersion": empty_version
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_empty.status(), StatusCode::OK);
+        let saved_empty_body = response_json(save_empty).await;
+        assert_eq!(saved_empty_body["preview"]["text"], "第一行\n第二行");
+        assert_eq!(saved_empty_body["preview"]["encoding"], "UTF-8");
+        assert!(saved_empty_body["media"]["size"].as_i64().unwrap() > 0);
+        let new_empty_version = saved_empty_body["media"]["contentVersion"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(new_empty_version, empty_version);
+        assert_eq!(
+            fs::read_to_string(root.path().join("empty.txt")).unwrap(),
+            "第一行\n第二行"
+        );
+
+        // 2. Stale expectedContentVersion returns 409 Conflict.
+        let stale = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/media/{empty_id}/text-preview"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "text": "stale",
+                            "expectedContentVersion": empty_version
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+        // 3. Preserve UTF-8 BOM on save.
+        let save_bom = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/media/{bom_id}/text-preview"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "text": "保留BOM",
+                            "expectedContentVersion": bom_version
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_bom.status(), StatusCode::OK);
+        let bom_bytes = fs::read(root.path().join("bom.txt")).unwrap();
+        assert!(bom_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(&bom_bytes[3..], "保留BOM".as_bytes());
+
+        // 4. Reject >512 KiB payload with 413.
+        let too_large = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/media/{empty_id}/text-preview"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "text": "x".repeat(crate::decode::text::BYTE_LIMIT + 1),
+                            "expectedContentVersion": new_empty_version
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 5. Reject unsupported file with 415.
+        let unsupported = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/media/{bin_id}/text-preview"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "text": "hello",
+                            "expectedContentVersion": bin_version
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
     #[tokio::test]
@@ -15221,6 +16285,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn thumbnail_route_reports_original_source_dimensions_separately_from_thumbnail_size() {
+        let database = test_database();
+        let file_id = seed_media_file(&database);
+        let request = database
+            .request_thumbnail_task(
+                file_id,
+                crate::thumbnails::GRID_320_PROFILE,
+                ThumbnailTaskPriority::Visible,
+            )
+            .expect("request thumbnail task");
+        let task_id = request.task_id.expect("thumbnail task id");
+        let attempt_generation = database
+            .current_task_attempt_generation(task_id)
+            .expect("read task attempt");
+        let source_fingerprint = database
+            .get_thumbnail_source(file_id)
+            .expect("get source")
+            .expect("source exists")
+            .source_fingerprint(crate::thumbnails::GRID_320_PROFILE);
+        database
+            .mark_thumbnail_task_running_for_attempt(
+                task_id,
+                attempt_generation,
+                &source_fingerprint,
+            )
+            .expect("mark thumbnail task running");
+        let published = database
+            .publish_thumbnail_and_succeed_task_if_source_fingerprint_and_task_attempt_current(
+                crate::db::ThumbnailStateUpsert {
+                    file_id,
+                    profile: crate::thumbnails::GRID_320_PROFILE.to_string(),
+                    state: "ready".to_string(),
+                    cache_key: None,
+                    width: Some(320),
+                    height: Some(468),
+                    byte_size: Some(2048),
+                    error: None,
+                    source_fingerprint: Some(source_fingerprint.clone()),
+                },
+                crate::db::ThumbBlobRecord {
+                    file_id,
+                    profile: crate::thumbnails::GRID_320_PROFILE.to_string(),
+                    data: b"RIFF\x08\0\0\0WEBPblob".to_vec(),
+                    width: 320,
+                    height: 468,
+                    byte_size: 2048,
+                    output_format: crate::thumbnails::GENERATED_FORMAT.to_string(),
+                    created_at: 1,
+                    updated_at: 2,
+                },
+                Some((832, 1216)),
+                &source_fingerprint,
+                task_id,
+                attempt_generation,
+            )
+            .expect("persist ready thumbnail and source dimensions");
+        assert!(published);
+        let app = router(AppState::new(database));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/media/{file_id}/thumbnail?target=grid_320"))
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("get thumbnail state");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["width"], 320);
+        assert_eq!(body["height"], 468);
+        assert_eq!(body["sourceWidth"], 832);
+        assert_eq!(body["sourceHeight"], 1216);
+    }
+
+    #[tokio::test]
     async fn thumbnail_route_handles_queued_failed_bad_profile_and_missing_media() {
         let db_dir = unique_temp_dir();
         fs::create_dir_all(&db_dir).expect("create db dir");
@@ -16540,11 +17683,11 @@ mod tests {
                     .iter()
                     .map(|folder| folder.name.as_str())
                     .collect::<Vec<_>>(),
-                ["a", "b", "c"],
+                ["c", "b", "a"],
                 "real scan must retain the physical paging fixture"
             );
             assert_eq!(
-                folders[2].id, child,
+                folders[0].id, child,
                 "scan must preserve the fixture identity"
             );
             Ok(())
@@ -16672,7 +17815,7 @@ mod tests {
         assert_eq!(reset.status(), StatusCode::OK);
         assert_eq!(
             response_json(reset).await["state"]["effectiveOrder"],
-            "name_asc"
+            "name_desc"
         );
         let sentinel_write = app
             .clone()
@@ -16698,8 +17841,8 @@ mod tests {
         assert_eq!(page.status(), StatusCode::OK);
         let page = response_json(page).await;
         assert_eq!(page["items"].as_array().unwrap().len(), 1);
-        assert_eq!(page["items"][0]["name"], "a");
-        assert_eq!(page["sortState"]["effectiveOrder"], "name_asc");
+        assert_eq!(page["items"][0]["name"], "c");
+        assert_eq!(page["sortState"]["effectiveOrder"], "name_desc");
         let cursor = page["nextCursor"].as_str().unwrap();
         let invalid = app
             .clone()
@@ -17444,7 +18587,7 @@ mod tests {
                     plugin_id: "com.mangoo.read-fixture",
                     version: "1.0.0",
                     manifest_json: "{}",
-                    entry_relative_path: "fake-provider",
+                    entry_relative_path: "test-provider",
                     entry_sha256: &[0; 32],
                     install_root: &base,
                     trust_policy_id: "test",
@@ -18843,6 +19986,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn user_metadata_links_endpoint_validates_normalizes_and_persists() {
+        let database = test_database();
+        let file_id = seed_media_file(&database);
+        let app = router(AppState::new(database));
+
+        let saved = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/media/{file_id}/metadata"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "links": [
+                                { "url": "  https://example.com/a  ", "label": "  Source  " },
+                                { "url": "https://example.com/a", "label": "Duplicate" },
+                                { "url": "http://example.org/b", "label": "   " }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build links request"),
+            )
+            .await
+            .expect("save links");
+        assert_eq!(saved.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(saved.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            body["links"],
+            serde_json::json!([
+                { "url": "https://example.com/a", "label": "Source" },
+                { "url": "http://example.org/b" }
+            ])
+        );
+
+        for bad_url in [
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "data:text/html,<script>",
+            "ftp://example.com/file",
+            "not-a-url",
+        ] {
+            let rejected = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(format!("/api/media/{file_id}/metadata"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "links": [{ "url": bad_url }] }).to_string(),
+                        ))
+                        .expect("build bad link request"),
+                )
+                .await
+                .expect("reject bad link");
+            assert_eq!(
+                rejected.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_url}"
+            );
+        }
+
+        let too_many: Vec<serde_json::Value> = (0..21)
+            .map(|i| serde_json::json!({ "url": format!("https://example.com/{i}") }))
+            .collect();
+        let rejected_many = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/media/{file_id}/metadata"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "links": too_many }).to_string(),
+                    ))
+                    .expect("build too many links request"),
+            )
+            .await
+            .expect("reject too many links");
+        assert_eq!(rejected_many.status(), StatusCode::BAD_REQUEST);
+
+        let cleared = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/media/{file_id}/metadata"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "links": null }).to_string()))
+                    .expect("build clear links request"),
+            )
+            .await
+            .expect("clear links");
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let cleared_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(cleared.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(cleared_body["links"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
     async fn add_file_tag_returns_404_for_unknown_tag_and_200_for_existing() {
         let database = test_database();
         let file_id = seed_media_file(&database);
@@ -18935,6 +20182,7 @@ mod tests {
                     rating: Some(Some(5)),
                     favorite: None,
                     note: None,
+                    links: None,
                 },
             )
             .expect("rate bar image");
@@ -18945,6 +20193,7 @@ mod tests {
                     rating: Some(Some(2)),
                     favorite: None,
                     note: None,
+                    links: None,
                 },
             )
             .expect("rate foo image");
@@ -20667,13 +21916,51 @@ mod tests {
         assert_eq!(body["code"], "plugin_not_found");
     }
 
+    fn in_memory_host_state(registry_path: PathBuf, libraries_dir: PathBuf) -> AppState {
+        use crate::library_manager::{ActiveSnapshot, LibraryManager};
+        use std::sync::RwLock;
+        let registry = Arc::new(crate::host_registry::HostRegistry::open(registry_path).unwrap());
+        let active = Arc::new(RwLock::new(ActiveSnapshot {
+            library_uuid: None,
+            context_revision: 0,
+            runtime_generation: 0,
+            runtime: None,
+        }));
+        let request_gate = Arc::new(tokio::sync::RwLock::new(()));
+        let secret_store: Option<Arc<dyn crate::plugins::secret_store::SecretStore>> = Some(
+            Arc::new(crate::plugins::secret_store::MemorySecretStore::default()),
+        );
+        let manager = Arc::new(LibraryManager::new(
+            registry,
+            libraries_dir.clone(),
+            libraries_dir.join("bundled"),
+            secret_store.clone(),
+            active.clone(),
+            request_gate.clone(),
+        ));
+        AppState {
+            playback_sessions: Arc::new(Default::default()),
+            manga_translator: Arc::new(crate::manga_translator::MangaTranslatorService::new(
+                libraries_dir.join("manga-translator"),
+                secret_store.clone(),
+            )),
+            active,
+            request_gate,
+            plugin_ui_gate: Arc::new(tokio::sync::RwLock::new(())),
+            library_manager: Some(manager),
+            plugin_auth_flows: Arc::new(Default::default()),
+            plugin_auth_workers: Arc::new(Default::default()),
+            plugin_auth_begin_gate: Arc::new(Default::default()),
+            secret_store,
+            notification_outbox_test_probe: None,
+        }
+    }
+
     #[tokio::test]
     async fn generic_host_callback_claims_current_flow_and_rejects_cancel_epoch_replay() {
         let base = unique_temp_dir();
         std::fs::create_dir_all(&base).unwrap();
-        let state = AppState::new_host(base.join("host.sqlite"), base.join("libraries"))
-            .await
-            .unwrap();
+        let state = in_memory_host_state(base.join("host.sqlite"), base.join("libraries"));
         let manager = state.library_manager.clone().unwrap();
         let registry = manager.host_registry();
         let id = "com.mangoo.callback-fixture";
@@ -20681,9 +21968,7 @@ mod tests {
             .register_bundled_plugin(crate::host_registry::RegisterBundledPlugin {
                 plugin_id: id,
                 version: "1.0.0",
-                manifest_json: include_str!(
-                    "../../../../bundled-plugins/com.mangoo.fake-sync/plugin.template.json"
-                ),
+                manifest_json: crate::plugins::contributions::TEST_CONFIGURABLE_SYNC_MANIFEST,
                 entry_relative_path: "fixture",
                 entry_sha256: &[0; 32],
                 install_root: &base,
@@ -20823,6 +22108,12 @@ mod tests {
         use std::{sync::RwLock, time::Duration};
         let base = unique_temp_dir();
         std::fs::create_dir_all(&base).unwrap();
+        let sync_a = base.join("sync-a");
+        let sync_b = base.join("sync-b");
+        std::fs::create_dir_all(&sync_a).unwrap();
+        std::fs::create_dir_all(&sync_b).unwrap();
+        let sync_a_str = sync_a.to_string_lossy().into_owned();
+        let sync_b_str = sync_b.to_string_lossy().into_owned();
         let bundled = std::env::current_exe()
             .unwrap()
             .parent()
@@ -20832,7 +22123,7 @@ mod tests {
             .join("bundled-plugins")
             .canonicalize()
             .unwrap();
-        let id = "com.mangoo.fake-sync";
+        let id = "com.mangoo.syncthing";
         let account = "generic-account";
         let manifest =
             crate::plugins::parse_manifest(&bundled.join(id).join("plugin.json")).unwrap();
@@ -20859,8 +22150,25 @@ mod tests {
             })
             .unwrap();
         registry.set_plugin_grants(id, &permissions, true).unwrap();
+        let initial_config = registry.plugin_configuration(id).unwrap();
+        let initial_plan = registry
+            .plan_plugin_configuration(
+                id,
+                &std::collections::BTreeMap::from([("folder".into(), Some(sync_a_str.clone()))]),
+                initial_config.revision,
+            )
+            .unwrap();
         registry
-            .upsert_plugin_account(account, id, Some("Fixture account"), "signed-out")
+            .commit_plugin_configuration(
+                id,
+                &initial_plan.plan_uuid,
+                initial_plan.expected_revision,
+                true,
+            )
+            .unwrap();
+        registry.finish_plugin_configuration_stop(id).unwrap();
+        registry
+            .upsert_plugin_account(account, id, Some("Syncthing account"), "authenticated")
             .unwrap();
         registry.set_plugin_intent(id, true, true).unwrap();
         let active = Arc::new(RwLock::new(ActiveSnapshot {
@@ -20883,6 +22191,10 @@ mod tests {
         ));
         let state = AppState {
             playback_sessions: Arc::new(Default::default()),
+            manga_translator: Arc::new(crate::manga_translator::MangaTranslatorService::new(
+                base.join("manga-translator"),
+                secret_store.clone(),
+            )),
             active,
             request_gate,
             plugin_ui_gate: Arc::new(tokio::sync::RwLock::new(())),
@@ -20935,22 +22247,109 @@ mod tests {
         let configuration = response_json(
             json_request(
                 &app,
-                "/api/plugins/com.mangoo.fake-sync/configuration",
+                "/api/plugins/com.mangoo.syncthing/configuration",
                 Method::GET,
                 serde_json::json!({}),
             )
             .await,
         )
         .await;
-        assert_eq!(configuration["values"]["workspace"], "fixture");
-        let plan=response_json(json_request(&app,"/api/plugins/com.mangoo.fake-sync/configuration/plan",Method::POST,serde_json::json!({"values":{"workspace":"next"},"expectedRevision":configuration["revision"]})).await).await;
-        let response=json_request(&app,"/api/plugins/com.mangoo.fake-sync/configuration",Method::PUT,serde_json::json!({"planUuid":plan["planUuid"],"expectedRevision":plan["expectedRevision"],"confirmed":true})).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response_json(response).await["values"]["workspace"], "next");
-        let restarted = session(&registry, id, Some(&original)).await;
+        assert_eq!(configuration["values"]["folder"], sync_a_str);
+        let plan = response_json(
+            json_request(
+                &app,
+                "/api/plugins/com.mangoo.syncthing/configuration/plan",
+                Method::POST,
+                serde_json::json!({"values":{"folder":sync_b_str},"expectedRevision":configuration["revision"]}),
+            )
+            .await,
+        )
+        .await;
         let response = json_request(
             &app,
-            "/api/plugins/com.mangoo.fake-sync/auth/begin",
+            "/api/plugins/com.mangoo.syncthing/configuration",
+            Method::PUT,
+            serde_json::json!({"planUuid":plan["planUuid"],"expectedRevision":plan["expectedRevision"],"confirmed":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["values"]["folder"],
+            sync_b_str
+        );
+        let restarted = session(&registry, id, Some(&original)).await;
+        assert_ne!(restarted, original);
+        let response = json_request(
+            &app,
+            "/api/plugins/com.mangoo.syncthing/external-link",
+            Method::POST,
+            serde_json::json!({"kind":"help","id":"guide"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["url"],
+            "https://docs.syncthing.net/intro/getting-started.html"
+        );
+        let response = json_request(
+            &app,
+            "/api/plugins/com.mangoo.syncthing/external-link",
+            Method::POST,
+            serde_json::json!({"kind":"help","id":"guide","url":"https://arbitrary.example.test/"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let response = json_request(
+            &app,
+            "/api/plugins/com.mangoo.syncthing/disable",
+            Method::POST,
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!registry.host_plugin(id).unwrap().unwrap().enabled_intent);
+        manager.shutdown_sync_coordinator().await.unwrap();
+        drop(manager);
+        drop(registry);
+
+        let auth_state =
+            in_memory_host_state(base.join("auth-host.sqlite"), base.join("auth-libs"));
+        let auth_manager = auth_state.library_manager.clone().unwrap();
+        let auth_registry = auth_manager.host_registry();
+        let auth_id = "com.mangoo.test-sync";
+        auth_registry
+            .register_bundled_plugin(crate::host_registry::RegisterBundledPlugin {
+                plugin_id: auth_id,
+                version: "1.0.0",
+                manifest_json: crate::plugins::contributions::TEST_CONFIGURABLE_SYNC_MANIFEST,
+                entry_relative_path: "fixture",
+                entry_sha256: &[0; 32],
+                install_root: &base,
+                trust_policy_id: "test",
+                requested_permissions_json: "[]",
+            })
+            .unwrap();
+        auth_registry
+            .upsert_plugin_account("test-auth-account", auth_id, None, "signed-out")
+            .unwrap();
+        auth_registry
+            .set_plugin_intent(auth_id, true, true)
+            .unwrap();
+        auth_registry
+            .record_plugin_runtime_ready(auth_id, "test-auth-session", &["sync-provider.v1".into()])
+            .unwrap();
+        auth_manager
+            .provider_manager()
+            .register(
+                auth_id,
+                "test-auth-account",
+                Arc::new(crate::sync::provider::InMemorySyncProvider::default()),
+            )
+            .unwrap();
+        let auth_app = router(auth_state);
+        let response = json_request(
+            &auth_app,
+            "/api/plugins/com.mangoo.test-sync/auth/begin",
             Method::POST,
             serde_json::json!({}),
         )
@@ -20958,8 +22357,8 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
         let flow = response_json(response).await;
         let response = json_request(
-            &app,
-            "/api/plugins/com.mangoo.fake-sync/external-link",
+            &auth_app,
+            "/api/plugins/com.mangoo.test-sync/external-link",
             Method::POST,
             serde_json::json!({"kind":"authorization","id":flow["flowId"]}),
         )
@@ -20971,33 +22370,71 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("https://auth.example.test/"));
-        let response=json_request(&app,"/api/plugins/com.mangoo.fake-sync/external-link",Method::POST,serde_json::json!({"kind":"authorization","id":flow["flowId"],"url":"https://arbitrary.example.test/"})).await;
+        let response = json_request(
+            &auth_app,
+            "/api/plugins/com.mangoo.test-sync/external-link",
+            Method::POST,
+            serde_json::json!({"kind":"authorization","id":flow["flowId"],"url":"https://arbitrary.example.test/"}),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        let response=json_request(&app,"/api/plugins/com.mangoo.fake-sync/auth/complete",Method::POST,serde_json::json!({"flowId":flow["flowId"],"responseUri":"https://wrong.example.test/return?code=ok&state=s"})).await;
+        let response = json_request(
+            &auth_app,
+            "/api/plugins/com.mangoo.test-sync/auth/complete",
+            Method::POST,
+            serde_json::json!({"flowId":flow["flowId"],"responseUri":"https://wrong.example.test/return?code=ok&state=s"}),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let response=json_request(&app,"/api/plugins/com.mangoo.fake-sync/auth/complete",Method::POST,serde_json::json!({"flowId":flow["flowId"],"responseUri":"https://auth.example.test/return?code=ok&state=fixture-state&session_hint=discarded"})).await;
+        let response = json_request(
+            &auth_app,
+            "/api/plugins/com.mangoo.test-sync/auth/complete",
+            Method::POST,
+            serde_json::json!({"flowId":flow["flowId"],"responseUri":"https://auth.example.test/return?code=ok&state=test&session_hint=discarded"}),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let response = json_request(
-            &app,
-            "/api/plugins/com.mangoo.fake-sync/external-link",
+            &auth_app,
+            "/api/plugins/com.mangoo.test-sync/external-link",
             Method::POST,
             serde_json::json!({"kind":"authorization","id":flow["flowId"]}),
         )
         .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let response = json_request(
-            &app,
-            "/api/plugins/com.mangoo.fake-sync/auth/sign-out",
+            &auth_app,
+            "/api/plugins/com.mangoo.test-sync/auth/sign-out",
             Method::POST,
             serde_json::json!({}),
         )
         .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
-        let signedout = session(&registry, id, Some(&restarted)).await;
-        assert_ne!(signedout, restarted);
+        auth_registry
+            .record_plugin_runtime_ready(
+                auth_id,
+                "test-auth-session-2",
+                &["sync-provider.v1".into()],
+            )
+            .unwrap();
+        auth_manager
+            .provider_manager()
+            .open_plugin(
+                auth_id,
+                auth_registry.plugin_lifecycle_epoch(auth_id).unwrap(),
+            )
+            .unwrap();
+        auth_manager
+            .provider_manager()
+            .register(
+                auth_id,
+                "test-auth-account",
+                Arc::new(crate::sync::provider::InMemorySyncProvider::default()),
+            )
+            .unwrap();
         let response = json_request(
-            &app,
-            "/api/plugins/com.mangoo.fake-sync/auth/begin",
+            &auth_app,
+            "/api/plugins/com.mangoo.test-sync/auth/begin",
             Method::POST,
             serde_json::json!({}),
         )
@@ -21005,24 +22442,24 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
         let pending = response_json(response).await;
         let response = json_request(
-            &app,
-            "/api/plugins/com.mangoo.fake-sync/disable",
+            &auth_app,
+            "/api/plugins/com.mangoo.test-sync/disable",
             Method::POST,
             serde_json::json!({}),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         let response = json_request(
-            &app,
-            "/api/plugins/com.mangoo.fake-sync/external-link",
+            &auth_app,
+            "/api/plugins/com.mangoo.test-sync/external-link",
             Method::POST,
             serde_json::json!({"kind":"authorization","id":pending["flowId"]}),
         )
         .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let response = json_request(
-            &app,
-            "/api/plugins/com.mangoo.fake-sync/external-link",
+            &auth_app,
+            "/api/plugins/com.mangoo.test-sync/external-link",
             Method::POST,
             serde_json::json!({"kind":"help","id":"guide"}),
         )
@@ -21032,10 +22469,14 @@ mod tests {
             response_json(response).await["url"],
             "https://docs.example.test/setup"
         );
-        assert!(!registry.host_plugin(id).unwrap().unwrap().enabled_intent);
-        manager.shutdown_sync_coordinator().await.unwrap();
-        drop(manager);
-        drop(registry);
+        assert!(
+            !auth_registry
+                .host_plugin(auth_id)
+                .unwrap()
+                .unwrap()
+                .enabled_intent
+        );
+        auth_manager.shutdown_sync_coordinator().await.unwrap();
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -21046,6 +22487,8 @@ mod tests {
         use std::time::Duration;
         let base = unique_temp_dir();
         std::fs::create_dir_all(&base).unwrap();
+        let sync_folder = base.join("sync-folder");
+        std::fs::create_dir_all(&sync_folder).unwrap();
         let bundled = std::env::current_exe()
             .unwrap()
             .parent()
@@ -21055,7 +22498,7 @@ mod tests {
             .join("bundled-plugins")
             .canonicalize()
             .unwrap();
-        let id = "com.mangoo.fake-sync";
+        let id = "com.mangoo.syncthing";
         let account = "lifecycle-account";
         let manifest =
             crate::plugins::parse_manifest(&bundled.join(id).join("plugin.json")).unwrap();
@@ -21082,6 +22525,26 @@ mod tests {
             })
             .unwrap();
         registry.set_plugin_grants(id, &permissions, true).unwrap();
+        let initial_config = registry.plugin_configuration(id).unwrap();
+        let config_plan = registry
+            .plan_plugin_configuration(
+                id,
+                &std::collections::BTreeMap::from([(
+                    "folder".into(),
+                    Some(sync_folder.to_string_lossy().into_owned()),
+                )]),
+                initial_config.revision,
+            )
+            .unwrap();
+        registry
+            .commit_plugin_configuration(
+                id,
+                &config_plan.plan_uuid,
+                config_plan.expected_revision,
+                true,
+            )
+            .unwrap();
+        registry.finish_plugin_configuration_stop(id).unwrap();
         registry
             .upsert_plugin_account(account, id, Some("Retained account"), "authenticated")
             .unwrap();
@@ -21106,6 +22569,10 @@ mod tests {
         ));
         let state = AppState {
             playback_sessions: Arc::new(Default::default()),
+            manga_translator: Arc::new(crate::manga_translator::MangaTranslatorService::new(
+                base.join("manga-translator"),
+                secret_store.clone(),
+            )),
             active,
             request_gate,
             plugin_ui_gate: Arc::new(tokio::sync::RwLock::new(())),
@@ -21134,45 +22601,24 @@ mod tests {
             .resolve(id, account)
             .unwrap()
             .unwrap();
-        let provider_state = base
-            .join("plugin-state")
-            .join(id)
-            .join(account)
-            .join("provider-state");
-        std::fs::write(
-            provider_state.join("lifecycle-barrier-method"),
-            "delta.list",
-        )
-        .unwrap();
-        let coordinator = crate::sync::coordinator::SyncCoordinator::with_providers(
-            registry.clone(),
-            Default::default(),
-            manager.provider_manager(),
-        );
-        let discovery =
-            tokio::spawn(async move { coordinator.run_root_discovery_for_test().await });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !provider_state.join("lifecycle-barrier-entered").exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        // A queued local completion is part of the same Provider stop barrier.
         #[cfg(windows)]
         let child_handle = {
             use std::os::windows::io::{FromRawHandle, OwnedHandle};
-            let pid: u32 =
-                std::fs::read_to_string(provider_state.join("lifecycle-barrier-entered"))
-                    .unwrap()
-                    .trim()
-                    .parse()
-                    .unwrap();
+            let pid: i64 = registry
+                .connection
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT pid FROM plugin_runtime_state WHERE plugin_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
             let handle = unsafe {
                 windows_sys::Win32::System::Threading::OpenProcess(
                     windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE,
                     0,
-                    pid,
+                    u32::try_from(pid).unwrap(),
                 )
             };
             assert!(!handle.is_null());
@@ -21185,7 +22631,7 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .method(Method::POST)
-                        .uri("/api/plugins/com.mangoo.fake-sync/disable")
+                        .uri("/api/plugins/com.mangoo.syncthing/disable")
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -21223,7 +22669,6 @@ mod tests {
                 "disabled response must wait for the original process to exit"
             );
         }
-        assert!(discovery.await.unwrap().is_err());
         assert!(manager
             .provider_manager()
             .resolve(id, account)
@@ -21241,13 +22686,12 @@ mod tests {
         assert!(!registry
             .plugin_runtime_launch_is_current(id, &old_fingerprint)
             .unwrap());
-        std::fs::remove_file(provider_state.join("lifecycle-barrier-method")).unwrap();
         let response = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/api/plugins/com.mangoo.fake-sync/enable")
+                    .uri("/api/plugins/com.mangoo.syncthing/enable")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -21277,7 +22721,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/api/plugins/com.mangoo.fake-sync/retry")
+                    .uri("/api/plugins/com.mangoo.syncthing/retry")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -21326,7 +22770,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/api/plugins/com.mangoo.fake-sync/disable")
+                    .uri("/api/plugins/com.mangoo.syncthing/disable")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -21409,7 +22853,7 @@ mod tests {
                 plugin_id: "com.mangoo.fake",
                 version: "1.0.0",
                 manifest_json: "{}",
-                entry_relative_path: "fake-provider",
+                entry_relative_path: "test-provider",
                 entry_sha256: &[0; 32],
                 install_root: &base,
                 trust_policy_id: "test",
@@ -21645,19 +23089,15 @@ mod tests {
     async fn plugin_provider_routes_delegate_to_registered_runtime() {
         let base = unique_temp_dir();
         std::fs::create_dir_all(&base).unwrap();
-        let state = AppState::new_host(base.join("host.sqlite"), base.join("libraries"))
-            .await
-            .unwrap();
+        let state = in_memory_host_state(base.join("host.sqlite"), base.join("libraries"));
         let manager = state.library_manager.clone().unwrap();
         manager
             .host_registry()
             .register_bundled_plugin(crate::host_registry::RegisterBundledPlugin {
                 plugin_id: "com.mangoo.fake",
                 version: "1.0.0",
-                manifest_json: include_str!(
-                    "../../../../bundled-plugins/com.mangoo.fake-sync/plugin.template.json"
-                ),
-                entry_relative_path: "fake-provider",
+                manifest_json: crate::plugins::contributions::TEST_CONFIGURABLE_SYNC_MANIFEST,
+                entry_relative_path: "test-provider",
                 entry_sha256: &[0; 32],
                 install_root: &base,
                 trust_policy_id: "test",
@@ -22089,5 +23529,794 @@ mod tests {
             .await
             .expect("health no creds");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn folder_details_metadata_and_tags_crud_and_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "mangoo-folder-details-api-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let parent_dir = dir.join("Projects");
+        let child_dir = parent_dir.join("2026");
+        std::fs::create_dir_all(&child_dir).unwrap();
+
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 2)
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let png_bytes = png_bytes.into_inner();
+        std::fs::write(parent_dir.join("cover.png"), &png_bytes).unwrap();
+        std::fs::write(parent_dir.join("readme.txt"), b"hello world").unwrap();
+        std::fs::write(child_dir.join("nested.png"), &png_bytes).unwrap();
+
+        let mut database = test_database();
+        let root_id = database
+            .add_root(NewRoot {
+                path: dir.to_string_lossy().into_owned(),
+                display_name: "Workspace".into(),
+            })
+            .unwrap();
+        let root = database.get_root(root_id).unwrap().unwrap();
+        crate::scan::scan_root(&mut database, &root).unwrap();
+
+        let parent_id = database
+            .get_folder_id_by_path(root_id, &dir, &parent_dir)
+            .unwrap()
+            .unwrap();
+        let child_id = database
+            .get_folder_id_by_path(root_id, &dir, &child_dir)
+            .unwrap()
+            .unwrap();
+        let tag_a = database.create_tag("Design", Some("#ff0088")).unwrap();
+        let tag_b = database.create_tag("Archive", Some("#22aa44")).unwrap();
+
+        let state = AppState::new(database);
+        let app = router(state.clone());
+
+        let initial_meta = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/folders/{parent_id}/metadata"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial_meta.status(), StatusCode::OK);
+        let initial_meta_json = response_json(initial_meta).await;
+        assert_eq!(initial_meta_json["folderId"], parent_id);
+        assert!(initial_meta_json["rating"].is_null());
+        assert_eq!(initial_meta_json["favorite"], false);
+        assert!(initial_meta_json["updatedAt"].is_null());
+        assert_eq!(initial_meta_json["tagIds"], serde_json::json!([]));
+        assert_eq!(initial_meta_json["links"], serde_json::json!([]));
+
+        let update_meta = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/folders/{parent_id}/metadata"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "rating": 5,
+                            "favorite": true,
+                            "note": "Primary design assets",
+                            "links": [{ "url": "https://example.com/brief", "label": "Brief" }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_meta.status(), StatusCode::OK);
+        let updated_json = response_json(update_meta).await;
+        assert_eq!(updated_json["rating"], 5);
+        assert_eq!(updated_json["favorite"], true);
+        assert_eq!(updated_json["note"], "Primary design assets");
+        assert!(updated_json["updatedAt"].as_i64().is_some());
+        assert_eq!(updated_json["links"][0]["url"], "https://example.com/brief");
+
+        let clear_rating = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/folders/{parent_id}/metadata"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "rating": 0 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_rating.status(), StatusCode::OK);
+        let cleared_json = response_json(clear_rating).await;
+        assert!(cleared_json["rating"].is_null());
+        assert_eq!(cleared_json["favorite"], true);
+        assert_eq!(cleared_json["note"], "Primary design assets");
+
+        let invalid_link = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/folders/{parent_id}/metadata"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "links": [{ "url": "javascript:alert(1)" }] })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid_link.status(), StatusCode::BAD_REQUEST);
+
+        let set_tags = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/folders/{parent_id}/tags"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "tagIds": [tag_b.id, tag_a.id, tag_a.id] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_tags.status(), StatusCode::OK);
+        let tags_json = response_json(set_tags).await;
+        assert_eq!(tags_json["folderId"], parent_id);
+        assert_eq!(tags_json["tagIds"], serde_json::json!([tag_a.id, tag_b.id]));
+
+        let unknown_tag = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/folders/{parent_id}/tags"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "tagIds": [999_999] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_tag.status(), StatusCode::NOT_FOUND);
+
+        let details_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/folders/{parent_id}/details"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(details_res.status(), StatusCode::OK);
+        let details = response_json(details_res).await;
+        assert_eq!(details["folderId"], parent_id);
+        assert_eq!(details["name"], "Projects");
+        assert_eq!(details["relativePath"], "Projects");
+        assert_eq!(details["fullPath"], parent_dir.to_string_lossy().as_ref());
+        assert_eq!(details["directSubfolderCount"], 1);
+        assert_eq!(details["recursiveSubfolderCount"], 1);
+        assert_eq!(details["directFileCount"], 2);
+        assert_eq!(details["recursiveFileCount"], 3);
+        assert_eq!(details["directMediaCount"], 1);
+        assert_eq!(details["recursiveMediaCount"], 2);
+        assert_eq!(
+            details["directSizeBytes"],
+            (png_bytes.len() + b"hello world".len()) as i64
+        );
+        assert_eq!(
+            details["totalSizeBytes"],
+            (png_bytes.len() * 2 + b"hello world".len()) as i64
+        );
+        assert!(details["coverFileId"].as_i64().is_some());
+        assert_eq!(
+            details["metadata"]["tagIds"],
+            serde_json::json!([tag_a.id, tag_b.id])
+        );
+
+        let child_details = response_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/folders/{child_id}/details"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(child_details["relativePath"], "Projects/2026");
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/folders/999999/details")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn folder_metadata_stability_across_rename_move_recycle_and_permanent_delete() {
+        let base_dir =
+            std::env::temp_dir().join(format!("mangoo-folder-stability-{}", uuid::Uuid::now_v7()));
+        let dir = base_dir.join("media");
+        let db_dir = base_dir.join("db");
+        let alpha_dir = dir.join("Alpha");
+        let bucket_dir = dir.join("Bucket");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::create_dir_all(&bucket_dir).unwrap();
+        std::fs::create_dir_all(&db_dir).unwrap();
+
+        let db_path = db_dir.join("catalog.sqlite");
+        let mut database = Database::open(&db_path).unwrap();
+        database.apply_migrations().unwrap();
+        let root_id = database
+            .add_root(NewRoot {
+                path: dir.to_string_lossy().into_owned(),
+                display_name: "Root".into(),
+            })
+            .unwrap();
+        let root = database.get_root(root_id).unwrap().unwrap();
+        crate::scan::scan_root(&mut database, &root).unwrap();
+
+        let alpha_id = database
+            .get_folder_id_by_path(root_id, &dir, &alpha_dir)
+            .unwrap()
+            .unwrap();
+        let bucket_id = database
+            .get_folder_id_by_path(root_id, &dir, &bucket_dir)
+            .unwrap()
+            .unwrap();
+        let original_uuid: Vec<u8> = database
+            .connection_for_fsops()
+            .query_row(
+                "SELECT folder_uuid FROM folders WHERE id = ?1",
+                [alpha_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let tag = database.create_tag("KeepMe", Some("#ffaa00")).unwrap();
+        database
+            .upsert_folder_metadata_partial(
+                alpha_id,
+                crate::db::UserMetadataPatch {
+                    rating: Some(Some(5)),
+                    favorite: Some(true),
+                    note: Some(Some("Durable note".into())),
+                    links: Some(vec![crate::db::MediaLinkRecord {
+                        url: "https://example.com/durable".into(),
+                        label: None,
+                    }]),
+                },
+            )
+            .unwrap();
+        database.set_folder_tags(alpha_id, &[tag.id]).unwrap();
+        database
+            .connection_for_fsops()
+            .execute(
+                "UPDATE folders SET icon = 'heart', color = '#e11d48' WHERE id = ?1",
+                [alpha_id],
+            )
+            .unwrap();
+
+        let db_mutex = std::sync::Mutex::new(database);
+
+        // 1. In-app rename preserves folder ID, UUID, metadata, tags, appearance, and updates identity path.
+        crate::fsops::rename(
+            &db_mutex,
+            crate::fsops::RenameRequest {
+                file_id: None,
+                folder_id: Some(alpha_id),
+                new_name: "AlphaRenamed".into(),
+            },
+        )
+        .unwrap();
+        let renamed_path = dir.join("AlphaRenamed");
+        {
+            let db = db_mutex.lock().unwrap();
+            let after_rename = db.get_folder_details(alpha_id).unwrap().unwrap();
+            assert_eq!(after_rename.name, "AlphaRenamed");
+            assert_eq!(after_rename.metadata.rating, Some(5));
+            assert_eq!(after_rename.metadata.tag_ids, vec![tag.id]);
+            assert_eq!(after_rename.icon.as_deref(), Some("heart"));
+        }
+
+        // 2. In-app move preserves everything.
+        crate::fsops::move_items(
+            &db_mutex,
+            crate::fsops::MoveRequest {
+                file_ids: Vec::new(),
+                folder_ids: vec![alpha_id],
+                target_folder_id: bucket_id,
+            },
+        )
+        .unwrap();
+        let moved_path = bucket_dir.join("AlphaRenamed");
+        assert!(moved_path.is_dir());
+        assert!(!renamed_path.exists());
+        {
+            let db = db_mutex.lock().unwrap();
+            let after_move = db.get_folder_details(alpha_id).unwrap().unwrap();
+            assert_eq!(after_move.parent_id, Some(bucket_id));
+            assert_eq!(after_move.metadata.note.as_deref(), Some("Durable note"));
+        }
+
+        // 3. External OS rename + scan matches OS folder identity and relocates in place.
+        let external_path = dir.join("ExternallyMoved");
+        std::fs::rename(&moved_path, &external_path).unwrap();
+        {
+            let mut db = db_mutex.lock().unwrap();
+            crate::scan::scan_root(&mut db, &root).unwrap();
+            let external_id = db
+                .get_folder_id_by_path(root_id, &dir, &external_path)
+                .unwrap()
+                .unwrap();
+            assert_eq!(external_id, alpha_id);
+            let after_external = db.get_folder_details(alpha_id).unwrap().unwrap();
+            assert_eq!(after_external.name, "ExternallyMoved");
+            assert_eq!(after_external.metadata.rating, Some(5));
+            assert!(after_external.metadata.favorite);
+            assert_eq!(after_external.metadata.tag_ids, vec![tag.id]);
+            assert_eq!(after_external.icon.as_deref(), Some("heart"));
+            assert_eq!(after_external.color.as_deref(), Some("#e11d48"));
+        }
+
+        // 4. Simulated recycle delete preserves metadata/tags/identity; restoring same dir reactivates row.
+        let parking_dir = dir.join("_recycle_sim");
+        std::fs::rename(&external_path, &parking_dir).unwrap();
+        {
+            let db = db_mutex.lock().unwrap();
+            db.connection_for_fsops()
+                .execute(
+                    "UPDATE folders SET status = 'deleted' WHERE id = ?1",
+                    [alpha_id],
+                )
+                .unwrap();
+            assert!(db.get_folder_metadata(alpha_id).unwrap().is_none());
+        }
+        std::fs::rename(&parking_dir, &external_path).unwrap();
+        {
+            let mut db = db_mutex.lock().unwrap();
+            crate::scan::scan_root(&mut db, &root).unwrap();
+            let restored = db.get_folder_details(alpha_id).unwrap().unwrap();
+            assert_eq!(restored.folder_id, alpha_id);
+            assert_eq!(restored.metadata.rating, Some(5));
+            assert_eq!(restored.metadata.tag_ids, vec![tag.id]);
+            assert_eq!(restored.icon.as_deref(), Some("heart"));
+            let restored_uuid: Vec<u8> = db
+                .connection_for_fsops()
+                .query_row(
+                    "SELECT folder_uuid FROM folders WHERE id = ?1",
+                    [alpha_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(restored_uuid, original_uuid);
+        }
+
+        // 5. Permanent delete purges metadata/tags/identity/appearance; re-creating same name yields clean folder + fresh UUID.
+        crate::fsops::delete(
+            &db_mutex,
+            crate::fsops::DeleteRequest {
+                file_ids: Vec::new(),
+                folder_ids: vec![alpha_id],
+                permanent: true,
+            },
+        )
+        .unwrap();
+        assert!(!external_path.exists());
+        {
+            let db = db_mutex.lock().unwrap();
+            assert!(db.get_folder_details(alpha_id).unwrap().is_none());
+            let identity_count: i64 = db
+                .connection_for_fsops()
+                .query_row(
+                    "SELECT COUNT(*) FROM sync_local_folder_identities WHERE folder_uuid = ?1",
+                    [original_uuid.as_slice()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(identity_count, 0);
+        }
+
+        std::fs::create_dir_all(&external_path).unwrap();
+        {
+            let mut db = db_mutex.lock().unwrap();
+            crate::scan::scan_root(&mut db, &root).unwrap();
+            let recreated_id = db
+                .get_folder_id_by_path(root_id, &dir, &external_path)
+                .unwrap()
+                .unwrap();
+            let recreated = db.get_folder_details(recreated_id).unwrap().unwrap();
+            assert!(recreated.metadata.rating.is_none());
+            assert!(!recreated.metadata.favorite);
+            assert!(recreated.metadata.note.is_none());
+            assert!(recreated.metadata.tag_ids.is_empty());
+            assert!(recreated.metadata.links.is_empty());
+            assert!(recreated.icon.is_none());
+            assert!(recreated.color.is_none());
+            let recreated_uuid: Vec<u8> = db
+                .connection_for_fsops()
+                .query_row(
+                    "SELECT folder_uuid FROM folders WHERE id = ?1",
+                    [recreated_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_ne!(recreated_uuid, original_uuid);
+        }
+
+        drop(db_mutex);
+        let _ = std::fs::remove_dir_all(base_dir);
+    }
+
+    #[tokio::test]
+    async fn image_transform_endpoint_saves_atomically_invalidates_cache_and_guards_formats() {
+        use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mangoo-image-transform-api-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png_path = dir.join("sample.png");
+        let mut src = RgbImage::new(4, 2);
+        src.put_pixel(0, 0, Rgb([255, 0, 0]));
+        src.put_pixel(3, 0, Rgb([0, 255, 0]));
+        src.put_pixel(0, 1, Rgb([0, 0, 255]));
+        src.put_pixel(3, 1, Rgb([255, 255, 0]));
+        DynamicImage::ImageRgb8(src.clone())
+            .save_with_format(&png_path, ImageFormat::Png)
+            .unwrap();
+
+        let jpg_path = dir.join("photo.jpg");
+        DynamicImage::ImageRgb8(src.clone())
+            .save_with_format(&jpg_path, ImageFormat::Jpeg)
+            .unwrap();
+
+        let webp_path = dir.join("graphic.webp");
+        DynamicImage::ImageRgb8(src.clone())
+            .save_with_format(&webp_path, ImageFormat::WebP)
+            .unwrap();
+
+        let anim_gif_path = dir.join("anim.gif");
+        {
+            use image::codecs::gif::GifEncoder;
+            use image::{Delay, Frame, Rgba, RgbaImage};
+            let file = std::fs::File::create(&anim_gif_path).unwrap();
+            let mut enc = GifEncoder::new(file);
+            let f1 = RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 255]));
+            let f2 = RgbaImage::from_pixel(2, 2, Rgba([0, 0, 255, 255]));
+            enc.encode_frame(Frame::from_parts(
+                f1,
+                0,
+                0,
+                Delay::from_numer_denom_ms(100, 1),
+            ))
+            .unwrap();
+            enc.encode_frame(Frame::from_parts(
+                f2,
+                0,
+                0,
+                Delay::from_numer_denom_ms(100, 1),
+            ))
+            .unwrap();
+        }
+
+        let txt_path = dir.join("note.txt");
+        std::fs::write(&txt_path, b"not an image").unwrap();
+
+        let mut database = test_database();
+        let root_id = database
+            .add_root(NewRoot {
+                path: dir.to_string_lossy().into_owned(),
+                display_name: "Images".into(),
+            })
+            .unwrap();
+        let root = database.get_root(root_id).unwrap().unwrap();
+        crate::scan::scan_root(&mut database, &root).unwrap();
+
+        let find_file = |db: &Database, name: &str| -> i64 {
+            db.connection_for_fsops()
+                .query_row("SELECT id FROM files WHERE name = ?1", [name], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        let png_id = find_file(&database, "sample.png");
+        let jpg_id = find_file(&database, "photo.jpg");
+        let webp_id = find_file(&database, "graphic.webp");
+        let gif_id = find_file(&database, "anim.gif");
+        let txt_id = find_file(&database, "note.txt");
+
+        // Seed thumbs, thumb_blobs, preview_blobs, and custom_thumbnails on PNG.
+        database
+            .connection_for_fsops()
+            .execute(
+                "INSERT INTO thumbs(file_id, profile, state, short_side_px, output_format, updated_at)
+                 VALUES (?1, 'grid_320', 'ready', 320, 'image/webp', 1)",
+                [png_id],
+            )
+            .unwrap();
+        database
+            .connection_for_fsops()
+            .execute(
+                "INSERT INTO thumb_blobs(file_id, profile, data, width, height, byte_size, output_format, created_at, updated_at)
+                 VALUES (?1, 'grid_320', X'010203', 4, 2, 3, 'image/webp', 1, 1)",
+                [png_id],
+            )
+            .unwrap();
+        database
+            .connection_for_fsops()
+            .execute(
+                "INSERT INTO preview_blobs(file_id, profile, width, height, byte_size, output_format, source_size, source_mtime, created_at, updated_at, data)
+                 VALUES (?1, 'preview_2048', 4, 2, 2, 'image/webp', 10, 1, 1, 1, X'0405')",
+                [png_id],
+            )
+            .unwrap();
+        let custom_version = "a".repeat(64);
+        database
+            .connection_for_fsops()
+            .execute(
+                "INSERT INTO custom_thumbnails(file_id, version, width, height, byte_size, updated_at, data)
+                 VALUES (?1, ?2, 4, 2, 2, 1, X'0909')",
+                (png_id, &custom_version),
+            )
+            .unwrap();
+        let initial_png = database.get_media(png_id).unwrap().unwrap();
+        let initial_rev: i64 = database
+            .connection_for_fsops()
+            .query_row(
+                "SELECT cache_revision FROM files WHERE id = ?1",
+                [png_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        let state = AppState::new(database);
+        let app = router(state.clone());
+
+        // 1. Identity transform is a clean 200 no-op without changing file or cache_revision.
+        let identity_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/media/{png_id}/image-transform"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "rotation": 0,
+                            "flipHorizontal": false,
+                            "flipVertical": false,
+                            "expectedContentVersion": initial_png.content_version
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(identity_res.status(), StatusCode::OK);
+
+        // 2. Invalid rotation -> 400.
+        let bad_rot = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/media/{png_id}/image-transform"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "rotation": 45,
+                            "flipHorizontal": false,
+                            "flipVertical": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_rot.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Stale expectedContentVersion -> 409.
+        let stale = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/media/{png_id}/image-transform"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "rotation": 90,
+                            "flipHorizontal": false,
+                            "flipVertical": false,
+                            "expectedContentVersion": "stale-version"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+        // 4. PNG rotate 90 + flipHorizontal -> exact pixel verification, swapped dimensions, cache invalidated, custom thumbnail kept.
+        let png_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/media/{png_id}/image-transform"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "rotation": 90,
+                            "flipHorizontal": true,
+                            "flipVertical": false,
+                            "expectedContentVersion": initial_png.content_version
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(png_res.status(), StatusCode::OK);
+        let png_json = response_json(png_res).await;
+        assert_eq!(png_json["width"], 2);
+        assert_eq!(png_json["height"], 4);
+        assert_eq!(png_json["customThumbnailVersion"], custom_version);
+
+        let disk_png = image::open(&png_path).unwrap().to_rgb8();
+        let expected_png = DynamicImage::ImageRgb8(src).rotate90().fliph().to_rgb8();
+        assert_eq!(disk_png.dimensions(), (2, 4));
+        assert_eq!(disk_png.as_raw(), expected_png.as_raw());
+
+        let (rev_after, thumbs_left, thumb_blobs_left, preview_blobs_left, custom_left) = state
+            .writer()
+            .unwrap()
+            .write(move |db| {
+                let conn = db.connection_for_fsops();
+                let rev: i64 = conn.query_row(
+                    "SELECT cache_revision FROM files WHERE id = ?1",
+                    [png_id],
+                    |row| row.get(0),
+                )?;
+                let thumbs: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM thumbs WHERE file_id = ?1",
+                    [png_id],
+                    |row| row.get(0),
+                )?;
+                let thumb_blobs: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM thumb_blobs WHERE file_id = ?1",
+                    [png_id],
+                    |row| row.get(0),
+                )?;
+                let preview_blobs: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM preview_blobs WHERE file_id = ?1",
+                    [png_id],
+                    |row| row.get(0),
+                )?;
+                let custom: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM custom_thumbnails WHERE file_id = ?1",
+                    [png_id],
+                    |row| row.get(0),
+                )?;
+                Ok((rev, thumbs, thumb_blobs, preview_blobs, custom))
+            })
+            .await
+            .unwrap();
+        assert_eq!(rev_after, initial_rev + 1);
+        assert_eq!(thumbs_left, 0);
+        assert_eq!(thumb_blobs_left, 0);
+        assert_eq!(preview_blobs_left, 0);
+        assert_eq!(custom_left, 1);
+
+        // 5. JPEG and WebP rotate 270 -> dimensions swapped 4x2 -> 2x4.
+        for (id, file_path) in [(jpg_id, &jpg_path), (webp_id, &webp_path)] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/media/{id}/image-transform"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "rotation": 270,
+                                "flipHorizontal": false,
+                                "flipVertical": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let json = response_json(res).await;
+            assert_eq!(json["width"], 2);
+            assert_eq!(json["height"], 4);
+            let reloaded = image::open(file_path).unwrap();
+            assert_eq!((reloaded.width(), reloaded.height()), (2, 4));
+        }
+
+        // 6. Animated GIF -> 415 animated_image_unsupported.
+        let gif_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/media/{gif_id}/image-transform"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "rotation": 90,
+                            "flipHorizontal": false,
+                            "flipVertical": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gif_res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let gif_body = response_json(gif_res).await;
+        assert_eq!(gif_body["code"], "animated_image_unsupported");
+
+        // 7. Non-image file -> 415 unsupported_image_format.
+        let txt_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/media/{txt_id}/image-transform"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "rotation": 90,
+                            "flipHorizontal": false,
+                            "flipVertical": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(txt_res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let txt_body = response_json(txt_res).await;
+        assert_eq!(txt_body["code"], "unsupported_image_format");
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

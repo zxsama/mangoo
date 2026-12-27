@@ -1652,10 +1652,12 @@ mod tests {
     async fn activate_physical_provider(
         root: &Path,
     ) -> crate::plugins::runtime::supervisor::ActivatedProvider {
-        const PLUGIN_ID: &str = "com.mangoo.fake-sync";
+        const PLUGIN_ID: &str = "com.mangoo.syncthing";
         let bundled_root = std::env::var_os("MANGOO_SYNC_BUNDLED_PLUGINS_DIR")
             .map(PathBuf::from)
             .expect("MANGOO_SYNC_BUNDLED_PLUGINS_DIR must identify the packaged Provider root");
+        let sync_folder = root.join("sync-folder");
+        std::fs::create_dir_all(&sync_folder).unwrap();
         let plugin_root = bundled_root.join(PLUGIN_ID);
         let manifest = crate::plugins::parse_manifest(&plugin_root.join("plugin.json")).unwrap();
         crate::plugins::runtime::supervisor::activate_and_register(
@@ -1668,7 +1670,10 @@ mod tests {
             crate::plugins::runtime::trust::embedded_trust_registry(),
             root.join("provider-runtime"),
             None,
-            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::from([(
+                "folder".to_owned(),
+                sync_folder.to_string_lossy().into_owned(),
+            )]),
         )
         .await
         .unwrap()

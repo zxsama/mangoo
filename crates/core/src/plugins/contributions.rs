@@ -444,6 +444,114 @@ impl PluginContributions {
 }
 
 #[cfg(test)]
+pub(crate) const TEST_CONFIGURABLE_SYNC_MANIFEST: &str = r#"{
+  "manifestVersion": 2,
+  "id": "com.mangoo.test-sync",
+  "name": "Test Sync Provider",
+  "version": "1.0.0",
+  "engine": "process",
+  "entry": {
+    "windowsX64": "bin/test-provider.exe",
+    "linuxX64": "bin/test-provider"
+  },
+  "rpc": {
+    "wireVersions": [1],
+    "capabilities": ["sync-provider.v1"],
+    "methodVersions": {
+      "describe": 1,
+      "health": 1,
+      "diagnostics": 1,
+      "shutdown": 1,
+      "auth.begin": 1,
+      "auth.complete": 1,
+      "auth.poll": 1,
+      "auth.cancel": 1,
+      "auth.status": 1,
+      "auth.sign_out": 1,
+      "delta.list": 1,
+      "object.head": 1,
+      "object.get": 1,
+      "object.get_range": 1,
+      "object.put_immutable": 1,
+      "upload.begin": 1,
+      "upload.write": 1,
+      "upload.commit": 1,
+      "upload.abort": 1
+    }
+  },
+  "activationEvents": ["sync-enabled"],
+  "requestedPermissions": [
+    {
+      "kind": "network",
+      "schemes": ["https"],
+      "hosts": ["auth.example.test"]
+    },
+    {
+      "kind": "oauth-loopback",
+      "mode": "ephemeral-only"
+    },
+    {
+      "kind": "secret",
+      "namespace": "test-sync",
+      "operations": ["read", "write", "delete"]
+    },
+    {
+      "kind": "temp-storage",
+      "maxBytes": 268435456
+    }
+  ],
+  "integrity": {
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "contributions": {
+    "configuration": [
+      {
+        "id": "workspace",
+        "label": "Workspace",
+        "description": "Test workspace",
+        "format": "text",
+        "required": true,
+        "environment": null,
+        "defaultValue": "fixture",
+        "choices": [],
+        "hidden": false,
+        "debugOnly": false
+      }
+    ],
+    "authentication": {
+      "modes": ["loopback", "manual-response-uri", "host-callback"],
+      "authorizationHosts": ["auth.example.test"],
+      "manualRedirectUri": "https://auth.example.test/return",
+      "loopbackRedirectPath": "/plugin-auth/callback",
+      "ignoredCallbackFields": ["session_hint"]
+    },
+    "presentation": {
+      "setupLabel": "Configure Test Sync",
+      "accountLabel": "Test Sync",
+      "icon": "cloud",
+      "helpLinks": [
+        {
+          "id": "guide",
+          "label": "Setup guide",
+          "url": "https://docs.example.test/setup"
+        }
+      ],
+      "setupSteps": [
+        {
+          "title": "Configure workspace",
+          "body": "Enter a test workspace identifier.",
+          "helpLinkId": "guide"
+        }
+      ]
+    },
+    "primaryCredential": {
+      "namespace": "test-sync",
+      "purpose": "session-v1"
+    }
+  }
+}"#;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn manifest(template: &str) -> super::super::manifest::ManifestRecord {
@@ -455,7 +563,7 @@ mod tests {
             include_str!(
                 "../../../../contracts/plugins/fixtures/valid-configurable-provider-v2.json"
             ),
-            include_str!("../../../../bundled-plugins/com.mangoo.fake-sync/plugin.template.json"),
+            TEST_CONFIGURABLE_SYNC_MANIFEST,
         ] {
             let record = manifest(template);
             let declaration = record.contributions.unwrap();

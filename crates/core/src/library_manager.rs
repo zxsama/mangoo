@@ -353,7 +353,29 @@ pub struct LibraryManager {
     sync_coordinator: crate::sync::coordinator::SyncCoordinator,
     sync_scheduler: Mutex<Option<crate::sync::coordinator::SyncSchedulerHandle>>,
     root_relocation_scheduler: Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
+    backup_scheduler: Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
+    backup_operation: AsyncMutex<()>,
     plugin_runtime_scheduler: Mutex<Option<PluginRuntimeSchedulerHandle>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreBackupRunResult {
+    pub created: Vec<crate::db::backup::BackupRecord>,
+    pub pruned_count: usize,
+    pub directory: String,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreBackupRestoreResult {
+    pub restored_backup_id: String,
+    pub library_uuid: String,
+    pub library_name: String,
+    pub pre_restore_backup: Option<crate::db::backup::BackupRecord>,
+    pub reactivated: bool,
+    pub context_revision: u64,
 }
 
 struct PluginRuntimeSchedulerHandle {
@@ -2336,12 +2358,22 @@ impl LibraryManager {
             sync_coordinator,
             sync_scheduler: Mutex::new(None),
             root_relocation_scheduler: Mutex::new(None),
+            backup_scheduler: Mutex::new(None),
+            backup_operation: AsyncMutex::new(()),
             plugin_runtime_scheduler: Mutex::new(None),
         }
     }
 
     pub fn bundled_plugins_dir(&self) -> &Path {
         &self.bundled_plugins_dir
+    }
+
+    pub fn host_plugin_data_dir(&self, plugin_id: &str) -> PathBuf {
+        self.libraries_dir
+            .parent()
+            .unwrap_or(&self.libraries_dir)
+            .join("plugin-data")
+            .join(plugin_id)
     }
 
     pub fn start_plugin_runtime_supervisors(self: &Arc<Self>) {
@@ -2798,6 +2830,663 @@ impl LibraryManager {
             .root_relocation_scheduler
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some((cancellation, task));
+
+        let backup_cancel = CancellationToken::new();
+        let backup_task_cancel = backup_cancel.clone();
+        let backup_weak = Arc::downgrade(self);
+        let backup_task = tokio::spawn(async move {
+            // Let startup scans and UI hydration settle before running rolling backup checks.
+            tokio::select! {
+                _ = backup_task_cancel.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(90)) => {}
+            }
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = backup_task_cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        let Some(manager) = backup_weak.upgrade() else { break; };
+                        if let Err(error) = manager.run_due_rolling_backups().await {
+                            tracing::warn!(%error, "rolling core backup check failed");
+                        }
+                    }
+                }
+            }
+        });
+        *self
+            .backup_scheduler
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((backup_cancel, backup_task));
+    }
+
+    pub fn resolve_backup_directory(
+        &self,
+        config: &crate::db::backup::BackupConfigRecord,
+    ) -> PathBuf {
+        if let Some(custom) = config
+            .custom_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return PathBuf::from(custom);
+        }
+        self.libraries_dir
+            .parent()
+            .unwrap_or(&self.libraries_dir)
+            .join("backups")
+    }
+
+    fn sanitize_backup_slug(name: &str, fallback: &str) -> String {
+        let mut slug = String::new();
+        for ch in name.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                slug.push(ch);
+            } else if ch.is_whitespace() {
+                if !slug.ends_with('_') && !slug.is_empty() {
+                    slug.push('_');
+                }
+            }
+            if slug.len() >= 32 {
+                break;
+            }
+        }
+        let trimmed = slug.trim_matches('_');
+        if trimmed.is_empty() {
+            fallback.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    async fn publish_backup_notification(
+        &self,
+        operation_id: String,
+        kind: &str,
+        status: &str,
+        title: String,
+        summary: String,
+        library_uuid: Option<String>,
+        error_message: Option<String>,
+    ) {
+        let active = self.active_snapshot();
+        let Some(runtime) = active.runtime else {
+            return;
+        };
+        let category = if status == "failed" { "error" } else { "task" };
+        let phase = match status {
+            "succeeded" => "已完成",
+            "failed" => "失败",
+            _ => "处理中",
+        };
+        let now = crate::db::unix_timestamp_millis();
+        let mut notification = crate::db::notification_outbox::NotificationOperation {
+            operation_id,
+            revision: 0,
+            kind: kind.to_owned(),
+            category: category.to_owned(),
+            origin: "user".to_owned(),
+            presentation: "important".to_owned(),
+            status: status.to_owned(),
+            phase: Some(phase.to_owned()),
+            title,
+            summary: Some(summary),
+            task_id: None,
+            root_id: None,
+            library_uuid: library_uuid.or(active.library_uuid),
+            root_uuid: None,
+            managed_root_action: None,
+            folder_id: None,
+            file_id: None,
+            current_value: 1,
+            total_value: Some(1),
+            unit: Some("items".to_owned()),
+            error_code: if status == "failed" {
+                Some("core_backup_failed".to_owned())
+            } else {
+                None
+            },
+            error_detail: error_message,
+            cancellable: false,
+            retryable: false,
+            attempt: 1,
+            occurrence_count: 1,
+            started_at: now,
+            updated_at: now,
+            completed_at: Some(now),
+        };
+        let _ = runtime
+            .writer
+            .write_authoritative(move |database| {
+                database
+                    .publish_notification_operation(
+                        &mut notification,
+                        crate::db::notification_outbox::PublishMode::Terminal,
+                    )
+                    .map(|_| ())
+            })
+            .await;
+    }
+
+    async fn backup_single_library(
+        &self,
+        descriptor: &LibraryDescriptor,
+        backup_dir: &Path,
+        trigger_kind: &str,
+        keep_count: usize,
+    ) -> anyhow::Result<(crate::db::backup::BackupRecord, usize)> {
+        let catalog_path = descriptor.local_data_dir.join("catalog.sqlite");
+        if !catalog_path.is_file() {
+            anyhow::bail!("资源库 {} 的数据库文件不存在", descriptor.name);
+        }
+        let now_ms = crate::db::unix_timestamp_millis();
+        let backup_id = Uuid::now_v7().to_string();
+        let slug = Self::sanitize_backup_slug(
+            &descriptor.name,
+            &descriptor.library_uuid[..descriptor.library_uuid.len().min(8)],
+        );
+        let short_id = &backup_id[..backup_id.len().min(8)];
+        let file_name = format!("{slug}_{now_ms}_{short_id}.mangoo-backup.sqlite");
+        let dest_path = backup_dir.join(&file_name);
+        let src = catalog_path.clone();
+        let dst = dest_path.clone();
+        let summary = tokio::task::spawn_blocking(move || {
+            crate::db::backup::export_core_content_backup(&src, &dst)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("core backup task join failed: {error}"))??;
+
+        let record = crate::db::backup::BackupRecord {
+            backup_id,
+            target_kind: "library".to_owned(),
+            library_uuid: Some(descriptor.library_uuid.clone()),
+            library_name: descriptor.name.clone(),
+            trigger_kind: trigger_kind.to_owned(),
+            file_path: dest_path.to_string_lossy().into_owned(),
+            file_name,
+            size_bytes: summary.size_bytes,
+            source_size_bytes: summary.source_size_bytes,
+            core_table_count: summary.core_table_count,
+            core_row_count: summary.core_row_count,
+            sha256: summary.sha256,
+            created_at: now_ms,
+            file_exists: true,
+        };
+        self.registry.insert_backup_record(&record)?;
+        let pruned = self.registry.prune_backup_records(
+            "library",
+            Some(&descriptor.library_uuid),
+            keep_count,
+        )?;
+        for expired in &pruned {
+            let _ = std::fs::remove_file(&expired.file_path);
+        }
+        Ok((record, pruned.len()))
+    }
+
+    async fn backup_host_registry_internal(
+        &self,
+        backup_dir: &Path,
+        trigger_kind: &str,
+        keep_count: usize,
+    ) -> anyhow::Result<(crate::db::backup::BackupRecord, usize)> {
+        let now_ms = crate::db::unix_timestamp_millis();
+        let backup_id = Uuid::now_v7().to_string();
+        let short_id = &backup_id[..backup_id.len().min(8)];
+        let file_name = format!("host_registry_{now_ms}_{short_id}.mangoo-backup.sqlite");
+        let dest_path = backup_dir.join(&file_name);
+        let registry = Arc::clone(&self.registry);
+        let dst = dest_path.clone();
+        let summary =
+            tokio::task::spawn_blocking(move || registry.export_host_backup_snapshot(&dst))
+                .await
+                .map_err(|error| anyhow::anyhow!("host backup task join failed: {error}"))??;
+
+        let record = crate::db::backup::BackupRecord {
+            backup_id,
+            target_kind: "host".to_owned(),
+            library_uuid: None,
+            library_name: "全局配置与资源库索引".to_owned(),
+            trigger_kind: trigger_kind.to_owned(),
+            file_path: dest_path.to_string_lossy().into_owned(),
+            file_name,
+            size_bytes: summary.size_bytes,
+            source_size_bytes: summary.source_size_bytes,
+            core_table_count: summary.core_table_count,
+            core_row_count: summary.core_row_count,
+            sha256: summary.sha256,
+            created_at: now_ms,
+            file_exists: true,
+        };
+        self.registry.insert_backup_record(&record)?;
+        let pruned = self
+            .registry
+            .prune_backup_records("host", None, keep_count)?;
+        for expired in &pruned {
+            let _ = std::fs::remove_file(&expired.file_path);
+        }
+        Ok((record, pruned.len()))
+    }
+
+    pub async fn run_core_backup(
+        &self,
+        trigger_kind: &str,
+        scope_override: Option<&str>,
+        include_host_override: Option<bool>,
+    ) -> anyhow::Result<CoreBackupRunResult> {
+        let _guard = self.backup_operation.lock().await;
+        let config = self.registry.backup_config()?;
+        let backup_dir = self.resolve_backup_directory(&config);
+        std::fs::create_dir_all(&backup_dir)?;
+        let keep_count = usize::try_from(config.max_backups_per_library)
+            .unwrap_or(7)
+            .max(1);
+        let scope = scope_override.unwrap_or(config.backup_scope.as_str());
+        let include_host = include_host_override.unwrap_or(config.include_host_registry);
+
+        let snapshot = self.registry.snapshot()?;
+        let active_uuid = self.active_snapshot().library_uuid;
+        let targets: Vec<LibraryDescriptor> = snapshot
+            .libraries
+            .into_iter()
+            .filter(|library| {
+                library.lifecycle_state == "ready"
+                    && library.availability == "available"
+                    && library.local_data_dir.join("catalog.sqlite").is_file()
+                    && (scope != "active"
+                        || active_uuid.as_deref() == Some(library.library_uuid.as_str()))
+            })
+            .collect();
+
+        let mut created = Vec::new();
+        let mut pruned_count = 0usize;
+        let mut errors = Vec::new();
+
+        for descriptor in &targets {
+            match self
+                .backup_single_library(descriptor, &backup_dir, trigger_kind, keep_count)
+                .await
+            {
+                Ok((record, pruned)) => {
+                    created.push(record);
+                    pruned_count += pruned;
+                }
+                Err(error) => {
+                    errors.push(format!("{}: {error}", descriptor.name));
+                }
+            }
+        }
+
+        if include_host {
+            match self
+                .backup_host_registry_internal(&backup_dir, trigger_kind, keep_count)
+                .await
+            {
+                Ok((record, pruned)) => {
+                    created.push(record);
+                    pruned_count += pruned;
+                }
+                Err(error) => {
+                    errors.push(format!("全局配置库: {error}"));
+                }
+            }
+        }
+
+        let op_id = format!("core-backup:{}", Uuid::now_v7());
+        if !errors.is_empty() && created.is_empty() {
+            let err_text = errors.join("；");
+            self.publish_backup_notification(
+                op_id,
+                "core_backup",
+                "failed",
+                "核心内容备份失败".to_owned(),
+                err_text.clone(),
+                active_uuid,
+                Some(err_text),
+            )
+            .await;
+        } else if !created.is_empty() {
+            let title = if trigger_kind == "auto" {
+                "已自动备份核心内容"
+            } else {
+                "核心内容备份已完成"
+            };
+            let total_bytes: u64 = created.iter().map(|item| item.size_bytes).sum();
+            let mb = (total_bytes as f64) / (1024.0 * 1024.0);
+            let summary = if errors.is_empty() {
+                format!(
+                    "已生成 {} 份核心备份（共 {:.2} MB）{}",
+                    created.len(),
+                    mb,
+                    if pruned_count > 0 {
+                        format!("，已滚动清理 {pruned_count} 份旧备份")
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                format!(
+                    "已完成 {} 份备份，{} 项失败：{}",
+                    created.len(),
+                    errors.len(),
+                    errors.join("；")
+                )
+            };
+            self.publish_backup_notification(
+                op_id,
+                "core_backup",
+                if errors.is_empty() {
+                    "succeeded"
+                } else {
+                    "failed"
+                },
+                title.to_owned(),
+                summary,
+                active_uuid,
+                if errors.is_empty() {
+                    None
+                } else {
+                    Some(errors.join("；"))
+                },
+            )
+            .await;
+        }
+
+        Ok(CoreBackupRunResult {
+            created,
+            pruned_count,
+            directory: backup_dir.to_string_lossy().into_owned(),
+            errors,
+        })
+    }
+
+    async fn run_due_rolling_backups(&self) -> anyhow::Result<usize> {
+        let _guard = self.backup_operation.lock().await;
+        let config = self.registry.backup_config()?;
+        let now_ms = crate::db::unix_timestamp_millis();
+        self.registry.touch_backup_auto_check(now_ms)?;
+        if !config.enabled {
+            return Ok(0);
+        }
+        let interval_ms = config.interval_hours.saturating_mul(3_600_000);
+        let backup_dir = self.resolve_backup_directory(&config);
+        std::fs::create_dir_all(&backup_dir)?;
+        let keep_count = usize::try_from(config.max_backups_per_library)
+            .unwrap_or(7)
+            .max(1);
+        let snapshot = self.registry.snapshot()?;
+        let active_uuid = self.active_snapshot().library_uuid;
+
+        let mut created = Vec::new();
+        let mut pruned_count = 0usize;
+        let mut errors = Vec::new();
+
+        for descriptor in snapshot.libraries {
+            if descriptor.lifecycle_state != "ready"
+                || descriptor.availability != "available"
+                || !descriptor.local_data_dir.join("catalog.sqlite").is_file()
+            {
+                continue;
+            }
+            if config.backup_scope == "active"
+                && active_uuid.as_deref() != Some(descriptor.library_uuid.as_str())
+            {
+                continue;
+            }
+            let latest = self
+                .registry
+                .latest_backup_created_at("library", Some(&descriptor.library_uuid))?;
+            let due = latest.map_or(true, |ts| now_ms.saturating_sub(ts) >= interval_ms);
+            if !due {
+                continue;
+            }
+            match self
+                .backup_single_library(&descriptor, &backup_dir, "auto", keep_count)
+                .await
+            {
+                Ok((record, pruned)) => {
+                    created.push(record);
+                    pruned_count += pruned;
+                }
+                Err(error) => {
+                    errors.push(format!("{}: {error}", descriptor.name));
+                }
+            }
+        }
+
+        if config.include_host_registry {
+            let latest_host = self.registry.latest_backup_created_at("host", None)?;
+            let due = latest_host.map_or(true, |ts| now_ms.saturating_sub(ts) >= interval_ms);
+            if due {
+                match self
+                    .backup_host_registry_internal(&backup_dir, "auto", keep_count)
+                    .await
+                {
+                    Ok((record, pruned)) => {
+                        created.push(record);
+                        pruned_count += pruned;
+                    }
+                    Err(error) => {
+                        errors.push(format!("全局配置库: {error}"));
+                    }
+                }
+            }
+        }
+
+        if !created.is_empty() || !errors.is_empty() {
+            let op_id = format!("core-backup:auto:{}", Uuid::now_v7());
+            let total_bytes: u64 = created.iter().map(|item| item.size_bytes).sum();
+            let mb = (total_bytes as f64) / (1024.0 * 1024.0);
+            let status = if errors.is_empty() {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            let title = if errors.is_empty() {
+                "已自动备份核心内容"
+            } else {
+                "自动核心备份存在异常"
+            };
+            let summary = if errors.is_empty() {
+                format!(
+                    "滚动备份完成：{} 份核心快照（共 {:.2} MB）{}",
+                    created.len(),
+                    mb,
+                    if pruned_count > 0 {
+                        format!("，已清理 {pruned_count} 份过期备份")
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                format!(
+                    "成功 {} 份，失败 {} 项：{}",
+                    created.len(),
+                    errors.len(),
+                    errors.join("；")
+                )
+            };
+            self.publish_backup_notification(
+                op_id,
+                "core_backup",
+                status,
+                title.to_owned(),
+                summary,
+                active_uuid,
+                if errors.is_empty() {
+                    None
+                } else {
+                    Some(errors.join("；"))
+                },
+            )
+            .await;
+        }
+        Ok(created.len())
+    }
+
+    pub async fn delete_core_backup(&self, backup_id: &str) -> anyhow::Result<bool> {
+        let _guard = self.backup_operation.lock().await;
+        let Some(record) = self.registry.delete_backup_record(backup_id)? else {
+            return Ok(false);
+        };
+        let _ = std::fs::remove_file(&record.file_path);
+        Ok(true)
+    }
+
+    pub async fn restore_core_backup(
+        &self,
+        backup_id: &str,
+    ) -> anyhow::Result<CoreBackupRestoreResult> {
+        let _backup_guard = self.backup_operation.lock().await;
+        let record = self
+            .registry
+            .get_backup_record(backup_id)?
+            .ok_or_else(|| anyhow::anyhow!("backup-not-found"))?;
+        if record.target_kind != "library" {
+            anyhow::bail!("host-backup-restore-unsupported");
+        }
+        let target_uuid = record
+            .library_uuid
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("backup-missing-library-uuid"))?;
+        let descriptor = self
+            .registry
+            .library(&target_uuid)?
+            .ok_or_else(|| anyhow::anyhow!("library-not-found"))?;
+        let backup_path = PathBuf::from(&record.file_path);
+        let verify_path = backup_path.clone();
+        let verify_uuid = target_uuid.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::db::backup::verify_library_core_backup(&verify_path, Some(&verify_uuid))
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("verify backup task failed: {error}"))??;
+
+        let config = self.registry.backup_config()?;
+        let backup_dir = self.resolve_backup_directory(&config);
+        std::fs::create_dir_all(&backup_dir)?;
+        let keep_count = usize::try_from(config.max_backups_per_library)
+            .unwrap_or(7)
+            .max(1)
+            .saturating_add(1);
+
+        let _operation = self.operation.lock().await;
+        self.ensure_library_operations_open()?;
+
+        // Take a safety snapshot before replacing the catalog.
+        let pre_restore_backup = match self
+            .backup_single_library(&descriptor, &backup_dir, "pre_restore", keep_count)
+            .await
+        {
+            Ok((safety, _)) => Some(safety),
+            Err(error) => {
+                tracing::warn!(%error, "pre-restore safety backup failed; aborting restore");
+                return Err(error);
+            }
+        };
+
+        let _gate = self.request_gate.write().await;
+        self.finish_pending_runtime_stop().await?;
+        let previous_snapshot = self.active_snapshot();
+        let was_active = previous_snapshot.library_uuid.as_deref() == Some(target_uuid.as_str());
+        if was_active {
+            *self.active.write().unwrap_or_else(|p| p.into_inner()) = ActiveSnapshot {
+                library_uuid: previous_snapshot.library_uuid.clone(),
+                context_revision: previous_snapshot.context_revision,
+                runtime_generation: previous_snapshot.runtime_generation,
+                runtime: None,
+            };
+            if let Some(previous) = &previous_snapshot.runtime {
+                self.stop_owned_runtime(previous).await?;
+            }
+        }
+
+        let catalog_path = descriptor.local_data_dir.join("catalog.sqlite");
+        let staged_path = descriptor
+            .local_data_dir
+            .join(format!("catalog.restore-{}.sqlite", Uuid::now_v7()));
+        let rollback_path = descriptor
+            .local_data_dir
+            .join(format!("catalog.rollback-{}.sqlite", Uuid::now_v7()));
+        let stage_src = backup_path.clone();
+        let stage_dst = staged_path.clone();
+        let swap_result: anyhow::Result<()> = async {
+            tokio::task::spawn_blocking(move || {
+                crate::db::backup::prepare_restored_catalog(&stage_src, &stage_dst)
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("stage restore task failed: {error}"))??;
+
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = catalog_path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(sidecar));
+            }
+            if catalog_path.exists() {
+                std::fs::rename(&catalog_path, &rollback_path)?;
+            }
+            if let Err(error) = std::fs::rename(&staged_path, &catalog_path) {
+                if rollback_path.exists() {
+                    let _ = std::fs::rename(&rollback_path, &catalog_path);
+                }
+                return Err(error.into());
+            }
+            let _ = std::fs::remove_file(&rollback_path);
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = swap_result {
+            let _ = std::fs::remove_file(&staged_path);
+            if was_active {
+                let _ = self.restore_previous_snapshot(&previous_snapshot);
+            }
+            return Err(error);
+        }
+
+        let mut new_revision = previous_snapshot.context_revision;
+        if was_active {
+            let candidate = self.prepare_runtime(&descriptor)?;
+            let txn_uuid = Uuid::now_v7().to_string();
+            let revision = self
+                .registry
+                .begin_activation(&txn_uuid, Some(&descriptor.library_uuid))?;
+            self.registry
+                .commit_activation(&txn_uuid, Some(&descriptor.library_uuid), revision)?;
+            new_revision = revision;
+            *self.active.write().unwrap_or_else(|p| p.into_inner()) = ActiveSnapshot {
+                library_uuid: Some(descriptor.library_uuid.clone()),
+                context_revision: revision,
+                runtime_generation: candidate.runtime_generation,
+                runtime: Some(candidate),
+            };
+        }
+        drop(_gate);
+        drop(_operation);
+
+        self.publish_backup_notification(
+            format!("core-restore:{}", Uuid::now_v7()),
+            "core_restore",
+            "succeeded",
+            format!("{} · 核心内容已恢复", descriptor.name),
+            format!(
+                "已从备份 {} 恢复核心数据，缩略图缓存将在浏览时按需重建",
+                record.file_name
+            ),
+            Some(descriptor.library_uuid.clone()),
+            None,
+        )
+        .await;
+
+        Ok(CoreBackupRestoreResult {
+            restored_backup_id: record.backup_id,
+            library_uuid: descriptor.library_uuid,
+            library_name: descriptor.name,
+            pre_restore_backup,
+            reactivated: was_active,
+            context_revision: new_revision,
+        })
     }
 
     #[allow(dead_code)]
@@ -2810,6 +3499,15 @@ impl LibraryManager {
         let _operation = self.operation.lock().await;
         self.finish_pending_runtime_stop().await?;
         drop(_operation);
+        let backup_scheduler = self
+            .backup_scheduler
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some((cancellation, task)) = backup_scheduler {
+            cancellation.cancel();
+            let _ = task.await;
+        }
         let relocation_scheduler = self
             .root_relocation_scheduler
             .lock()
@@ -5413,8 +6111,8 @@ fn relocation_reconciliation_succeeded(status: Option<&str>) -> anyhow::Result<b
 mod tests {
     use super::*;
 
-    const FAKE_PLUGIN_ID: &str = "com.mangoo.fake-sync";
-    const FAKE_ACCOUNT_ID: &str = "fake-account";
+    const SYNCTHING_PLUGIN_ID: &str = "com.mangoo.syncthing";
+    const TEST_ACCOUNT_ID: &str = "sync-test-account";
 
     #[tokio::test]
     async fn decoder_supervisor_restores_capability_after_cancelled_or_dropped_job() {
@@ -7549,16 +8247,22 @@ mod tests {
         }
     }
 
-    fn configure_fake_provider(
+    fn configure_syncthing_provider(
         manager: &LibraryManager,
         bundled_root: &Path,
+        sync_folder: &Path,
     ) -> crate::plugins::manifest::ManifestRecord {
-        let manifest =
-            crate::plugins::parse_manifest(&bundled_root.join(FAKE_PLUGIN_ID).join("plugin.json"))
-                .unwrap();
+        fs::create_dir_all(sync_folder).unwrap();
+        let manifest = crate::plugins::parse_manifest(
+            &bundled_root.join(SYNCTHING_PLUGIN_ID).join("plugin.json"),
+        )
+        .unwrap();
         let entry = manifest.entry_for(platform()).unwrap();
-        let executable = bundled_root.join(FAKE_PLUGIN_ID).join(entry);
-        assert!(executable.is_file(), "bundled fake Provider was not built");
+        let executable = bundled_root.join(SYNCTHING_PLUGIN_ID).join(entry);
+        assert!(
+            executable.is_file(),
+            "bundled Syncthing Provider was not built"
+        );
         let hash = crate::plugins::manifest::sha256_file(&executable).unwrap();
         let permissions = serde_json::to_string(&manifest.requested_permissions).unwrap();
         manager
@@ -7569,27 +8273,55 @@ mod tests {
                 manifest_json: &serde_json::to_string(&manifest).unwrap(),
                 entry_relative_path: entry,
                 entry_sha256: &hash,
-                install_root: &bundled_root.join(FAKE_PLUGIN_ID),
+                install_root: &bundled_root.join(SYNCTHING_PLUGIN_ID),
                 trust_policy_id: "embedded-v1",
                 requested_permissions_json: &permissions,
             })
             .unwrap();
         manager
             .registry
-            .set_plugin_grants(FAKE_PLUGIN_ID, &permissions, true)
+            .set_plugin_grants(SYNCTHING_PLUGIN_ID, &permissions, true)
+            .unwrap();
+        let initial_config = manager
+            .registry
+            .plugin_configuration(SYNCTHING_PLUGIN_ID)
+            .unwrap();
+        let plan = manager
+            .registry
+            .plan_plugin_configuration(
+                SYNCTHING_PLUGIN_ID,
+                &std::collections::BTreeMap::from([(
+                    "folder".to_owned(),
+                    Some(sync_folder.to_string_lossy().into_owned()),
+                )]),
+                initial_config.revision,
+            )
+            .unwrap();
+        manager
+            .registry
+            .commit_plugin_configuration(
+                SYNCTHING_PLUGIN_ID,
+                &plan.plan_uuid,
+                plan.expected_revision,
+                true,
+            )
+            .unwrap();
+        manager
+            .registry
+            .finish_plugin_configuration_stop(SYNCTHING_PLUGIN_ID)
             .unwrap();
         manager
             .registry
             .upsert_plugin_account(
-                FAKE_ACCOUNT_ID,
-                FAKE_PLUGIN_ID,
-                Some("Bundled Fake Account"),
+                TEST_ACCOUNT_ID,
+                SYNCTHING_PLUGIN_ID,
+                Some("Bundled Syncthing Account"),
                 "authenticated",
             )
             .unwrap();
         manager
             .registry
-            .set_plugin_intent(FAKE_PLUGIN_ID, true, true)
+            .set_plugin_intent(SYNCTHING_PLUGIN_ID, true, true)
             .unwrap();
         manifest
     }
@@ -7604,21 +8336,21 @@ mod tests {
             .canonicalize()
             .unwrap();
         let manager = isolated_manager(&base, bundled.clone());
-        configure_fake_provider(&manager, &bundled);
+        configure_syncthing_provider(&manager, &bundled, &base.join("sync-folder"));
         let epoch = manager
             .registry
-            .plugin_lifecycle_epoch(FAKE_PLUGIN_ID)
+            .plugin_lifecycle_epoch(SYNCTHING_PLUGIN_ID)
             .unwrap();
         manager
             .provider_manager()
-            .open_plugin(FAKE_PLUGIN_ID, epoch)
+            .open_plugin(SYNCTHING_PLUGIN_ID, epoch)
             .unwrap();
         let (commands, mut receiver) = tokio::sync::mpsc::channel(1);
         let registry = manager.registry.clone();
         let providers = manager.provider_manager();
         let task = tokio::spawn(async move {
             let mut running = HashMap::from([(
-                FAKE_PLUGIN_ID.to_owned(),
+                SYNCTHING_PLUGIN_ID.to_owned(),
                 (
                     String::new(),
                     CancellationToken::new(),
@@ -7649,21 +8381,27 @@ mod tests {
             commands,
             task,
         });
-        assert!(manager.finish_plugin_restart(FAKE_PLUGIN_ID).await.is_err());
+        assert!(manager
+            .finish_plugin_restart(SYNCTHING_PLUGIN_ID)
+            .await
+            .is_err());
         // The failed supervisor handle has been consumed, but another stop must
         // retain that failure and must not issue a new launch epoch.
-        assert!(manager.finish_plugin_restart(FAKE_PLUGIN_ID).await.is_err());
+        assert!(manager
+            .finish_plugin_restart(SYNCTHING_PLUGIN_ID)
+            .await
+            .is_err());
         assert_eq!(
             manager
                 .registry
-                .plugin_lifecycle_epoch(FAKE_PLUGIN_ID)
+                .plugin_lifecycle_epoch(SYNCTHING_PLUGIN_ID)
                 .unwrap(),
             epoch
         );
         assert_eq!(
             manager
                 .registry
-                .host_plugin(FAKE_PLUGIN_ID)
+                .host_plugin(SYNCTHING_PLUGIN_ID)
                 .unwrap()
                 .unwrap()
                 .runtime_state,
@@ -7671,11 +8409,11 @@ mod tests {
         );
         assert!(manager
             .provider_manager()
-            .open_plugin(FAKE_PLUGIN_ID, epoch)
+            .open_plugin(SYNCTHING_PLUGIN_ID, epoch)
             .is_err());
         assert!(manager
             .provider_manager()
-            .begin_work(FAKE_PLUGIN_ID)
+            .begin_work(SYNCTHING_PLUGIN_ID)
             .is_err());
         let scheduler = manager
             .plugin_runtime_scheduler
@@ -7688,23 +8426,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    async fn activate_fake_provider(
+    async fn activate_syncthing_provider(
         manager: &LibraryManager,
         manifest: &crate::plugins::manifest::ManifestRecord,
         bundled_root: &Path,
         runtime: &Path,
+        sync_folder: &Path,
     ) -> crate::plugins::runtime::supervisor::ActivatedProvider {
+        fs::create_dir_all(sync_folder).unwrap();
         crate::plugins::runtime::supervisor::activate_and_register(
             &manager.provider_manager(),
             manifest,
-            FAKE_ACCOUNT_ID,
+            TEST_ACCOUNT_ID,
             manifest.requested_permissions.clone(),
-            &bundled_root.join(FAKE_PLUGIN_ID),
+            &bundled_root.join(SYNCTHING_PLUGIN_ID),
             platform(),
             crate::plugins::runtime::trust::embedded_trust_registry(),
             runtime.to_path_buf(),
             None,
-            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::from([(
+                "folder".to_owned(),
+                sync_folder.to_string_lossy().into_owned(),
+            )]),
         )
         .await
         .unwrap()
@@ -8261,7 +9004,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(migration, 54);
+        assert_eq!(migration, 57);
         let required_tables: i64 = database
             .connection_for_fsops()
             .query_row(
@@ -8342,18 +9085,20 @@ mod tests {
                 "create phase must start from an empty verifier state"
             );
             let manager = isolated_manager(&base, bundled_root.clone());
-            let manifest = configure_fake_provider(&manager, &bundled_root);
-            let provider = activate_fake_provider(
+            let sync_folder = base.join("sync-folder");
+            let manifest = configure_syncthing_provider(&manager, &bundled_root, &sync_folder);
+            let provider = activate_syncthing_provider(
                 &manager,
                 &manifest,
                 &bundled_root,
                 &base.join("provider-runtime"),
+                &sync_folder,
             )
             .await;
             manager
                 .registry
                 .record_plugin_runtime_ready(
-                    FAKE_PLUGIN_ID,
+                    SYNCTHING_PLUGIN_ID,
                     "docker-persistence-create",
                     &["sync-provider.v1".into()],
                 )
@@ -8373,8 +9118,8 @@ mod tests {
                 .enable_library_sync_with_revision(
                     &library.library_uuid,
                     manager.active_snapshot().context_revision,
-                    FAKE_PLUGIN_ID,
-                    FAKE_ACCOUNT_ID,
+                    SYNCTHING_PLUGIN_ID,
+                    TEST_ACCOUNT_ID,
                 )
                 .await
                 .unwrap();
@@ -8420,18 +9165,20 @@ mod tests {
                 serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
             let library_uuid = expected["libraryUuid"].as_str().unwrap();
             let manager = isolated_manager(&base, bundled_root.clone());
-            let manifest = configure_fake_provider(&manager, &bundled_root);
-            let provider = activate_fake_provider(
+            let sync_folder = base.join("sync-folder");
+            let manifest = configure_syncthing_provider(&manager, &bundled_root, &sync_folder);
+            let provider = activate_syncthing_provider(
                 &manager,
                 &manifest,
                 &bundled_root,
                 &base.join("provider-runtime"),
+                &sync_folder,
             )
             .await;
             manager
                 .registry
                 .record_plugin_runtime_ready(
-                    FAKE_PLUGIN_ID,
+                    SYNCTHING_PLUGIN_ID,
                     "docker-persistence-verify",
                     &["sync-provider.v1".into()],
                 )
@@ -8507,11 +9254,11 @@ mod tests {
                 .provider_root_transports()
                 .unwrap()
                 .into_iter()
-                .find(|transport| transport.account_uuid == FAKE_ACCOUNT_ID)
+                .find(|transport| transport.account_uuid == TEST_ACCOUNT_ID)
                 .unwrap();
             let provider = manager
                 .provider_manager()
-                .resolve(FAKE_PLUGIN_ID, FAKE_ACCOUNT_ID)
+                .resolve(SYNCTHING_PLUGIN_ID, TEST_ACCOUNT_ID)
                 .unwrap()
                 .unwrap();
             let context = crate::sync::provider::TransportContext {
@@ -8553,7 +9300,7 @@ mod tests {
                 manager
                     .registry
                     .commit_provider_root_cursor(
-                        FAKE_ACCOUNT_ID,
+                        TEST_ACCOUNT_ID,
                         transport.account_generation,
                         &transport.runtime_session_id,
                         None,
@@ -8568,7 +9315,7 @@ mod tests {
                         .unwrap()
                         .iter()
                         .any(|remote| remote.library_uuid == library_uuid
-                            && remote.account_uuid == FAKE_ACCOUNT_ID
+                            && remote.account_uuid == TEST_ACCOUNT_ID
                             && remote.compatible
                             && !remote.bound_locally));
                     return;
@@ -8589,19 +9336,21 @@ mod tests {
         fs::create_dir_all(&device_b_root).unwrap();
         fs::create_dir_all(&device_c_root).unwrap();
 
+        let sync_folder = base.join("sync-folder");
         let manager_a = isolated_manager(&device_a_root, bundled_root.clone());
-        let manifest = configure_fake_provider(&manager_a, &bundled_root);
-        let provider_a = activate_fake_provider(
+        let manifest = configure_syncthing_provider(&manager_a, &bundled_root, &sync_folder);
+        let provider_a = activate_syncthing_provider(
             &manager_a,
             &manifest,
             &bundled_root,
             &base.join("provider-runtime"),
+            &sync_folder,
         )
         .await;
         manager_a
             .registry
             .record_plugin_runtime_ready(
-                FAKE_PLUGIN_ID,
+                SYNCTHING_PLUGIN_ID,
                 "two-device-integration",
                 &["sync-provider.v1".into()],
             )
@@ -8704,8 +9453,8 @@ mod tests {
             .enable_library_sync_with_revision(
                 &library_a.library_uuid,
                 0,
-                FAKE_PLUGIN_ID,
-                FAKE_ACCOUNT_ID,
+                SYNCTHING_PLUGIN_ID,
+                TEST_ACCOUNT_ID,
             )
             .await
             .unwrap();
@@ -8721,18 +9470,22 @@ mod tests {
         }
 
         let manager_b = isolated_manager(&device_b_root, bundled_root.clone());
-        configure_fake_provider(&manager_b, &bundled_root);
+        configure_syncthing_provider(&manager_b, &bundled_root, &sync_folder);
         manager_b
             .registry
             .record_plugin_runtime_ready(
-                FAKE_PLUGIN_ID,
+                SYNCTHING_PLUGIN_ID,
                 "two-device-integration",
                 &["sync-provider.v1".into()],
             )
             .unwrap();
         manager_b
             .provider_manager()
-            .register(FAKE_PLUGIN_ID, FAKE_ACCOUNT_ID, provider_a.provider.clone())
+            .register(
+                SYNCTHING_PLUGIN_ID,
+                TEST_ACCOUNT_ID,
+                provider_a.provider.clone(),
+            )
             .unwrap();
         discover_fixture_library(&manager_b, &library_a.library_uuid).await;
         let library_b = manager_b
@@ -8740,7 +9493,7 @@ mod tests {
                 library_a.library_uuid.clone(),
                 "Shared Library".into(),
                 device_b_root.join("managed"),
-                FAKE_ACCOUNT_ID,
+                TEST_ACCOUNT_ID,
             )
             .await
             .unwrap();
@@ -8778,6 +9531,7 @@ mod tests {
                     rating: Some(Some(5)),
                     favorite: None,
                     note: Some(Some("device-a".into())),
+                    links: None,
                 },
             )
             .unwrap();
@@ -8851,6 +9605,7 @@ mod tests {
                     rating: Some(Some(2)),
                     favorite: Some(true),
                     note: None,
+                    links: None,
                 },
             )
             .unwrap();
@@ -8938,18 +9693,22 @@ mod tests {
         assert_eq!(logical_digest(&catalog_b), digest_b);
 
         let manager_c = isolated_manager(&device_c_root, bundled_root.clone());
-        configure_fake_provider(&manager_c, &bundled_root);
+        configure_syncthing_provider(&manager_c, &bundled_root, &sync_folder);
         manager_c
             .registry
             .record_plugin_runtime_ready(
-                FAKE_PLUGIN_ID,
+                SYNCTHING_PLUGIN_ID,
                 "third-device-integration",
                 &["sync-provider.v1".into()],
             )
             .unwrap();
         manager_c
             .provider_manager()
-            .register(FAKE_PLUGIN_ID, FAKE_ACCOUNT_ID, provider_a.provider.clone())
+            .register(
+                SYNCTHING_PLUGIN_ID,
+                TEST_ACCOUNT_ID,
+                provider_a.provider.clone(),
+            )
             .unwrap();
         discover_fixture_library(&manager_c, &library_a.library_uuid).await;
         let library_c = manager_c
@@ -8957,7 +9716,7 @@ mod tests {
                 library_a.library_uuid.clone(),
                 "Shared Library".into(),
                 device_c_root.join("managed"),
-                FAKE_ACCOUNT_ID,
+                TEST_ACCOUNT_ID,
             )
             .await
             .unwrap();
@@ -9064,13 +9823,23 @@ mod tests {
             .unwrap();
         assert_eq!(regenerated, (1, 1), "derived media must regenerate locally");
         let provider_diagnostics = provider_a.provider.diagnostics().await.unwrap();
-        let provider_state_root = base.join("provider-runtime").join("provider-state");
-        let object_metadata: serde_json::Value =
-            serde_json::from_slice(&fs::read(provider_state_root.join("objects.json")).unwrap())
-                .unwrap();
-        assert!(object_metadata.as_object().unwrap().keys().all(|key| {
-            !key.contains("thumb") && !key.contains("preview") && !key.contains("fts")
-        }));
+        let transported_paths: Vec<String> = walkdir::WalkDir::new(&sync_folder)
+            .into_iter()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| {
+                entry
+                    .path()
+                    .strip_prefix(&sync_folder)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_lowercase()
+            })
+            .collect();
+        assert!(!transported_paths.is_empty());
+        assert!(transported_paths
+            .iter()
+            .all(|key| !key.contains("thumb") && !key.contains("preview") && !key.contains("fts")));
         assert_eq!(
             manager_c
                 .registry
@@ -9102,15 +9871,15 @@ mod tests {
 
         manager_a
             .provider_manager()
-            .unregister(FAKE_PLUGIN_ID, FAKE_ACCOUNT_ID)
+            .unregister(SYNCTHING_PLUGIN_ID, TEST_ACCOUNT_ID)
             .unwrap();
         manager_b
             .provider_manager()
-            .unregister(FAKE_PLUGIN_ID, FAKE_ACCOUNT_ID)
+            .unregister(SYNCTHING_PLUGIN_ID, TEST_ACCOUNT_ID)
             .unwrap();
         manager_c
             .provider_manager()
-            .unregister(FAKE_PLUGIN_ID, FAKE_ACCOUNT_ID)
+            .unregister(SYNCTHING_PLUGIN_ID, TEST_ACCOUNT_ID)
             .unwrap();
         provider_a.shutdown().await.unwrap();
         drop(database_c);
@@ -9256,7 +10025,7 @@ mod tests {
             assert!(registry.notebook_enabled().unwrap());
             registry
                 .register_bundled_plugin(RegisterBundledPlugin {
-                    plugin_id: FAKE_PLUGIN_ID,
+                    plugin_id: SYNCTHING_PLUGIN_ID,
                     version: "1.0.0",
                     manifest_json: r#"{"manifestVersion":2}"#,
                     entry_relative_path: "bin/provider",
@@ -9268,25 +10037,25 @@ mod tests {
                 .unwrap();
             registry
                 .upsert_plugin_account(
-                    FAKE_ACCOUNT_ID,
-                    FAKE_PLUGIN_ID,
+                    TEST_ACCOUNT_ID,
+                    SYNCTHING_PLUGIN_ID,
                     Some("Cloud"),
                     "authenticated",
                 )
                 .unwrap();
             registry
-                .set_plugin_intent(FAKE_PLUGIN_ID, true, true)
+                .set_plugin_intent(SYNCTHING_PLUGIN_ID, true, true)
                 .unwrap();
             registry
                 .record_plugin_runtime_ready(
-                    FAKE_PLUGIN_ID,
+                    SYNCTHING_PLUGIN_ID,
                     "notebook-test",
                     &["sync-provider.v1".into()],
                 )
                 .unwrap();
             manager
                 .provider_manager()
-                .register(FAKE_PLUGIN_ID, FAKE_ACCOUNT_ID, Arc::clone(&provider))
+                .register(SYNCTHING_PLUGIN_ID, TEST_ACCOUNT_ID, Arc::clone(&provider))
                 .unwrap();
         }
         let preflight = first
@@ -9398,8 +10167,8 @@ mod tests {
             .enable_library_sync_with_revision(
                 uuid,
                 first.active_snapshot().context_revision,
-                FAKE_PLUGIN_ID,
-                FAKE_ACCOUNT_ID,
+                SYNCTHING_PLUGIN_ID,
+                TEST_ACCOUNT_ID,
             )
             .await
             .unwrap();
@@ -9490,7 +10259,7 @@ mod tests {
                 uuid.clone(),
                 "Notes".into(),
                 target.clone(),
-                FAKE_ACCOUNT_ID,
+                TEST_ACCOUNT_ID,
             )
             .await
             .unwrap();

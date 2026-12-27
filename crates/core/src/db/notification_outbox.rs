@@ -361,8 +361,7 @@ impl Database {
             operation.status = "failed".to_string();
             operation.origin = "recovery".to_string();
             operation.error_code = Some("interrupted".to_string());
-            operation.error_detail =
-                Some("Core stopped before the operation completed".to_string());
+            operation.error_detail = Some("核心服务在操作完成前已停止".to_string());
             operation.completed_at = Some(now);
             operation.updated_at = now;
             self.publish_notification_operation_in_transaction(

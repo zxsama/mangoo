@@ -71,6 +71,10 @@ pub struct CatalogProjectionSnapshot {
     pub tags: Vec<TagSnapshot>,
     pub metadata: Vec<MetadataSnapshot>,
     pub memberships: Vec<(EntityUuid, EntityUuid)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_metadata: Vec<FolderMetadataSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_memberships: Vec<(EntityUuid, EntityUuid)>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RootProjectionSnapshot {
@@ -112,6 +116,18 @@ pub struct MetadataSnapshot {
     pub rating: Option<i64>,
     pub favorite: bool,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<crate::db::MediaLinkRecord>,
+    pub updated_at: i64,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FolderMetadataSnapshot {
+    pub folder_uuid: EntityUuid,
+    pub rating: Option<i64>,
+    pub favorite: bool,
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<crate::db::MediaLinkRecord>,
     pub updated_at: i64,
 }
 

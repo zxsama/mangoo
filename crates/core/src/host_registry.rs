@@ -41,8 +41,12 @@ const HOST_MIGRATION_0021: &str =
 const HOST_MIGRATION_0022: &str =
     include_str!("../host_migrations/0022_separated_library_storage.sql");
 const HOST_MIGRATION_0025: &str = include_str!("../host_migrations/0025_workspace_leases.sql");
+const HOST_MIGRATION_0026: &str =
+    include_str!("../host_migrations/0026_default_enable_ppm_and_cleanup_fake_sync.sql");
+const HOST_MIGRATION_0027: &str = include_str!("../host_migrations/0027_core_backup.sql");
 const HOST_MIGRATION_0024: &str = include_str!("../host_migrations/0024_notebook_libraries.sql");
 const HOST_MIGRATION_0023: &str = include_str!("../host_migrations/0023_host_plugin_records.sql");
+const DEFAULT_ENABLED_BUNDLED_PLUGIN_IDS: &[&str] = &["com.mangoo.ppm-decoder"];
 
 #[cfg(test)]
 pub const CONFIGURABLE_SECRET_NAMESPACE: &str = "configurable-sync";
@@ -1368,6 +1372,7 @@ pub struct RootComparisonItemRecord {
 }
 
 pub struct HostRegistry {
+    pub(crate) path: PathBuf,
     pub(crate) connection: Mutex<Connection>,
     pub(crate) workspace: crate::workspace_leases::WorkspaceControl,
 }
@@ -5767,10 +5772,19 @@ impl HostRegistry {
                 }
             }
         }
+        let default_enabled = is_new
+            && plugin.trust_policy_id == "embedded-v1"
+            && DEFAULT_ENABLED_BUNDLED_PLUGIN_IDS.contains(&plugin.plugin_id);
         if is_new {
+            let initial_enabled_intent = if default_enabled { 1_i64 } else { 0_i64 };
+            let initial_granted_permissions_json = if default_enabled {
+                plugin.requested_permissions_json
+            } else {
+                "[]"
+            };
             transaction.execute(
-                "INSERT INTO plugin_installations(plugin_id,manifest_version,selected_version,enabled_intent,install_root,trust_policy_id,requested_permissions_json,granted_permissions_json,created_at,updated_at) VALUES (?1,2,?2,0,?3,?4,?5,'[]',?6,?6)",
-                params![plugin.plugin_id,plugin.version,plugin.install_root.to_string_lossy(),plugin.trust_policy_id,plugin.requested_permissions_json,now],
+                "INSERT INTO plugin_installations(plugin_id,manifest_version,selected_version,enabled_intent,install_root,trust_policy_id,requested_permissions_json,granted_permissions_json,created_at,updated_at) VALUES (?1,2,?2,?3,?4,?5,?6,?7,?8,?8)",
+                params![plugin.plugin_id,plugin.version,initial_enabled_intent,plugin.install_root.to_string_lossy(),plugin.trust_policy_id,plugin.requested_permissions_json,initial_granted_permissions_json,now],
             )?;
         } else if is_selected {
             transaction.execute(
@@ -5782,9 +5796,14 @@ impl HostRegistry {
             "INSERT INTO plugin_versions(plugin_id,version,manifest_json,entry_relative_path,entry_sha256,state,installed_at,last_verified_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?7) ON CONFLICT(plugin_id,version) DO UPDATE SET manifest_json=excluded.manifest_json,entry_relative_path=excluded.entry_relative_path,entry_sha256=excluded.entry_sha256,last_verified_at=excluded.last_verified_at",
             params![plugin.plugin_id,plugin.version,plugin.manifest_json,plugin.entry_relative_path,plugin.entry_sha256.as_slice(),if is_selected { "selected" } else { "candidate" },now],
         )?;
+        let initial_runtime_state = if default_enabled {
+            "starting"
+        } else {
+            "disabled"
+        };
         transaction.execute(
-            "INSERT INTO plugin_runtime_state(plugin_id,state,capabilities_json,crash_count,updated_at) VALUES (?1,'disabled','[]',0,?2) ON CONFLICT(plugin_id) DO NOTHING",
-            params![plugin.plugin_id,now],
+            "INSERT INTO plugin_runtime_state(plugin_id,state,capabilities_json,crash_count,updated_at) VALUES (?1,?2,'[]',0,?3) ON CONFLICT(plugin_id) DO NOTHING",
+            params![plugin.plugin_id,initial_runtime_state,now],
         )?;
         if is_selected {
             let (enabled, granted_json): (bool, String) = transaction.query_row(
@@ -6626,7 +6645,7 @@ impl HostRegistry {
         let capabilities = serde_json::to_string(capabilities)?;
         let now = unix_timestamp_millis();
         let changed = self.connection.lock().unwrap_or_else(|p|p.into_inner()).execute(
-            "UPDATE plugin_runtime_state SET state='ready',session_id=?1,capabilities_json=?2,last_healthy_at=?3,crash_count=0,backoff_until=NULL,last_error_code=NULL,last_error_detail=NULL,updated_at=?3 WHERE plugin_id=?4",
+            "UPDATE plugin_runtime_state SET state='ready',stop_pending=0,session_id=?1,capabilities_json=?2,last_healthy_at=?3,crash_count=0,backoff_until=NULL,last_error_code=NULL,last_error_detail=NULL,updated_at=?3 WHERE plugin_id=?4",
             params![session_id,capabilities,now,plugin_id],
         )?;
         if changed != 1 {
@@ -6635,6 +6654,7 @@ impl HostRegistry {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn record_plugin_runtime_ready_for_launch(
         &self,
         plugin_id: &str,
@@ -6642,16 +6662,34 @@ impl HostRegistry {
         session_id: &str,
         capabilities: &[String],
     ) -> anyhow::Result<bool> {
+        self.record_plugin_runtime_ready_for_launch_with_pid(
+            plugin_id,
+            expected_fingerprint,
+            session_id,
+            None,
+            capabilities,
+        )
+    }
+
+    pub fn record_plugin_runtime_ready_for_launch_with_pid(
+        &self,
+        plugin_id: &str,
+        expected_fingerprint: &str,
+        session_id: &str,
+        pid: Option<u32>,
+        capabilities: &[String],
+    ) -> anyhow::Result<bool> {
         let capabilities = serde_json::to_string(capabilities)?;
         let now = unix_timestamp_millis();
+        let pid_value = pid.map(i64::from);
         let mut connection = self.connection.lock().unwrap_or_else(|p| p.into_inner());
         let transaction = connection.transaction()?;
         if !plugin_runtime_launch_matches(&transaction, plugin_id, expected_fingerprint)? {
             return Ok(false);
         }
         let changed = transaction.execute(
-            "UPDATE plugin_runtime_state SET state='ready',session_id=?1,capabilities_json=?2,last_healthy_at=?3,crash_count=0,backoff_until=NULL,last_error_code=NULL,last_error_detail=NULL,updated_at=?3 WHERE plugin_id=?4",
-            params![session_id, capabilities, now, plugin_id],
+            "UPDATE plugin_runtime_state SET state='ready',pid=?1,session_id=?2,capabilities_json=?3,last_healthy_at=?4,crash_count=0,backoff_until=NULL,last_error_code=NULL,last_error_detail=NULL,updated_at=?4 WHERE plugin_id=?5",
+            params![pid_value, session_id, capabilities, now, plugin_id],
         )?;
         if changed != 1 {
             return Ok(false);
@@ -7473,8 +7511,14 @@ impl HostRegistry {
             std::fs::create_dir_all(parent)?;
         }
         let connection = Connection::open(&path)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.set_prepared_statement_cache_capacity(32);
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        connection.pragma_update(None, "temp_store", 2_i64)?;
+        connection.pragma_update(None, "cache_size", -16384_i64)?;
+        connection.pragma_update(None, "journal_size_limit", 16_i64 * 1024 * 1024)?;
         connection.execute_batch(HOST_MIGRATION_0001)?;
         let schema_version: i64 = connection.query_row(
             "SELECT schema_version FROM host_meta WHERE singleton = 1",
@@ -7633,6 +7677,12 @@ impl HostRegistry {
         if schema_version < 25 {
             connection.execute_batch(HOST_MIGRATION_0025)?;
         }
+        if schema_version < 26 {
+            connection.execute_batch(HOST_MIGRATION_0026)?;
+        }
+        if schema_version < 27 {
+            connection.execute_batch(HOST_MIGRATION_0027)?;
+        }
         // A stopped Host has no surviving child. Complete a crashed stop locally.
         connection.execute(
             "UPDATE plugin_runtime_state SET stop_pending=0 WHERE stop_pending=1",
@@ -7649,6 +7699,7 @@ impl HostRegistry {
             params![uuid::Uuid::now_v7().as_bytes().as_slice(), uuid::Uuid::now_v7().as_bytes().as_slice(), unix_timestamp_millis()],
         )?;
         Ok(Self {
+            path,
             connection: Mutex::new(connection),
             workspace: crate::workspace_leases::WorkspaceControl::from_environment(),
         })
@@ -10692,7 +10743,7 @@ mod tests {
                     |row| row.get::<_, i64>(0)
                 )
                 .unwrap(),
-            25
+            26
         );
         for table in [
             "workspace_leases",
@@ -15251,6 +15302,113 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].secret_ref, "late-secret");
         drop(registry);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn ppm_decoder_defaults_enabled_and_respects_user_disable() {
+        let path = temp_registry_path();
+        let registry = HostRegistry::open(&path).unwrap();
+        let requested_json = r#"[{"kind":"temp-storage","maxBytes":67108864}]"#;
+        let register = || {
+            registry
+                .register_bundled_plugin(RegisterBundledPlugin {
+                    plugin_id: "com.mangoo.ppm-decoder",
+                    version: "0.1.0",
+                    manifest_json: r#"{"manifestVersion":2,"id":"com.mangoo.ppm-decoder","name":"PPM 文件解码器","version":"0.1.0"}"#,
+                    entry_relative_path: "bin/mangoo-ppm-decoder",
+                    entry_sha256: &[9_u8; 32],
+                    install_root: Path::new("bundled-plugins/com.mangoo.ppm-decoder"),
+                    trust_policy_id: "embedded-v1",
+                    requested_permissions_json: requested_json,
+                })
+                .unwrap();
+        };
+        register();
+        let initial = registry
+            .list_host_plugins()
+            .unwrap()
+            .into_iter()
+            .find(|item| item.plugin_id == "com.mangoo.ppm-decoder")
+            .unwrap();
+        assert!(initial.enabled_intent);
+        assert_eq!(initial.runtime_state, "starting");
+        assert_eq!(initial.granted_permissions, initial.requested_permissions);
+
+        registry
+            .set_plugin_intent("com.mangoo.ppm-decoder", false, true)
+            .unwrap();
+        register();
+        let after_restart = registry
+            .list_host_plugins()
+            .unwrap()
+            .into_iter()
+            .find(|item| item.plugin_id == "com.mangoo.ppm-decoder")
+            .unwrap();
+        assert!(!after_restart.enabled_intent);
+        drop(registry);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn migration_0026_cleans_fake_sync_and_enables_untouched_ppm_decoder() {
+        let path = temp_registry_path();
+        let registry = HostRegistry::open(&path).unwrap();
+        {
+            let connection = registry.connection.lock().unwrap();
+            let now = unix_timestamp_millis();
+            connection
+                .execute(
+                    "INSERT INTO plugin_installations(plugin_id,manifest_version,selected_version,enabled_intent,install_root,trust_policy_id,requested_permissions_json,granted_permissions_json,created_at,updated_at) VALUES ('com.mangoo.fake-sync',2,'0.1.0',1,'bundled-plugins/com.mangoo.fake-sync','embedded-v1','[]','[]',?1,?1)",
+                    [now],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO plugin_runtime_state(plugin_id,state,capabilities_json,crash_count,updated_at) VALUES ('com.mangoo.fake-sync','ready','[]',0,?1)",
+                    [now],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO plugin_accounts(account_uuid,plugin_id,display_name,auth_state,generation,created_at,updated_at) VALUES ('fake-acct','com.mangoo.fake-sync','Fake','authenticated',1,?1,?1)",
+                    [now],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO plugin_installations(plugin_id,manifest_version,selected_version,enabled_intent,install_root,trust_policy_id,requested_permissions_json,granted_permissions_json,created_at,updated_at) VALUES ('com.mangoo.ppm-decoder',2,'0.1.0',0,'bundled-plugins/com.mangoo.ppm-decoder','embedded-v1','[{\"kind\":\"temp-storage\",\"maxBytes\":67108864}]','[]',?1,?1)",
+                    [now],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO plugin_runtime_state(plugin_id,state,capabilities_json,crash_count,updated_at) VALUES ('com.mangoo.ppm-decoder','disabled','[]',0,?1)",
+                    [now],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "UPDATE host_meta SET schema_version=25 WHERE singleton=1",
+                    [],
+                )
+                .unwrap();
+        }
+        drop(registry);
+
+        let reopened = HostRegistry::open(&path).unwrap();
+        let plugins = reopened.list_host_plugins().unwrap();
+        assert!(!plugins
+            .iter()
+            .any(|p| p.plugin_id == "com.mangoo.fake-sync"));
+        let ppm = plugins
+            .iter()
+            .find(|p| p.plugin_id == "com.mangoo.ppm-decoder")
+            .unwrap();
+        assert!(ppm.enabled_intent);
+        assert_eq!(ppm.runtime_state, "starting");
+        assert_eq!(ppm.granted_permissions, ppm.requested_permissions);
+        drop(reopened);
         let _ = std::fs::remove_file(path);
     }
 }

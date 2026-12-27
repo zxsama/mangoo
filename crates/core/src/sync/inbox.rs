@@ -9,6 +9,12 @@ use super::types::ActorId;
 pub const MAX_APPLY_EVENTS: usize = 100;
 pub const MAX_APPLY_DECODED_BYTES: usize = 1024 * 1024;
 
+#[derive(Default)]
+struct BatchDeferredState {
+    needs_location_rematerialize: bool,
+    dirty_fts_files: std::collections::BTreeSet<i64>,
+}
+
 pub fn apply_remote_batch(
     transaction: &Transaction<'_>,
     events: &[super::types::EventEnvelope],
@@ -18,6 +24,7 @@ pub fn apply_remote_batch(
     }
     let mut decoded_bytes = 0usize;
     let mut applied = 0usize;
+    let mut deferred = BatchDeferredState::default();
     for event in events {
         if event.wire_version > super::codec::WIRE_VERSION
             || event.envelope_version > super::codec::ENVELOPE_VERSION
@@ -72,12 +79,18 @@ pub fn apply_remote_batch(
             params![event.event_uuid.0.as_bytes().as_slice(),event.library_uuid.0.as_bytes().as_slice(),event.entity_uuid.0.as_bytes().as_slice(),event.stream_uuid.0.as_bytes().as_slice(),stream_kind(event.stream_kind),actor.device_uuid.0.as_bytes().as_slice(),actor.actor_epoch.0.as_bytes().as_slice(),event.binding_epoch.0.as_bytes().as_slice(),event.actor_seq as i64,event.hlc.wall_ms as i64,event.hlc.logical as i64,event.wire_version,event.envelope_version,event.reducer_version,event.key_version,operation_name(&event.operation),event.integrity_hash.as_slice(),unix_timestamp_millis(),bytes],
         )?;
         super::fault::hit("remote.after-ledger");
-        materialize_truth(transaction, event, true)?;
+        materialize_truth_with_context(transaction, event, true, Some(&mut deferred))?;
         super::fault::hit("remote.after-truth-projection");
         upsert_frontier_state(transaction, actor, event.actor_seq as i64, "ready")?;
         super::fault::hit("remote.after-frontier");
         merge_received_hlc(transaction, event.hlc)?;
         applied += 1;
+    }
+    if deferred.needs_location_rematerialize {
+        rematerialize_location_projection(transaction, true)?;
+    }
+    for file_id in deferred.dirty_fts_files {
+        crate::db::sync_media_fts_for_file_in_transaction_pub(transaction, file_id)?;
     }
     Ok(applied)
 }
@@ -86,6 +99,15 @@ pub(crate) fn materialize_truth(
     transaction: &Transaction<'_>,
     event: &super::types::EventEnvelope,
     remote_apply: bool,
+) -> anyhow::Result<()> {
+    materialize_truth_with_context(transaction, event, remote_apply, None)
+}
+
+fn materialize_truth_with_context(
+    transaction: &Transaction<'_>,
+    event: &super::types::EventEnvelope,
+    remote_apply: bool,
+    mut deferred: Option<&mut BatchDeferredState>,
 ) -> anyhow::Result<()> {
     use super::types::Operation;
     let entity = event.entity_uuid.0.as_bytes().as_slice();
@@ -127,10 +149,21 @@ pub(crate) fn materialize_truth(
             let preserve_local_fork =
                 remote_apply && entity_is_in_local_only_root(transaction, entity)?;
             if !preserve_local_fork {
-                materialize_scalar_projection(transaction, entity, field, &winning_value)?;
+                materialize_scalar_projection(
+                    transaction,
+                    entity,
+                    field,
+                    &winning_value,
+                    remote_apply,
+                    deferred.as_deref_mut(),
+                )?;
             }
             if field == "entity-kind" || field == super::reducer::ROOT_IDENTITY_FIELD {
-                rematerialize_location_projection(transaction, remote_apply)?;
+                if let Some(state) = deferred.as_deref_mut() {
+                    state.needs_location_rematerialize = true;
+                } else {
+                    rematerialize_location_projection(transaction, remote_apply)?;
+                }
             }
             if crate::db::plugin_records::is_plugin_record_field(field) {
                 crate::db::plugin_records::rebuild_plugin_record(transaction, entity)?;
@@ -142,7 +175,12 @@ pub(crate) fn materialize_truth(
                 params![entity,member_uuid.0.as_bytes().as_slice(),event_uuid],
             )?;
             if !(remote_apply && entity_is_in_local_only_root(transaction, entity)?) {
-                materialize_tag_projection(transaction, entity)?;
+                materialize_tag_projection(
+                    transaction,
+                    entity,
+                    remote_apply,
+                    deferred.as_deref_mut(),
+                )?;
             }
         }
         Operation::SetRemove { observed_adds, .. } => {
@@ -153,7 +191,12 @@ pub(crate) fn materialize_truth(
                 )?;
             }
             if !(remote_apply && entity_is_in_local_only_root(transaction, entity)?) {
-                materialize_tag_projection(transaction, entity)?;
+                materialize_tag_projection(
+                    transaction,
+                    entity,
+                    remote_apply,
+                    deferred.as_deref_mut(),
+                )?;
             }
         }
         Operation::SetLocation {
@@ -173,9 +216,19 @@ pub(crate) fn materialize_truth(
                 )?;
             }
             rebuild_location_heads(transaction, entity)?;
-            rematerialize_location_projection(transaction, remote_apply)?;
+            if let Some(state) = deferred.as_deref_mut() {
+                state.needs_location_rematerialize = true;
+            } else {
+                rematerialize_location_projection(transaction, remote_apply)?;
+            }
         }
         Operation::Delete { token } => {
+            if let Some(state) = deferred.as_deref_mut() {
+                if state.needs_location_rematerialize {
+                    rematerialize_location_projection(transaction, remote_apply)?;
+                    state.needs_location_rematerialize = false;
+                }
+            }
             transaction.execute(
                 "INSERT OR IGNORE INTO sync_tombstone_tokens(token_uuid,entity_uuid,event_uuid,local_mutation_generation,created_at) VALUES (?1,?2,?3,1,?4)",
                 params![token.0.as_bytes().as_slice(),entity,event_uuid,unix_timestamp_millis()],
@@ -229,7 +282,11 @@ pub(crate) fn materialize_truth(
                 )?;
             }
             crate::db::plugin_records::rebuild_plugin_record(transaction, entity)?;
-            rematerialize_location_projection(transaction, remote_apply)?;
+            if let Some(state) = deferred.as_deref_mut() {
+                state.needs_location_rematerialize = true;
+            } else {
+                rematerialize_location_projection(transaction, remote_apply)?;
+            }
         }
         Operation::SetContent {
             revision_uuid,
@@ -306,7 +363,11 @@ pub(crate) fn materialize_truth(
             if current_heads > 1 || prior_heads > 1 || supersedes.len() > 1 {
                 persist_content_conflict(transaction, entity)?;
             }
-            rematerialize_location_projection(transaction, remote_apply)?;
+            if let Some(state) = deferred.as_deref_mut() {
+                state.needs_location_rematerialize = true;
+            } else {
+                rematerialize_location_projection(transaction, remote_apply)?;
+            }
         }
     }
     Ok(())
@@ -319,7 +380,7 @@ fn materialize_pending_file_fields(
 ) -> anyhow::Result<()> {
     let mut statement = transaction.prepare_cached(
         "SELECT field_name,value FROM sync_field_versions WHERE entity_uuid=?1 AND is_winner=1
-         AND field_name IN ('rating','favorite','note',?2)",
+         AND field_name IN ('rating','favorite','note','links',?2)",
     )?;
     for row in statement.query_map(
         params![entity, crate::db::custom_thumbnails::FIELD],
@@ -331,9 +392,48 @@ fn materialize_pending_file_fields(
             entity,
             &field,
             &serde_json::from_slice(&value)?,
+            false,
+            None,
         )?;
     }
-    materialize_tag_projection(transaction, entity)
+    materialize_tag_projection(transaction, entity, false, None)
+}
+
+fn materialize_pending_folder_fields(
+    transaction: &Transaction<'_>,
+    entity: &[u8],
+) -> anyhow::Result<()> {
+    let mut statement = transaction.prepare_cached(
+        "SELECT field_name,value FROM sync_field_versions WHERE entity_uuid=?1 AND is_winner=1
+         AND field_name IN ('rating','favorite','note','links')",
+    )?;
+    for row in statement.query_map([entity], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })? {
+        let (field, value) = row?;
+        materialize_scalar_projection(
+            transaction,
+            entity,
+            &field,
+            &serde_json::from_slice(&value)?,
+            false,
+            None,
+        )?;
+    }
+    materialize_tag_projection(transaction, entity, false, None)
+}
+
+fn mark_fts_dirty(
+    transaction: &Transaction<'_>,
+    file_id: i64,
+    deferred: Option<&mut BatchDeferredState>,
+) -> anyhow::Result<()> {
+    if let Some(state) = deferred {
+        state.dirty_fts_files.insert(file_id);
+        Ok(())
+    } else {
+        crate::db::sync_media_fts_for_file_in_transaction_pub(transaction, file_id)
+    }
 }
 
 fn materialize_scalar_projection(
@@ -341,6 +441,8 @@ fn materialize_scalar_projection(
     entity: &[u8],
     field: &str,
     value: &serde_json::Value,
+    refresh_fts: bool,
+    mut deferred: Option<&mut BatchDeferredState>,
 ) -> anyhow::Result<()> {
     let file_id: Option<i64> = transaction
         .query_row(
@@ -350,17 +452,76 @@ fn materialize_scalar_projection(
         )
         .optional()?;
     if file_id.is_none() {
+        if let Some(folder_id) = transaction
+            .query_row(
+                "SELECT id FROM folders WHERE folder_uuid=?1",
+                [entity],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            let now = unix_timestamp_millis() / 1000;
+            match field {
+                "rating" => {
+                    let rating = value.as_i64().filter(|rating| (1..=5).contains(rating));
+                    transaction.execute(
+                        "INSERT OR IGNORE INTO folder_metadata(folder_id,rating,favorite,note,links_json,updated_at) VALUES (?1,NULL,0,NULL,NULL,?2)",
+                        params![folder_id, now],
+                    )?;
+                    transaction.execute(
+                        "UPDATE folder_metadata SET rating=?1,updated_at=?2 WHERE folder_id=?3",
+                        params![rating, now, folder_id],
+                    )?;
+                }
+                "favorite" => {
+                    transaction.execute(
+                        "INSERT OR IGNORE INTO folder_metadata(folder_id,rating,favorite,note,links_json,updated_at) VALUES (?1,NULL,0,NULL,NULL,?2)",
+                        params![folder_id, now],
+                    )?;
+                    transaction.execute(
+                        "UPDATE folder_metadata SET favorite=?1,updated_at=?2 WHERE folder_id=?3",
+                        params![value.as_bool().unwrap_or(false) as i64, now, folder_id],
+                    )?;
+                }
+                "note" => {
+                    transaction.execute(
+                        "INSERT OR IGNORE INTO folder_metadata(folder_id,rating,favorite,note,links_json,updated_at) VALUES (?1,NULL,0,NULL,NULL,?2)",
+                        params![folder_id, now],
+                    )?;
+                    transaction.execute(
+                        "UPDATE folder_metadata SET note=?1,updated_at=?2 WHERE folder_id=?3",
+                        params![value.as_str(), now, folder_id],
+                    )?;
+                }
+                "links" => {
+                    let links = crate::db::links_from_sync_value(value);
+                    let links_json = crate::db::encode_links_json(&links)?;
+                    transaction.execute(
+                        "INSERT OR IGNORE INTO folder_metadata(folder_id,rating,favorite,note,links_json,updated_at) VALUES (?1,NULL,0,NULL,NULL,?2)",
+                        params![folder_id, now],
+                    )?;
+                    transaction.execute(
+                        "UPDATE folder_metadata SET links_json=?1,updated_at=?2 WHERE folder_id=?3",
+                        params![links_json, now, folder_id],
+                    )?;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         let mut tag_id: Option<i64> = transaction
             .query_row("SELECT id FROM tags WHERE tag_uuid=?1", [entity], |row| {
                 row.get(0)
             })
             .optional()?;
+        let mut created_tag = false;
         if tag_id.is_none() && field == "name" {
             if let Some(name) = value.as_str() {
-                transaction.execute(
+                let inserted = transaction.execute(
                     "INSERT OR IGNORE INTO tags(name,color,tag_uuid) VALUES (?1,NULL,?2)",
                     params![name, entity],
                 )?;
+                created_tag = inserted > 0;
                 tag_id = transaction
                     .query_row("SELECT id FROM tags WHERE tag_uuid=?1", [entity], |row| {
                         row.get(0)
@@ -369,6 +530,24 @@ fn materialize_scalar_projection(
             }
         }
         if let Some(tag_id) = tag_id {
+            if created_tag {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO folder_tags(folder_id,tag_id)
+                     SELECT f.id,?1 FROM sync_set_adds a
+                     JOIN folders f ON f.folder_uuid=a.owner_uuid
+                     WHERE a.member_uuid=?2
+                       AND NOT EXISTS (SELECT 1 FROM sync_set_removals r WHERE r.observed_add_event_uuid=a.add_event_uuid)",
+                    params![tag_id, entity],
+                )?;
+                transaction.execute(
+                    "INSERT OR IGNORE INTO file_tags(file_id,tag_id)
+                     SELECT f.id,?1 FROM sync_set_adds a
+                     JOIN files f ON f.asset_uuid=a.owner_uuid
+                     WHERE a.member_uuid=?2
+                       AND NOT EXISTS (SELECT 1 FROM sync_set_removals r WHERE r.observed_add_event_uuid=a.add_event_uuid)",
+                    params![tag_id, entity],
+                )?;
+            }
             match field {
                 "name" => {
                     if let Some(value) = value.as_str() {
@@ -376,6 +555,21 @@ fn materialize_scalar_projection(
                             "UPDATE tags SET name=?1 WHERE id=?2",
                             params![value, tag_id],
                         )?;
+                        if refresh_fts {
+                            let mut statement = transaction
+                                .prepare_cached("SELECT file_id FROM file_tags WHERE tag_id=?1")?;
+                            let affected: Vec<i64> = statement
+                                .query_map([tag_id], |row| row.get::<_, i64>(0))?
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            drop(statement);
+                            for affected_file_id in affected {
+                                mark_fts_dirty(
+                                    transaction,
+                                    affected_file_id,
+                                    deferred.as_deref_mut(),
+                                )?;
+                            }
+                        }
                     }
                 }
                 "color" => {
@@ -397,7 +591,7 @@ fn materialize_scalar_projection(
         }
         "rating" => {
             transaction.execute(
-                "INSERT OR IGNORE INTO user_metadata(file_id,rating,favorite,note,updated_at) VALUES (?1,NULL,0,NULL,?2)",
+                "INSERT OR IGNORE INTO user_metadata(file_id,rating,favorite,note,links_json,updated_at) VALUES (?1,NULL,0,NULL,NULL,?2)",
                 params![file_id,now],
             )?;
             transaction.execute(
@@ -407,7 +601,7 @@ fn materialize_scalar_projection(
         }
         "favorite" => {
             transaction.execute(
-                "INSERT OR IGNORE INTO user_metadata(file_id,rating,favorite,note,updated_at) VALUES (?1,NULL,0,NULL,?2)",
+                "INSERT OR IGNORE INTO user_metadata(file_id,rating,favorite,note,links_json,updated_at) VALUES (?1,NULL,0,NULL,NULL,?2)",
                 params![file_id,now],
             )?;
             transaction.execute(
@@ -417,12 +611,27 @@ fn materialize_scalar_projection(
         }
         "note" => {
             transaction.execute(
-                "INSERT OR IGNORE INTO user_metadata(file_id,rating,favorite,note,updated_at) VALUES (?1,NULL,0,NULL,?2)",
+                "INSERT OR IGNORE INTO user_metadata(file_id,rating,favorite,note,links_json,updated_at) VALUES (?1,NULL,0,NULL,NULL,?2)",
                 params![file_id,now],
             )?;
             transaction.execute(
                 "UPDATE user_metadata SET note=?1,updated_at=?2 WHERE file_id=?3",
                 params![value.as_str(), now, file_id],
+            )?;
+            if refresh_fts {
+                mark_fts_dirty(transaction, file_id, deferred)?;
+            }
+        }
+        "links" => {
+            let links = crate::db::links_from_sync_value(value);
+            let links_json = crate::db::encode_links_json(&links)?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO user_metadata(file_id,rating,favorite,note,links_json,updated_at) VALUES (?1,NULL,0,NULL,NULL,?2)",
+                params![file_id,now],
+            )?;
+            transaction.execute(
+                "UPDATE user_metadata SET links_json=?1,updated_at=?2 WHERE file_id=?3",
+                params![links_json, now, file_id],
             )?;
         }
         _ => {}
@@ -430,7 +639,12 @@ fn materialize_scalar_projection(
     Ok(())
 }
 
-fn materialize_tag_projection(transaction: &Transaction<'_>, entity: &[u8]) -> anyhow::Result<()> {
+fn materialize_tag_projection(
+    transaction: &Transaction<'_>,
+    entity: &[u8],
+    refresh_fts: bool,
+    deferred: Option<&mut BatchDeferredState>,
+) -> anyhow::Result<()> {
     let file_id: Option<i64> = transaction
         .query_row(
             "SELECT id FROM files WHERE asset_uuid=?1",
@@ -438,13 +652,31 @@ fn materialize_tag_projection(transaction: &Transaction<'_>, entity: &[u8]) -> a
             |row| row.get(0),
         )
         .optional()?;
-    let Some(file_id) = file_id else {
+    if let Some(file_id) = file_id {
+        transaction.execute("DELETE FROM file_tags WHERE file_id=?1", [file_id])?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO file_tags(file_id,tag_id) SELECT ?1,t.id FROM sync_set_adds a JOIN tags t ON t.tag_uuid=a.member_uuid WHERE a.owner_uuid=?2 AND NOT EXISTS (SELECT 1 FROM sync_set_removals r WHERE r.observed_add_event_uuid=a.add_event_uuid)",
+            params![file_id,entity],
+        )?;
+        if refresh_fts {
+            mark_fts_dirty(transaction, file_id, deferred)?;
+        }
+        return Ok(());
+    }
+    let folder_id: Option<i64> = transaction
+        .query_row(
+            "SELECT id FROM folders WHERE folder_uuid=?1",
+            [entity],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(folder_id) = folder_id else {
         return Ok(());
     };
-    transaction.execute("DELETE FROM file_tags WHERE file_id=?1", [file_id])?;
+    transaction.execute("DELETE FROM folder_tags WHERE folder_id=?1", [folder_id])?;
     transaction.execute(
-        "INSERT OR IGNORE INTO file_tags(file_id,tag_id) SELECT ?1,t.id FROM sync_set_adds a JOIN tags t ON t.tag_uuid=a.member_uuid WHERE a.owner_uuid=?2 AND NOT EXISTS (SELECT 1 FROM sync_set_removals r WHERE r.observed_add_event_uuid=a.add_event_uuid)",
-        params![file_id,entity],
+        "INSERT OR IGNORE INTO folder_tags(folder_id,tag_id) SELECT ?1,t.id FROM sync_set_adds a JOIN tags t ON t.tag_uuid=a.member_uuid WHERE a.owner_uuid=?2 AND NOT EXISTS (SELECT 1 FROM sync_set_removals r WHERE r.observed_add_event_uuid=a.add_event_uuid)",
+        params![folder_id, entity],
     )?;
     Ok(())
 }
@@ -714,10 +946,18 @@ fn rematerialize_location_projection(
                 let ext = crate::decode::formats::lowercase_extension(std::path::Path::new(
                     &location.display_name,
                 ));
+                let name_sort_key = crate::db::natural_sort_key(&location.display_name);
                 let moved = transaction.execute(
-                    "UPDATE files SET root_id=?1,folder_id=?2,name=?3,ext=?5 WHERE id=?4
+                    "UPDATE files SET root_id=?1,folder_id=?2,name=?3,name_sort_key=?6,ext=?5 WHERE id=?4
                      AND (root_id<>?1 OR folder_id<>?2 OR name<>?3 OR ext<>?5)",
-                    params![root_id, parent_id, location.display_name, file_id, ext],
+                    params![
+                        root_id,
+                        parent_id,
+                        location.display_name,
+                        file_id,
+                        ext,
+                        name_sort_key
+                    ],
                 )?;
                 if previous_ext != ext {
                     crate::db::set_media_presentation_in_transaction(
@@ -742,16 +982,18 @@ fn rematerialize_location_projection(
                 .as_deref()
                 .and_then(|value| serde_json::from_slice::<serde_json::Value>(value).ok())
                 .and_then(|value| value.as_str().map(ToOwned::to_owned));
+            let name_sort_key = crate::db::natural_sort_key(&location.display_name);
             if kind.as_deref() == Some("folder") {
                 let updated = transaction.execute(
-                "UPDATE folders SET root_id=?1,parent_id=?2,name=?3,status='active' WHERE folder_uuid=?4",
-                params![root_id, parent_id, location.display_name, entity],
+                "UPDATE folders SET root_id=?1,parent_id=?2,name=?3,name_sort_key=?5,status='active' WHERE folder_uuid=?4",
+                params![root_id, parent_id, location.display_name, entity, name_sort_key],
             )?;
                 if updated == 0 {
                     transaction.execute(
-                    "INSERT INTO folders(root_id,parent_id,name,path_hash,mtime,status,folder_uuid) VALUES (?1,?2,?3,'',NULL,'active',?4)",
-                    params![root_id, parent_id, location.display_name, entity],
+                    "INSERT INTO folders(root_id,parent_id,name,name_sort_key,path_hash,mtime,status,folder_uuid) VALUES (?1,?2,?3,?5,'',NULL,'active',?4)",
+                    params![root_id, parent_id, location.display_name, entity, name_sort_key],
                 )?;
+                    materialize_pending_folder_fields(transaction, entity)?;
                 }
             } else {
                 let content: Option<(i64,i64)> = transaction.query_row(
@@ -762,7 +1004,7 @@ fn rematerialize_location_projection(
                     let ext = crate::decode::formats::lowercase_extension(std::path::Path::new(
                         &location.display_name,
                     ));
-                    transaction.execute("INSERT INTO files(root_id,folder_id,name,ext,size,mtime,status,asset_uuid) VALUES (?1,?2,?3,?4,?5,?6,'active',?7)", params![root_id,parent_id,location.display_name,ext,size,mtime,entity])?;
+                    transaction.execute("INSERT INTO files(root_id,folder_id,name,name_sort_key,ext,size,mtime,status,asset_uuid) VALUES (?1,?2,?3,?8,?4,?5,?6,'active',?7)", params![root_id,parent_id,location.display_name,ext,size,mtime,entity,name_sort_key])?;
                     let file_id = transaction.last_insert_rowid();
                     materialize_pending_file_fields(transaction, entity)?;
                     crate::db::set_media_presentation_in_transaction(
@@ -867,9 +1109,10 @@ fn materialize_legacy_location_projection(transaction: &Transaction<'_>) -> anyh
             )
             .optional()?
         {
+            let name_sort_key = crate::db::natural_sort_key(&name);
             transaction.execute(
-                "UPDATE files SET folder_id=?1,name=?2 WHERE id=?3",
-                params![parent_id, name, file_id],
+                "UPDATE files SET folder_id=?1,name=?2,name_sort_key=?4 WHERE id=?3",
+                params![parent_id, name, file_id, name_sort_key],
             )?;
             crate::db::sync_media_fts_for_file_in_transaction_pub(transaction, file_id)?;
         }
@@ -1963,5 +2206,174 @@ mod tests {
             .unwrap();
         assert_eq!(projected_name, "Local Photos");
         assert_eq!(remote_truth_name, "Remote Photos");
+    }
+
+    #[test]
+    fn remote_note_tag_and_links_events_update_fts_and_metadata() {
+        let database = crate::db::Database::open_in_memory().unwrap();
+        database.apply_migrations().unwrap();
+        let root_id = database
+            .add_root(crate::db::NewRoot {
+                path: "D:/RemoteFts".into(),
+                display_name: "RemoteFts".into(),
+            })
+            .unwrap();
+        let folder_id = database
+            .upsert_folder(crate::db::FolderUpsert {
+                root_id,
+                parent_id: None,
+                name: String::new(),
+                path_hash: "remote-fts-root".into(),
+                mtime: Some(1),
+            })
+            .unwrap();
+        let file_id = database
+            .upsert_file(crate::db::FileUpsert {
+                root_id,
+                folder_id,
+                name: "scene.jpg".into(),
+                ext: ".jpg".into(),
+                size: 128,
+                mtime: 100,
+                ctime: Some(100),
+                file_key: None,
+            })
+            .unwrap();
+        database.upsert_media_kind(file_id, "image").unwrap();
+        database.sync_media_fts_for_file(file_id).unwrap();
+        database
+            .initialize_sync_identity(
+                uuid::Uuid::from_u128(1),
+                uuid::Uuid::from_u128(2),
+                uuid::Uuid::now_v7(),
+            )
+            .unwrap();
+
+        let asset_uuid_bytes: Vec<u8> = database
+            .connection_for_fsops()
+            .query_row("SELECT asset_uuid FROM files WHERE id=?1", [file_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let asset_u128 = uuid::Uuid::from_slice(&asset_uuid_bytes).unwrap().as_u128();
+        let tag_u128 = 555_u128;
+
+        let batch = vec![
+            event(
+                1,
+                tag_u128,
+                Operation::SetField {
+                    field: "name".into(),
+                    value: serde_json::json!("watercolor"),
+                },
+            ),
+            event(
+                2,
+                asset_u128,
+                Operation::SetAdd {
+                    set: "tags".into(),
+                    member_uuid: EntityUuid(uuid::Uuid::from_u128(tag_u128)),
+                },
+            ),
+            event(
+                3,
+                asset_u128,
+                Operation::SetField {
+                    field: "note".into(),
+                    value: serde_json::json!("painted by moonlight"),
+                },
+            ),
+            event(
+                4,
+                asset_u128,
+                Operation::SetField {
+                    field: "links".into(),
+                    value: serde_json::json!([
+                        { "url": "https://example.com/gallery", "label": "Gallery" },
+                        { "url": "javascript:alert(1)" }
+                    ]),
+                },
+            ),
+        ];
+        database.apply_remote_sync_events(&batch).unwrap();
+
+        let search_note = database
+            .search_media_page(crate::db::SearchQuery {
+                filters: Default::default(),
+                q: Some("moonlight".into()),
+                root_id: Some(root_id),
+                folder_id: None,
+                include_descendants: false,
+                kind: None,
+                min_rating: None,
+                favorite: None,
+                tag_ids: Vec::new(),
+                sort: "relevance".into(),
+                limit: 10,
+                offset: None,
+                cursor: None,
+            })
+            .unwrap();
+        assert_eq!(search_note.items.len(), 1);
+        assert_eq!(search_note.items[0].id, file_id);
+
+        let search_tag = database
+            .search_media_page(crate::db::SearchQuery {
+                filters: Default::default(),
+                q: Some("watercolor".into()),
+                root_id: Some(root_id),
+                folder_id: None,
+                include_descendants: false,
+                kind: None,
+                min_rating: None,
+                favorite: None,
+                tag_ids: Vec::new(),
+                sort: "relevance".into(),
+                limit: 10,
+                offset: None,
+                cursor: None,
+            })
+            .unwrap();
+        assert_eq!(search_tag.items.len(), 1);
+        assert_eq!(search_tag.items[0].id, file_id);
+
+        // Renaming the tag remotely also updates FTS for tagged files.
+        let rename_tag = event(
+            5,
+            tag_u128,
+            Operation::SetField {
+                field: "name".into(),
+                value: serde_json::json!("gouache"),
+            },
+        );
+        database.apply_remote_sync_events(&[rename_tag]).unwrap();
+        let search_renamed = database
+            .search_media_page(crate::db::SearchQuery {
+                filters: Default::default(),
+                q: Some("gouache".into()),
+                root_id: Some(root_id),
+                folder_id: None,
+                include_descendants: false,
+                kind: None,
+                min_rating: None,
+                favorite: None,
+                tag_ids: Vec::new(),
+                sort: "relevance".into(),
+                limit: 10,
+                offset: None,
+                cursor: None,
+            })
+            .unwrap();
+        assert_eq!(search_renamed.items.len(), 1);
+        assert_eq!(search_renamed.items[0].id, file_id);
+
+        let meta = database.get_user_metadata(file_id).unwrap().unwrap();
+        assert_eq!(
+            meta.links,
+            vec![crate::db::MediaLinkRecord {
+                url: "https://example.com/gallery".into(),
+                label: Some("Gallery".into()),
+            }]
+        );
     }
 }

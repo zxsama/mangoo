@@ -1,3 +1,4 @@
+pub mod backup;
 pub(crate) mod custom_thumbnails;
 mod directory_preferences;
 mod file_filters;
@@ -5,13 +6,15 @@ pub use file_filters::{FileFilters, FileGroup};
 pub mod notebook;
 pub mod plugin_records;
 pub use directory_preferences::{
-    DirectorySortMutationResult, DirectorySortRule, DirectorySortState, DirectoryTarget,
-    FolderChildrenPage,
+    DirectorySortMutationResult, DirectorySortOrder, DirectorySortRule, DirectorySortState,
+    DirectoryTarget, FolderChildrenPage, FolderReorderError, ReorderFolderChildrenRequest,
 };
 #[cfg(test)]
 mod directory_preferences_tests;
 pub mod migrations;
 pub mod notification_outbox;
+mod sort_key;
+pub(crate) use sort_key::natural_sort_key;
 mod sync_roots;
 pub mod writer;
 
@@ -27,8 +30,10 @@ use std::sync::Arc;
 use anyhow::Context;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value;
-use rusqlite::{params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use serde::Serialize;
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior,
+};
+use serde::{Deserialize, Serialize};
 
 use crate::debug_log;
 use crate::thumbnails::{
@@ -158,6 +163,13 @@ pub struct ScanFileUpsert {
     pub file: FileUpsert,
     pub media_kind: Option<String>,
     pub external_identity: Option<ExternalFileIdentity>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalFolderIdentity {
+    pub volume_identity: Vec<u8>,
+    pub folder_identity: Vec<u8>,
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +453,7 @@ pub struct FolderRecord {
     /// with an EXISTS probe over `idx_folders_parent_status_id` (one index seek
     /// per row), so it stays cheap even for a full 500-folder page.
     pub has_children: bool,
+    pub child_folder_count: i64,
     /// Active media in this folder and every active descendant folder. Folder
     /// pages compute all row counts in one shared recursive scope.
     pub media_count: i64,
@@ -505,6 +518,8 @@ pub struct MediaRecord {
     pub note: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tag_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<MediaLinkRecord>,
 }
 
 fn is_default_favorite(value: &bool) -> bool {
@@ -549,6 +564,8 @@ struct ActiveThumbnailTask {
 pub(crate) struct ThumbnailSnapshot {
     pub thumbnail: ThumbnailRecord,
     pub blob: Option<ThumbBlobMetadata>,
+    pub source_width: Option<i64>,
+    pub source_height: Option<i64>,
     task: Option<ActiveThumbnailTask>,
 }
 
@@ -690,21 +707,21 @@ fn task_notification_descriptor(kind: &str) -> anyhow::Result<Option<TaskNotific
     Ok(match kind {
         "root_scan" => Some(TaskNotificationDescriptor {
             kind: "root_scan",
-            title: "Scan library",
+            title: "扫描资源库",
             presentation: "important",
             cancellable: true,
             retryable: true,
         }),
         "interactive_folder_scan" => Some(TaskNotificationDescriptor {
             kind: "interactive_folder_scan",
-            title: "Scan folder",
+            title: "扫描文件夹",
             presentation: "important",
             cancellable: true,
             retryable: true,
         }),
         "root_purge" => Some(TaskNotificationDescriptor {
             kind: "root_purge",
-            title: "Remove library",
+            title: "移除资源库",
             presentation: "important",
             cancellable: true,
             retryable: true,
@@ -734,6 +751,111 @@ pub struct TagRecord {
     pub id: i64,
     pub name: String,
     pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_count: Option<i64>,
+}
+
+pub const MAX_MEDIA_LINKS: usize = 20;
+pub const MAX_MEDIA_LINK_URL_CHARS: usize = 2048;
+pub const MAX_MEDIA_LINK_LABEL_CHARS: usize = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaLinkRecord {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+fn normalize_media_link(link: MediaLinkRecord) -> Result<MediaLinkRecord, String> {
+    let url = link.url.trim().to_string();
+    if url.is_empty() {
+        return Err("link url must not be empty".to_string());
+    }
+    if url.chars().count() > MAX_MEDIA_LINK_URL_CHARS {
+        return Err(format!(
+            "link url must be {MAX_MEDIA_LINK_URL_CHARS} characters or fewer"
+        ));
+    }
+    let parsed = url::Url::parse(&url)
+        .map_err(|_| "link url must be a valid http or https URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err("link url must use http or https".to_string());
+    }
+    let label = match link.label {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > MAX_MEDIA_LINK_LABEL_CHARS {
+                return Err(format!(
+                    "link label must be {MAX_MEDIA_LINK_LABEL_CHARS} characters or fewer"
+                ));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+    Ok(MediaLinkRecord { url, label })
+}
+
+pub fn validate_and_normalize_media_links(
+    links: Vec<MediaLinkRecord>,
+) -> Result<Vec<MediaLinkRecord>, String> {
+    if links.len() > MAX_MEDIA_LINKS {
+        return Err(format!(
+            "links must contain {MAX_MEDIA_LINKS} items or fewer"
+        ));
+    }
+    let mut normalized = Vec::with_capacity(links.len());
+    let mut seen_urls = std::collections::HashSet::with_capacity(links.len());
+    for link in links {
+        let entry = normalize_media_link(link)?;
+        if seen_urls.insert(entry.url.clone()) {
+            normalized.push(entry);
+        }
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn parse_links_json(raw: Option<&str>) -> Vec<MediaLinkRecord> {
+    raw.and_then(|text| serde_json::from_str::<Vec<MediaLinkRecord>>(text).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn encode_links_json(links: &[MediaLinkRecord]) -> anyhow::Result<Option<String>> {
+    if links.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(serde_json::to_string(links)?))
+    }
+}
+
+pub(crate) fn links_from_sync_value(value: &serde_json::Value) -> Vec<MediaLinkRecord> {
+    if value.is_null() {
+        return Vec::new();
+    }
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut normalized = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    for item in items {
+        if normalized.len() >= MAX_MEDIA_LINKS {
+            break;
+        }
+        let Ok(parsed) = serde_json::from_value::<MediaLinkRecord>(item.clone()) else {
+            continue;
+        };
+        let Ok(entry) = normalize_media_link(parsed) else {
+            continue;
+        };
+        if seen_urls.insert(entry.url.clone()) {
+            normalized.push(entry);
+        }
+    }
+    normalized
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -744,7 +866,46 @@ pub struct UserMetadataRecord {
     pub favorite: bool,
     pub note: Option<String>,
     pub tag_ids: Vec<i64>,
+    pub links: Vec<MediaLinkRecord>,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderMetadataRecord {
+    pub folder_id: i64,
+    pub rating: Option<i64>,
+    pub favorite: bool,
+    pub note: Option<String>,
+    pub tag_ids: Vec<i64>,
+    pub links: Vec<MediaLinkRecord>,
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderDetailsResponse {
+    pub folder_id: i64,
+    pub root_id: i64,
+    pub parent_id: Option<i64>,
+    pub name: String,
+    pub status: String,
+    pub mtime: Option<i64>,
+    pub created_at: Option<i64>,
+    pub icon: Option<String>,
+    pub color: Option<String>,
+    pub relative_path: String,
+    pub full_path: String,
+    pub direct_file_count: i64,
+    pub direct_media_count: i64,
+    pub direct_subfolder_count: i64,
+    pub recursive_file_count: i64,
+    pub recursive_media_count: i64,
+    pub recursive_subfolder_count: i64,
+    pub direct_size_bytes: i64,
+    pub total_size_bytes: i64,
+    pub cover_file_id: Option<i64>,
+    pub metadata: FolderMetadataRecord,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -754,6 +915,8 @@ pub struct UserMetadataPatch {
     pub rating: Option<Option<i64>>,
     pub favorite: Option<bool>,
     pub note: Option<Option<String>>,
+    /// `Some(vec)` replaces links (`Some(Vec::new())` clears them).
+    pub links: Option<Vec<MediaLinkRecord>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1280,12 +1443,14 @@ impl Database {
         let terminal = matches!(task.status.as_str(), "succeeded" | "failed" | "cancelled");
         let started_at = task.created_at.saturating_mul(1_000);
         let updated_at = updated_at_ms;
-        let presentation =
-            if task.status == "succeeded" && matches!(origin.as_str(), "background" | "recovery") {
-                "history_only"
-            } else {
-                descriptor.presentation
-            };
+        let presentation = if task.status == "succeeded"
+            && (matches!(origin.as_str(), "background" | "recovery")
+                || task.kind == "interactive_folder_scan")
+        {
+            "history_only"
+        } else {
+            descriptor.presentation
+        };
         let operation = notification_outbox::NotificationOperation {
             operation_id: format!("task:{}", task.id),
             revision: 0,
@@ -1296,12 +1461,12 @@ impl Database {
             status: task.status.clone(),
             phase: Some(
                 match task.status.as_str() {
-                    "pending" => "queued",
-                    "running" => "working",
-                    "succeeded" => "completed",
-                    "failed" => "failed",
-                    "cancelled" => "cancelled",
-                    _ => "unknown",
+                    "pending" => "排队中",
+                    "running" => "进行中",
+                    "succeeded" => "已完成",
+                    "failed" => "失败",
+                    "cancelled" => "已取消",
+                    _ => "未知状态",
                 }
                 .to_owned(),
             ),
@@ -2092,6 +2257,22 @@ impl Database {
         if !self.migration_applied(54)? {
             self.connection
                 .execute_batch(migrations::FILE_SIZE_ORDER_MIGRATION)?;
+        }
+        if !self.migration_applied(55)? {
+            self.connection
+                .execute_batch(migrations::NATURAL_NAME_SORT_MIGRATION)?;
+        }
+        if !self.migration_applied(56)? {
+            self.connection
+                .execute_batch(migrations::METADATA_LINKS_INDEXES_AND_SEARCH_MIGRATION)?;
+        }
+        if !self.migration_applied(57)? {
+            self.connection
+                .execute_batch(migrations::FOLDER_METADATA_MIGRATION)?;
+        }
+        if !self.migration_applied(58)? {
+            self.connection
+                .execute_batch(migrations::FOLDER_MANUAL_SORT_MIGRATION)?;
         }
         self.backfill_media_fts_if_empty()?;
         self.checkpoint_wal_if_larger_than(WAL_TRUNCATE_THRESHOLD_BYTES)?;
@@ -3454,7 +3635,6 @@ impl Database {
             WHERE tasks.kind = 'thumbnail' AND tasks.status = 'pending'
             ORDER BY
               tasks.priority DESC,
-              tasks.attempt_generation DESC,
               tasks.updated_at DESC,
               tasks.id DESC
             "#,
@@ -3479,7 +3659,7 @@ impl Database {
             JOIN files ON files.id = tasks.file_id AND files.status = 'active' AND files.browse_visible = 1
             JOIN roots ON roots.id = files.root_id AND roots.enabled = 1
             WHERE tasks.kind = 'thumbnail' AND tasks.status = 'pending' AND tasks.priority > 0
-            ORDER BY tasks.priority DESC, tasks.attempt_generation DESC, tasks.updated_at DESC, tasks.id DESC
+            ORDER BY tasks.priority DESC, tasks.updated_at DESC, tasks.id DESC
             LIMIT ?1
             "#,
         )?;
@@ -4480,7 +4660,7 @@ impl Database {
                 ) {
                     let mut items = Vec::with_capacity(ids.len());
                     if !ids.is_empty() {
-                        let sql = format!("SELECT {MEDIA_WINDOW_FIELDS}, user_metadata.rating, user_metadata.favorite, NULL
+                        let sql = format!("SELECT {MEDIA_WINDOW_FIELDS}, user_metadata.rating, user_metadata.favorite, NULL, NULL
                             FROM json_each(?1) slots CROSS JOIN files ON files.id=slots.value
                             JOIN roots ON roots.id=files.root_id AND roots.enabled=1
                             LEFT JOIN media ON media.file_id=files.id
@@ -4544,20 +4724,20 @@ impl Database {
         let recursive = folder_id.is_some() && query.include_descendants;
         let ascending = matches!(sort, "name_asc" | "mtime_asc" | "size_asc");
         let key = match sort {
-            "name_asc" | "name_desc" => "files.name",
+            "name_asc" | "name_desc" => "files.name_sort_key",
             "size_asc" | "size_desc" => "files.size",
             _ => "files.mtime",
         };
         let direction = if ascending { "ASC" } else { "DESC" };
         let order = format!("{key} {direction}, files.id {direction}");
         let index = match (folder_id, query.root_id, key) {
-            (Some(_), _, "files.name") => "idx_files_folder_status_name_id",
+            (Some(_), _, "files.name_sort_key") => "idx_files_folder_status_natural_name_id",
             (Some(_), _, "files.size") => "idx_files_folder_size",
             (Some(_), _, _) => "idx_files_folder_status_mtime_id",
-            (None, Some(_), "files.name") => "idx_files_root_status_name_id",
+            (None, Some(_), "files.name_sort_key") => "idx_files_root_status_natural_name_id",
             (None, Some(_), "files.size") => "idx_files_root_size",
             (None, Some(_), _) => "idx_files_root_status_mtime_id",
-            (None, None, "files.name") => "idx_files_global_name_id",
+            (None, None, "files.name_sort_key") => "idx_files_global_natural_name_id",
             (None, None, "files.size") => "idx_files_global_size",
             (None, None, _) => "idx_files_global_mtime_id",
         };
@@ -4640,7 +4820,7 @@ impl Database {
             let comparison = if ascending { ">" } else { "<" };
             predicates.push(format!("({key}, files.id) {comparison} (?, ?)"));
             parameters.push(match cursor.key {
-                MediaCursorKey::Name(name) => Value::Text(name),
+                MediaCursorKey::Name(name) => Value::Text(natural_sort_key(&name)),
                 MediaCursorKey::Integer(value) => Value::Integer(value),
             });
             parameters.push(Value::Integer(cursor.id));
@@ -4670,9 +4850,9 @@ impl Database {
         let fields = MEDIA_WINDOW_FIELDS;
         let metadata_join = "LEFT JOIN user_metadata ON user_metadata.file_id = files.id";
         let extra = if search {
-            ", user_metadata.rating, user_metadata.favorite, user_metadata.note"
+            ", user_metadata.rating, user_metadata.favorite, user_metadata.note, user_metadata.links_json"
         } else {
-            ", user_metadata.rating, user_metadata.favorite, NULL"
+            ", user_metadata.rating, user_metadata.favorite, NULL, NULL"
         };
         let thumbs_join =
             "LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'";
@@ -4816,7 +4996,10 @@ impl Database {
             "LEFT JOIN user_metadata ON user_metadata.file_id = files.id"
         } else {
             let (key, value) = match sort {
-                "name_asc" | "name_desc" => ("files.name", Value::Text(target.name)),
+                "name_asc" | "name_desc" => (
+                    "files.name_sort_key",
+                    Value::Text(natural_sort_key(&target.name)),
+                ),
                 "size_asc" | "size_desc" => ("files.size", Value::Integer(target.size)),
                 _ => ("files.mtime", Value::Integer(target.mtime)),
             };
@@ -4843,7 +5026,7 @@ impl Database {
 
     pub fn get_media(&self, file_id: i64) -> anyhow::Result<Option<MediaRecord>> {
         let mut statement = self.connection.prepare_cached(&format!(
-            "SELECT {MEDIA_WINDOW_FIELDS}, user_metadata.rating, user_metadata.favorite, user_metadata.note
+            "SELECT {MEDIA_WINDOW_FIELDS}, user_metadata.rating, user_metadata.favorite, user_metadata.note, user_metadata.links_json
              FROM files
              LEFT JOIN media ON media.file_id = files.id
              LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'
@@ -4900,6 +5083,8 @@ impl Database {
         let mut snapshots = Vec::with_capacity(file_ids.len());
         while let Some(row) = rows.next()? {
             let mut thumbnail = thumbnail_from_row(row, profile)?;
+            let source_width = row.get::<_, Option<i64>>(21)?.filter(|&value| value > 0);
+            let source_height = row.get::<_, Option<i64>>(22)?.filter(|&value| value > 0);
             if let Some(width) = row.get::<_, Option<i64>>(32)? {
                 thumbnail.state = "ready".into();
                 thumbnail.output_format = GENERATED_FORMAT.into();
@@ -4916,6 +5101,8 @@ impl Database {
                 snapshots.push(ThumbnailSnapshot {
                     thumbnail,
                     blob,
+                    source_width,
+                    source_height,
                     task: None,
                 });
                 continue;
@@ -4944,6 +5131,8 @@ impl Database {
             snapshots.push(ThumbnailSnapshot {
                 thumbnail,
                 blob,
+                source_width,
+                source_height,
                 task,
             });
         }
@@ -6302,6 +6491,7 @@ impl Database {
                 name: row.get(3)?,
                 status: row.get(4)?,
                 has_children: row.get(5)?,
+                child_folder_count: 0,
                 icon: row.get(6)?,
                 color: row.get(7)?,
                 media_count: 0,
@@ -6323,10 +6513,13 @@ impl Database {
             );
         }
 
-        let counts = self.folder_subtree_media_counts(first.id)?;
+        let counts = self.folder_subtree_counts(first.id)?;
         for folder in &mut ancestors {
-            (folder.media_count, folder.file_count) =
-                counts.get(&folder.id).copied().unwrap_or((0, 0));
+            (
+                folder.media_count,
+                folder.file_count,
+                folder.child_folder_count,
+            ) = counts.get(&folder.id).copied().unwrap_or((0, 0, 0));
         }
         Ok(Some(ancestors))
     }
@@ -6357,14 +6550,29 @@ impl Database {
             |row| Ok(FolderRecord {
                 id: row.get(0)?, root_id: row.get(1)?, parent_id: row.get(2)?,
                 name: row.get(3)?, status: row.get(4)?, icon: row.get(5)?, color: row.get(6)?,
-                has_children: row.get(7)?, media_count: 0, file_count: 0,
+                has_children: row.get(7)?, child_folder_count: 0, media_count: 0, file_count: 0,
             }),
         )?;
-        (record.media_count, record.file_count) = self
-            .folder_subtree_media_counts(folder_id)?
-            .get(&folder_id)
-            .copied()
-            .unwrap_or((0, 0));
+        if record.has_children {
+            (
+                record.media_count,
+                record.file_count,
+                record.child_folder_count,
+            ) = self
+                .folder_subtree_counts(folder_id)?
+                .get(&folder_id)
+                .copied()
+                .unwrap_or((0, 0, 0));
+        } else {
+            (record.media_count, record.file_count) = transaction
+                .query_row(
+                    "SELECT media_count, file_count FROM folder_file_counts WHERE root_id = ?1 AND folder_id = ?2",
+                    (record.root_id, folder_id),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .unwrap_or((0, 0));
+        }
         transaction.commit()?;
         Ok(Some(record))
     }
@@ -6376,10 +6584,22 @@ impl Database {
             .items)
     }
 
+    #[cfg(test)]
     fn folder_subtree_media_counts(
         &self,
         folder_id: i64,
     ) -> anyhow::Result<HashMap<i64, (i64, i64)>> {
+        Ok(self
+            .folder_subtree_counts(folder_id)?
+            .into_iter()
+            .map(|(id, (media, files, _))| (id, (media, files)))
+            .collect())
+    }
+
+    fn folder_subtree_counts(
+        &self,
+        folder_id: i64,
+    ) -> anyhow::Result<HashMap<i64, (i64, i64, i64)>> {
         let mut statement = self.connection.prepare(
             r#"
             WITH RECURSIVE folder_scope(id, parent_id, depth) AS (
@@ -6413,21 +6633,26 @@ impl Database {
             ))
         })?;
 
-        let mut media_counts = HashMap::new();
+        let mut counts = HashMap::new();
         for row in rows {
             let (id, parent_id, depth, direct_media_count, direct_file_count) = row?;
-            let (media, files) = media_counts.get(&id).copied().unwrap_or((0, 0));
-            let total = (direct_media_count + media, direct_file_count + files);
-            media_counts.insert(id, total);
+            let (media, files, direct_children) = counts.get(&id).copied().unwrap_or((0, 0, 0));
+            let total = (
+                direct_media_count + media,
+                direct_file_count + files,
+                direct_children,
+            );
+            counts.insert(id, total);
             if depth > 0 {
                 if let Some(parent_id) = parent_id {
-                    let entry = media_counts.entry(parent_id).or_insert((0, 0));
+                    let entry = counts.entry(parent_id).or_insert((0, 0, 0));
                     entry.0 += total.0;
                     entry.1 += total.1;
+                    entry.2 += 1;
                 }
             }
         }
-        Ok(media_counts)
+        Ok(counts)
     }
 
     pub(crate) fn get_folder_id_by_path(
@@ -6586,6 +6811,135 @@ impl Database {
         )?;
         transaction.commit()?;
         Ok(folder_id)
+    }
+
+    pub(crate) fn relocate_folder_by_path(
+        &self,
+        root_id: i64,
+        root_path: &Path,
+        from_path: &Path,
+        to_path: &Path,
+    ) -> anyhow::Result<bool> {
+        self.relocate_folder_by_path_inner(None, root_id, root_path, from_path, to_path)
+    }
+
+    pub(crate) fn relocate_folder_by_path_for_root_token(
+        &self,
+        token: &SyncRootBindingToken,
+        root_id: i64,
+        root_path: &Path,
+        from_path: &Path,
+        to_path: &Path,
+    ) -> anyhow::Result<bool> {
+        self.relocate_folder_by_path_inner(Some(token), root_id, root_path, from_path, to_path)
+    }
+
+    fn relocate_folder_by_path_inner(
+        &self,
+        token: Option<&SyncRootBindingToken>,
+        root_id: i64,
+        root_path: &Path,
+        from_path: &Path,
+        to_path: &Path,
+    ) -> anyhow::Result<bool> {
+        if from_path == to_path {
+            return Ok(false);
+        }
+        let Some(target_parent_path) = to_path.parent() else {
+            return Ok(false);
+        };
+        if !target_parent_path.starts_with(root_path) {
+            return Ok(false);
+        }
+        let Some(target_name) = to_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+        else {
+            return Ok(false);
+        };
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        if let Some(token) = token {
+            Self::require_sync_root_binding_token_in_transaction(&transaction, token)?;
+        }
+        ensure_root_enabled_in_transaction(&transaction, root_id)?;
+        let Some(source_folder_id) =
+            get_folder_id_by_path_in_transaction(&transaction, root_id, root_path, from_path)?
+        else {
+            transaction.commit()?;
+            return Ok(false);
+        };
+        let (source_parent_id, source_status, source_uuid): (Option<i64>, String, Vec<u8>) =
+            transaction.query_row(
+                "SELECT parent_id, status, folder_uuid FROM folders WHERE id = ?1",
+                [source_folder_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+        if source_parent_id.is_none() {
+            transaction.commit()?;
+            return Ok(false);
+        }
+        let target_parent_id = ensure_folder_chain_for_path_in_transaction(
+            &transaction,
+            root_id,
+            root_path,
+            target_parent_path,
+        )?;
+        if is_folder_ancestor_or_self_in_transaction(
+            &transaction,
+            source_folder_id,
+            target_parent_id,
+        )? {
+            transaction.commit()?;
+            return Ok(false);
+        }
+        if let Some(occupant_id) = find_folder_id_in_transaction(
+            &transaction,
+            root_id,
+            Some(target_parent_id),
+            &target_name,
+        )? {
+            if occupant_id != source_folder_id {
+                clear_folder_target_slot_in_transaction(&transaction, occupant_id)?;
+            }
+        }
+        let name_sort_key = natural_sort_key(&target_name);
+        let path_hash = hash_path(to_path);
+        let mtime = metadata_time(to_path.metadata().ok().as_ref());
+        transaction
+            .prepare_cached(
+                "UPDATE folders
+                 SET parent_id = ?1, name = ?2, name_sort_key = ?3, path_hash = ?4,
+                     mtime = COALESCE(?5, mtime), status = 'active'
+                 WHERE id = ?6",
+            )?
+            .execute((
+                target_parent_id,
+                &target_name,
+                &name_sort_key,
+                &path_hash,
+                mtime,
+                source_folder_id,
+            ))?;
+        refresh_folder_subtree_identities_in_transaction(&transaction, root_id, source_folder_id)?;
+        sync_descendant_media_fts_in_transaction(&transaction, source_folder_id)?;
+        if source_status == "deleted" || source_status == "trashed" {
+            capture_folder_restore_if_tombstoned_in_transaction(
+                &transaction,
+                &source_uuid,
+                crate::sync::capture::MutationOrigin::ExternalFs,
+            )?;
+        }
+        capture_folder_location_in_transaction(
+            &transaction,
+            source_folder_id,
+            crate::sync::capture::MutationOrigin::ExternalFs,
+        )?;
+        transaction.commit()?;
+        self.browse.watch_changed(root_id, Some(from_path));
+        self.browse.watch_changed(root_id, Some(to_path));
+        Ok(true)
     }
 
     pub(crate) fn root_binding_token_for_task(
@@ -7081,6 +7435,12 @@ impl Database {
                  SELECT id,name,'','' FROM files WHERE id=?1",
                 )?
                 .execute([result.id])?;
+            transaction
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO media_fts_trigram(rowid,name,note,tags)
+                 SELECT id,name,'','' FROM files WHERE id=?1",
+                )?
+                .execute([result.id])?;
         } else {
             set_media_presentation_in_transaction(
                 transaction,
@@ -7143,6 +7503,163 @@ impl Database {
     }
 
     #[allow(dead_code)]
+    pub(crate) fn record_updated_text_file(
+        &self,
+        file_id: i64,
+        size: i64,
+        mtime: i64,
+        ctime: Option<i64>,
+        file_key: &str,
+        fingerprint: &[u8],
+        path: &Path,
+    ) -> anyhow::Result<Option<MediaRecord>> {
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        let row: Option<(i64, Vec<u8>, String)> = transaction
+            .prepare_cached(
+                "SELECT f.root_id, f.asset_uuid, r.path
+                 FROM files f
+                 JOIN roots r ON r.id = f.root_id
+                 WHERE f.id = ?1 AND f.status = 'active' AND r.enabled = 1 AND r.pending_delete_at IS NULL",
+            )?
+            .query_row([file_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?;
+        let Some((root_id, asset_bytes, root_path)) = row else {
+            return Ok(None);
+        };
+        let asset = uuid::Uuid::from_slice(&asset_bytes)?;
+        transaction
+            .prepare_cached(
+                "UPDATE files
+                 SET size = ?1, mtime = ?2, ctime = COALESCE(?3, ctime), file_key = ?4, cache_revision = cache_revision + 1
+                 WHERE id = ?5",
+            )?
+            .execute(rusqlite::params![size, mtime, ctime, file_key, file_id])?;
+        discard_file_cache(&transaction, file_id)?;
+
+        let volume_identity = crate::library_path::local_file_identity(Path::new(&root_path))
+            .map(|value| value.into_bytes())
+            .unwrap_or_default();
+        let persisted_file_identity = if file_key.is_empty() {
+            path.to_string_lossy().as_bytes().to_vec()
+        } else {
+            file_key.as_bytes().to_vec()
+        };
+        crate::sync::identity::record_identity_with_stamp(
+            &transaction,
+            &crate::sync::capture::LocalFileIdentity {
+                asset_uuid: asset,
+                volume_identity,
+                file_identity: persisted_file_identity,
+                content_fingerprint: Some(fingerprint.to_vec()),
+            },
+            &path.to_string_lossy(),
+            None,
+        )?;
+        let sync_initialized = transaction
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM sync_local_state LIMIT 1)")?
+            .query_row([], |row| row.get::<_, bool>(0))?;
+        if sync_initialized {
+            create_sync_publication_intent_in_transaction(
+                &transaction,
+                file_id,
+                &path.to_string_lossy(),
+                size,
+                Some(mtime.saturating_mul(1000)),
+            )?;
+        }
+        transaction.commit()?;
+        self.browse.watch_changed(root_id, Some(path));
+        self.get_media(file_id)
+    }
+
+    pub(crate) fn record_updated_image_file(
+        &self,
+        file_id: i64,
+        width: i64,
+        height: i64,
+        size: i64,
+        mtime: i64,
+        ctime: Option<i64>,
+        file_key: &str,
+        fingerprint: &[u8],
+        path: &Path,
+    ) -> anyhow::Result<Option<MediaRecord>> {
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        let row: Option<(i64, Vec<u8>, String)> = transaction
+            .prepare_cached(
+                "SELECT f.root_id, f.asset_uuid, r.path
+                 FROM files f
+                 JOIN roots r ON r.id = f.root_id
+                 WHERE f.id = ?1 AND f.status = 'active' AND r.enabled = 1 AND r.pending_delete_at IS NULL",
+            )?
+            .query_row([file_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?;
+        let Some((root_id, asset_bytes, root_path)) = row else {
+            return Ok(None);
+        };
+        let asset = uuid::Uuid::from_slice(&asset_bytes)?;
+        transaction
+            .prepare_cached(
+                "UPDATE files
+                 SET size = ?1, mtime = ?2, ctime = COALESCE(?3, ctime), file_key = ?4, cache_revision = cache_revision + 1
+                 WHERE id = ?5",
+            )?
+            .execute(rusqlite::params![size, mtime, ctime, file_key, file_id])?;
+        transaction
+            .prepare_cached(
+                "UPDATE media
+                 SET width = ?1,
+                     height = ?2,
+                     orientation = 1,
+                     metadata_status = 'ready',
+                     preview_placeholder = NULL
+                 WHERE file_id = ?3",
+            )?
+            .execute(rusqlite::params![width, height, file_id])?;
+        discard_file_cache(&transaction, file_id)?;
+
+        let volume_identity = crate::library_path::local_file_identity(Path::new(&root_path))
+            .map(|value| value.into_bytes())
+            .unwrap_or_default();
+        let persisted_file_identity = if file_key.is_empty() {
+            path.to_string_lossy().as_bytes().to_vec()
+        } else {
+            file_key.as_bytes().to_vec()
+        };
+        crate::sync::identity::record_identity_with_stamp(
+            &transaction,
+            &crate::sync::capture::LocalFileIdentity {
+                asset_uuid: asset,
+                volume_identity,
+                file_identity: persisted_file_identity,
+                content_fingerprint: Some(fingerprint.to_vec()),
+            },
+            &path.to_string_lossy(),
+            None,
+        )?;
+        let sync_initialized = transaction
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM sync_local_state LIMIT 1)")?
+            .query_row([], |row| row.get::<_, bool>(0))?;
+        if sync_initialized {
+            create_sync_publication_intent_in_transaction(
+                &transaction,
+                file_id,
+                &path.to_string_lossy(),
+                size,
+                Some(mtime.saturating_mul(1000)),
+            )?;
+        }
+        transaction.commit()?;
+        self.browse.watch_changed(root_id, Some(path));
+        self.get_media(file_id)
+    }
+
     pub fn upsert_media_kind(&self, file_id: i64, kind: &str) -> anyhow::Result<()> {
         let transaction = self.connection.unchecked_transaction()?;
         set_media_presentation_in_transaction(&transaction, file_id, Some(kind), true)?;
@@ -7351,21 +7868,49 @@ impl Database {
         &mut self,
         batch: ScanWriteBatch,
     ) -> anyhow::Result<ScanWriteBatchResult> {
-        self.write_scan_batch(batch, None)
+        self.write_scan_batch_with_folder_identities(batch, Vec::new(), None)
     }
 
+    #[allow(dead_code)]
     pub fn commit_scan_batch_for_task_attempt(
         &mut self,
         batch: ScanWriteBatch,
         task_id: i64,
         attempt_generation: i64,
     ) -> anyhow::Result<ScanWriteBatchResult> {
-        self.write_scan_batch(batch, Some((task_id, attempt_generation)))
+        self.write_scan_batch_with_folder_identities(
+            batch,
+            Vec::new(),
+            Some((task_id, attempt_generation)),
+        )
     }
 
-    fn write_scan_batch(
+    pub fn commit_scan_batch_with_folder_identities(
         &mut self,
         batch: ScanWriteBatch,
+        folder_identities: Vec<Option<ExternalFolderIdentity>>,
+    ) -> anyhow::Result<ScanWriteBatchResult> {
+        self.write_scan_batch_with_folder_identities(batch, folder_identities, None)
+    }
+
+    pub fn commit_scan_batch_with_folder_identities_for_task_attempt(
+        &mut self,
+        batch: ScanWriteBatch,
+        folder_identities: Vec<Option<ExternalFolderIdentity>>,
+        task_id: i64,
+        attempt_generation: i64,
+    ) -> anyhow::Result<ScanWriteBatchResult> {
+        self.write_scan_batch_with_folder_identities(
+            batch,
+            folder_identities,
+            Some((task_id, attempt_generation)),
+        )
+    }
+
+    fn write_scan_batch_with_folder_identities(
+        &mut self,
+        batch: ScanWriteBatch,
+        folder_identities: Vec<Option<ExternalFolderIdentity>>,
         attempt: Option<(i64, i64)>,
     ) -> anyhow::Result<ScanWriteBatchResult> {
         let transaction =
@@ -7381,11 +7926,16 @@ impl Database {
 
         let scan_generation = batch.scan_generation;
 
-        for folder in batch.folders {
-            folder_ids.push(upsert_folder_in_transaction(
+        for (index, folder) in batch.folders.into_iter().enumerate() {
+            let identity = folder_identities
+                .get(index)
+                .and_then(|entry| entry.as_ref());
+            folder_ids.push(upsert_folder_with_identity_in_transaction(
                 &transaction,
                 folder,
                 scan_generation,
+                identity,
+                crate::sync::capture::MutationOrigin::ExternalFs,
             )?);
         }
 
@@ -7530,6 +8080,7 @@ impl Database {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn publish_thumbnail_and_succeed_task_if_source_fingerprint_and_task_attempt_current(
         &self,
         state: ThumbnailStateUpsert,
@@ -7539,10 +8090,11 @@ impl Database {
         task_id: i64,
         attempt_generation: i64,
     ) -> anyhow::Result<bool> {
-        self.publish_thumbnail_with_decoder(
+        self.publish_thumbnail_with_metadata(
             state,
             blob,
             source_dimensions,
+            None,
             expected_source_fingerprint,
             task_id,
             attempt_generation,
@@ -7550,11 +8102,13 @@ impl Database {
         )
     }
 
-    pub(crate) fn publish_thumbnail_with_decoder(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_thumbnail_with_metadata(
         &self,
         state: ThumbnailStateUpsert,
         blob: ThumbBlobRecord,
         source_dimensions: Option<(i64, i64)>,
+        source_duration_ms: Option<i64>,
         expected_source_fingerprint: &str,
         task_id: i64,
         attempt_generation: i64,
@@ -7606,8 +8160,15 @@ impl Database {
         if let Some((source_width, source_height)) = source_dimensions {
             if source_width > 0 && source_height > 0 {
                 transaction.execute(
-                    "UPDATE media SET width = ?1, height = ?2, metadata_status = 'ready' WHERE file_id = ?3",
-                    (source_width, source_height, file_id),
+                    "UPDATE media SET width = ?1, height = ?2, duration_ms = COALESCE(?3, duration_ms), metadata_status = 'ready' WHERE file_id = ?4",
+                    (source_width, source_height, source_duration_ms, file_id),
+                )?;
+            }
+        } else if let Some(duration_ms) = source_duration_ms {
+            if duration_ms > 0 {
+                transaction.execute(
+                    "UPDATE media SET duration_ms = ?1 WHERE file_id = ?2",
+                    (duration_ms, file_id),
                 )?;
             }
         }
@@ -8212,14 +8773,22 @@ impl Database {
     }
 
     pub fn list_tags(&self) -> anyhow::Result<Vec<TagRecord>> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT id, name, color FROM tags ORDER BY name ASC, id ASC")?;
+        let mut statement = self.connection.prepare(
+            "SELECT
+                t.id,
+                t.name,
+                t.color,
+                (SELECT COUNT(*) FROM file_tags ft WHERE ft.tag_id = t.id)
+                    + (SELECT COUNT(*) FROM folder_tags flt WHERE flt.tag_id = t.id)
+             FROM tags t
+             ORDER BY t.name ASC, t.id ASC",
+        )?;
         let rows = statement.query_map([], |row| {
             Ok(TagRecord {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 color: row.get(2)?,
+                usage_count: Some(row.get(3)?),
             })
         })?;
         let mut tags = Vec::new();
@@ -8281,6 +8850,7 @@ impl Database {
             id,
             name: trimmed.to_string(),
             color: color.map(str::to_string),
+            usage_count: Some(0),
         })
     }
 
@@ -8350,7 +8920,7 @@ impl Database {
             .connection
             .query_row(
                 r#"
-                SELECT rating, favorite, note, updated_at
+                SELECT rating, favorite, note, links_json, updated_at
                 FROM user_metadata
                 WHERE file_id = ?1
                 "#,
@@ -8360,15 +8930,16 @@ impl Database {
                         row.get::<_, Option<i64>>(0)?,
                         row.get::<_, i64>(1)? != 0,
                         row.get::<_, Option<String>>(2)?,
-                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
                     ))
                 },
             )
             .optional()?;
         let tag_ids = self.list_file_tag_ids(file_id)?;
-        let (rating, favorite, note, updated_at) = match row {
+        let (rating, favorite, note, links_json, updated_at) = match row {
             Some(values) => values,
-            None => (None, false, None, 0_i64),
+            None => (None, false, None, None, 0_i64),
         };
         Ok(Some(UserMetadataRecord {
             file_id,
@@ -8376,6 +8947,7 @@ impl Database {
             favorite,
             note,
             tag_ids,
+            links: parse_links_json(links_json.as_deref()),
             updated_at,
         }))
     }
@@ -8385,6 +8957,13 @@ impl Database {
         file_id: i64,
         patch: UserMetadataPatch,
     ) -> anyhow::Result<UserMetadataRecord> {
+        let validated_links = match patch.links {
+            Some(links) => Some(
+                validate_and_normalize_media_links(links)
+                    .map_err(|message| anyhow::anyhow!("invalid metadata links: {message}"))?,
+            ),
+            None => None,
+        };
         let transaction =
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
         let asset_uuid: Vec<u8> = transaction
@@ -8396,22 +8975,23 @@ impl Database {
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("media item not found: {file_id}"))?;
         let now = unix_timestamp();
-        let existing: Option<(Option<i64>, i64, Option<String>)> = transaction
+        let existing: Option<(Option<i64>, i64, Option<String>, Option<String>)> = transaction
             .query_row(
-                "SELECT rating, favorite, note FROM user_metadata WHERE file_id = ?1",
+                "SELECT rating, favorite, note, links_json FROM user_metadata WHERE file_id = ?1",
                 [file_id],
                 |row| {
                     Ok((
                         row.get::<_, Option<i64>>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .optional()?;
 
-        let (current_rating, current_favorite, current_note) =
-            existing.clone().unwrap_or((None, 0, None));
+        let (current_rating, current_favorite, current_note, current_links_json) =
+            existing.unwrap_or((None, 0, None, None));
         let next_rating = match patch.rating {
             Some(value) => value,
             None => current_rating,
@@ -8424,27 +9004,44 @@ impl Database {
             Some(value) => value,
             None => current_note,
         };
+        let next_links = match validated_links.clone() {
+            Some(value) => value,
+            None => parse_links_json(current_links_json.as_deref()),
+        };
+        let next_links_json = encode_links_json(&next_links)?;
 
-        transaction.execute(
-            r#"
-            INSERT INTO user_metadata(file_id, rating, favorite, note, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(file_id) DO UPDATE SET
-                rating = excluded.rating,
-                favorite = excluded.favorite,
-                note = excluded.note,
-                updated_at = excluded.updated_at
-            "#,
-            (file_id, next_rating, next_favorite, &next_note, now),
-        )?;
-        // Only notes participate in media_fts. Rating/favorite-only edits are
-        // authoritative metadata mutations, but rebuilding the FTS row here
-        // needlessly deletes and reinserts a large hot index entry on every
-        // capture. In a million-asset Library that index churn dominated the
-        // local capture latency without changing any searchable value.
-        if patch.note.is_some() {
-            sync_media_fts_for_file_in_transaction(&transaction, file_id)?;
+        let any_field_patched = patch.rating.is_some()
+            || patch.favorite.is_some()
+            || patch.note.is_some()
+            || validated_links.is_some();
+        let sync_capture_active = crate::sync::capture::is_catalog_capture_active(&transaction)?;
+
+        // When sync capture is active and at least one field is patched, the
+        // capture path materializes the winning CRDT fields directly into
+        // `user_metadata`, avoiding a redundant direct write.
+        if !sync_capture_active || !any_field_patched {
+            transaction.execute(
+                r#"
+                INSERT INTO user_metadata(file_id, rating, favorite, note, links_json, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(file_id) DO UPDATE SET
+                    rating = excluded.rating,
+                    favorite = excluded.favorite,
+                    note = excluded.note,
+                    links_json = excluded.links_json,
+                    updated_at = excluded.updated_at
+                "#,
+                (
+                    file_id,
+                    next_rating,
+                    next_favorite,
+                    &next_note,
+                    &next_links_json,
+                    now,
+                ),
+            )?;
         }
+
         let entity = crate::sync::capture::entity_uuid(&asset_uuid)?;
         if patch.rating.is_some() {
             crate::sync::capture::capture_catalog_mutation_if_initialized(
@@ -8479,15 +9076,57 @@ impl Database {
                 },
             )?;
         }
+        if validated_links.is_some() {
+            crate::sync::capture::capture_catalog_mutation_if_initialized(
+                &transaction,
+                crate::sync::capture::MutationOrigin::LocalApi,
+                entity,
+                crate::sync::types::Operation::SetField {
+                    field: "links".into(),
+                    value: serde_json::json!(&next_links),
+                },
+            )?;
+        }
+        if patch.note.is_some() {
+            sync_media_fts_for_file_in_transaction(&transaction, file_id)?;
+        }
+
+        let (rating, favorite, note, links, updated_at) = if sync_capture_active
+            && any_field_patched
+        {
+            let materialized: Option<(Option<i64>, i64, Option<String>, Option<String>, i64)> =
+                transaction
+                    .query_row(
+                        "SELECT rating, favorite, note, links_json, updated_at FROM user_metadata WHERE file_id = ?1",
+                        [file_id],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+            match materialized {
+                Some((r, f, n, l, u)) => (r, f != 0, n, parse_links_json(l.as_deref()), u),
+                None => (next_rating, next_favorite != 0, next_note, next_links, now),
+            }
+        } else {
+            (next_rating, next_favorite != 0, next_note, next_links, now)
+        };
         transaction.commit()?;
 
         Ok(UserMetadataRecord {
             file_id,
-            rating: next_rating,
-            favorite: next_favorite != 0,
-            note: next_note,
+            rating,
+            favorite,
+            note,
             tag_ids: self.list_file_tag_ids(file_id)?,
-            updated_at: now,
+            links,
+            updated_at,
         })
     }
 
@@ -8526,15 +9165,587 @@ impl Database {
                 return Err(TagError::UnknownTagId(*tag_id));
             }
         }
-        transaction.execute("DELETE FROM file_tags WHERE file_id = ?1", [file_id])?;
-        for tag_id in &unique {
+        if unique == current {
+            transaction.commit()?;
+            return Ok(unique.into_iter().collect());
+        }
+        let sync_capture_active = crate::sync::capture::is_catalog_capture_active(&transaction)
+            .map_err(TagError::Other)?;
+        if !sync_capture_active {
+            for tag_id in current.difference(&unique) {
+                transaction.execute(
+                    "DELETE FROM file_tags WHERE file_id = ?1 AND tag_id = ?2",
+                    (file_id, tag_id),
+                )?;
+            }
+            for tag_id in unique.difference(&current) {
+                transaction.execute(
+                    "INSERT INTO file_tags(file_id, tag_id) VALUES (?1, ?2)",
+                    (file_id, tag_id),
+                )?;
+            }
+        }
+        let owner = crate::sync::capture::entity_uuid(&asset_uuid).map_err(TagError::Other)?;
+        for tag_id in unique.difference(&current) {
+            let member = tag_entity_uuid(&transaction, *tag_id).map_err(TagError::Other)?;
+            crate::sync::capture::capture_catalog_mutation_if_initialized(
+                &transaction,
+                crate::sync::capture::MutationOrigin::LocalApi,
+                owner,
+                crate::sync::types::Operation::SetAdd {
+                    set: "tags".into(),
+                    member_uuid: member,
+                },
+            )
+            .map_err(TagError::Other)?;
+        }
+        for tag_id in current.difference(&unique) {
+            let member = tag_entity_uuid(&transaction, *tag_id).map_err(TagError::Other)?;
+            let observed_adds =
+                crate::sync::capture::observed_tag_adds(&transaction, owner, member)
+                    .map_err(TagError::Other)?;
+            crate::sync::capture::capture_catalog_mutation_if_initialized(
+                &transaction,
+                crate::sync::capture::MutationOrigin::LocalApi,
+                owner,
+                crate::sync::types::Operation::SetRemove {
+                    set: "tags".into(),
+                    member_uuid: member,
+                    observed_adds,
+                },
+            )
+            .map_err(TagError::Other)?;
+        }
+        sync_media_fts_for_file_in_transaction(&transaction, file_id).map_err(TagError::Other)?;
+        transaction.commit()?;
+        Ok(unique.into_iter().collect())
+    }
+
+    pub fn list_folder_tag_ids(&self, folder_id: i64) -> anyhow::Result<Vec<i64>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT tag_id FROM folder_tags WHERE folder_id = ?1 ORDER BY tag_id ASC")?;
+        let rows = statement.query_map([folder_id], |row| row.get::<_, i64>(0))?;
+        let mut tag_ids = Vec::new();
+        for row in rows {
+            tag_ids.push(row?);
+        }
+        Ok(tag_ids)
+    }
+
+    pub fn get_folder_metadata(
+        &self,
+        folder_id: i64,
+    ) -> anyhow::Result<Option<FolderMetadataRecord>> {
+        let active: bool = self.connection.query_row(
+            "SELECT EXISTS(
+                    SELECT 1 FROM folders f
+                    JOIN roots r ON r.id = f.root_id
+                    WHERE f.id = ?1
+                      AND f.status = 'active'
+                      AND r.enabled = 1
+                      AND r.pending_delete_at IS NULL
+                )",
+            [folder_id],
+            |row| row.get::<_, i64>(0),
+        )? != 0;
+        if !active {
+            return Ok(None);
+        }
+        let row = self
+            .connection
+            .query_row(
+                r#"
+                SELECT rating, favorite, note, links_json, updated_at
+                FROM folder_metadata
+                WHERE folder_id = ?1
+                "#,
+                [folder_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let tag_ids = self.list_folder_tag_ids(folder_id)?;
+        let (rating, favorite, note, links_json, updated_at) = match row {
+            Some((r, f, n, l, u)) => (r, f, n, l, Some(u)),
+            None => (None, false, None, None, None),
+        };
+        Ok(Some(FolderMetadataRecord {
+            folder_id,
+            rating,
+            favorite,
+            note,
+            tag_ids,
+            links: parse_links_json(links_json.as_deref()),
+            updated_at,
+        }))
+    }
+
+    pub fn get_folder_details(
+        &self,
+        folder_id: i64,
+    ) -> anyhow::Result<Option<FolderDetailsResponse>> {
+        let folder_row: Option<(
+            i64,
+            Option<i64>,
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            String,
+        )> = self
+            .connection
+            .query_row(
+                r#"
+                SELECT f.root_id, f.parent_id, f.name, f.status, f.mtime, f.icon, f.color, r.path
+                FROM folders f
+                JOIN roots r ON r.id = f.root_id
+                WHERE f.id = ?1
+                  AND f.status = 'active'
+                  AND r.enabled = 1
+                  AND r.pending_delete_at IS NULL
+                "#,
+                [folder_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((root_id, parent_id, name, status, stored_mtime, icon, color, root_path)) =
+            folder_row
+        else {
+            return Ok(None);
+        };
+
+        let mut segments = Vec::new();
+        let mut current_id = folder_id;
+        let mut walk_statement = self
+            .connection
+            .prepare_cached("SELECT name, parent_id FROM folders WHERE id = ?1")?;
+        for _ in 0..FOLDER_ANCESTOR_DEPTH_CAP {
+            let Some((segment_name, next_parent)): Option<(String, Option<i64>)> = walk_statement
+                .query_row([current_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?
+            else {
+                break;
+            };
+            if !segment_name.is_empty() {
+                segments.push(segment_name);
+            }
+            match next_parent {
+                Some(parent) => current_id = parent,
+                None => break,
+            }
+        }
+        segments.reverse();
+
+        let relative_path = segments.join("/");
+        let mut full_path_buf = PathBuf::from(&root_path);
+        for segment in &segments {
+            full_path_buf.push(segment);
+        }
+        let full_path = full_path_buf.to_string_lossy().into_owned();
+        let fs_metadata = std::fs::metadata(&full_path_buf).ok();
+        let mtime = stored_mtime.or_else(|| metadata_time(fs_metadata.as_ref()));
+        let created_at = metadata_created_time(fs_metadata.as_ref());
+
+        let (direct_subfolder_count, recursive_subfolder_count): (i64, i64) =
+            self.connection.query_row(
+                r#"
+                WITH RECURSIVE subtree(id, depth) AS (
+                    SELECT id, 0 FROM folders WHERE id = ?1 AND status = 'active'
+                    UNION ALL
+                    SELECT f.id, s.depth + 1
+                    FROM folders f
+                    JOIN subtree s ON f.parent_id = s.id
+                    WHERE f.status = 'active' AND s.depth < ?2
+                )
+                SELECT
+                    COALESCE(SUM(CASE WHEN depth = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN depth > 0 THEN 1 ELSE 0 END), 0)
+                FROM subtree
+                "#,
+                (folder_id, FOLDER_ANCESTOR_DEPTH_CAP),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+
+        let (
+            direct_file_count,
+            direct_media_count,
+            recursive_file_count,
+            recursive_media_count,
+            direct_size_bytes,
+            total_size_bytes,
+        ): (i64, i64, i64, i64, i64, i64) = self.connection.query_row(
+            r#"
+            WITH RECURSIVE subtree(id, depth) AS (
+                SELECT id, 0 FROM folders WHERE id = ?1 AND status = 'active'
+                UNION ALL
+                SELECT f.id, s.depth + 1
+                FROM folders f
+                JOIN subtree s ON f.parent_id = s.id
+                WHERE f.status = 'active' AND s.depth < ?2
+            )
+            SELECT
+                COALESCE(SUM(CASE WHEN s.depth = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN s.depth = 0 AND fl.browse_visible != 0 THEN 1 ELSE 0 END), 0),
+                COUNT(fl.id),
+                COALESCE(SUM(CASE WHEN fl.browse_visible != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN s.depth = 0 THEN fl.size ELSE 0 END), 0),
+                COALESCE(SUM(fl.size), 0)
+            FROM subtree s
+            JOIN files fl ON fl.folder_id = s.id AND fl.status = 'active'
+            "#,
+            (folder_id, FOLDER_ANCESTOR_DEPTH_CAP),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
+
+        let cover_file_id: Option<i64> = self
+            .connection
+            .query_row(
+                r#"
+                WITH RECURSIVE subtree(id, depth) AS (
+                    SELECT id, 0 FROM folders WHERE id = ?1 AND status = 'active'
+                    UNION ALL
+                    SELECT f.id, s.depth + 1
+                    FROM folders f
+                    JOIN subtree s ON f.parent_id = s.id
+                    WHERE f.status = 'active' AND s.depth < ?2
+                )
+                SELECT fl.id
+                FROM subtree s
+                JOIN files fl ON fl.folder_id = s.id AND fl.status = 'active'
+                JOIN media m ON m.file_id = fl.id
+                ORDER BY
+                    CASE WHEN s.depth = 0 THEN 0 ELSE 1 END ASC,
+                    CASE WHEN m.kind = 'image' THEN 0 ELSE 1 END ASC,
+                    s.depth ASC,
+                    fl.mtime DESC,
+                    fl.id DESC
+                LIMIT 1
+                "#,
+                (folder_id, FOLDER_ANCESTOR_DEPTH_CAP),
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let metadata = self
+            .get_folder_metadata(folder_id)?
+            .unwrap_or(FolderMetadataRecord {
+                folder_id,
+                rating: None,
+                favorite: false,
+                note: None,
+                tag_ids: Vec::new(),
+                links: Vec::new(),
+                updated_at: None,
+            });
+
+        Ok(Some(FolderDetailsResponse {
+            folder_id,
+            root_id,
+            parent_id,
+            name,
+            status,
+            mtime,
+            created_at,
+            icon,
+            color,
+            relative_path,
+            full_path,
+            direct_file_count,
+            direct_media_count,
+            direct_subfolder_count,
+            recursive_file_count,
+            recursive_media_count,
+            recursive_subfolder_count,
+            direct_size_bytes,
+            total_size_bytes,
+            cover_file_id,
+            metadata,
+        }))
+    }
+
+    pub fn upsert_folder_metadata_partial(
+        &self,
+        folder_id: i64,
+        patch: UserMetadataPatch,
+    ) -> anyhow::Result<FolderMetadataRecord> {
+        let validated_links = match patch.links {
+            Some(links) => Some(
+                validate_and_normalize_media_links(links)
+                    .map_err(|message| anyhow::anyhow!("invalid metadata links: {message}"))?,
+            ),
+            None => None,
+        };
+        let normalized_rating = patch.rating.map(|value| match value {
+            Some(rating) if (1..=5).contains(&rating) => Some(rating),
+            _ => None,
+        });
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        let folder_uuid: Vec<u8> = transaction
+            .query_row(
+                "SELECT f.folder_uuid
+                 FROM folders f
+                 JOIN roots r ON r.id = f.root_id
+                 WHERE f.id = ?1
+                   AND f.status = 'active'
+                   AND r.enabled = 1
+                   AND r.pending_delete_at IS NULL",
+                [folder_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("folder not found: {folder_id}"))?;
+        let now = unix_timestamp();
+        let existing: Option<(Option<i64>, i64, Option<String>, Option<String>)> = transaction
+            .query_row(
+                "SELECT rating, favorite, note, links_json FROM folder_metadata WHERE folder_id = ?1",
+                [folder_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (current_rating, current_favorite, current_note, current_links_json) =
+            existing.unwrap_or((None, 0, None, None));
+        let next_rating = match normalized_rating {
+            Some(value) => value,
+            None => current_rating,
+        };
+        let next_favorite = match patch.favorite {
+            Some(value) => value as i64,
+            None => current_favorite,
+        };
+        let next_note = match patch.note.clone() {
+            Some(value) => value,
+            None => current_note,
+        };
+        let next_links = match validated_links.clone() {
+            Some(value) => value,
+            None => parse_links_json(current_links_json.as_deref()),
+        };
+        let next_links_json = encode_links_json(&next_links)?;
+
+        let any_field_patched = normalized_rating.is_some()
+            || patch.favorite.is_some()
+            || patch.note.is_some()
+            || validated_links.is_some();
+        let sync_capture_active = crate::sync::capture::is_catalog_capture_active(&transaction)?;
+
+        if !sync_capture_active || !any_field_patched {
             transaction.execute(
-                "INSERT INTO file_tags(file_id, tag_id) VALUES (?1, ?2)",
-                (file_id, tag_id),
+                r#"
+                INSERT INTO folder_metadata(folder_id, rating, favorite, note, links_json, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(folder_id) DO UPDATE SET
+                    rating = excluded.rating,
+                    favorite = excluded.favorite,
+                    note = excluded.note,
+                    links_json = excluded.links_json,
+                    updated_at = excluded.updated_at
+                "#,
+                (
+                    folder_id,
+                    next_rating,
+                    next_favorite,
+                    &next_note,
+                    &next_links_json,
+                    now,
+                ),
             )?;
         }
-        sync_media_fts_for_file_in_transaction(&transaction, file_id)?;
-        let owner = crate::sync::capture::entity_uuid(&asset_uuid).map_err(TagError::Other)?;
+
+        let entity = crate::sync::capture::entity_uuid(&folder_uuid)?;
+        if normalized_rating.is_some() {
+            crate::sync::capture::capture_catalog_mutation_if_initialized(
+                &transaction,
+                crate::sync::capture::MutationOrigin::LocalApi,
+                entity,
+                crate::sync::types::Operation::SetField {
+                    field: "rating".into(),
+                    value: serde_json::json!(next_rating),
+                },
+            )?;
+        }
+        if patch.favorite.is_some() {
+            crate::sync::capture::capture_catalog_mutation_if_initialized(
+                &transaction,
+                crate::sync::capture::MutationOrigin::LocalApi,
+                entity,
+                crate::sync::types::Operation::SetField {
+                    field: "favorite".into(),
+                    value: serde_json::json!(next_favorite != 0),
+                },
+            )?;
+        }
+        if patch.note.is_some() {
+            crate::sync::capture::capture_catalog_mutation_if_initialized(
+                &transaction,
+                crate::sync::capture::MutationOrigin::LocalApi,
+                entity,
+                crate::sync::types::Operation::SetField {
+                    field: "note".into(),
+                    value: serde_json::json!(next_note),
+                },
+            )?;
+        }
+        if validated_links.is_some() {
+            crate::sync::capture::capture_catalog_mutation_if_initialized(
+                &transaction,
+                crate::sync::capture::MutationOrigin::LocalApi,
+                entity,
+                crate::sync::types::Operation::SetField {
+                    field: "links".into(),
+                    value: serde_json::json!(&next_links),
+                },
+            )?;
+        }
+
+        let (rating, favorite, note, links, updated_at) = if sync_capture_active
+            && any_field_patched
+        {
+            let materialized: Option<(Option<i64>, i64, Option<String>, Option<String>, i64)> =
+                transaction
+                    .query_row(
+                        "SELECT rating, favorite, note, links_json, updated_at FROM folder_metadata WHERE folder_id = ?1",
+                        [folder_id],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+            match materialized {
+                Some((r, f, n, l, u)) => (r, f != 0, n, parse_links_json(l.as_deref()), Some(u)),
+                None => (
+                    next_rating,
+                    next_favorite != 0,
+                    next_note,
+                    next_links,
+                    Some(now),
+                ),
+            }
+        } else {
+            (
+                next_rating,
+                next_favorite != 0,
+                next_note,
+                next_links,
+                Some(now),
+            )
+        };
+        transaction.commit()?;
+
+        Ok(FolderMetadataRecord {
+            folder_id,
+            rating,
+            favorite,
+            note,
+            tag_ids: self.list_folder_tag_ids(folder_id)?,
+            links,
+            updated_at,
+        })
+    }
+
+    pub fn set_folder_tags(&self, folder_id: i64, tag_ids: &[i64]) -> Result<Vec<i64>, TagError> {
+        let mut unique = std::collections::BTreeSet::new();
+        for tag_id in tag_ids {
+            unique.insert(*tag_id);
+        }
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        let folder_uuid: Vec<u8> = transaction
+            .query_row(
+                "SELECT f.folder_uuid
+                 FROM folders f
+                 JOIN roots r ON r.id = f.root_id
+                 WHERE f.id = ?1
+                   AND f.status = 'active'
+                   AND r.enabled = 1
+                   AND r.pending_delete_at IS NULL",
+                [folder_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| TagError::Other(anyhow::anyhow!("folder not found: {folder_id}")))?;
+        let current: std::collections::BTreeSet<i64> = {
+            let mut statement =
+                transaction.prepare("SELECT tag_id FROM folder_tags WHERE folder_id = ?1")?;
+            let values = statement
+                .query_map([folder_id], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            values
+        };
+        for tag_id in &unique {
+            let exists: i64 = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tags WHERE id = ?1)",
+                [tag_id],
+                |row| row.get(0),
+            )?;
+            if exists == 0 {
+                return Err(TagError::UnknownTagId(*tag_id));
+            }
+        }
+        if unique == current {
+            transaction.commit()?;
+            return Ok(unique.into_iter().collect());
+        }
+        let sync_capture_active = crate::sync::capture::is_catalog_capture_active(&transaction)
+            .map_err(TagError::Other)?;
+        if !sync_capture_active {
+            for tag_id in current.difference(&unique) {
+                transaction.execute(
+                    "DELETE FROM folder_tags WHERE folder_id = ?1 AND tag_id = ?2",
+                    (folder_id, tag_id),
+                )?;
+            }
+            for tag_id in unique.difference(&current) {
+                transaction.execute(
+                    "INSERT INTO folder_tags(folder_id, tag_id) VALUES (?1, ?2)",
+                    (folder_id, tag_id),
+                )?;
+            }
+        }
+        let owner = crate::sync::capture::entity_uuid(&folder_uuid).map_err(TagError::Other)?;
         for tag_id in unique.difference(&current) {
             let member = tag_entity_uuid(&transaction, *tag_id).map_err(TagError::Other)?;
             crate::sync::capture::capture_catalog_mutation_if_initialized(
@@ -8702,7 +9913,6 @@ impl Database {
 
     pub fn search_media_page(&self, query: SearchQuery) -> anyhow::Result<Page<MediaRecord>> {
         let limit = query.limit.clamp(1, MAX_MEDIA_PAGE_SIZE);
-        let sort = normalize_media_sort(&query.sort);
         let offset = query.offset.unwrap_or(0).max(0);
         let use_offset = query.offset.is_some();
         let trimmed_query = query
@@ -8711,6 +9921,13 @@ impl Database {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
+        let use_relevance =
+            trimmed_query.is_some() && (query.sort.is_empty() || query.sort == "relevance");
+        let sort = if use_relevance {
+            "relevance"
+        } else {
+            normalize_media_sort(&query.sort)
+        };
 
         if trimmed_query.is_none()
             && query.filters == FileFilters::default()
@@ -8745,12 +9962,35 @@ impl Database {
         let mut predicates = vec!["files.status = 'active'".to_string()];
         let mut parameters: Vec<Value> = Vec::new();
 
-        if trimmed_query.is_some() {
-            predicates.push("media_fts.rowid = files.id".to_string());
-            predicates.push("media_fts MATCH ?".to_string());
-            parameters.push(Value::Text(build_fts_match_query(
-                trimmed_query.as_deref().unwrap(),
-            )));
+        let mut has_trigram_fts = false;
+        let mut has_short_tokens = false;
+        if let Some(search_text) = trimmed_query.as_deref() {
+            let mut trigram_tokens = Vec::new();
+            let mut short_tokens = Vec::new();
+            for token in search_text.split_whitespace() {
+                if token.chars().count() >= 3 {
+                    trigram_tokens.push(token);
+                } else {
+                    short_tokens.push(token);
+                }
+            }
+            if !trigram_tokens.is_empty() {
+                has_trigram_fts = true;
+                predicates.push("media_fts_trigram.rowid = files.id".to_string());
+                predicates.push("media_fts_trigram MATCH ?".to_string());
+                parameters.push(Value::Text(build_trigram_fts_match_query(&trigram_tokens)));
+            }
+            for token in short_tokens {
+                has_short_tokens = true;
+                let lowered = token.to_lowercase();
+                predicates.push(
+                    "(instr(lower(files.name), ?) > 0 OR (user_metadata.note IS NOT NULL AND instr(lower(user_metadata.note), ?) > 0) OR EXISTS (SELECT 1 FROM file_tags ft JOIN tags t ON t.id = ft.tag_id WHERE ft.file_id = files.id AND instr(lower(t.name), ?) > 0))"
+                        .to_string(),
+                );
+                parameters.push(Value::Text(lowered.clone()));
+                parameters.push(Value::Text(lowered.clone()));
+                parameters.push(Value::Text(lowered));
+            }
         }
         if let Some(root_id) = query.root_id {
             predicates.push("files.root_id = ?".to_string());
@@ -8758,24 +9998,29 @@ impl Database {
         }
         if let Some(folder_id) = folder_id {
             if query.include_descendants {
-                predicates.push(
-                    r#"files.folder_id IN (
-                        WITH RECURSIVE descendant_folders(id) AS (
-                            SELECT id FROM folders WHERE id = ? AND status = 'active'
-                            UNION ALL
-                            SELECT folders.id
-                            FROM folders
-                            JOIN descendant_folders ON folders.parent_id = descendant_folders.id
-                            WHERE folders.status = 'active'
-                        )
-                        SELECT id FROM descendant_folders
-                    )"#
-                    .to_string(),
-                );
+                let descendants = collect_descendant_folder_ids(&self.connection, folder_id)?;
+                if descendants.is_empty() {
+                    if let Some(read) = snapshot {
+                        read.commit()?;
+                    }
+                    return Ok(Page {
+                        items: Vec::new(),
+                        next_cursor: None,
+                        total_count: Some(0),
+                    });
+                }
+                if descendants.len() == 1 {
+                    predicates.push("files.folder_id = ?".to_string());
+                    parameters.push(Value::Integer(descendants[0]));
+                } else {
+                    predicates
+                        .push("files.folder_id IN (SELECT value FROM json_each(?))".to_string());
+                    parameters.push(Value::Text(serde_json::to_string(&descendants)?));
+                }
             } else {
                 predicates.push("files.folder_id = ?".to_string());
+                parameters.push(Value::Integer(folder_id));
             }
-            parameters.push(Value::Integer(folder_id));
         }
         if let Some(kind) = query.kind.as_deref() {
             append_media_kind_predicate(&mut predicates, &mut parameters, kind);
@@ -8808,7 +10053,7 @@ impl Database {
                 .collect::<Vec<_>>()
                 .join(", ");
             predicates.push(format!(
-                "files.id IN (SELECT file_id FROM file_tags WHERE tag_id IN ({placeholders}) GROUP BY file_id HAVING COUNT(DISTINCT tag_id) = ?)"
+                "files.id IN (SELECT file_id FROM file_tags WHERE tag_id IN ({placeholders}) GROUP BY file_id HAVING COUNT(*) = ?)"
             ));
             for tag_id in &unique_tags {
                 parameters.push(Value::Integer(*tag_id));
@@ -8816,21 +10061,8 @@ impl Database {
             parameters.push(Value::Integer(unique_tags.len() as i64));
         }
 
-        let sort_clause = match sort {
-            "mtime_asc" => "files.mtime ASC, files.id ASC",
-            "name_asc" => "files.name ASC, files.id ASC",
-            "name_desc" => "files.name DESC, files.id DESC",
-            "size_asc" => "files.size ASC, files.id ASC",
-            "size_desc" => "files.size DESC, files.id DESC",
-            "rating_desc" => {
-                "user_metadata.rating IS NULL, user_metadata.rating DESC, files.id DESC"
-            }
-            "rating_asc" => "user_metadata.rating IS NULL, user_metadata.rating ASC, files.id ASC",
-            _ => "files.mtime DESC, files.id DESC",
-        };
-
-        let fts_join = if trimmed_query.is_some() {
-            ", media_fts"
+        let fts_join = if has_trigram_fts {
+            ", media_fts_trigram"
         } else {
             ""
         };
@@ -8842,8 +10074,10 @@ impl Database {
         let extension_index = " INDEXED BY idx_files_root_extension_mtime";
         let count_index = if by_extension { extension_index } else { "" };
         let metadata_join = "LEFT JOIN user_metadata ON user_metadata.file_id = files.id";
-        let needs_metadata =
-            query.min_rating.is_some() || query.favorite.is_some() || query.filters.unrated;
+        let needs_metadata = query.min_rating.is_some()
+            || query.favorite.is_some()
+            || query.filters.unrated
+            || has_short_tokens;
         let count_join = if needs_metadata { metadata_join } else { "" };
         let roots = "JOIN roots ON roots.id = files.root_id AND roots.enabled = 1";
         let count_sql = format!(
@@ -8863,19 +10097,125 @@ impl Database {
                 .map(|cursor| decode_search_cursor(cursor, sort))
                 .transpose()?
         };
+
+        if offset >= total_count {
+            if let Some(read) = snapshot {
+                read.commit()?;
+            }
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+                total_count: Some(total_count),
+            });
+        }
+
+        let details = "LEFT JOIN media ON media.file_id = files.id
+            LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'";
+        let fields = format!(
+            "{MEDIA_WINDOW_FIELDS}, user_metadata.rating, user_metadata.favorite, user_metadata.note, user_metadata.links_json"
+        );
+        let offset_clause = if use_offset { "OFFSET ?" } else { "" };
+
+        if use_relevance {
+            let (relevance_sql, relevance_params) =
+                build_relevance_rank_sql(trimmed_query.as_deref().unwrap());
+            if let Some(cursor) = &cursor {
+                let SearchCursorKey::Relevance { rank, mtime } = cursor.key else {
+                    return Err(anyhow::anyhow!("invalid search cursor"));
+                };
+                predicates.push(format!(
+                    "(({relevance_sql}) > ? OR (({relevance_sql}) = ? AND (files.mtime < ? OR (files.mtime = ? AND files.id < ?))))"
+                ));
+                parameters.extend(relevance_params.iter().cloned());
+                parameters.push(Value::Integer(rank));
+                parameters.extend(relevance_params.iter().cloned());
+                parameters.push(Value::Integer(rank));
+                parameters.push(Value::Integer(mtime));
+                parameters.push(Value::Integer(mtime));
+                parameters.push(Value::Integer(cursor.id));
+            }
+            let where_clause = predicates.join(" AND ");
+            let page_join = if needs_metadata { metadata_join } else { "" };
+            let sql = format!(
+                "SELECT {fields}, page._relevance_rank FROM (
+                    SELECT files.id, ({relevance_sql}) AS _relevance_rank
+                    FROM files{fts_join} {page_join} {roots}
+                    WHERE {where_clause}
+                    ORDER BY _relevance_rank ASC, files.mtime DESC, files.id DESC
+                    LIMIT ? {offset_clause}
+                ) page CROSS JOIN files ON files.id = page.id
+                {details} {metadata_join}
+                ORDER BY page._relevance_rank ASC, files.mtime DESC, files.id DESC"
+            );
+            let mut full_params = Vec::with_capacity(relevance_params.len() + parameters.len() + 2);
+            full_params.extend(relevance_params);
+            full_params.extend(parameters);
+            full_params.push(Value::Integer(limit + 1));
+            if use_offset {
+                full_params.push(Value::Integer(offset));
+            }
+            let mut statement = self.connection.prepare_cached(&sql)?;
+            let rows = statement.query_map(params_from_iter(full_params), |row| {
+                Ok((media_from_row(row)?, row.get::<_, i64>(33)?))
+            })?;
+            let mut items: Vec<MediaRecord> = Vec::new();
+            let mut ranks: Vec<i64> = Vec::new();
+            for row in rows {
+                let (mut item, rank) = row?;
+                self.project_decoder_media(&mut item)?;
+                items.push(item);
+                ranks.push(rank);
+            }
+            self.load_page_tags(&mut items)?;
+            drop(statement);
+            if let Some(read) = snapshot {
+                read.commit()?;
+            }
+            let next_cursor = if items.len() > limit as usize {
+                items.pop();
+                ranks.pop();
+                items.last().zip(ranks.last()).map(|(item, rank)| {
+                    format!("v1:search:relevance:{}:{rank}:{}", item.id, item.mtime)
+                })
+            } else {
+                None
+            };
+            return Ok(Page {
+                items,
+                next_cursor,
+                total_count: Some(total_count),
+            });
+        }
+
+        let sort_clause = match sort {
+            "mtime_asc" => "files.mtime ASC, files.id ASC",
+            "name_asc" => "files.name_sort_key ASC, files.id ASC",
+            "name_desc" => "files.name_sort_key DESC, files.id DESC",
+            "size_asc" => "files.size ASC, files.id ASC",
+            "size_desc" => "files.size DESC, files.id DESC",
+            "rating_desc" => {
+                "user_metadata.rating IS NULL, user_metadata.rating DESC, files.id DESC"
+            }
+            "rating_asc" => "user_metadata.rating IS NULL, user_metadata.rating ASC, files.id ASC",
+            _ => "files.mtime DESC, files.id DESC",
+        };
         if let Some(cursor) = &cursor {
             let predicate = match (sort, &cursor.key) {
                 ("name_asc", SearchCursorKey::Name(name)) => {
-                    parameters.push(Value::Text(name.clone()));
-                    parameters.push(Value::Text(name.clone()));
+                    let sort_key = natural_sort_key(name);
+                    parameters.push(Value::Text(sort_key.clone()));
+                    parameters.push(Value::Text(sort_key));
                     parameters.push(Value::Integer(cursor.id));
-                    "(files.name > ? OR (files.name = ? AND files.id > ?))".to_string()
+                    "(files.name_sort_key > ? OR (files.name_sort_key = ? AND files.id > ?))"
+                        .to_string()
                 }
                 ("name_desc", SearchCursorKey::Name(name)) => {
-                    parameters.push(Value::Text(name.clone()));
-                    parameters.push(Value::Text(name.clone()));
+                    let sort_key = natural_sort_key(name);
+                    parameters.push(Value::Text(sort_key.clone()));
+                    parameters.push(Value::Text(sort_key));
                     parameters.push(Value::Integer(cursor.id));
-                    "(files.name < ? OR (files.name = ? AND files.id < ?))".to_string()
+                    "(files.name_sort_key < ? OR (files.name_sort_key = ? AND files.id < ?))"
+                        .to_string()
                 }
                 ("mtime_asc", SearchCursorKey::Mtime(value)) => {
                     parameters.push(Value::Integer(*value));
@@ -8917,26 +10257,12 @@ impl Database {
             predicates.push(predicate);
         }
 
-        if offset >= total_count {
-            if let Some(read) = snapshot {
-                read.commit()?;
-            }
-            return Ok(Page {
-                items: Vec::new(),
-                next_cursor: None,
-                total_count: Some(total_count),
-            });
-        }
         parameters.push(Value::Integer(limit + 1));
         if use_offset {
             parameters.push(Value::Integer(offset));
         }
 
-        let offset_clause = if use_offset { "OFFSET ?" } else { "" };
         let where_clause = predicates.join(" AND ");
-        let details = "LEFT JOIN media ON media.file_id = files.id
-            LEFT JOIN thumbs ON thumbs.file_id = files.id AND thumbs.profile = 'grid_320'";
-        let fields = format!("{MEDIA_WINDOW_FIELDS}, user_metadata.rating, user_metadata.favorite, user_metadata.note");
         // Collect narrow matches from the format index. Broader groups can stream
         // their ordered index. Late joins keep skipped thumbnails out of the sort.
         let narrow = by_extension && total_count <= 2 * MAX_MEDIA_PAGE_SIZE;
@@ -8993,29 +10319,28 @@ impl Database {
     }
 
     fn load_page_tags(&self, items: &mut [MediaRecord]) -> anyhow::Result<()> {
-        if !items.is_empty() {
-            let id_set: Vec<i64> = items.iter().map(|item| item.id).collect();
-            let placeholders = id_set.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-            let sql = format!(
-                "SELECT file_id, tag_id FROM file_tags \
-                 WHERE file_id IN ({placeholders}) \
-                 ORDER BY file_id ASC, tag_id ASC"
-            );
-            let mut tag_index: std::collections::HashMap<i64, Vec<i64>> =
-                std::collections::HashMap::with_capacity(id_set.len());
-            let mut tag_statement = self.connection.prepare_cached(&sql)?;
-            let parameters: Vec<Value> = id_set.iter().map(|id| Value::Integer(*id)).collect();
-            let rows = tag_statement.query_map(params_from_iter(parameters), |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            })?;
-            for row in rows {
-                let (file_id, tag_id) = row?;
-                tag_index.entry(file_id).or_default().push(tag_id);
-            }
-            for item in items.iter_mut() {
-                if let Some(tag_ids) = tag_index.remove(&item.id) {
-                    item.tag_ids = tag_ids;
-                }
+        if items.is_empty() {
+            return Ok(());
+        }
+        let id_json = serde_json::to_string(&items.iter().map(|item| item.id).collect::<Vec<_>>())?;
+        let mut tag_index: std::collections::HashMap<i64, Vec<i64>> =
+            std::collections::HashMap::with_capacity(items.len());
+        let mut tag_statement = self.connection.prepare_cached(
+            "SELECT file_tags.file_id, file_tags.tag_id \
+             FROM file_tags \
+             WHERE file_tags.file_id IN (SELECT value FROM json_each(?1)) \
+             ORDER BY file_tags.file_id ASC, file_tags.tag_id ASC",
+        )?;
+        let rows = tag_statement.query_map([&id_json], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (file_id, tag_id) = row?;
+            tag_index.entry(file_id).or_default().push(tag_id);
+        }
+        for item in items.iter_mut() {
+            if let Some(tag_ids) = tag_index.remove(&item.id) {
+                item.tag_ids = tag_ids;
             }
         }
         Ok(())
@@ -9036,42 +10361,784 @@ fn upsert_folder_in_transaction(
     folder: FolderUpsert,
     scan_generation: Option<i64>,
 ) -> anyhow::Result<i64> {
-    if let Some(existing_id) =
-        find_folder_id_in_transaction(transaction, folder.root_id, folder.parent_id, &folder.name)?
-    {
+    upsert_folder_with_identity_in_transaction(
+        transaction,
+        folder,
+        scan_generation,
+        None,
+        crate::sync::capture::MutationOrigin::ExternalFs,
+    )
+}
+
+fn resolve_folder_path_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    folder_id: i64,
+) -> anyhow::Result<Option<(String, PathBuf)>> {
+    let root_row: Option<(i64, String)> = transaction
+        .prepare_cached(
+            "SELECT f.root_id, r.path FROM folders f JOIN roots r ON r.id = f.root_id WHERE f.id = ?1",
+        )?
+        .query_row([folder_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((_root_id, root_path)) = root_row else {
+        return Ok(None);
+    };
+    let mut segments = Vec::new();
+    let mut current_id = folder_id;
+    let mut statement =
+        transaction.prepare_cached("SELECT name, parent_id FROM folders WHERE id = ?1")?;
+    for _ in 0..FOLDER_ANCESTOR_DEPTH_CAP {
+        let Some((name, parent_id)): Option<(String, Option<i64>)> = statement
+            .query_row([current_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if !name.is_empty() {
+            segments.push(name);
+        }
+        match parent_id {
+            Some(parent) => current_id = parent,
+            None => break,
+        }
+    }
+    segments.reverse();
+    let mut path = PathBuf::from(&root_path);
+    for segment in segments {
+        path.push(segment);
+    }
+    Ok(Some((root_path, path)))
+}
+
+fn probe_folder_identity_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    root_id: i64,
+    parent_id: Option<i64>,
+    name: &str,
+) -> anyhow::Result<Option<ExternalFolderIdentity>> {
+    let Some(parent_id) = parent_id else {
+        return Ok(None);
+    };
+    let Some((root_path, mut folder_path)) =
+        resolve_folder_path_in_transaction(transaction, parent_id)?
+    else {
+        return Ok(None);
+    };
+    let parent_root_id: Option<i64> = transaction
+        .prepare_cached("SELECT root_id FROM folders WHERE id = ?1")?
+        .query_row([parent_id], |row| row.get(0))
+        .optional()?;
+    if parent_root_id != Some(root_id) {
+        return Ok(None);
+    }
+    if !name.is_empty() {
+        folder_path.push(name);
+    }
+    let Ok(volume_identity) = crate::library_path::local_file_identity(Path::new(&root_path))
+    else {
+        return Ok(None);
+    };
+    let Ok(folder_identity) = crate::library_path::local_file_identity(&folder_path) else {
+        return Ok(None);
+    };
+    if volume_identity.is_empty() || folder_identity.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ExternalFolderIdentity {
+        volume_identity: volume_identity.into_bytes(),
+        folder_identity: folder_identity.into_bytes(),
+        path: folder_path,
+    }))
+}
+
+fn is_folder_ancestor_or_self_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    ancestor_id: i64,
+    candidate_id: i64,
+) -> anyhow::Result<bool> {
+    let mut current = Some(candidate_id);
+    let mut statement =
+        transaction.prepare_cached("SELECT parent_id FROM folders WHERE id = ?1")?;
+    for _ in 0..FOLDER_ANCESTOR_DEPTH_CAP {
+        let Some(id) = current else {
+            return Ok(false);
+        };
+        if id == ancestor_id {
+            return Ok(true);
+        }
+        current = statement
+            .query_row([id], |row| row.get::<_, Option<i64>>(0))
+            .optional()?
+            .flatten();
+    }
+    Ok(true)
+}
+
+pub(crate) fn refresh_folder_subtree_identities_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    root_id: i64,
+    folder_id: i64,
+) -> anyhow::Result<()> {
+    let Some((root_path, base_path)) = resolve_folder_path_in_transaction(transaction, folder_id)?
+    else {
+        return Ok(());
+    };
+    let volume_identity = crate::library_path::local_file_identity(Path::new(&root_path))
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(String::into_bytes);
+
+    let rows: Vec<(i64, Option<i64>, String, Vec<u8>)> = {
+        let mut statement = transaction.prepare_cached(
+            r#"
+            WITH RECURSIVE subtree(id, parent_id, name, folder_uuid, depth) AS (
+                SELECT id, parent_id, name, folder_uuid, 0
+                FROM folders
+                WHERE id = ?1 AND root_id = ?2
+                UNION ALL
+                SELECT f.id, f.parent_id, f.name, f.folder_uuid, s.depth + 1
+                FROM folders f
+                JOIN subtree s ON f.parent_id = s.id
+                WHERE f.root_id = ?2 AND f.status = 'active' AND s.depth < ?3
+            )
+            SELECT id, parent_id, name, folder_uuid
+            FROM subtree
+            ORDER BY depth ASC, id ASC
+            "#,
+        )?;
+        let collected = statement
+            .query_map((folder_id, root_id, FOLDER_ANCESTOR_DEPTH_CAP), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        collected
+    };
+
+    let mut paths = std::collections::HashMap::<i64, PathBuf>::with_capacity(rows.len());
+    for (id, parent_id, name, folder_uuid) in rows {
+        let disk_path = if id == folder_id {
+            base_path.clone()
+        } else if let Some(parent_path) = parent_id.and_then(|pid| paths.get(&pid)) {
+            if name.is_empty() {
+                parent_path.clone()
+            } else {
+                parent_path.join(&name)
+            }
+        } else {
+            continue;
+        };
+        let path_hash = hash_path(&disk_path);
+        transaction
+            .prepare_cached("UPDATE folders SET path_hash = ?1 WHERE id = ?2")?
+            .execute((&path_hash, id))?;
+        if parent_id.is_some() {
+            if let Some(volume) = volume_identity.as_deref() {
+                if let Ok(folder_identity) = crate::library_path::local_file_identity(&disk_path) {
+                    if !folder_identity.is_empty() {
+                        crate::sync::identity::record_folder_identity(
+                            transaction,
+                            volume,
+                            folder_identity.as_bytes(),
+                            &folder_uuid,
+                            &disk_path.to_string_lossy(),
+                        )?;
+                    }
+                }
+            }
+        }
+        paths.insert(id, disk_path);
+    }
+    Ok(())
+}
+
+pub(crate) fn purge_folder_subtree_identities_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    folder_id: i64,
+) -> anyhow::Result<()> {
+    transaction.execute(
+        r#"
+        WITH RECURSIVE subtree(id, folder_uuid) AS (
+            SELECT id, folder_uuid FROM folders WHERE id = ?1
+            UNION ALL
+            SELECT f.id, f.folder_uuid FROM folders f JOIN subtree s ON f.parent_id = s.id
+        )
+        DELETE FROM sync_local_folder_identities
+        WHERE folder_uuid IN (SELECT folder_uuid FROM subtree WHERE folder_uuid IS NOT NULL)
+        "#,
+        [folder_id],
+    )?;
+    Ok(())
+}
+
+fn sync_descendant_media_fts_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    folder_id: i64,
+) -> anyhow::Result<()> {
+    let file_ids: Vec<i64> = {
+        let mut statement = transaction.prepare_cached(
+            r#"
+            WITH RECURSIVE subtree(id) AS (
+                SELECT id FROM folders WHERE id = ?1
+                UNION ALL
+                SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id
+            )
+            SELECT id FROM files
+            WHERE folder_id IN (SELECT id FROM subtree) AND status = 'active'
+            "#,
+        )?;
+        let collected = statement
+            .query_map([folder_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        collected
+    };
+    for file_id in file_ids {
+        sync_media_fts_for_file_in_transaction(transaction, file_id)?;
+    }
+    Ok(())
+}
+
+fn capture_folder_restore_if_tombstoned_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    folder_uuid: &[u8],
+    origin: crate::sync::capture::MutationOrigin,
+) -> anyhow::Result<()> {
+    let mut statement = transaction.prepare_cached(
+        "SELECT t.token_uuid FROM sync_tombstone_tokens t
+         WHERE t.entity_uuid = ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM sync_tombstone_removals r
+               WHERE r.observed_token_uuid = t.token_uuid
+           )",
+    )?;
+    let mut observed_tokens = std::collections::BTreeSet::new();
+    for row in statement.query_map([folder_uuid], |row| row.get::<_, Vec<u8>>(0))? {
+        let token = row?;
+        observed_tokens.insert(crate::sync::types::EventUuid(uuid::Uuid::from_slice(
+            &token,
+        )?));
+    }
+    if observed_tokens.is_empty() {
+        return Ok(());
+    }
+    let entity = crate::sync::capture::entity_uuid(folder_uuid)?;
+    crate::sync::capture::capture_catalog_mutation_if_initialized(
+        transaction,
+        origin,
+        entity,
+        crate::sync::types::Operation::Restore { observed_tokens },
+    )?;
+    Ok(())
+}
+
+fn capture_folder_location_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    folder_id: i64,
+    origin: crate::sync::capture::MutationOrigin,
+) -> anyhow::Result<()> {
+    let Some((folder_uuid, parent_uuid, name)): Option<(Vec<u8>, Option<Vec<u8>>, String)> =
+        transaction
+            .prepare_cached(
+                "SELECT f.folder_uuid, COALESCE(p.folder_uuid, r.root_uuid), f.name
+                 FROM folders f
+                 JOIN roots r ON r.id = f.root_id
+                 LEFT JOIN folders p ON p.id = f.parent_id
+                 WHERE f.id = ?1",
+            )?
+            .query_row([folder_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?
+    else {
+        return Ok(());
+    };
+    let mut supersedes = std::collections::BTreeSet::new();
+    let mut statement = transaction
+        .prepare_cached("SELECT revision_uuid FROM sync_location_heads WHERE entity_uuid = ?1")?;
+    for row in statement.query_map([&folder_uuid], |row| row.get::<_, Vec<u8>>(0))? {
+        supersedes.insert(crate::sync::types::RevisionUuid(uuid::Uuid::from_slice(
+            &row?,
+        )?));
+    }
+    crate::sync::capture::capture_catalog_mutation_if_initialized(
+        transaction,
+        origin,
+        crate::sync::capture::entity_uuid(&folder_uuid)?,
+        crate::sync::types::Operation::SetLocation {
+            revision_uuid: crate::sync::types::RevisionUuid::new(),
+            parent_uuid: parent_uuid
+                .as_deref()
+                .map(crate::sync::capture::entity_uuid)
+                .transpose()?,
+            name,
+            supersedes,
+        },
+    )?;
+    Ok(())
+}
+
+fn clear_folder_target_slot_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    occupant_id: i64,
+) -> anyhow::Result<()> {
+    let (status, folder_uuid): (String, Vec<u8>) = transaction.query_row(
+        "SELECT status, folder_uuid FROM folders WHERE id = ?1",
+        [occupant_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let has_identity: bool = transaction
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sync_local_folder_identities WHERE folder_uuid = ?1)",
+        )?
+        .query_row([&folder_uuid], |row| row.get::<_, i64>(0))?
+        != 0;
+    if status == "deleted" && !has_identity {
+        let descendant_files: Vec<i64> = {
+            let mut statement = transaction.prepare_cached(
+                r#"
+                WITH RECURSIVE subtree(id) AS (
+                    SELECT id FROM folders WHERE id = ?1
+                    UNION ALL
+                    SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id
+                )
+                SELECT id FROM files WHERE folder_id IN (SELECT id FROM subtree)
+                "#,
+            )?;
+            let collected = statement
+                .query_map([occupant_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
+        };
+        for file_id in descendant_files {
+            delete_media_fts_for_file_in_transaction_pub(transaction, file_id)?;
+        }
+        purge_folder_subtree_identities_in_transaction(transaction, occupant_id)?;
+        transaction.execute("DELETE FROM folders WHERE id = ?1", [occupant_id])?;
+        cleanup_inactive_thumbnail_artifacts_in_transaction(transaction)?;
+    } else {
+        let parked_name = format!("\0relocated-{occupant_id}");
+        let parked_sort_key = natural_sort_key(&parked_name);
+        let parked_hash = hash_path(Path::new(&parked_name));
+        transaction.execute(
+            "UPDATE folders SET name = ?1, name_sort_key = ?2, path_hash = ?3 WHERE id = ?4",
+            (&parked_name, &parked_sort_key, &parked_hash, occupant_id),
+        )?;
+    }
+    Ok(())
+}
+
+fn find_relocatable_folder_by_identity(
+    transaction: &rusqlite::Transaction<'_>,
+    root_id: i64,
+    target_parent_id: i64,
+    identity: &ExternalFolderIdentity,
+    exclude_folder_id: Option<i64>,
+) -> anyhow::Result<Option<(i64, Vec<u8>, String, Option<i64>, String)>> {
+    let matched: Option<(i64, Vec<u8>, String, Option<i64>, String, String)> = transaction
+        .prepare_cached(
+            "SELECT f.id, f.folder_uuid, f.status, f.parent_id, f.name, i.last_path
+             FROM sync_local_folder_identities i
+             JOIN folders f ON f.folder_uuid = i.folder_uuid
+             WHERE i.volume_identity = ?1
+               AND i.folder_identity = ?2
+               AND f.root_id = ?3
+               AND f.parent_id IS NOT NULL",
+        )?
+        .query_row(
+            (
+                &identity.volume_identity,
+                &identity.folder_identity,
+                root_id,
+            ),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        matched_id,
+        matched_uuid,
+        matched_status,
+        matched_parent_id,
+        matched_name,
+        last_path,
+    )) = matched
+    else {
+        return Ok(None);
+    };
+    if exclude_folder_id == Some(matched_id) {
+        return Ok(None);
+    }
+    if is_folder_ancestor_or_self_in_transaction(transaction, matched_id, target_parent_id)? {
+        return Ok(None);
+    }
+    let old_disk_path = resolve_folder_path_in_transaction(transaction, matched_id)?
+        .map(|(_, path)| path)
+        .or_else(|| (!last_path.is_empty()).then(|| PathBuf::from(&last_path)));
+    let can_relocate = matched_status != "active"
+        || old_disk_path
+            .as_ref()
+            .is_none_or(|old_path| old_path != &identity.path && !old_path.exists());
+    if !can_relocate {
+        return Ok(None);
+    }
+    Ok(Some((
+        matched_id,
+        matched_uuid,
+        matched_status,
+        matched_parent_id,
+        matched_name,
+    )))
+}
+
+fn upsert_folder_with_identity_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    folder: FolderUpsert,
+    scan_generation: Option<i64>,
+    identity: Option<&ExternalFolderIdentity>,
+    origin: crate::sync::capture::MutationOrigin,
+) -> anyhow::Result<i64> {
+    if folder.parent_id.is_none() {
+        if let Some(existing_id) =
+            find_folder_id_in_transaction(transaction, folder.root_id, None, &folder.name)?
+        {
+            transaction
+                .prepare_cached(
+                    r#"
+                UPDATE folders
+                SET path_hash = ?1, mtime = ?2, status = 'active', scan_seen_at = ?3
+                WHERE id = ?4
+                "#,
+                )?
+                .execute((
+                    &folder.path_hash,
+                    folder.mtime,
+                    scan_generation,
+                    existing_id,
+                ))?;
+            return Ok(existing_id);
+        }
+        let name_sort_key = natural_sort_key(&folder.name);
         transaction
             .prepare_cached(
                 r#"
-            UPDATE folders
-            SET path_hash = ?1, mtime = ?2, status = 'active', scan_seen_at = ?3
-            WHERE id = ?4
+            INSERT INTO folders(root_id, parent_id, name, name_sort_key, path_hash, mtime, status, scan_seen_at)
+            VALUES (?1, NULL, ?2, ?3, ?4, ?5, 'active', ?6)
             "#,
             )?
             .execute((
+                folder.root_id,
+                &folder.name,
+                &name_sort_key,
                 &folder.path_hash,
                 folder.mtime,
                 scan_generation,
-                existing_id,
             ))?;
-        return Ok(existing_id);
+        return Ok(transaction.last_insert_rowid());
     }
 
+    let target_parent_id = folder.parent_id.expect("checked parent_id.is_some()");
+    let probed_identity = match identity {
+        Some(value) if !value.volume_identity.is_empty() && !value.folder_identity.is_empty() => {
+            None
+        }
+        _ => probe_folder_identity_in_transaction(
+            transaction,
+            folder.root_id,
+            folder.parent_id,
+            &folder.name,
+        )?,
+    };
+    let resolved_identity = match identity {
+        Some(value) if !value.volume_identity.is_empty() && !value.folder_identity.is_empty() => {
+            Some(value)
+        }
+        _ => probed_identity.as_ref(),
+    };
+
+    if let Some(existing_id) =
+        find_folder_id_in_transaction(transaction, folder.root_id, folder.parent_id, &folder.name)?
+    {
+        let (existing_status, existing_uuid): (String, Vec<u8>) = transaction
+            .prepare_cached("SELECT status, folder_uuid FROM folders WHERE id = ?1")?
+            .query_row([existing_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+
+        if existing_status != "deleted" {
+            let displaced_by_relocation = if existing_status != "active" {
+                match resolved_identity {
+                    Some(id) => find_relocatable_folder_by_identity(
+                        transaction,
+                        folder.root_id,
+                        target_parent_id,
+                        id,
+                        Some(existing_id),
+                    )?
+                    .is_some(),
+                    None => false,
+                }
+            } else {
+                false
+            };
+
+            if !displaced_by_relocation {
+                transaction
+                    .prepare_cached(
+                        r#"
+                    UPDATE folders
+                    SET path_hash = ?1, mtime = ?2, status = 'active', scan_seen_at = ?3
+                    WHERE id = ?4
+                    "#,
+                    )?
+                    .execute((
+                        &folder.path_hash,
+                        folder.mtime,
+                        scan_generation,
+                        existing_id,
+                    ))?;
+                if let Some(id) = resolved_identity {
+                    crate::sync::identity::record_folder_identity(
+                        transaction,
+                        &id.volume_identity,
+                        &id.folder_identity,
+                        &existing_uuid,
+                        &id.path.to_string_lossy(),
+                    )?;
+                }
+                if existing_status == "trashed" {
+                    capture_folder_restore_if_tombstoned_in_transaction(
+                        transaction,
+                        &existing_uuid,
+                        origin,
+                    )?;
+                }
+                return Ok(existing_id);
+            }
+        } else {
+            let stored_identity: Option<(Vec<u8>, Vec<u8>)> = transaction
+                .prepare_cached(
+                    "SELECT volume_identity, folder_identity
+                     FROM sync_local_folder_identities
+                     WHERE folder_uuid = ?1",
+                )?
+                .query_row([&existing_uuid], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+
+            match stored_identity {
+                Some((stored_volume, stored_folder)) => {
+                    let identity_matches = match resolved_identity {
+                        Some(id) => {
+                            id.volume_identity == stored_volume
+                                && id.folder_identity == stored_folder
+                        }
+                        None => true,
+                    };
+                    if identity_matches {
+                        transaction
+                            .prepare_cached(
+                                r#"
+                            UPDATE folders
+                            SET path_hash = ?1, mtime = ?2, status = 'active', scan_seen_at = ?3
+                            WHERE id = ?4
+                            "#,
+                            )?
+                            .execute((
+                                &folder.path_hash,
+                                folder.mtime,
+                                scan_generation,
+                                existing_id,
+                            ))?;
+                        if let Some(id) = resolved_identity {
+                            crate::sync::identity::record_folder_identity(
+                                transaction,
+                                &id.volume_identity,
+                                &id.folder_identity,
+                                &existing_uuid,
+                                &id.path.to_string_lossy(),
+                            )?;
+                        }
+                        capture_folder_restore_if_tombstoned_in_transaction(
+                            transaction,
+                            &existing_uuid,
+                            origin,
+                        )?;
+                        return Ok(existing_id);
+                    }
+                    let parked_name = format!("\0recycled-{existing_id}");
+                    let parked_sort_key = natural_sort_key(&parked_name);
+                    let parked_hash = hash_path(Path::new(&parked_name));
+                    transaction.execute(
+                        "UPDATE folders SET name = ?1, name_sort_key = ?2, path_hash = ?3 WHERE id = ?4",
+                        (&parked_name, &parked_sort_key, &parked_hash, existing_id),
+                    )?;
+                }
+                None => {
+                    let relocated_other = match resolved_identity {
+                        Some(id) => find_relocatable_folder_by_identity(
+                            transaction,
+                            folder.root_id,
+                            target_parent_id,
+                            id,
+                            Some(existing_id),
+                        )?
+                        .is_some(),
+                        None => false,
+                    };
+                    if !relocated_other {
+                        let fresh_uuid = uuid::Uuid::now_v7();
+                        let fresh_uuid_bytes = fresh_uuid.as_bytes().as_slice();
+                        transaction.execute(
+                            "DELETE FROM folder_metadata WHERE folder_id = ?1",
+                            [existing_id],
+                        )?;
+                        transaction.execute(
+                            "DELETE FROM folder_tags WHERE folder_id = ?1",
+                            [existing_id],
+                        )?;
+                        transaction
+                            .prepare_cached(
+                                r#"
+                            UPDATE folders
+                            SET folder_uuid = ?1,
+                                path_hash = ?2,
+                                mtime = ?3,
+                                status = 'active',
+                                scan_seen_at = ?4,
+                                icon = NULL,
+                                color = NULL
+                            WHERE id = ?5
+                            "#,
+                            )?
+                            .execute((
+                                fresh_uuid_bytes,
+                                &folder.path_hash,
+                                folder.mtime,
+                                scan_generation,
+                                existing_id,
+                            ))?;
+                        if let Some(id) = resolved_identity {
+                            crate::sync::identity::record_folder_identity(
+                                transaction,
+                                &id.volume_identity,
+                                &id.folder_identity,
+                                fresh_uuid_bytes,
+                                &id.path.to_string_lossy(),
+                            )?;
+                        }
+                        return Ok(existing_id);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(id) = resolved_identity {
+        if let Some((matched_id, matched_uuid, matched_status, matched_parent_id, matched_name)) =
+            find_relocatable_folder_by_identity(
+                transaction,
+                folder.root_id,
+                target_parent_id,
+                id,
+                None,
+            )?
+        {
+            if let Some(occupant_id) = find_folder_id_in_transaction(
+                transaction,
+                folder.root_id,
+                folder.parent_id,
+                &folder.name,
+            )? {
+                if occupant_id != matched_id {
+                    clear_folder_target_slot_in_transaction(transaction, occupant_id)?;
+                }
+            }
+            let name_sort_key = natural_sort_key(&folder.name);
+            transaction
+                .prepare_cached(
+                    r#"
+                UPDATE folders
+                SET parent_id = ?1,
+                    name = ?2,
+                    name_sort_key = ?3,
+                    path_hash = ?4,
+                    mtime = ?5,
+                    status = 'active',
+                    scan_seen_at = ?6
+                WHERE id = ?7
+                "#,
+                )?
+                .execute((
+                    target_parent_id,
+                    &folder.name,
+                    &name_sort_key,
+                    &folder.path_hash,
+                    folder.mtime,
+                    scan_generation,
+                    matched_id,
+                ))?;
+            crate::sync::identity::record_folder_identity(
+                transaction,
+                &id.volume_identity,
+                &id.folder_identity,
+                &matched_uuid,
+                &id.path.to_string_lossy(),
+            )?;
+            refresh_folder_subtree_identities_in_transaction(
+                transaction,
+                folder.root_id,
+                matched_id,
+            )?;
+            sync_descendant_media_fts_in_transaction(transaction, matched_id)?;
+            if matched_status == "deleted" || matched_status == "trashed" {
+                capture_folder_restore_if_tombstoned_in_transaction(
+                    transaction,
+                    &matched_uuid,
+                    origin,
+                )?;
+            }
+            if matched_parent_id != folder.parent_id || matched_name != folder.name {
+                capture_folder_location_in_transaction(transaction, matched_id, origin)?;
+            }
+            return Ok(matched_id);
+        }
+    }
+
+    let name_sort_key = natural_sort_key(&folder.name);
     transaction
         .prepare_cached(
             r#"
-        INSERT INTO folders(root_id, parent_id, name, path_hash, mtime, status, scan_seen_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6)
+        INSERT INTO folders(root_id, parent_id, name, name_sort_key, path_hash, mtime, status, scan_seen_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7)
         "#,
         )?
         .execute((
             folder.root_id,
             folder.parent_id,
             &folder.name,
+            &name_sort_key,
             &folder.path_hash,
             folder.mtime,
             scan_generation,
         ))?;
-    Ok(transaction.last_insert_rowid())
+    let new_id = transaction.last_insert_rowid();
+    if let Some(id) = resolved_identity {
+        let folder_uuid: Vec<u8> = transaction
+            .prepare_cached("SELECT folder_uuid FROM folders WHERE id = ?1")?
+            .query_row([new_id], |row| row.get(0))?;
+        crate::sync::identity::record_folder_identity(
+            transaction,
+            &id.volume_identity,
+            &id.folder_identity,
+            &folder_uuid,
+            &id.path.to_string_lossy(),
+        )?;
+    }
+    Ok(new_id)
 }
 
 fn unchanged_scan_file(
@@ -9263,6 +11330,10 @@ fn ensure_folder_chain_for_path_in_transaction(
     folder_path: &Path,
 ) -> anyhow::Result<i64> {
     let scan_generation = active_scan_generation_in_transaction(transaction, root_id)?;
+    let volume_identity = crate::library_path::local_file_identity(root_path)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(String::into_bytes);
     let root_folder_id = upsert_folder_in_transaction(
         transaction,
         FolderUpsert {
@@ -9285,7 +11356,17 @@ fn ensure_folder_chain_for_path_in_transaction(
     let mut current_path = root_path.to_path_buf();
     for component in relative.components() {
         current_path.push(component.as_os_str());
-        parent_id = upsert_folder_in_transaction(
+        let folder_identity = volume_identity.as_ref().and_then(|volume| {
+            crate::library_path::local_file_identity(&current_path)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(|folder_id| ExternalFolderIdentity {
+                    volume_identity: volume.clone(),
+                    folder_identity: folder_id.into_bytes(),
+                    path: current_path.clone(),
+                })
+        });
+        parent_id = upsert_folder_with_identity_in_transaction(
             transaction,
             FolderUpsert {
                 root_id,
@@ -9295,6 +11376,8 @@ fn ensure_folder_chain_for_path_in_transaction(
                 mtime: metadata_time(current_path.metadata().ok().as_ref()),
             },
             scan_generation,
+            folder_identity.as_ref(),
+            crate::sync::capture::MutationOrigin::ExternalFs,
         )?;
     }
     Ok(parent_id)
@@ -9321,6 +11404,14 @@ pub(super) fn hash_path(path: &Path) -> String {
 fn metadata_time(metadata: Option<&std::fs::Metadata>) -> Option<i64> {
     let metadata = metadata?;
     let time = metadata.modified().ok()?;
+    time.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs() as i64)
+}
+
+fn metadata_created_time(metadata: Option<&std::fs::Metadata>) -> Option<i64> {
+    let metadata = metadata?;
+    let time = metadata.created().ok()?;
     time.duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|duration| duration.as_secs() as i64)
@@ -9635,19 +11726,21 @@ fn upsert_file_in_transaction(
     } else {
         None
     };
+    let name_sort_key = natural_sort_key(&name);
     let new_asset =
         (previous_identity.is_none() && reusable_file_id.is_none()).then(uuid::Uuid::now_v7);
     let (id, identity_changed) = if let Some(asset) = new_asset {
         transaction
             .prepare_cached(
-                "INSERT INTO files(root_id,folder_id,name,ext,size,mtime,ctime,file_key,status,
+                "INSERT INTO files(root_id,folder_id,name,name_sort_key,ext,size,mtime,ctime,file_key,status,
                                scan_seen_at,asset_uuid,browse_visible,browse_kind)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'active',?9,?10,?11,?12)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'active',?10,?11,?12,?13)",
             )?
             .execute(rusqlite::params![
                 root_id,
                 folder_id,
                 name,
+                name_sort_key,
                 file.ext,
                 size,
                 mtime,
@@ -9666,19 +11759,21 @@ fn upsert_file_in_transaction(
             UPDATE files
             SET folder_id = ?1,
                 name = ?2,
-                ext = ?3,
-                size = ?4,
-                mtime = ?5,
-                ctime = ?6,
-                file_key = ?7,
+                name_sort_key = ?3,
+                ext = ?4,
+                size = ?5,
+                mtime = ?6,
+                ctime = ?7,
+                file_key = ?8,
                 status = 'active',
-                scan_seen_at = ?8
-            WHERE id = ?9
+                scan_seen_at = ?9
+            WHERE id = ?10
             "#,
             )?
             .execute((
                 file.folder_id,
                 &file.name,
+                &name_sort_key,
                 &file.ext,
                 file.size,
                 file.mtime,
@@ -9690,9 +11785,10 @@ fn upsert_file_in_transaction(
         (reusable_file_id, false)
     } else {
         let id = transaction.prepare_cached(r#"
-            INSERT INTO files(root_id, folder_id, name, ext, size, mtime, ctime, file_key, status, scan_seen_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9)
+            INSERT INTO files(root_id, folder_id, name, name_sort_key, ext, size, mtime, ctime, file_key, status, scan_seen_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', ?10)
             ON CONFLICT(folder_id, name) DO UPDATE SET
+              name_sort_key = excluded.name_sort_key,
               ext = excluded.ext,
               size = excluded.size,
               mtime = excluded.mtime,
@@ -9706,6 +11802,7 @@ fn upsert_file_in_transaction(
                 file.root_id,
                 file.folder_id,
                 &file.name,
+                &name_sort_key,
                 &file.ext,
                 file.size,
                 file.mtime,
@@ -10298,6 +12395,7 @@ fn media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
         favorite: row.get::<_, Option<bool>>(30)?.unwrap_or(false),
         note: row.get(31)?,
         tag_ids: Vec::new(),
+        links: parse_links_json(row.get::<_, Option<String>>(32)?.as_deref()),
     })
 }
 
@@ -11997,11 +14095,11 @@ fn file_browse_index(index: &'static str, kind: Option<&str>) -> &'static str {
     }
     match index {
         "idx_files_folder_status_mtime_id" => "idx_files_browse_folder_mtime",
-        "idx_files_folder_status_name_id" => "idx_files_browse_folder_name",
+        "idx_files_folder_status_natural_name_id" => "idx_files_browse_folder_natural_name",
         "idx_files_root_status_mtime_id" => "idx_files_browse_root_mtime",
-        "idx_files_root_status_name_id" => "idx_files_browse_root_name",
+        "idx_files_root_status_natural_name_id" => "idx_files_browse_root_natural_name",
         "idx_files_global_mtime_id" => "idx_files_browse_mtime",
-        "idx_files_global_name_id" => "idx_files_browse_name",
+        "idx_files_global_natural_name_id" => "idx_files_browse_natural_name",
         _ => index,
     }
 }
@@ -12159,7 +14257,7 @@ pub(crate) fn unix_timestamp() -> i64 {
         .unwrap_or(0)
 }
 
-fn unix_timestamp_millis() -> i64 {
+pub(crate) fn unix_timestamp_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -12194,7 +14292,7 @@ pub(crate) fn sync_media_fts_for_file_in_transaction_pub(
     sync_media_fts_for_file_in_transaction(transaction, file_id)
 }
 
-fn sync_media_fts_for_file_in_transaction(
+pub(crate) fn delete_media_fts_for_file_in_transaction_pub(
     transaction: &rusqlite::Transaction<'_>,
     file_id: i64,
 ) -> anyhow::Result<()> {
@@ -12202,10 +14300,20 @@ fn sync_media_fts_for_file_in_transaction(
         .prepare_cached("DELETE FROM media_fts WHERE rowid = ?1")?
         .execute([file_id])?;
     transaction
+        .prepare_cached("DELETE FROM media_fts_trigram WHERE rowid = ?1")?
+        .execute([file_id])?;
+    Ok(())
+}
+
+fn sync_media_fts_for_file_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    file_id: i64,
+) -> anyhow::Result<()> {
+    delete_media_fts_for_file_in_transaction_pub(transaction, file_id)?;
+    let row: Option<(String, String, String)> = transaction
         .prepare_cached(
             r#"
-        INSERT INTO media_fts(rowid, name, note, tags)
-        SELECT files.id, files.name, COALESCE(user_metadata.note, ''),
+        SELECT files.name, COALESCE(user_metadata.note, ''),
                COALESCE((
                  SELECT GROUP_CONCAT(tags.name, ' ')
                  FROM file_tags
@@ -12217,27 +14325,111 @@ fn sync_media_fts_for_file_in_transaction(
         WHERE files.id = ?1
         "#,
         )?
-        .execute([file_id])?;
+        .query_row([file_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    if let Some((name, note, tags)) = row {
+        transaction
+            .prepare_cached(
+                "INSERT INTO media_fts(rowid, name, note, tags) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![file_id, &name, &note, &tags])?;
+        transaction
+            .prepare_cached(
+                "INSERT INTO media_fts_trigram(rowid, name, note, tags) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![file_id, &name, &note, &tags])?;
+    }
     Ok(())
 }
 
-fn build_fts_match_query(value: &str) -> String {
-    // Build a tolerant FTS5 match: split on whitespace, escape internal
-    // double quotes, wrap each non-empty token in double quotes, and append
-    // a `*` so partial matches succeed. We do not propagate operators;
-    // callers can author advanced queries elsewhere if needed.
-    let mut tokens = Vec::new();
-    for raw in value.split_whitespace() {
+fn collect_descendant_folder_ids(
+    connection: &Connection,
+    folder_id: i64,
+) -> anyhow::Result<Vec<i64>> {
+    let mut statement = connection.prepare_cached(
+        r#"WITH RECURSIVE descendant_folders(id) AS (
+            SELECT id FROM folders WHERE id = ?1 AND status = 'active'
+            UNION ALL
+            SELECT folders.id
+            FROM folders
+            JOIN descendant_folders ON folders.parent_id = descendant_folders.id
+            WHERE folders.status = 'active'
+        )
+        SELECT id FROM descendant_folders"#,
+    )?;
+    let rows = statement.query_map([folder_id], |row| row.get::<_, i64>(0))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
+fn build_trigram_fts_match_query(tokens: &[&str]) -> String {
+    let mut phrases = Vec::with_capacity(tokens.len());
+    for raw in tokens {
         let escaped = raw.replace('"', "\"\"");
         if !escaped.is_empty() {
-            tokens.push(format!("\"{}\"*", escaped));
+            phrases.push(format!("\"{escaped}\""));
         }
     }
-    if tokens.is_empty() {
-        // Fallback: match nothing-ish so no rows come back.
+    if phrases.is_empty() {
         return "\"\"".to_string();
     }
-    tokens.join(" ")
+    phrases.join(" ")
+}
+
+/// Builds a deterministic relevance tier (0..=4, smaller is better) and its
+/// bound parameters: exact/stem filename > prefix filename > all tokens in
+/// filename > tag or partial filename > note-only.
+fn build_relevance_rank_sql(query: &str) -> (String, Vec<Value>) {
+    let q_lower = query.to_lowercase();
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut params = Vec::new();
+
+    // Tier 0: exact filename or exact stem match.
+    params.push(Value::Text(q_lower.clone()));
+    params.push(Value::Text(q_lower.clone()));
+    // Tier 1: prefix filename match.
+    params.push(Value::Text(q_lower));
+    // Tier 2: all query tokens appear in filename.
+    let all_in_name = tokens
+        .iter()
+        .map(|token| {
+            params.push(Value::Text(token.clone()));
+            "instr(lower(files.name), ?) > 0"
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    // Tier 3: any query token appears in filename or any attached tag name.
+    let any_in_name = tokens
+        .iter()
+        .map(|token| {
+            params.push(Value::Text(token.clone()));
+            "instr(lower(files.name), ?) > 0"
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let any_in_tag = tokens
+        .iter()
+        .map(|token| {
+            params.push(Value::Text(token.clone()));
+            "instr(lower(t.name), ?) > 0"
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+
+    let sql = format!(
+        "CASE \
+            WHEN lower(files.name) = ? OR (length(files.ext) > 0 AND lower(substr(files.name, 1, length(files.name) - length(files.ext))) = ?) THEN 0 \
+            WHEN instr(lower(files.name), ?) = 1 THEN 1 \
+            WHEN ({all_in_name}) THEN 2 \
+            WHEN ({any_in_name}) OR EXISTS (SELECT 1 FROM file_tags ft JOIN tags t ON t.id = ft.tag_id WHERE ft.file_id = files.id AND ({any_in_tag})) THEN 3 \
+            ELSE 4 \
+         END"
+    );
+    (sql, params)
 }
 
 #[derive(Debug)]
@@ -12252,6 +14444,7 @@ enum SearchCursorKey {
     Size(i64),
     Name(String),
     Rating(Option<i64>),
+    Relevance { rank: i64, mtime: i64 },
 }
 
 fn encode_search_cursor(sort: &str, item: &MediaRecord) -> String {
@@ -12312,6 +14505,18 @@ fn decode_search_cursor(cursor: &str, expected_sort: &str) -> anyhow::Result<Sea
                         .map_err(|_| anyhow::anyhow!("invalid search cursor"))?,
                 ))
             }
+        }
+        "relevance" => {
+            let (rank_str, mtime_str) = key
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("invalid search cursor"))?;
+            let rank = rank_str
+                .parse::<i64>()
+                .map_err(|_| anyhow::anyhow!("invalid search cursor"))?;
+            let mtime = mtime_str
+                .parse::<i64>()
+                .map_err(|_| anyhow::anyhow!("invalid search cursor"))?;
+            SearchCursorKey::Relevance { rank, mtime }
         }
         _ => return Err(anyhow::anyhow!("invalid search cursor")),
     };
@@ -15675,13 +17880,13 @@ mod tests {
         let first_page = database
             .list_folder_children_page(root_folder_id, 2, None, false)
             .expect("list first child page");
-        assert_eq!(folder_names(&first_page.items), vec!["alpha", "bravo"]);
+        assert_eq!(folder_names(&first_page.items), vec!["charlie", "bravo"]);
         let cursor = first_page.next_cursor.expect("first child page cursor");
 
         let second_page = database
             .list_folder_children_page(root_folder_id, 2, Some(cursor), false)
             .expect("list second child page");
-        assert_eq!(folder_names(&second_page.items), vec!["charlie"]);
+        assert_eq!(folder_names(&second_page.items), vec!["alpha"]);
         assert!(second_page.next_cursor.is_none());
     }
 
@@ -15874,7 +18079,7 @@ mod tests {
         let direct_page = database
             .list_folder_children_page(root_folder_id, 10, None, false)
             .expect("list direct children");
-        assert_eq!(folder_names(&direct_page.items), vec!["child", "sibling"]);
+        assert_eq!(folder_names(&direct_page.items), vec!["sibling", "child"]);
         // `child` has a grandchild -> hasChildren; `sibling` is a leaf. The UI
         // uses this to avoid flashing an expand chevron on childless folders.
         let child = folder_named(&direct_page.items, "child");
@@ -15895,7 +18100,7 @@ mod tests {
             .expect("list recursive children");
         assert_eq!(
             folder_names(&recursive_page.items),
-            vec!["child", "grandchild", "sibling"]
+            vec!["sibling", "grandchild", "child"]
         );
         assert!(
             folder_named(&recursive_page.items, "child").has_children,
@@ -17577,6 +19782,7 @@ mod tests {
                     rating: Some(Some(rating)),
                     favorite: None,
                     note: None,
+                    links: None,
                 },
             )
             .unwrap();
@@ -23677,6 +25883,7 @@ mod tests {
                     rating: Some(Some(4)),
                     favorite: Some(true),
                     note: Some(Some("first note".to_string())),
+                    links: None,
                 },
             )
             .expect("initial upsert");
@@ -23692,6 +25899,7 @@ mod tests {
                     rating: None,
                     favorite: Some(false),
                     note: None,
+                    links: None,
                 },
             )
             .expect("partial favorite update");
@@ -23706,6 +25914,7 @@ mod tests {
                     rating: Some(None),
                     favorite: None,
                     note: None,
+                    links: None,
                 },
             )
             .expect("clear rating");
@@ -23720,10 +25929,122 @@ mod tests {
                     rating: None,
                     favorite: None,
                     note: Some(None),
+                    links: None,
                 },
             )
             .expect("clear note");
         assert!(cleared_note.note.is_none());
+    }
+
+    #[test]
+    fn user_metadata_links_persist_normalize_and_appear_in_media_queries() {
+        let database = migrated_database();
+        let (root_id, _folder, files) = seed_search_fixture(&database);
+        let file_id = files[0];
+
+        let updated = database
+            .upsert_user_metadata_partial(
+                file_id,
+                UserMetadataPatch {
+                    links: Some(vec![
+                        MediaLinkRecord {
+                            url: " https://example.com/art ".to_string(),
+                            label: Some(" Artist Page ".to_string()),
+                        },
+                        MediaLinkRecord {
+                            url: "https://example.com/art".to_string(),
+                            label: Some("Duplicate".to_string()),
+                        },
+                        MediaLinkRecord {
+                            url: "http://example.org/ref".to_string(),
+                            label: Some("   ".to_string()),
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .expect("save links");
+        assert_eq!(
+            updated.links,
+            vec![
+                MediaLinkRecord {
+                    url: "https://example.com/art".to_string(),
+                    label: Some("Artist Page".to_string()),
+                },
+                MediaLinkRecord {
+                    url: "http://example.org/ref".to_string(),
+                    label: None,
+                },
+            ]
+        );
+
+        let untouched = database
+            .upsert_user_metadata_partial(
+                file_id,
+                UserMetadataPatch {
+                    favorite: Some(true),
+                    ..Default::default()
+                },
+            )
+            .expect("favorite update preserves links");
+        assert_eq!(untouched.links, updated.links);
+
+        let loaded = database
+            .get_user_metadata(file_id)
+            .expect("load metadata")
+            .expect("exists");
+        assert_eq!(loaded.links, updated.links);
+
+        let media = database
+            .get_media(file_id)
+            .expect("get media")
+            .expect("exists");
+        assert_eq!(media.links, updated.links);
+
+        let search_page = database
+            .search_media_page(SearchQuery {
+                filters: Default::default(),
+                q: Some("alpha".to_string()),
+                root_id: Some(root_id),
+                folder_id: None,
+                include_descendants: false,
+                kind: None,
+                min_rating: None,
+                favorite: None,
+                tag_ids: Vec::new(),
+                sort: "mtime_desc".to_string(),
+                limit: 20,
+                offset: None,
+                cursor: None,
+            })
+            .expect("search media");
+        assert_eq!(search_page.items[0].links, updated.links);
+
+        assert!(database
+            .upsert_user_metadata_partial(
+                file_id,
+                UserMetadataPatch {
+                    links: Some(vec![MediaLinkRecord {
+                        url: "javascript:alert(1)".to_string(),
+                        label: None,
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        assert!(database
+            .upsert_user_metadata_partial(
+                file_id,
+                UserMetadataPatch {
+                    links: Some(vec![MediaLinkRecord {
+                        url: "file:///C:/secret.txt".to_string(),
+                        label: None,
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .is_err());
     }
 
     #[test]
@@ -23910,6 +26231,7 @@ mod tests {
                     rating: None,
                     favorite: None,
                     note: Some(Some("contains a holiday note".to_string())),
+                    links: None,
                 },
             )
             .expect("note for clip");
@@ -23965,6 +26287,161 @@ mod tests {
     }
 
     #[test]
+    fn search_media_page_supports_substring_cjk_multi_token_and_relevance() {
+        let database = migrated_database();
+        let root_id = database
+            .add_root(NewRoot {
+                path: "D:/SearchPrecision".to_string(),
+                display_name: "SearchPrecision".to_string(),
+            })
+            .expect("add root");
+        let root_folder = database
+            .upsert_folder(FolderUpsert {
+                root_id,
+                parent_id: None,
+                name: String::new(),
+                path_hash: "search-root".to_string(),
+                mtime: Some(10),
+            })
+            .expect("root folder");
+        let child_folder = database
+            .upsert_folder(FolderUpsert {
+                root_id,
+                parent_id: Some(root_folder),
+                name: "sub".to_string(),
+                path_hash: "search-sub".to_string(),
+                mtime: Some(10),
+            })
+            .expect("child folder");
+
+        let add = |folder_id: i64, name: &str, ext: &str, mtime: i64| -> i64 {
+            let id = database
+                .upsert_file(FileUpsert {
+                    root_id,
+                    folder_id,
+                    name: name.to_string(),
+                    ext: ext.to_string(),
+                    size: 100,
+                    mtime,
+                    ctime: Some(mtime),
+                    file_key: None,
+                })
+                .expect("upsert file");
+            database.upsert_media_kind(id, "image").expect("image kind");
+            database.sync_media_fts_for_file(id).expect("sync fts");
+            id
+        };
+
+        let exact_cat = add(root_folder, "cat.png", ".png", 10);
+        let prefix_cat = add(root_folder, "cat_portrait.png", ".png", 20);
+        let sub_cat = add(child_folder, "mycatphoto.png", ".png", 30);
+        let note_cat = add(child_folder, "random.png", ".png", 40);
+        let cjk_cat = add(root_folder, "我的猫.jpg", ".jpg", 50);
+        let cjk_manga = add(child_folder, "彩色漫画.png", ".png", 60);
+
+        database
+            .upsert_user_metadata_partial(
+                note_cat,
+                UserMetadataPatch {
+                    note: Some(Some("spotted a cat in the park".to_string())),
+                    ..Default::default()
+                },
+            )
+            .expect("note for random");
+        let anime_tag = database.create_tag("日漫风格", None).expect("cjk tag");
+        database
+            .add_file_tag(cjk_manga, anime_tag.id)
+            .expect("tag cjk_manga");
+        let pet_tag = database.create_tag("feline", None).expect("pet tag");
+        database
+            .add_file_tag(sub_cat, pet_tag.id)
+            .expect("tag sub_cat");
+
+        let run_search = |q: &str, sort: &str| {
+            database
+                .search_media_page(SearchQuery {
+                    filters: Default::default(),
+                    q: Some(q.to_string()),
+                    root_id: Some(root_id),
+                    folder_id: Some(root_folder),
+                    include_descendants: true,
+                    kind: None,
+                    min_rating: None,
+                    favorite: None,
+                    tag_ids: Vec::new(),
+                    sort: sort.to_string(),
+                    limit: 50,
+                    offset: None,
+                    cursor: None,
+                })
+                .expect("search query")
+        };
+
+        // Substring match (`cat` inside `mycatphoto.png`) + relevance order:
+        // exact stem > prefix > substring > note-only.
+        let cat_hits = run_search("cat", "relevance");
+        assert_eq!(cat_hits.total_count, Some(4));
+        let cat_ids: Vec<i64> = cat_hits.items.iter().map(|item| item.id).collect();
+        assert_eq!(cat_ids, vec![exact_cat, prefix_cat, sub_cat, note_cat]);
+
+        // Relevance cursor pagination returns exact same order across pages.
+        let mut cursor = None;
+        let mut paged_ids = Vec::new();
+        loop {
+            let page = database
+                .search_media_page(SearchQuery {
+                    filters: Default::default(),
+                    q: Some("cat".to_string()),
+                    root_id: Some(root_id),
+                    folder_id: Some(root_folder),
+                    include_descendants: true,
+                    kind: None,
+                    min_rating: None,
+                    favorite: None,
+                    tag_ids: Vec::new(),
+                    sort: "relevance".to_string(),
+                    limit: 2,
+                    offset: None,
+                    cursor,
+                })
+                .expect("paged relevance search");
+            assert_eq!(page.total_count, Some(4));
+            paged_ids.extend(page.items.iter().map(|item| item.id));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(paged_ids, vec![exact_cat, prefix_cat, sub_cat, note_cat]);
+
+        // Single-char CJK substring match (`猫` in `我的猫.jpg`).
+        let single_cjk = run_search("猫", "relevance");
+        assert_eq!(
+            single_cjk.items.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![cjk_cat]
+        );
+
+        // Two-char CJK substring match (`漫画` in `彩色漫画.png`).
+        let two_cjk = run_search("漫画", "relevance");
+        assert_eq!(
+            two_cjk.items.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![cjk_manga]
+        );
+
+        // Multi-token query combining filename substring + tag (mixed trigram + short CJK).
+        let multi_ascii = run_search("cat feline", "relevance");
+        assert_eq!(
+            multi_ascii.items.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![sub_cat]
+        );
+        let multi_cjk = run_search("彩色 日漫风格", "relevance");
+        assert_eq!(
+            multi_cjk.items.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![cjk_manga]
+        );
+    }
+
+    #[test]
     fn search_media_page_indexed_kind_windows_keep_metadata_counts_and_cursors() {
         let db = migrated_database();
         let (root, folder, files) = seed_search_fixture(&db);
@@ -23976,6 +26453,7 @@ mod tests {
                 favorite: Some(true),
                 rating: Some(Some(4)),
                 note: Some(Some("first".into())),
+                links: None,
             },
         )
         .unwrap();
@@ -24045,6 +26523,7 @@ mod tests {
                     rating: Some(Some(5)),
                     favorite: Some(true),
                     note: None,
+                    links: None,
                 },
             )
             .expect("alpha metadata");
@@ -24055,6 +26534,7 @@ mod tests {
                     rating: Some(Some(2)),
                     favorite: Some(false),
                     note: None,
+                    links: None,
                 },
             )
             .expect("beach metadata");
@@ -24112,6 +26592,7 @@ mod tests {
                     rating: Some(Some(4)),
                     favorite: None,
                     note: None,
+                    links: None,
                 },
             )
             .unwrap();
@@ -24189,6 +26670,7 @@ mod tests {
                     rating: Some(Some(3)),
                     favorite: None,
                     note: None,
+                    links: None,
                 },
             )
             .expect("alpha rating");
@@ -24199,6 +26681,7 @@ mod tests {
                     rating: Some(Some(5)),
                     favorite: None,
                     note: None,
+                    links: None,
                 },
             )
             .expect("clip rating");
@@ -24515,15 +26998,14 @@ mod tests {
                 display_name: "Failkind Backfill".to_string(),
             })
             .expect("add root");
-        let folder_id = database
-            .upsert_folder(FolderUpsert {
-                root_id,
-                parent_id: None,
-                name: String::new(),
-                path_hash: "failkind-backfill-root-hash".to_string(),
-                mtime: Some(10),
-            })
-            .expect("insert root folder");
+        database
+            .connection
+            .execute(
+                "INSERT INTO folders(root_id,parent_id,name,path_hash,mtime,status) VALUES (?1,NULL,'','failkind-backfill-root-hash',10,'active')",
+                [root_id],
+            )
+            .expect("insert historical root folder");
+        let folder_id = database.connection.last_insert_rowid();
 
         // This fixture deliberately targets both pre-0018 and current schemas.
         // Insert the historically available columns directly; current browse

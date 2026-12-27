@@ -4865,6 +4865,7 @@ mod tests {
                                 rating: None,
                                 favorite: Some(index % 2 != 0),
                                 note: None,
+                                links: None,
                             },
                         )?;
                     }
@@ -5144,6 +5145,7 @@ mod tests {
                                 rating: None,
                                 favorite: Some(true),
                                 note: None,
+                                links: None,
                             },
                         )
                         .unwrap();

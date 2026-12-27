@@ -84,6 +84,8 @@ pub enum HostCapability {
     NotebookV1,
     #[serde(rename = "infinite-desktop.v1")]
     InfiniteDesktopV1,
+    #[serde(rename = "manga-translator.v1")]
+    MangaTranslatorV1,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

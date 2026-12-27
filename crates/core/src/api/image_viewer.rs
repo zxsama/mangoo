@@ -20,7 +20,7 @@
 //! redo a HEIC/RAW decode, and decode work runs on `spawn_blocking` behind its
 //! own semaphores (never on a Library database connection).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
@@ -795,14 +795,23 @@ struct ImageViewerFolder {
     truncated: bool,
 }
 
-/// Lists the supported images directly inside the folder of `path` (a file
-/// or a folder). Non-recursive; ordering is the client's sort preference.
+#[derive(Debug, Deserialize)]
+struct FolderQuery {
+    path: String,
+    #[serde(default)]
+    recursive: bool,
+}
+
+/// Lists the supported images in the folder of `path` (a file or a folder).
+/// Direct children by default; `recursive=true` walks subdirectories
+/// iteratively with symlink-cycle protection up to `MAX_FOLDER_ENTRIES`.
 async fn get_folder(
     State(state): State<AppState>,
-    Query(query): Query<PathQuery>,
+    Query(query): Query<FolderQuery>,
 ) -> ViewerResult<Json<ImageViewerFolder>> {
     require_capability(&state)?;
     let requested = parse_absolute_path(&query.path)?;
+    let recursive = query.recursive;
     let plugin_extensions = plugin_decoder_extensions(&state);
     let listing = tokio::task::spawn_blocking(move || -> ViewerResult<ImageViewerFolder> {
         let metadata = std::fs::metadata(&requested)
@@ -815,42 +824,12 @@ async fn get_folder(
                 .map(Path::to_path_buf)
                 .ok_or_else(|| invalid_path("file has no parent folder"))?
         };
-        let read = std::fs::read_dir(&directory)
-            .map_err(|_| CoreError::not_found("folder is unavailable".into()))?;
-        let mut entries = Vec::new();
-        let mut truncated = false;
-        for item in read.flatten() {
-            let path = item.path();
-            let ext = formats::lowercase_extension(&path);
-            if source_kind(&ext, &plugin_extensions).is_none() {
-                continue;
-            }
-            let Ok(metadata) = item.metadata() else {
-                continue;
-            };
-            if !metadata.is_file() {
-                continue;
-            }
-            let (Some(path_text), Some(name)) =
-                (path.to_str(), item.file_name().to_str().map(str::to_owned))
-            else {
-                continue;
-            };
-            if entries.len() >= MAX_FOLDER_ENTRIES {
-                truncated = true;
-                break;
-            }
-            entries.push(ImageViewerFolderEntry {
-                path: path_text.to_owned(),
-                name,
-                camera_raw: formats::is_camera_raw(&ext),
-                ext,
-                size_bytes: metadata.len(),
-                modified_at_ms: millis(metadata.modified()).unwrap_or(0),
-                pair_path: None,
-            });
-        }
-        link_raw_pairs(&mut entries);
+        let (entries, truncated) = list_folder_entries(
+            &directory,
+            recursive,
+            &plugin_extensions,
+            MAX_FOLDER_ENTRIES,
+        )?;
         Ok(ImageViewerFolder {
             directory: directory.to_string_lossy().into_owned(),
             entries,
@@ -868,17 +847,145 @@ async fn get_folder(
     Ok(Json(listing))
 }
 
-/// Same-stem (case-insensitive) camera RAW + JPEG siblings point at each
-/// other. A stem with several RAWs or several JPEGs is left unpaired: the
-/// pairing must never hide a picture that is genuinely different.
+fn is_hidden_directory(name: &std::ffi::OsStr, metadata: &std::fs::Metadata) -> bool {
+    if name.to_str().is_some_and(|text| text.starts_with('.')) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if (metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0 {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = metadata;
+    false
+}
+
+fn list_folder_entries(
+    directory: &Path,
+    recursive: bool,
+    plugin_extensions: &[String],
+    max_entries: usize,
+) -> ViewerResult<(Vec<ImageViewerFolderEntry>, bool)> {
+    let initial_read = std::fs::read_dir(directory)
+        .map_err(|_| CoreError::not_found("folder is unavailable".into()))?;
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let canonical_root =
+        std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    visited_dirs.insert(canonical_root);
+
+    let mut queue: VecDeque<(PathBuf, Option<std::fs::ReadDir>)> = VecDeque::new();
+    queue.push_back((directory.to_path_buf(), Some(initial_read)));
+
+    let mut entries = Vec::new();
+    let mut truncated = false;
+
+    'walk: while let Some((dir, preopened)) = queue.pop_front() {
+        let read = match preopened {
+            Some(read) => read,
+            None => match std::fs::read_dir(&dir) {
+                Ok(read) => read,
+                Err(_) => continue,
+            },
+        };
+        let mut dir_items: Vec<std::fs::DirEntry> = read.flatten().collect();
+        dir_items.sort_by(|a, b| {
+            let a_name = a.file_name();
+            let b_name = b.file_name();
+            let a_lower = a_name.to_string_lossy().to_lowercase();
+            let b_lower = b_name.to_string_lossy().to_lowercase();
+            a_lower.cmp(&b_lower).then_with(|| a_name.cmp(&b_name))
+        });
+
+        for item in dir_items {
+            let path = item.path();
+            let Ok(file_type) = item.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() || (recursive && file_type.is_symlink()) {
+                if recursive {
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        continue;
+                    };
+                    if meta.is_dir() {
+                        if is_hidden_directory(&item.file_name(), &meta) {
+                            continue;
+                        }
+                        if let Ok(canonical) = std::fs::canonicalize(&path) {
+                            if visited_dirs.insert(canonical) {
+                                queue.push_back((path, None));
+                            }
+                        }
+                        continue;
+                    }
+                    if !meta.is_file() {
+                        continue;
+                    }
+                } else if file_type.is_dir() {
+                    continue;
+                }
+            }
+
+            let ext = formats::lowercase_extension(&path);
+            if source_kind(&ext, plugin_extensions).is_none() {
+                continue;
+            }
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let (Some(path_text), Some(name)) =
+                (path.to_str(), item.file_name().to_str().map(str::to_owned))
+            else {
+                continue;
+            };
+            if entries.len() >= max_entries {
+                truncated = true;
+                break 'walk;
+            }
+            entries.push(ImageViewerFolderEntry {
+                path: path_text.to_owned(),
+                name,
+                camera_raw: formats::is_camera_raw(&ext),
+                ext,
+                size_bytes: metadata.len(),
+                modified_at_ms: millis(metadata.modified()).unwrap_or(0),
+                pair_path: None,
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        a.path
+            .to_lowercase()
+            .cmp(&b.path.to_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    link_raw_pairs(&mut entries);
+    Ok((entries, truncated))
+}
+
+/// Same-directory, same-stem (case-insensitive) camera RAW + JPEG siblings
+/// point at each other. A stem with several RAWs or several JPEGs is left
+/// unpaired: the pairing must never hide a picture that is genuinely different.
 fn link_raw_pairs(entries: &mut [ImageViewerFolderEntry]) {
-    let stem = |entry: &ImageViewerFolderEntry| {
+    let pair_key = |entry: &ImageViewerFolderEntry| {
+        let parent = Path::new(&entry.path)
+            .parent()
+            .map(|parent| parent.to_string_lossy().replace('\\', "/").to_lowercase())
+            .unwrap_or_default();
         let name = entry.name.as_str();
-        name[..name.len() - entry.ext.len()].to_lowercase()
+        let stem = name[..name.len() - entry.ext.len()].to_lowercase();
+        (parent, stem)
     };
-    let mut groups: HashMap<String, (Vec<usize>, Vec<usize>)> = HashMap::new();
+    let mut groups: HashMap<(String, String), (Vec<usize>, Vec<usize>)> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
-        let slot = groups.entry(stem(entry)).or_default();
+        let slot = groups.entry(pair_key(entry)).or_default();
         if entry.camera_raw {
             slot.0.push(index);
         } else if entry.ext == ".jpg" || entry.ext == ".jpeg" {
@@ -1144,6 +1251,105 @@ mod tests {
             assert_eq!(entries[index].pair_path, None, "{}", entries[index].name);
         }
         assert!(entries[0].camera_raw && !entries[1].camera_raw);
+    }
+
+    #[test]
+    fn raw_pairs_do_not_link_across_subfolders() {
+        let entry_at = |dir: &str, name: &str| {
+            let ext = formats::lowercase_extension(Path::new(name));
+            ImageViewerFolderEntry {
+                path: format!("{dir}/{name}"),
+                name: name.to_owned(),
+                camera_raw: formats::is_camera_raw(&ext),
+                ext,
+                size_bytes: 1,
+                modified_at_ms: 0,
+                pair_path: None,
+            }
+        };
+        let mut entries = vec![
+            entry_at("C:/photos/day1", "IMG_0001.CR3"),
+            entry_at("C:/photos/day2", "IMG_0001.JPG"),
+            entry_at("C:/photos/day2", "IMG_0002.CR3"),
+            entry_at("C:/photos/day2", "IMG_0002.JPG"),
+        ];
+        link_raw_pairs(&mut entries);
+        assert_eq!(entries[0].pair_path, None);
+        assert_eq!(entries[1].pair_path, None);
+        assert_eq!(
+            entries[2].pair_path.as_deref(),
+            Some("C:/photos/day2/IMG_0002.JPG")
+        );
+        assert_eq!(
+            entries[3].pair_path.as_deref(),
+            Some("C:/photos/day2/IMG_0002.CR3")
+        );
+    }
+
+    #[test]
+    fn list_folder_entries_respects_recursive_flag_hidden_dirs_and_truncation() {
+        let root = std::env::temp_dir().join(format!(
+            "mangoo-image-viewer-folder-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let sub_a = root.join("alpha");
+        let sub_b = root.join("beta").join("nested");
+        let hidden = root.join(".hidden");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+
+        std::fs::write(root.join("top.png"), b"png").unwrap();
+        std::fs::write(root.join("note.txt"), b"txt").unwrap();
+        std::fs::write(sub_a.join("IMG_0001.CR3"), b"raw").unwrap();
+        std::fs::write(sub_b.join("IMG_0001.JPG"), b"jpg").unwrap();
+        std::fs::write(sub_b.join("IMG_0002.CR3"), b"raw").unwrap();
+        std::fs::write(sub_b.join("IMG_0002.JPG"), b"jpg").unwrap();
+        std::fs::write(hidden.join("secret.png"), b"png").unwrap();
+
+        let (direct, direct_truncated) = list_folder_entries(&root, false, &[], MAX_FOLDER_ENTRIES)
+            .ok()
+            .expect("direct folder listing");
+        assert!(!direct_truncated);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].name, "top.png");
+
+        let (recursive, recursive_truncated) =
+            list_folder_entries(&root, true, &[], MAX_FOLDER_ENTRIES)
+                .ok()
+                .expect("recursive folder listing");
+        assert!(!recursive_truncated);
+        let names: Vec<&str> = recursive.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "IMG_0001.CR3",
+                "IMG_0001.JPG",
+                "IMG_0002.CR3",
+                "IMG_0002.JPG",
+                "top.png"
+            ]
+        );
+        // Same-stem RAW and JPEG in different subdirectories must stay unpaired.
+        assert_eq!(recursive[0].pair_path, None);
+        assert_eq!(recursive[1].pair_path, None);
+        // Same-stem RAW and JPEG in the same subdirectory pair cleanly.
+        assert_eq!(
+            recursive[2].pair_path.as_deref(),
+            Some(recursive[3].path.as_str())
+        );
+        assert_eq!(
+            recursive[3].pair_path.as_deref(),
+            Some(recursive[2].path.as_str())
+        );
+
+        let (capped, capped_truncated) = list_folder_entries(&root, true, &[], 2)
+            .ok()
+            .expect("capped folder listing");
+        assert!(capped_truncated);
+        assert_eq!(capped.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

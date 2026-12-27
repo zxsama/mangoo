@@ -261,10 +261,11 @@ where
                 continue;
             }
         };
-        if !registry.record_plugin_runtime_ready_for_launch(
+        if !registry.record_plugin_runtime_ready_for_launch_with_pid(
             &plugin_id,
             &launch_fingerprint,
             &session_id,
+            activated.child_pid().await,
             &description.capabilities,
         )? {
             activated.shutdown().await?;
@@ -449,6 +450,9 @@ pub struct ActivatedProvider {
     stderr_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl ActivatedProvider {
+    pub async fn child_pid(&self) -> Option<u32> {
+        self.child.lock().await.as_ref().and_then(ChildProcess::id)
+    }
     pub async fn child_exited(&self) -> std::io::Result<bool> {
         let mut child = self.child.lock().await;
         match child.as_mut() {
@@ -718,11 +722,11 @@ mod tests {
             let registry = Arc::new(
                 crate::host_registry::HostRegistry::open(root.join("host.sqlite")).unwrap(),
             );
-            let id = "com.mangoo.fake-sync";
+            let id = "com.mangoo.test-sync";
             for version in ["1.0.0", "2.0.0"] {
-                let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
-                    "../../../../../bundled-plugins/com.mangoo.fake-sync/plugin.template.json"
-                ))
+                let mut manifest: serde_json::Value = serde_json::from_str(
+                    crate::plugins::contributions::TEST_CONFIGURABLE_SYNC_MANIFEST,
+                )
                 .unwrap();
                 manifest["version"] = serde_json::json!(version);
                 registry
@@ -744,12 +748,11 @@ mod tests {
             registry.set_plugin_intent(id, true, true).unwrap();
             registry.select_plugin_version(id, "2.0.0", true).unwrap();
             // The declaration requests permissions; grant them while the candidate is stopped.
-            let permissions =
-                serde_json::from_str::<crate::plugins::manifest::ManifestRecord>(include_str!(
-                    "../../../../../bundled-plugins/com.mangoo.fake-sync/plugin.template.json"
-                ))
-                .unwrap()
-                .requested_permissions;
+            let permissions = serde_json::from_str::<crate::plugins::manifest::ManifestRecord>(
+                crate::plugins::contributions::TEST_CONFIGURABLE_SYNC_MANIFEST,
+            )
+            .unwrap()
+            .requested_permissions;
             registry
                 .set_plugin_grants(id, &serde_json::to_string(&permissions).unwrap(), true)
                 .unwrap();
