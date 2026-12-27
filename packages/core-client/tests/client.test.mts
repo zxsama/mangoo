@@ -233,9 +233,18 @@ describe("createCoreClient", () => {
     assert.deepEqual(await api.updateFolderSort(42, { order: "name_asc", recursive: false }, { contextRevision: 7 }), saved);
     assert.deepEqual(await api.resetRootSort(9, { contextRevision: 7 }), saved);
     assert.deepEqual(await api.resetFolderSort(42, { contextRevision: 7 }), saved);
-    assert.deepEqual(recorded.slice(0, 4).map(r => [r.method, r.url.replace(BASE_URL, ""), r.headers["x-mangoo-context-revision"]]), [
+    assert.deepEqual(
+      await api.reorderFolderChildren(
+        42,
+        { movedFolderId: 44, anchorFolderId: 43, placement: "before" },
+        { contextRevision: 7 }
+      ),
+      saved
+    );
+    assert.deepEqual(recorded.slice(0, 5).map(r => [r.method, r.url.replace(BASE_URL, ""), r.headers["x-mangoo-context-revision"]]), [
       ["PATCH", "/roots/9/sort", "7"], ["PATCH", "/folders/42/sort", "7"],
-      ["DELETE", "/roots/9/sort", "7"], ["DELETE", "/folders/42/sort", "7"]
+      ["DELETE", "/roots/9/sort", "7"], ["DELETE", "/folders/42/sort", "7"],
+      ["POST", "/folders/42/children/reorder", "7"]
     ]);
     assert.ok(recorded.every(r => r.headers["x-mangoo-session"] === "fixture-session"));
     mockFetch(sortState);
@@ -849,11 +858,40 @@ describe("createCoreClient", () => {
   });
 
   test("updateUserMetadata uses PUT and includes the patch", async () => {
-    mockFetch({ fileId: 12, rating: 4, favorite: true, note: null, tagIds: [], updatedAt: 0 });
-    await client().updateUserMetadata(12, { rating: 4, favorite: true });
+    mockFetch({
+      fileId: 12,
+      rating: 4,
+      favorite: true,
+      note: null,
+      tagIds: [],
+      links: [{ url: "https://example.com", label: "Example" }],
+      updatedAt: 0
+    });
+    const updated = await client().updateUserMetadata(12, {
+      rating: 4,
+      favorite: true,
+      links: [{ url: "https://example.com", label: "Example" }]
+    });
     assert.equal(recorded[0].method, "PUT");
     assert.equal(recorded[0].url, `${BASE_URL}/media/12/metadata`);
-    assert.deepEqual(JSON.parse(recorded[0].body!), { rating: 4, favorite: true });
+    assert.deepEqual(JSON.parse(recorded[0].body!), {
+      rating: 4,
+      favorite: true,
+      links: [{ url: "https://example.com", label: "Example" }]
+    });
+    assert.deepEqual(updated.links, [{ url: "https://example.com", label: "Example" }]);
+  });
+
+  test("getImageViewerFolder forwards recursive query flag when requested", async () => {
+    mockFetch({ directory: "C:/photos", entries: [], truncated: false });
+    await client().getImageViewerFolder("C:/photos");
+    assert.equal(recorded[0].url, `${BASE_URL}/image-viewer/folder?path=C%3A%2Fphotos`);
+    mockFetch({ directory: "C:/photos", entries: [], truncated: false });
+    await client().getImageViewerFolder("C:/photos", { recursive: true });
+    assert.equal(
+      recorded[1].url,
+      `${BASE_URL}/image-viewer/folder?path=C%3A%2Fphotos&recursive=true`
+    );
   });
 
   test("file ops rename posts to /file-ops/rename", async () => {
@@ -1680,6 +1718,96 @@ describe("createCoreClient", () => {
       assert.equal((error as Error & { status?: number }).status, 503);
       assert.equal((error as Error & { body?: unknown }).body, "Core unavailable");
       return true;
+    });
+  });
+
+  test("folder details, metadata, tags, and image transform forward signals and active context revision", async () => {
+    const api = client();
+    const details = {
+      folderId: 12,
+      rootId: 1,
+      parentId: 2,
+      name: "Photos",
+      status: "active",
+      mtime: 1000,
+      icon: null,
+      color: null,
+      relativePath: "Photos",
+      fullPath: "D:/Lib/Photos",
+      directFileCount: 2,
+      directMediaCount: 2,
+      directSubfolderCount: 1,
+      recursiveFileCount: 5,
+      recursiveMediaCount: 4,
+      recursiveSubfolderCount: 2,
+      directSizeBytes: 2048,
+      totalSizeBytes: 8192,
+      coverFileId: 99,
+      metadata: {
+        folderId: 12,
+        rating: 4,
+        favorite: true,
+        note: "Summer",
+        tagIds: [3, 5],
+        links: [{ url: "https://example.com", label: "Ref" }],
+        updatedAt: 1234
+      }
+    };
+    const controller = new AbortController();
+    mockFetch(details, 200, { "x-mangoo-context-revision": "11" });
+    assert.deepEqual(await api.getFolderDetails(12, controller.signal), details);
+    assert.equal(recorded[0].method, "GET");
+    assert.equal(recorded[0].url, `${BASE_URL}/folders/12/details`);
+    assertBoundedFetchSignal(recorded[0].signal, controller.signal);
+
+    mockFetch(details.metadata, 200, { "x-mangoo-context-revision": "11" });
+    assert.deepEqual(await api.getFolderMetadata(12, controller.signal), details.metadata);
+    assert.equal(recorded[1].method, "GET");
+    assert.equal(recorded[1].url, `${BASE_URL}/folders/12/metadata`);
+
+    mockFetch(details.metadata, 200, { "x-mangoo-context-revision": "11" });
+    await api.updateFolderMetadata(12, { rating: 5, favorite: true, note: "Updated", links: [{ url: "https://example.com" }] });
+    assert.equal(recorded[2].method, "PUT");
+    assert.equal(recorded[2].url, `${BASE_URL}/folders/12/metadata`);
+    assert.equal(recorded[2].headers["x-mangoo-context-revision"], "11");
+    assert.deepEqual(JSON.parse(recorded[2].body!), { rating: 5, favorite: true, note: "Updated", links: [{ url: "https://example.com" }] });
+
+    mockFetch({ folderId: 12, tagIds: [3, 8] }, 200, { "x-mangoo-context-revision": "11" });
+    assert.deepEqual(await api.setFolderTags(12, [3, 8]), { folderId: 12, tagIds: [3, 8] });
+    assert.equal(recorded[3].method, "PUT");
+    assert.equal(recorded[3].url, `${BASE_URL}/folders/12/tags`);
+    assert.equal(recorded[3].headers["x-mangoo-context-revision"], "11");
+    assert.deepEqual(JSON.parse(recorded[3].body!), { tagIds: [3, 8] });
+
+    const transformed = {
+      id: 99,
+      rootId: 1,
+      folderId: 12,
+      name: "pic.png",
+      ext: "png",
+      size: 4096,
+      mtime: 2000,
+      width: 600,
+      height: 800
+    };
+    mockFetch(transformed, 200, { "x-mangoo-context-revision": "11" });
+    assert.deepEqual(
+      await api.transformImage(99, {
+        rotation: 90,
+        flipHorizontal: true,
+        flipVertical: false,
+        expectedContentVersion: "v1"
+      }),
+      transformed
+    );
+    assert.equal(recorded[4].method, "POST");
+    assert.equal(recorded[4].url, `${BASE_URL}/media/99/image-transform`);
+    assert.equal(recorded[4].headers["x-mangoo-context-revision"], "11");
+    assert.deepEqual(JSON.parse(recorded[4].body!), {
+      rotation: 90,
+      flipHorizontal: true,
+      flipVertical: false,
+      expectedContentVersion: "v1"
     });
   });
 });

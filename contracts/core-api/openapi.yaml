@@ -262,6 +262,129 @@ paths:
       responses:
         "200":
           description: Core is alive.
+  /database/status:
+    get:
+      operationId: getDatabaseStatus
+      responses:
+        "200":
+          description: Health and storage breakdown for the active Library and Host SQLite databases.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DatabaseStatusResponse"
+  /database/optimize:
+    post:
+      operationId: optimizeDatabases
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OptimizeDatabaseRequest"
+      responses:
+        "200":
+          description: Optimization summary for the active Library and Host SQLite databases.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DatabaseOptimizeAllResponse"
+  /backups/config:
+    get:
+      operationId: getBackupConfig
+      responses:
+        "200":
+          description: Rolling core-content backup configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackupConfigResponse"
+    put:
+      operationId: updateBackupConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BackupConfigPatch"
+      responses:
+        "200":
+          description: Updated rolling core-content backup configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackupConfigResponse"
+        "400":
+          description: Invalid backup configuration.
+  /backups:
+    get:
+      operationId: listBackups
+      parameters:
+        - name: libraryUuid
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Core-content backup records and resolved backup directory.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackupListResponse"
+  /backups/run:
+    post:
+      operationId: runBackups
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunBackupRequest"
+      responses:
+        "200":
+          description: Manual core-content backup execution summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CoreBackupRunResult"
+  /backups/{backupId}:
+    delete:
+      operationId: deleteBackup
+      parameters:
+        - name: backupId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Deleted core-content backup record and snapshot file.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteBackupResponse"
+        "404":
+          description: Backup not found.
+  /backups/{backupId}/restore:
+    post:
+      operationId: restoreBackup
+      parameters:
+        - name: backupId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Core-content restore summary, including pre-restore safety backup.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CoreBackupRestoreResult"
+        "400":
+          description: Backup target cannot be restored online.
+        "404":
+          description: Backup record or snapshot file not found.
   /libraries:
     get:
       operationId: listLibraries
@@ -1219,6 +1342,27 @@ paths:
         "400": { description: Invalid rule. }
         "404": { description: Active directory not found. }
         "409": { description: Stale Library context. }
+  /folders/{folderId}/children/reorder:
+    post:
+      operationId: reorderFolderChildren
+      description: Manually reorder a direct child folder before or after a sibling under this parent folder. Persists a manual sort rule on the parent directory (or root for root sentinels) until overridden by an explicit sort rule or reset.
+      parameters:
+        - $ref: "#/components/parameters/folderId"
+        - $ref: "#/components/parameters/contextRevision"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReorderFolderChildrenRequest" }
+      responses:
+        "200":
+          description: Authoritative manual sort rule and scoped revision.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DirectorySortMutationResult" }
+        "400": { description: Invalid sibling reorder payload. }
+        "404": { description: Active parent directory not found. }
+        "409": { description: Stale Library context. }
   /folders/{folderId}/appearance:
     patch:
       operationId: updateFolderAppearance
@@ -1241,6 +1385,119 @@ paths:
         "400": { description: Invalid appearance. }
         "404": { description: Ordinary active folder not found. }
         "409": { description: Active Library context revision changed. }
+  /folders/{folderId}/details:
+    get:
+      operationId: getFolderDetails
+      summary: Read authoritative details, statistics, and user metadata for an active folder
+      parameters:
+        - $ref: "#/components/parameters/folderId"
+      responses:
+        "200":
+          description: Folder details, counts, sizes, cover file, and user metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FolderDetailsResponse"
+        "404":
+          description: Active folder not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /folders/{folderId}/metadata:
+    get:
+      operationId: getFolderMetadata
+      summary: Read user metadata for an active folder
+      parameters:
+        - $ref: "#/components/parameters/folderId"
+      responses:
+        "200":
+          description: User metadata for the folder (default record if none persisted).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FolderMetadataRecord"
+        "404":
+          description: Active folder not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      operationId: updateFolderMetadata
+      summary: Update user metadata for an active folder
+      parameters:
+        - $ref: "#/components/parameters/folderId"
+        - $ref: "#/components/parameters/contextRevision"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UserMetadataUpdate"
+      responses:
+        "200":
+          description: Updated user metadata for the folder.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FolderMetadataRecord"
+        "400":
+          description: Invalid rating, note length, links, or payload.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Active folder not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Active Library context revision changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /folders/{folderId}/tags:
+    put:
+      operationId: setFolderTags
+      summary: Replace the tag set on an active folder
+      parameters:
+        - $ref: "#/components/parameters/folderId"
+        - $ref: "#/components/parameters/contextRevision"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetFileTagsRequest"
+      responses:
+        "200":
+          description: Replaced tag set for the folder.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FolderTagsResponse"
+        "400":
+          description: Invalid tag list payload.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Active folder or tag not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Active Library context revision changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /folders/{folderId}/web-links:
     post:
       operationId: createWebLink
@@ -1393,6 +1650,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/MediaRecord"
+        "404":
+          description: Media item not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /media/{fileId}/details:
+    get:
+      operationId: getMediaDetails
+      parameters:
+        - $ref: "#/components/parameters/fileId"
+      responses:
+        "200":
+          description: Extended file creation timestamp and optional image EXIF summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaDetailsResponse"
         "404":
           description: Media item not found.
           content:
@@ -1868,6 +2143,74 @@ paths:
         "404": { description: File unavailable. }
         "409": { description: Source or Library changed. }
         "415": { description: Unsupported file format or binary data. }
+    put:
+      operationId: saveTextPreview
+      description: Atomically save edited text back to a recognized text, source, HTML or link file inside the active library when within the 512 KiB limit and contentVersion matches.
+      parameters:
+        - $ref: "#/components/parameters/fileId"
+        - $ref: "#/components/parameters/contextRevision"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SaveTextPreviewRequest" }
+      responses:
+        "200":
+          description: Saved file metadata and normalized text payload.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SaveTextPreviewResponse" }
+        "400": { description: Invalid text payload. }
+        "401": { description: Session authentication required. }
+        "404": { description: File unavailable. }
+        "409": { description: Source changed on disk, file locked, or Library context changed. }
+        "413": { description: Text file or payload exceeds the 512 KiB editing limit. }
+        "415": { description: Unsupported file format or binary data. }
+  /media/{fileId}/image-transform:
+    post:
+      operationId: transformImage
+      summary: Atomically apply lossless orientation rotation and flips to a static image file
+      description: Decodes supported static image formats with EXIF orientation baked in, applies clockwise rotation then horizontal and vertical flips, atomically replaces the file on disk, invalidates cached thumbnails and previews, and returns the refreshed MediaRecord.
+      parameters:
+        - $ref: "#/components/parameters/fileId"
+        - $ref: "#/components/parameters/contextRevision"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransformImageRequest"
+      responses:
+        "200":
+          description: Updated media item after saving the transformed image.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaRecord"
+        "400":
+          description: Invalid transform specification.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Image file unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Content version conflict, file locked, or stale Library context.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "415":
+          description: Unsupported image format or animated/multi-page image.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /media/{fileId}/preview:
     get:
       operationId: getPreview
@@ -2978,10 +3321,19 @@ paths:
     get:
       operationId: getImageViewerFolder
       description: >-
-        Non-recursive listing of the supported images in the folder of an
-        absolute file or folder path. Ordering is a client preference.
+        Listing of the supported images in the folder of an absolute file or
+        folder path. Direct children by default; pass recursive=true to include
+        subdirectories iteratively up to the entry cap. Ordering is a client
+        preference.
       parameters:
         - $ref: "#/components/parameters/imageViewerPath"
+        - name: recursive
+          in: query
+          required: false
+          description: >-
+            When true, walks subdirectories iteratively with symlink-cycle
+            protection up to the folder entry cap. Defaults to false.
+          schema: { type: boolean, default: false }
       responses:
         "200":
           description: Supported images in the folder.
@@ -3409,6 +3761,259 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /manga-translator/config:
+    get:
+      operationId: getMangaTranslatorConfig
+      description: Read the Manga Translator plugin configuration (never exposes raw API keys).
+      responses:
+        "200":
+          description: Current Manga Translator configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MangaTranslatorConfig"
+        "403":
+          description: The Manga Translator plugin is not enabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      operationId: updateMangaTranslatorConfig
+      description: Update the Manga Translator plugin configuration and optional secret API key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMangaTranslatorConfigRequest"
+      responses:
+        "200":
+          description: Updated Manga Translator configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MangaTranslatorConfig"
+        "400":
+          description: Invalid configuration payload.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: The Manga Translator plugin is not enabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /manga-translator/models:
+    get:
+      operationId: listMangaTranslatorModels
+      description: List manual-download local ONNX runtime and model weights with live download progress.
+      responses:
+        "200":
+          description: Model download catalog and current status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MangaTranslatorModelListResponse"
+        "403":
+          description: The Manga Translator plugin is not enabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /manga-translator/models/{modelId}/download:
+    post:
+      operationId: downloadMangaTranslatorModel
+      description: Start manually downloading a local ONNX runtime or model weight package.
+      parameters:
+        - $ref: "#/components/parameters/mangaModelId"
+      responses:
+        "202":
+          description: Download started or already in progress.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MangaTranslatorModelStatus"
+        "403":
+          description: The Manga Translator plugin is not enabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Unknown model identifier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /manga-translator/models/{modelId}:
+    delete:
+      operationId: deleteMangaTranslatorModel
+      description: Cancel an in-progress download and remove locally downloaded files for a model package.
+      parameters:
+        - $ref: "#/components/parameters/mangaModelId"
+      responses:
+        "200":
+          description: Updated status after cancellation or deletion.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MangaTranslatorModelStatus"
+        "403":
+          description: The Manga Translator plugin is not enabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Unknown model identifier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /manga-translator/pages/{fileId}:
+    get:
+      operationId: getMangaPageTranslation
+      description: Look up a cached non-destructive translation overlay for one Library image file.
+      parameters:
+        - $ref: "#/components/parameters/fileId"
+      responses:
+        "200":
+          description: Cache lookup result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MangaPageTranslationLookup"
+        "403":
+          description: The Manga Translator plugin is not enabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Media file not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /manga-translator/pages/{fileId}/translate:
+    post:
+      operationId: translateMangaPage
+      description: Translate one Library image file for non-destructive browsing overlay and cache the result.
+      parameters:
+        - $ref: "#/components/parameters/fileId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TranslateMangaPageRequest"
+      responses:
+        "200":
+          description: Translated page overlay payload.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MangaPageTranslation"
+        "400":
+          description: Missing backend configuration or unsupported file.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: The Manga Translator plugin is not enabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Media file not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /manga-translator/folder-jobs:
+    post:
+      operationId: startMangaFolderJob
+      description: Start background pre-translation for the current folder or an explicit list of image files.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartMangaFolderJobRequest"
+      responses:
+        "202":
+          description: Folder pre-translation job accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MangaFolderJobStatus"
+        "400":
+          description: Invalid scope or missing backend configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: The Manga Translator plugin is not enabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /manga-translator/folder-jobs/current:
+    get:
+      operationId: getMangaFolderJob
+      description: Read status and progress of the current or most recent folder pre-translation job.
+      responses:
+        "200":
+          description: Folder pre-translation job status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MangaFolderJobStatus"
+        "403":
+          description: The Manga Translator plugin is not enabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      operationId: cancelMangaFolderJob
+      description: Cancel the running folder pre-translation job if active.
+      responses:
+        "200":
+          description: Updated job status after cancellation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MangaFolderJobStatus"
+        "403":
+          description: The Manga Translator plugin is not enabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /manga-translator/cache:
+    delete:
+      operationId: clearMangaTranslatorCache
+      description: Clear cached non-destructive page translations stored under plugin data.
+      responses:
+        "200":
+          description: Cache deletion summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MangaTranslatorCacheClearResponse"
+        "403":
+          description: The Manga Translator plugin is not enabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 components:
   securitySchemes:
     sessionToken:
@@ -3416,6 +4021,13 @@ components:
       in: header
       name: X-Mangoo-Session
   parameters:
+    mangaModelId:
+      name: modelId
+      in: path
+      required: true
+      schema:
+        type: string
+        enum: [onnxruntime-directml, comic-text-detector, manga-ocr, lama-manga]
     rootId:
       name: rootId
       in: path
@@ -3868,6 +4480,35 @@ components:
         text: { type: string }
         encoding: { type: string }
         truncated: { type: boolean }
+    SaveTextPreviewRequest:
+      type: object
+      additionalProperties: false
+      required: [text, expectedContentVersion]
+      properties:
+        text: { type: string }
+        expectedContentVersion: { type: string, minLength: 1 }
+    SaveTextPreviewResponse:
+      type: object
+      additionalProperties: false
+      required: [media, preview]
+      properties:
+        media: { $ref: "#/components/schemas/MediaRecord" }
+        preview: { $ref: "#/components/schemas/TextPreviewResponse" }
+    TransformImageRequest:
+      type: object
+      additionalProperties: false
+      required: [rotation, flipHorizontal, flipVertical]
+      properties:
+        rotation:
+          type: integer
+          enum: [0, 90, 180, 270]
+        flipHorizontal:
+          type: boolean
+        flipVertical:
+          type: boolean
+        expectedContentVersion:
+          type: string
+          nullable: true
     PlaybackCompatibility:
       type: object
       additionalProperties: false
@@ -5356,7 +5997,18 @@ components:
           nullable: true
     DirectorySortOrder:
       type: string
-      enum: [name_asc, name_desc]
+      enum: [name_asc, name_desc, manual]
+    FolderReorderPlacement:
+      type: string
+      enum: [before, after]
+    ReorderFolderChildrenRequest:
+      type: object
+      additionalProperties: false
+      required: [movedFolderId, anchorFolderId, placement]
+      properties:
+        movedFolderId: { type: integer }
+        anchorFolderId: { type: integer }
+        placement: { $ref: "#/components/schemas/FolderReorderPlacement" }
     DirectorySortRule:
       type: object
       additionalProperties: false
@@ -5429,6 +6081,10 @@ components:
             True when the folder has at least one active child folder. Lets the
             UI render an expand affordance up front instead of showing a chevron
             that disappears once an empty child page loads.
+        childFolderCount:
+          type: integer
+          minimum: 0
+          description: Direct active child folder count for this folder.
         fileCount:
           type: integer
           minimum: 0
@@ -5437,6 +6093,332 @@ components:
           type: integer
           minimum: 0
           description: Total active media files in this folder and all descendant folders.
+    FolderMetadataRecord:
+      type: object
+      required: [folderId, rating, favorite, note, tagIds, links, updatedAt]
+      properties:
+        folderId:
+          type: integer
+        rating:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 5
+        favorite:
+          type: boolean
+        note:
+          type: string
+          nullable: true
+        tagIds:
+          type: array
+          items:
+            type: integer
+            minimum: 1
+        links:
+          type: array
+          items:
+            $ref: "#/components/schemas/MediaLinkRecord"
+        updatedAt:
+          type: integer
+          nullable: true
+    VideoDetailsSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - containerFormat
+        - durationSecs
+        - overallBitrateBps
+        - videoCodec
+        - videoProfile
+        - width
+        - height
+        - frameRate
+        - videoBitrateBps
+        - pixelFormat
+        - colorSpace
+        - colorTransfer
+        - colorPrimaries
+        - rotation
+        - audioCodec
+        - audioProfile
+        - audioChannels
+        - audioChannelLayout
+        - audioSampleRateHz
+        - audioBitDepth
+        - audioSampleFmt
+        - audioBitrateBps
+        - audioTrackCount
+        - audioLanguage
+      properties:
+        containerFormat:
+          type: string
+          nullable: true
+        durationSecs:
+          type: number
+          nullable: true
+        overallBitrateBps:
+          type: integer
+          nullable: true
+        videoCodec:
+          type: string
+          nullable: true
+        videoProfile:
+          type: string
+          nullable: true
+        width:
+          type: integer
+          nullable: true
+        height:
+          type: integer
+          nullable: true
+        frameRate:
+          type: number
+          nullable: true
+        videoBitrateBps:
+          type: integer
+          nullable: true
+        pixelFormat:
+          type: string
+          nullable: true
+        colorSpace:
+          type: string
+          nullable: true
+        colorTransfer:
+          type: string
+          nullable: true
+        colorPrimaries:
+          type: string
+          nullable: true
+        rotation:
+          type: integer
+          nullable: true
+        audioCodec:
+          type: string
+          nullable: true
+        audioProfile:
+          type: string
+          nullable: true
+        audioChannels:
+          type: integer
+          nullable: true
+        audioChannelLayout:
+          type: string
+          nullable: true
+        audioSampleRateHz:
+          type: integer
+          nullable: true
+        audioBitDepth:
+          type: integer
+          nullable: true
+        audioSampleFmt:
+          type: string
+          nullable: true
+        audioBitrateBps:
+          type: integer
+          nullable: true
+        audioTrackCount:
+          type: integer
+          nullable: true
+        audioLanguage:
+          type: string
+          nullable: true
+    AudioDetailsSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - containerFormat
+        - durationSecs
+        - overallBitrateBps
+        - codec
+        - profile
+        - channels
+        - channelLayout
+        - sampleRateHz
+        - bitDepth
+        - sampleFmt
+        - bitrateBps
+        - title
+        - artist
+        - album
+        - albumArtist
+        - year
+        - track
+        - genre
+      properties:
+        containerFormat:
+          type: string
+          nullable: true
+        durationSecs:
+          type: number
+          nullable: true
+        overallBitrateBps:
+          type: integer
+          nullable: true
+        codec:
+          type: string
+          nullable: true
+        profile:
+          type: string
+          nullable: true
+        channels:
+          type: integer
+          nullable: true
+        channelLayout:
+          type: string
+          nullable: true
+        sampleRateHz:
+          type: integer
+          nullable: true
+        bitDepth:
+          type: integer
+          nullable: true
+        sampleFmt:
+          type: string
+          nullable: true
+        bitrateBps:
+          type: integer
+          nullable: true
+        title:
+          type: string
+          nullable: true
+        artist:
+          type: string
+          nullable: true
+        album:
+          type: string
+          nullable: true
+        albumArtist:
+          type: string
+          nullable: true
+        year:
+          type: string
+          nullable: true
+        track:
+          type: string
+          nullable: true
+        genre:
+          type: string
+          nullable: true
+    MediaDetailsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - fileId
+        - createdAt
+        - exif
+      properties:
+        fileId:
+          type: integer
+        createdAt:
+          type: integer
+          nullable: true
+        exif:
+          anyOf:
+            - $ref: "#/components/schemas/ImageViewerExif"
+            - type: "null"
+          nullable: true
+        videoInfo:
+          anyOf:
+            - $ref: "#/components/schemas/VideoDetailsSummary"
+            - type: "null"
+          nullable: true
+        audioInfo:
+          anyOf:
+            - $ref: "#/components/schemas/AudioDetailsSummary"
+            - type: "null"
+          nullable: true
+    FolderDetailsResponse:
+      type: object
+      required:
+        - folderId
+        - rootId
+        - parentId
+        - name
+        - status
+        - mtime
+        - createdAt
+        - icon
+        - color
+        - relativePath
+        - fullPath
+        - directFileCount
+        - directMediaCount
+        - directSubfolderCount
+        - recursiveFileCount
+        - recursiveMediaCount
+        - recursiveSubfolderCount
+        - directSizeBytes
+        - totalSizeBytes
+        - coverFileId
+        - metadata
+      properties:
+        folderId:
+          type: integer
+        rootId:
+          type: integer
+        parentId:
+          type: integer
+          nullable: true
+        name:
+          type: string
+        status:
+          type: string
+        mtime:
+          type: integer
+          nullable: true
+        createdAt:
+          type: integer
+          nullable: true
+        icon:
+          type: string
+          nullable: true
+        color:
+          type: string
+          nullable: true
+        relativePath:
+          type: string
+        fullPath:
+          type: string
+        directFileCount:
+          type: integer
+          minimum: 0
+        directMediaCount:
+          type: integer
+          minimum: 0
+        directSubfolderCount:
+          type: integer
+          minimum: 0
+        recursiveFileCount:
+          type: integer
+          minimum: 0
+        recursiveMediaCount:
+          type: integer
+          minimum: 0
+        recursiveSubfolderCount:
+          type: integer
+          minimum: 0
+        directSizeBytes:
+          type: integer
+          minimum: 0
+        totalSizeBytes:
+          type: integer
+          minimum: 0
+        coverFileId:
+          type: integer
+          nullable: true
+        metadata:
+          $ref: "#/components/schemas/FolderMetadataRecord"
+    FolderTagsResponse:
+      type: object
+      required: [folderId, tagIds]
+      properties:
+        folderId:
+          type: integer
+        tagIds:
+          type: array
+          items:
+            type: integer
+            minimum: 1
     UpdateFolderAppearanceRequest:
       type: object
       additionalProperties: false
@@ -5570,6 +6552,10 @@ components:
           items:
             type: integer
             minimum: 1
+        links:
+          type: array
+          items:
+            $ref: "#/components/schemas/MediaLinkRecord"
     ThumbnailAsset:
       type: object
       required: [width, height, byteSize]
@@ -5617,6 +6603,14 @@ components:
           nullable: true
           minimum: 1
         height:
+          type: integer
+          nullable: true
+          minimum: 1
+        sourceWidth:
+          type: integer
+          nullable: true
+          minimum: 1
+        sourceHeight:
           type: integer
           nullable: true
           minimum: 1
@@ -5813,6 +6807,8 @@ components:
         color:
           type: string
           nullable: true
+        usageCount:
+          type: integer
     TagListResponse:
       type: object
       required: [items]
@@ -5836,6 +6832,18 @@ components:
       properties:
         deleted:
           type: boolean
+    MediaLinkRecord:
+      type: object
+      additionalProperties: false
+      required: [url]
+      properties:
+        url:
+          type: string
+          maxLength: 2048
+        label:
+          type: string
+          nullable: true
+          maxLength: 120
     UserMetadataRecord:
       type: object
       required: [fileId, rating, favorite, note, tagIds, updatedAt]
@@ -5857,6 +6865,10 @@ components:
           items:
             type: integer
             minimum: 1
+        links:
+          type: array
+          items:
+            $ref: "#/components/schemas/MediaLinkRecord"
         updatedAt:
           type: integer
     UserMetadataUpdate:
@@ -5872,6 +6884,12 @@ components:
         note:
           type: string
           nullable: true
+        links:
+          type: array
+          nullable: true
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/MediaLinkRecord"
     FileTagsResponse:
       type: object
       required: [fileId, tagIds]
@@ -6027,7 +7045,7 @@ components:
           type: boolean
     PluginCapability:
       type: string
-      enum: [sync-provider.v1, file-decoder.v1, image-viewer.v1, todo-notes.v1, notebook.v1, infinite-desktop.v1]
+      enum: [sync-provider.v1, file-decoder.v1, image-viewer.v1, todo-notes.v1, notebook.v1, infinite-desktop.v1, manga-translator.v1]
     PluginRuntimeState:
       type: string
       enum: [disabled, stopping, permission-required, starting, ready, degraded, crashed-backoff, incompatible, configuration-required]
@@ -6368,3 +7386,398 @@ components:
         index:
           type: integer
           minimum: 0
+    MangaTranslatorBackend:
+      type: string
+      enum: [vision-llm, local-onnx, external-server]
+    MangaTranslatorExternalServerKind:
+      type: string
+      enum: [manga-translator-ui, koharu]
+    MangaTranslatorConfig:
+      type: object
+      required:
+        - backend
+        - sourceLanguage
+        - targetLanguage
+        - apiBaseUrl
+        - apiModel
+        - hasApiKey
+        - externalServerUrl
+        - externalServerKind
+        - huggingfaceMirror
+        - useGpu
+        - useInpainting
+        - autoLookahead
+        - folderConcurrency
+        - fontScale
+        - customPrompt
+      properties:
+        backend: { $ref: "#/components/schemas/MangaTranslatorBackend" }
+        sourceLanguage: { type: string }
+        targetLanguage: { type: string }
+        apiBaseUrl: { type: string }
+        apiModel: { type: string }
+        hasApiKey: { type: boolean }
+        externalServerUrl: { type: string }
+        externalServerKind: { $ref: "#/components/schemas/MangaTranslatorExternalServerKind" }
+        huggingfaceMirror: { type: string }
+        useGpu: { type: boolean }
+        useInpainting: { type: boolean }
+        autoLookahead: { type: integer, minimum: 0, maximum: 6 }
+        folderConcurrency: { type: integer, minimum: 1, maximum: 4 }
+        fontScale: { type: number, minimum: 0.6, maximum: 1.8 }
+        customPrompt: { type: string }
+    UpdateMangaTranslatorConfigRequest:
+      type: object
+      properties:
+        backend: { $ref: "#/components/schemas/MangaTranslatorBackend" }
+        sourceLanguage: { type: string }
+        targetLanguage: { type: string }
+        apiBaseUrl: { type: string }
+        apiModel: { type: string }
+        apiKey: { type: string, nullable: true }
+        externalServerUrl: { type: string }
+        externalServerKind: { $ref: "#/components/schemas/MangaTranslatorExternalServerKind" }
+        huggingfaceMirror: { type: string }
+        useGpu: { type: boolean }
+        useInpainting: { type: boolean }
+        autoLookahead: { type: integer, minimum: 0, maximum: 6 }
+        folderConcurrency: { type: integer, minimum: 1, maximum: 4 }
+        fontScale: { type: number, minimum: 0.6, maximum: 1.8 }
+        customPrompt: { type: string }
+    MangaTranslatorModelState:
+      type: string
+      enum: [not_downloaded, downloading, ready, error]
+    MangaTranslatorModelStatus:
+      type: object
+      required:
+        - id
+        - name
+        - description
+        - requiredForLocal
+        - state
+        - sizeBytes
+        - downloadedBytes
+        - totalBytes
+        - error
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        requiredForLocal: { type: boolean }
+        state: { $ref: "#/components/schemas/MangaTranslatorModelState" }
+        sizeBytes: { type: integer, minimum: 0 }
+        downloadedBytes: { type: integer, minimum: 0 }
+        totalBytes: { type: integer, minimum: 0 }
+        error: { type: string, nullable: true }
+    MangaTranslatorModelListResponse:
+      type: object
+      required: [modelsDir, items]
+      properties:
+        modelsDir: { type: string }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/MangaTranslatorModelStatus" }
+    MangaTextBlock:
+      type: object
+      required:
+        - x
+        - y
+        - w
+        - h
+        - sourceText
+        - translatedText
+        - vertical
+        - backgroundColor
+        - textColor
+        - fontSizeRatio
+      properties:
+        x: { type: number }
+        y: { type: number }
+        w: { type: number }
+        h: { type: number }
+        sourceText: { type: string }
+        translatedText: { type: string }
+        vertical: { type: boolean }
+        backgroundColor: { type: string }
+        textColor: { type: string }
+        fontSizeRatio: { type: number }
+    MangaPageTranslation:
+      type: object
+      required:
+        - fileId
+        - translationKey
+        - backend
+        - sourceLanguage
+        - targetLanguage
+        - imageWidth
+        - imageHeight
+        - inpaintedDataUrl
+        - blocks
+        - elapsedMs
+        - cached
+        - createdAtMs
+      properties:
+        fileId: { type: integer, minimum: 1 }
+        translationKey: { type: string }
+        backend: { $ref: "#/components/schemas/MangaTranslatorBackend" }
+        sourceLanguage: { type: string }
+        targetLanguage: { type: string }
+        imageWidth: { type: integer, minimum: 1 }
+        imageHeight: { type: integer, minimum: 1 }
+        inpaintedDataUrl: { type: string, nullable: true }
+        blocks:
+          type: array
+          items: { $ref: "#/components/schemas/MangaTextBlock" }
+        elapsedMs: { type: integer, minimum: 0 }
+        cached: { type: boolean }
+        createdAtMs: { type: integer, minimum: 0 }
+    MangaPageTranslationLookup:
+      type: object
+      required: [cached, translation]
+      properties:
+        cached: { type: boolean }
+        translation:
+          anyOf:
+            - $ref: "#/components/schemas/MangaPageTranslation"
+            - type: "null"
+    TranslateMangaPageRequest:
+      type: object
+      properties:
+        force: { type: boolean }
+        priority:
+          type: string
+          enum: [interactive, prefetch]
+    MangaFolderJobState:
+      type: string
+      enum: [idle, running, completed, cancelled, failed]
+    StartMangaFolderJobRequest:
+      type: object
+      properties:
+        folderId: { type: integer, minimum: 1, nullable: true }
+        rootId: { type: integer, minimum: 1, nullable: true }
+        includeDescendants: { type: boolean }
+        fileIds:
+          type: array
+          items: { type: integer, minimum: 1 }
+        force: { type: boolean }
+    MangaFolderJobStatus:
+      type: object
+      required:
+        - jobId
+        - state
+        - total
+        - completed
+        - skipped
+        - failed
+        - currentFileId
+        - currentFileName
+        - lastError
+        - startedAtMs
+        - updatedAtMs
+      properties:
+        jobId: { type: string, nullable: true }
+        state: { $ref: "#/components/schemas/MangaFolderJobState" }
+        total: { type: integer, minimum: 0 }
+        completed: { type: integer, minimum: 0 }
+        skipped: { type: integer, minimum: 0 }
+        failed: { type: integer, minimum: 0 }
+        currentFileId: { type: integer, minimum: 1, nullable: true }
+        currentFileName: { type: string, nullable: true }
+        lastError: { type: string, nullable: true }
+        startedAtMs: { type: integer, minimum: 0, nullable: true }
+        updatedAtMs: { type: integer, minimum: 0 }
+    MangaTranslatorCacheClearResponse:
+      type: object
+      required: [deletedEntries, freedBytes]
+      properties:
+        deletedEntries: { type: integer, minimum: 0 }
+        freedBytes: { type: integer, minimum: 0 }
+    DatabaseHealthStats:
+      type: object
+      required:
+        - path
+        - fileBytes
+        - walBytes
+        - shmBytes
+        - pageSize
+        - pageCount
+        - freelistPages
+        - reclaimableBytes
+        - cacheBlobBytes
+        - estimatedCoreBytes
+        - journalMode
+        - integrityOk
+      properties:
+        path: { type: string }
+        fileBytes: { type: integer, minimum: 0 }
+        walBytes: { type: integer, minimum: 0 }
+        shmBytes: { type: integer, minimum: 0 }
+        pageSize: { type: integer, minimum: 0 }
+        pageCount: { type: integer, minimum: 0 }
+        freelistPages: { type: integer, minimum: 0 }
+        reclaimableBytes: { type: integer, minimum: 0 }
+        cacheBlobBytes: { type: integer, minimum: 0 }
+        estimatedCoreBytes: { type: integer, minimum: 0 }
+        journalMode: { type: string }
+        integrityOk: { type: boolean }
+    DatabaseStatusResponse:
+      type: object
+      required: [activeLibraryUuid, activeLibraryName, activeLibrary, host]
+      properties:
+        activeLibraryUuid: { type: string, nullable: true }
+        activeLibraryName: { type: string, nullable: true }
+        activeLibrary:
+          anyOf:
+            - $ref: "#/components/schemas/DatabaseHealthStats"
+            - type: "null"
+        host:
+          anyOf:
+            - $ref: "#/components/schemas/DatabaseHealthStats"
+            - type: "null"
+    OptimizeDatabaseRequest:
+      type: object
+      properties:
+        reclaimSpace: { type: boolean }
+    DatabaseOptimizeResult:
+      type: object
+      required: [before, after, reclaimedBytes, durationMs, reclaimSpace, integrityOk]
+      properties:
+        before: { $ref: "#/components/schemas/DatabaseHealthStats" }
+        after: { $ref: "#/components/schemas/DatabaseHealthStats" }
+        reclaimedBytes: { type: integer, minimum: 0 }
+        durationMs: { type: integer, minimum: 0 }
+        reclaimSpace: { type: boolean }
+        integrityOk: { type: boolean }
+    DatabaseOptimizeAllResponse:
+      type: object
+      required: [activeLibrary, host]
+      properties:
+        activeLibrary:
+          anyOf:
+            - $ref: "#/components/schemas/DatabaseOptimizeResult"
+            - type: "null"
+        host:
+          anyOf:
+            - $ref: "#/components/schemas/DatabaseOptimizeResult"
+            - type: "null"
+    BackupScope:
+      type: string
+      enum: [all, active]
+    BackupTriggerKind:
+      type: string
+      enum: [auto, manual, pre_restore]
+    BackupTargetKind:
+      type: string
+      enum: [library, host]
+    BackupConfigResponse:
+      type: object
+      required:
+        - enabled
+        - intervalHours
+        - maxBackupsPerLibrary
+        - backupScope
+        - includeHostRegistry
+        - customDirectory
+        - resolvedDirectory
+        - lastAutoCheckAt
+        - updatedAt
+      properties:
+        enabled: { type: boolean }
+        intervalHours: { type: integer, minimum: 1, maximum: 720 }
+        maxBackupsPerLibrary: { type: integer, minimum: 1, maximum: 60 }
+        backupScope: { $ref: "#/components/schemas/BackupScope" }
+        includeHostRegistry: { type: boolean }
+        customDirectory: { type: string, nullable: true }
+        resolvedDirectory: { type: string }
+        lastAutoCheckAt: { type: integer, nullable: true }
+        updatedAt: { type: integer }
+    BackupConfigPatch:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        intervalHours: { type: integer, minimum: 1, maximum: 720 }
+        maxBackupsPerLibrary: { type: integer, minimum: 1, maximum: 60 }
+        backupScope: { $ref: "#/components/schemas/BackupScope" }
+        includeHostRegistry: { type: boolean }
+        customDirectory: { type: string, nullable: true }
+    BackupRecord:
+      type: object
+      required:
+        - backupId
+        - targetKind
+        - libraryUuid
+        - libraryName
+        - triggerKind
+        - filePath
+        - fileName
+        - sizeBytes
+        - sourceSizeBytes
+        - coreTableCount
+        - coreRowCount
+        - sha256
+        - createdAt
+        - fileExists
+      properties:
+        backupId: { type: string }
+        targetKind: { $ref: "#/components/schemas/BackupTargetKind" }
+        libraryUuid: { type: string, nullable: true }
+        libraryName: { type: string }
+        triggerKind: { $ref: "#/components/schemas/BackupTriggerKind" }
+        filePath: { type: string }
+        fileName: { type: string }
+        sizeBytes: { type: integer, minimum: 0 }
+        sourceSizeBytes: { type: integer, minimum: 0 }
+        coreTableCount: { type: integer, minimum: 0 }
+        coreRowCount: { type: integer, minimum: 0 }
+        sha256: { type: string }
+        createdAt: { type: integer }
+        fileExists: { type: boolean }
+    BackupListResponse:
+      type: object
+      required: [items, resolvedDirectory]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/BackupRecord" }
+        resolvedDirectory: { type: string }
+    RunBackupRequest:
+      type: object
+      properties:
+        scope: { $ref: "#/components/schemas/BackupScope" }
+        includeHostRegistry: { type: boolean }
+    CoreBackupRunResult:
+      type: object
+      required: [created, prunedCount, directory, errors]
+      properties:
+        created:
+          type: array
+          items: { $ref: "#/components/schemas/BackupRecord" }
+        prunedCount: { type: integer, minimum: 0 }
+        directory: { type: string }
+        errors:
+          type: array
+          items: { type: string }
+    DeleteBackupResponse:
+      type: object
+      required: [deleted]
+      properties:
+        deleted: { type: boolean }
+    CoreBackupRestoreResult:
+      type: object
+      required:
+        - restoredBackupId
+        - libraryUuid
+        - libraryName
+        - preRestoreBackup
+        - reactivated
+        - contextRevision
+      properties:
+        restoredBackupId: { type: string }
+        libraryUuid: { type: string }
+        libraryName: { type: string }
+        preRestoreBackup:
+          anyOf:
+            - $ref: "#/components/schemas/BackupRecord"
+            - type: "null"
+        reactivated: { type: boolean }
+        contextRevision: { type: integer, minimum: 0 }

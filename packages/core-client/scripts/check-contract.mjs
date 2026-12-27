@@ -274,7 +274,13 @@ for (const name of [
   "RootRecord",
   "RootListResponse",
   "FolderRecord",
+  "FolderMetadataRecord",
+  "FolderDetailsResponse",
+  "FolderTagsResponse",
   "FolderListResponse",
+  "VideoDetailsSummary",
+  "AudioDetailsSummary",
+  "MediaDetailsResponse",
   "MediaRecord",
   "MediaPositionResponse",
   "MediaListResponse",
@@ -300,6 +306,7 @@ for (const name of [
   "TagListResponse",
   "CreateTagRequest",
   "DeleteTagResponse",
+  "MediaLinkRecord",
   "UserMetadataRecord",
   "UserMetadataUpdate",
   "FileTagsResponse",
@@ -472,10 +479,32 @@ assertInterfaceMatchesSchema("InteractiveFolderScanTaskRequest");
 assertInterfaceMatchesSchema("ThumbnailPriorityScopeSyncRequest");
 assertInterfaceMatchesSchema("RootRecord");
 assertInterfaceMatchesSchema("FolderRecord");
-for (const name of ["DirectorySortRule", "DirectorySortSource", "DirectorySortState", "DirectorySortMutationResult"]) {
+assertInterfaceMatchesSchema("FolderMetadataRecord");
+assertInterfaceMatchesSchema("FolderDetailsResponse");
+assertInterfaceMatchesSchema("VideoDetailsSummary");
+assertInterfaceMatchesSchema("AudioDetailsSummary");
+assertInterfaceMatchesSchema("MediaDetailsResponse");
+assertInterfaceMatchesSchema("FolderTagsResponse");
+assertOperationRoute("getFolderDetails", "get", "/folders/{folderId}/details");
+assertExactOperationParameters("getFolderDetails", ["folderId"]);
+assertOperationRoute("getMediaDetails", "get", "/media/{fileId}/details");
+assertExactOperationParameters("getMediaDetails", ["fileId"]);
+assertOperationRoute("getFolderMetadata", "get", "/folders/{folderId}/metadata");
+assertExactOperationParameters("getFolderMetadata", ["folderId"]);
+assertOperationRoute("updateFolderMetadata", "put", "/folders/{folderId}/metadata");
+assertOperationRequestSchema("updateFolderMetadata", "UserMetadataUpdate");
+assertExactOperationParameters("updateFolderMetadata", ["folderId", "contextRevision"]);
+assertOperationRoute("setFolderTags", "put", "/folders/{folderId}/tags");
+assertOperationRequestSchema("setFolderTags", "SetFileTagsRequest");
+assertExactOperationParameters("setFolderTags", ["folderId", "contextRevision"]);
+for (const name of ["DirectorySortRule", "DirectorySortSource", "DirectorySortState", "DirectorySortMutationResult", "ReorderFolderChildrenRequest"]) {
   assertInterfaceMatchesSchema(name);
 }
 assertEnumMatchesGeneratedType("DirectorySortOrder");
+assertEnumMatchesGeneratedType("FolderReorderPlacement");
+assertOperationRoute("reorderFolderChildren", "post", "/folders/{folderId}/children/reorder");
+assertOperationRequestSchema("reorderFolderChildren", "ReorderFolderChildrenRequest");
+assertExactOperationParameters("reorderFolderChildren", ["folderId", "contextRevision"]);
 for (const kind of ["Root", "Folder"]) {
   const id = `${kind.toLowerCase()}Id`;
   const route = `/${kind.toLowerCase()}s/{${id}}/sort`;
@@ -492,6 +521,9 @@ assertInterfaceMatchesSchema("MediaRecord");
 assertInterfaceMatchesSchema("PlaybackSession");
 assertInterfaceMatchesSchema("PlaybackCompatibility");
 assertInterfaceMatchesSchema("TextPreviewResponse");
+assertInterfaceMatchesSchema("SaveTextPreviewRequest");
+assertInterfaceMatchesSchema("SaveTextPreviewResponse");
+assertInterfaceMatchesSchema("TransformImageRequest");
 assertInterfaceMatchesSchema("CreateWebLinkRequest");
 assertInterfaceMatchesSchema("WebLinkCreated");
 assertOperationRoute("createWebLink", "post", "/folders/{folderId}/web-links");
@@ -500,6 +532,12 @@ assertExactOperationParameters("createWebLink", ["folderId", "contextRevision"])
 assertOperationRoute("setCustomThumbnail", "put", "/media/{fileId}/custom-thumbnail");
 assertOperationRoute("resetCustomThumbnail", "delete", "/media/{fileId}/custom-thumbnail");
 assertOperationRoute("getTextPreview", "get", "/media/{fileId}/text-preview");
+assertOperationRoute("saveTextPreview", "put", "/media/{fileId}/text-preview");
+assertOperationRequestSchema("saveTextPreview", "SaveTextPreviewRequest");
+assertExactOperationParameters("saveTextPreview", ["fileId", "contextRevision"]);
+assertOperationRoute("transformImage", "post", "/media/{fileId}/image-transform");
+assertOperationRequestSchema("transformImage", "TransformImageRequest");
+assertExactOperationParameters("transformImage", ["fileId", "contextRevision"]);
 assertOperationRoute("getPlaybackCompatibility", "get", "/playback-sessions/{sessionId}/compatibility");
 assertOperationRoute("getPlaybackSegment", "get", "/playback-sessions/{sessionId}/segments/{index}");
 assertExactOperationParameters("getPlaybackSegment", ["sessionId", "index", "profile"]);
@@ -517,7 +555,9 @@ assertInterfaceMatchesSchema("NotificationOutboxAckResponse");
 assertInterfaceMatchesSchema("TagRecord");
 assertInterfaceMatchesSchema("CreateTagRequest");
 assertInterfaceMatchesSchema("DeleteTagResponse");
+assertInterfaceMatchesSchema("MediaLinkRecord");
 assertInterfaceMatchesSchema("UserMetadataRecord");
+assertInterfaceMatchesSchema("UserMetadataUpdate");
 assertInterfaceMatchesSchema("FileTagsResponse");
 assertInterfaceMatchesSchema("AddFileTagRequest");
 assertInterfaceMatchesSchema("SetFileTagsRequest");
@@ -550,6 +590,45 @@ assertOperationRoute("applySharedPluginRecordBatch", "post", "/plugin-data/{plug
 assertOperationRequestSchema("applySharedPluginRecordBatch", "PluginRecordBatchRequest");
 for (const name of ["ImageViewerFormats", "ImageViewerFolderEntry", "ImageViewerFolder", "ImageViewerExif", "ImageViewerMetadata"]) {
   assertInterfaceMatchesSchema(name);
+}
+assertOperationParameters("getImageViewerFolder", ["path", "recursive"]);
+for (const name of [
+  "MangaTranslatorBackend",
+  "MangaTranslatorExternalServerKind",
+  "MangaTranslatorModelState",
+  "MangaFolderJobState"
+]) {
+  assertEnumMatchesGeneratedType(name);
+}
+for (const name of [
+  "MangaTranslatorConfig",
+  "UpdateMangaTranslatorConfigRequest",
+  "MangaTranslatorModelStatus",
+  "MangaTranslatorModelListResponse",
+  "MangaTextBlock",
+  "MangaPageTranslation",
+  "MangaPageTranslationLookup",
+  "TranslateMangaPageRequest",
+  "StartMangaFolderJobRequest",
+  "MangaFolderJobStatus",
+  "MangaTranslatorCacheClearResponse"
+]) {
+  assertInterfaceMatchesSchema(name);
+}
+for (const [operationId, method, route] of [
+  ["getMangaTranslatorConfig", "get", "/manga-translator/config"],
+  ["updateMangaTranslatorConfig", "put", "/manga-translator/config"],
+  ["listMangaTranslatorModels", "get", "/manga-translator/models"],
+  ["downloadMangaTranslatorModel", "post", "/manga-translator/models/{modelId}/download"],
+  ["deleteMangaTranslatorModel", "delete", "/manga-translator/models/{modelId}"],
+  ["getMangaPageTranslation", "get", "/manga-translator/pages/{fileId}"],
+  ["translateMangaPage", "post", "/manga-translator/pages/{fileId}/translate"],
+  ["startMangaFolderJob", "post", "/manga-translator/folder-jobs"],
+  ["getMangaFolderJob", "get", "/manga-translator/folder-jobs/current"],
+  ["cancelMangaFolderJob", "delete", "/manga-translator/folder-jobs/current"],
+  ["clearMangaTranslatorCache", "delete", "/manga-translator/cache"]
+]) {
+  assertOperationRoute(operationId, method, route);
 }
 assertOperationRoute("getPluginViewDocument", "get", "/plugins/{pluginId}/views/{viewId}");
 assertInterfaceMatchesSchema("PluginDiscoveryError");
@@ -755,10 +834,16 @@ for (const method of [
   "syncThumbnailPriorityScope",
   "listFolderChildren",
   "listFolderAncestors",
+  "getFolderDetails",
+  "getFolderMetadata",
+  "updateFolderMetadata",
+  "setFolderTags",
   "getBrowseStatus",
   "listMedia",
   "getMedia",
+  "getMediaDetails",
   "getMediaPosition",
+  "transformImage",
   "getThumbnail",
   "getThumbnailStates",
   "getThumbnailBlob",
@@ -771,6 +856,17 @@ for (const method of [
   "getImageViewerImage",
   "getImageViewerThumbnail",
   "getImageViewerMetadata",
+  "getMangaTranslatorConfig",
+  "updateMangaTranslatorConfig",
+  "listMangaTranslatorModels",
+  "downloadMangaTranslatorModel",
+  "deleteMangaTranslatorModel",
+  "getMangaPageTranslation",
+  "translateMangaPage",
+  "startMangaFolderJob",
+  "getMangaFolderJob",
+  "cancelMangaFolderJob",
+  "clearMangaTranslatorCache",
   "listPluginRecords",
   "publishPluginNotification",
   "getPluginRecord",

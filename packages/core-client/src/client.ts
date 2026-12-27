@@ -1,9 +1,32 @@
 import type {
   AcceptedRootResponse,
+  BackupConfigPatch,
+  BackupConfigResponse,
+  BackupListResponse,
+  CoreBackupRestoreResult,
+  CoreBackupRunResult,
+  DatabaseOptimizeAllResponse,
+  DatabaseStatusResponse,
+  DeleteBackupResponse,
+  OptimizeDatabaseRequest,
+  RunBackupRequest,
   ImageViewerFolder,
   ImageViewerFormats,
   ImageViewerMetadata,
+  MangaFolderJobStatus,
+  MangaPageTranslation,
+  MangaPageTranslationLookup,
+  MangaTranslatorCacheClearResponse,
+  MangaTranslatorConfig,
+  MangaTranslatorModelListResponse,
+  MangaTranslatorModelStatus,
+  StartMangaFolderJobRequest,
+  TranslateMangaPageRequest,
+  UpdateMangaTranslatorConfigRequest,
   TextPreviewResponse,
+  SaveTextPreviewRequest,
+  SaveTextPreviewResponse,
+  TransformImageRequest,
   PlaybackCompatibility,
   PlaybackSession,
   AddFileTagRequest,
@@ -34,8 +57,12 @@ import type {
   DirectorySortRule,
   DirectorySortState,
   DirectorySortMutationResult,
+  ReorderFolderChildrenRequest,
   FolderChildrenPage,
+  FolderDetailsResponse,
+  FolderMetadataRecord,
   FolderRecord,
+  FolderTagsResponse,
   UpdateFolderAppearanceRequest,
   InteractiveFolderScanTaskRequest,
   LibraryListResponse,
@@ -47,6 +74,7 @@ import type {
   ListFolderChildrenParams,
   BrowseStatus,
   ListMediaParams,
+  MediaDetailsResponse,
   MediaRecord,
   MediaPositionResponse,
   MoveRequest,
@@ -132,6 +160,11 @@ export interface PreviewResource {
   blob: Blob;
   /** original | preview_2048 | preview_3072 | preview_native */
   tier: string;
+}
+
+export interface ImageViewerFolderOptions extends CoreRequestOptions {
+  /** Include supported images from subdirectories iteratively up to the folder cap. */
+  recursive?: boolean;
 }
 
 export interface ImageViewerImageOptions extends BlobRequestOptions {
@@ -493,6 +526,56 @@ export function createCoreClient(config: CoreClientConfig) {
   }
 
   return {
+    getDatabaseStatus: (options: CoreRequestOptions = {}) =>
+      request<DatabaseStatusResponse>("/database/status", {
+        requestPriority: options.requestPriority ?? "navigation",
+        signal: options.signal
+      }),
+    optimizeDatabases: (body: OptimizeDatabaseRequest = {}, options: CoreRequestOptions = {}) =>
+      request<DatabaseOptimizeAllResponse>("/database/optimize", {
+        method: "POST",
+        requestPriority: options.requestPriority ?? "interactive",
+        body: JSON.stringify(body),
+        signal: options.signal
+      }),
+    getBackupConfig: (options: CoreRequestOptions = {}) =>
+      request<BackupConfigResponse>("/backups/config", {
+        requestPriority: options.requestPriority ?? "navigation",
+        signal: options.signal
+      }),
+    updateBackupConfig: (body: BackupConfigPatch, options: CoreRequestOptions = {}) =>
+      request<BackupConfigResponse>("/backups/config", {
+        method: "PUT",
+        requestPriority: options.requestPriority ?? "interactive",
+        body: JSON.stringify(body),
+        signal: options.signal
+      }),
+    listBackups: (libraryUuid?: string, options: CoreRequestOptions = {}) => {
+      const qs = libraryUuid ? `?libraryUuid=${encodeURIComponent(libraryUuid)}` : "";
+      return request<BackupListResponse>(`/backups${qs}`, {
+        requestPriority: options.requestPriority ?? "navigation",
+        signal: options.signal
+      });
+    },
+    runBackups: (body: RunBackupRequest = {}, options: CoreRequestOptions = {}) =>
+      request<CoreBackupRunResult>("/backups/run", {
+        method: "POST",
+        requestPriority: options.requestPriority ?? "interactive",
+        body: JSON.stringify(body),
+        signal: options.signal
+      }),
+    deleteBackup: (backupId: string, options: CoreRequestOptions = {}) =>
+      request<DeleteBackupResponse>(`/backups/${encodeURIComponent(backupId)}`, {
+        method: "DELETE",
+        requestPriority: options.requestPriority ?? "interactive",
+        signal: options.signal
+      }),
+    restoreBackup: (backupId: string, options: CoreRequestOptions = {}) =>
+      request<CoreBackupRestoreResult>(`/backups/${encodeURIComponent(backupId)}/restore`, {
+        method: "POST",
+        requestPriority: options.requestPriority ?? "interactive",
+        signal: options.signal
+      }),
     listLibraries: (options: CoreRequestOptions = {}) =>
       request<LibraryListResponse>("/libraries", {
         requestPriority: options.requestPriority ?? "navigation",
@@ -755,6 +838,18 @@ export function createCoreClient(config: CoreClientConfig) {
         method: "DELETE", headers: { "X-Mangoo-Context-Revision": String(options.contextRevision) },
         requestPriority: options.requestPriority ?? "interactive", signal: options.signal
       }),
+    reorderFolderChildren: (
+      folderId: number,
+      input: ReorderFolderChildrenRequest,
+      options: CoreRequestOptions & { contextRevision: number }
+    ) =>
+      request<DirectorySortMutationResult>(`/folders/${folderId}/children/reorder`, {
+        method: "POST",
+        body: JSON.stringify(input),
+        headers: { "X-Mangoo-Context-Revision": String(options.contextRevision) },
+        requestPriority: options.requestPriority ?? "interactive",
+        signal: options.signal
+      }),
     updateFolderAppearance: (
       folderId: number,
       input: UpdateFolderAppearanceRequest,
@@ -780,6 +875,46 @@ export function createCoreClient(config: CoreClientConfig) {
         requestPriority: options.requestPriority ?? "navigation",
         signal: options.signal
       }),
+    getFolderDetails: (folderId: number, signal?: AbortSignal) =>
+      request<FolderDetailsResponse>(`/folders/${folderId}/details`, {
+        requestPriority: "metadata",
+        signal
+      }),
+    getFolderMetadata: (folderId: number, signal?: AbortSignal) =>
+      request<FolderMetadataRecord>(`/folders/${folderId}/metadata`, {
+        requestPriority: "metadata",
+        signal
+      }),
+    updateFolderMetadata: (
+      folderId: number,
+      input: UserMetadataUpdate,
+      options: CoreRequestOptions & { contextRevision?: number } = {}
+    ) =>
+      request<FolderMetadataRecord>(`/folders/${folderId}/metadata`, {
+        method: "PUT",
+        requestPriority: options.requestPriority ?? "interactive",
+        headers:
+          options.contextRevision === undefined
+            ? undefined
+            : { "x-mangoo-context-revision": String(options.contextRevision) },
+        body: JSON.stringify(input),
+        signal: options.signal
+      }),
+    setFolderTags: (
+      folderId: number,
+      tagIds: number[],
+      options: CoreRequestOptions & { contextRevision?: number } = {}
+    ) =>
+      request<FolderTagsResponse>(`/folders/${folderId}/tags`, {
+        method: "PUT",
+        requestPriority: options.requestPriority ?? "interactive",
+        headers:
+          options.contextRevision === undefined
+            ? undefined
+            : { "x-mangoo-context-revision": String(options.contextRevision) },
+        body: JSON.stringify({ tagIds } satisfies SetFileTagsRequest),
+        signal: options.signal
+      }),
     getBrowseStatus: (
       params: { rootId: number; folderId?: number; includeDescendants?: boolean },
       options: CoreRequestOptions = {}
@@ -796,6 +931,11 @@ export function createCoreClient(config: CoreClientConfig) {
       request<MediaRecord>(`/media/${fileId}`, {
         requestPriority: options.requestPriority ?? "interactive",
         signal: options.signal
+      }),
+    getMediaDetails: (fileId: number, signal?: AbortSignal) =>
+      request<MediaDetailsResponse>(`/media/${fileId}/details`, {
+        requestPriority: "metadata",
+        signal
       }),
     getMediaPosition: (
       fileId: number,
@@ -894,6 +1034,35 @@ export function createCoreClient(config: CoreClientConfig) {
     getTextPreview: (fileId: number, options: CoreRequestOptions = {}) =>
       request<TextPreviewResponse>(`/media/${fileId}/text-preview`, {
         ...options, requestPriority: options.requestPriority ?? "interactive"
+      }),
+    saveTextPreview: (
+      fileId: number,
+      body: SaveTextPreviewRequest,
+      options: CoreRequestOptions & { contextRevision: number }
+    ) =>
+      request<SaveTextPreviewResponse>(`/media/${fileId}/text-preview`, {
+        method: "PUT",
+        signal: options.signal,
+        headers: {
+          "x-mangoo-context-revision": String(options.contextRevision)
+        },
+        body: JSON.stringify(body),
+        requestPriority: options.requestPriority ?? "interactive"
+      }),
+    transformImage: (
+      fileId: number,
+      input: TransformImageRequest,
+      options: CoreRequestOptions & { contextRevision?: number } = {}
+    ) =>
+      request<MediaRecord>(`/media/${fileId}/image-transform`, {
+        method: "POST",
+        signal: options.signal,
+        headers:
+          options.contextRevision === undefined
+            ? undefined
+            : { "x-mangoo-context-revision": String(options.contextRevision) },
+        body: JSON.stringify(input),
+        requestPriority: options.requestPriority ?? "interactive"
       }),
     getPreviewBlob: (fileId: number, options: BlobRequestOptions = {}) =>
       fetchBlob(`/media/${fileId}/preview${query({ v: options.version })}`, {
@@ -1003,11 +1172,14 @@ export function createCoreClient(config: CoreClientConfig) {
         requestPriority: options.requestPriority ?? "metadata",
         signal: options.signal
       }),
-    getImageViewerFolder: (path: string, options: CoreRequestOptions = {}) =>
-      request<ImageViewerFolder>(`/image-viewer/folder?${new URLSearchParams({ path })}`, {
+    getImageViewerFolder: (path: string, options: ImageViewerFolderOptions = {}) => {
+      const search = new URLSearchParams({ path });
+      if (options.recursive) search.set("recursive", "true");
+      return request<ImageViewerFolder>(`/image-viewer/folder?${search}`, {
         requestPriority: options.requestPriority ?? "navigation",
         signal: options.signal
-      }),
+      });
+    },
     getImageViewerImage: (path: string, options: ImageViewerImageOptions = {}) => {
       const search = new URLSearchParams({ path });
       if (options.viewportLongPx && options.viewportLongPx > 0) search.set("viewportLongPx", String(Math.round(options.viewportLongPx)));
@@ -1026,6 +1198,88 @@ export function createCoreClient(config: CoreClientConfig) {
     getImageViewerMetadata: (path: string, options: CoreRequestOptions = {}) =>
       request<ImageViewerMetadata>(`/image-viewer/metadata?${new URLSearchParams({ path })}`, {
         requestPriority: options.requestPriority ?? "metadata",
+        signal: options.signal
+      }),
+    getMangaTranslatorConfig: (options: CoreRequestOptions = {}) =>
+      request<MangaTranslatorConfig>("/manga-translator/config", {
+        requestPriority: options.requestPriority ?? "metadata",
+        signal: options.signal
+      }),
+    updateMangaTranslatorConfig: (
+      body: UpdateMangaTranslatorConfigRequest,
+      options: CoreRequestOptions = {}
+    ) =>
+      request<MangaTranslatorConfig>("/manga-translator/config", {
+        method: "PUT",
+        requestPriority: options.requestPriority ?? "interactive",
+        body: JSON.stringify(body),
+        signal: options.signal
+      }),
+    listMangaTranslatorModels: (options: CoreRequestOptions = {}) =>
+      request<MangaTranslatorModelListResponse>("/manga-translator/models", {
+        requestPriority: options.requestPriority ?? "metadata",
+        signal: options.signal
+      }),
+    downloadMangaTranslatorModel: (modelId: string, options: CoreRequestOptions = {}) =>
+      request<MangaTranslatorModelStatus>(
+        `/manga-translator/models/${encodeURIComponent(modelId)}/download`,
+        {
+          method: "POST",
+          requestPriority: options.requestPriority ?? "interactive",
+          signal: options.signal
+        }
+      ),
+    deleteMangaTranslatorModel: (modelId: string, options: CoreRequestOptions = {}) =>
+      request<MangaTranslatorModelStatus>(
+        `/manga-translator/models/${encodeURIComponent(modelId)}`,
+        {
+          method: "DELETE",
+          requestPriority: options.requestPriority ?? "interactive",
+          signal: options.signal
+        }
+      ),
+    getMangaPageTranslation: (fileId: number, options: CoreRequestOptions = {}) =>
+      request<MangaPageTranslationLookup>(`/manga-translator/pages/${fileId}`, {
+        requestPriority: options.requestPriority ?? "metadata",
+        signal: options.signal
+      }),
+    translateMangaPage: (
+      fileId: number,
+      body: TranslateMangaPageRequest = {},
+      options: CoreRequestOptions = {}
+    ) =>
+      request<MangaPageTranslation>(`/manga-translator/pages/${fileId}/translate`, {
+        method: "POST",
+        requestPriority:
+          options.requestPriority ?? (body.priority === "prefetch" ? "background" : "interactive"),
+        body: JSON.stringify(body),
+        signal: options.signal
+      }),
+    startMangaFolderJob: (
+      body: StartMangaFolderJobRequest,
+      options: CoreRequestOptions = {}
+    ) =>
+      request<MangaFolderJobStatus>("/manga-translator/folder-jobs", {
+        method: "POST",
+        requestPriority: options.requestPriority ?? "interactive",
+        body: JSON.stringify(body),
+        signal: options.signal
+      }),
+    getMangaFolderJob: (options: CoreRequestOptions = {}) =>
+      request<MangaFolderJobStatus>("/manga-translator/folder-jobs/current", {
+        requestPriority: options.requestPriority ?? "metadata",
+        signal: options.signal
+      }),
+    cancelMangaFolderJob: (options: CoreRequestOptions = {}) =>
+      request<MangaFolderJobStatus>("/manga-translator/folder-jobs/current", {
+        method: "DELETE",
+        requestPriority: options.requestPriority ?? "interactive",
+        signal: options.signal
+      }),
+    clearMangaTranslatorCache: (options: CoreRequestOptions = {}) =>
+      request<MangaTranslatorCacheClearResponse>("/manga-translator/cache", {
+        method: "DELETE",
+        requestPriority: options.requestPriority ?? "interactive",
         signal: options.signal
       }),
     getNotebookTree: (options: NoteRequestOptions) =>

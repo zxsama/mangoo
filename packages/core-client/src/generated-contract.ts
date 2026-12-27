@@ -7,6 +7,23 @@ export interface TextPreviewResponse {
   truncated: boolean;
 }
 
+export interface SaveTextPreviewRequest {
+  text: string;
+  expectedContentVersion: string;
+}
+
+export interface SaveTextPreviewResponse {
+  media: MediaRecord;
+  preview: TextPreviewResponse;
+}
+
+export interface TransformImageRequest {
+  rotation: 0 | 90 | 180 | 270;
+  flipHorizontal: boolean;
+  flipVertical: boolean;
+  expectedContentVersion?: string | null;
+}
+
 export interface PlaybackCompatibility {
   duration: number;
   hasAudio: boolean;
@@ -525,7 +542,13 @@ export interface UpdateFolderAppearanceRequest {
 /** Root and ordinary folder appearance share the same paired validation. */
 export type UpdateRootAppearanceRequest = UpdateFolderAppearanceRequest;
 
-export type DirectorySortOrder = "name_asc" | "name_desc";
+export type DirectorySortOrder = "name_asc" | "name_desc" | "manual";
+export type FolderReorderPlacement = "before" | "after";
+export interface ReorderFolderChildrenRequest {
+  movedFolderId: number;
+  anchorFolderId: number;
+  placement: FolderReorderPlacement;
+}
 export interface DirectorySortRule { order: DirectorySortOrder; recursive: boolean; }
 export interface DirectorySortSource { rootId: number; folderId: number | null; }
 export interface DirectorySortState {
@@ -553,8 +576,48 @@ export interface FolderRecord {
   name: string;
   status: string;
   hasChildren: boolean;
+  childFolderCount?: number;
   mediaCount: number;
   fileCount: number;
+}
+
+export interface FolderMetadataRecord {
+  folderId: number;
+  rating: number | null;
+  favorite: boolean;
+  note: string | null;
+  tagIds: number[];
+  links: MediaLinkRecord[];
+  updatedAt: number | null;
+}
+
+export interface FolderDetailsResponse {
+  folderId: number;
+  rootId: number;
+  parentId: number | null;
+  name: string;
+  status: string;
+  mtime: number | null;
+  createdAt: number | null;
+  icon: string | null;
+  color: string | null;
+  relativePath: string;
+  fullPath: string;
+  directFileCount: number;
+  directMediaCount: number;
+  directSubfolderCount: number;
+  recursiveFileCount: number;
+  recursiveMediaCount: number;
+  recursiveSubfolderCount: number;
+  directSizeBytes: number;
+  totalSizeBytes: number;
+  coverFileId: number | null;
+  metadata: FolderMetadataRecord;
+}
+
+export interface FolderTagsResponse {
+  folderId: number;
+  tagIds: number[];
 }
 
 export interface FilePresentation {
@@ -569,6 +632,62 @@ export interface BrowseStatus {
   fileCount: number | null;
   coveredByWatch: boolean;
   orderedInventory?: boolean;
+}
+
+export interface VideoDetailsSummary {
+  containerFormat: string | null;
+  durationSecs: number | null;
+  overallBitrateBps: number | null;
+  videoCodec: string | null;
+  videoProfile: string | null;
+  width: number | null;
+  height: number | null;
+  frameRate: number | null;
+  videoBitrateBps: number | null;
+  pixelFormat: string | null;
+  colorSpace: string | null;
+  colorTransfer: string | null;
+  colorPrimaries: string | null;
+  rotation: number | null;
+  audioCodec: string | null;
+  audioProfile: string | null;
+  audioChannels: number | null;
+  audioChannelLayout: string | null;
+  audioSampleRateHz: number | null;
+  audioBitDepth: number | null;
+  audioSampleFmt: string | null;
+  audioBitrateBps: number | null;
+  audioTrackCount: number | null;
+  audioLanguage: string | null;
+}
+
+export interface AudioDetailsSummary {
+  containerFormat: string | null;
+  durationSecs: number | null;
+  overallBitrateBps: number | null;
+  codec: string | null;
+  profile: string | null;
+  channels: number | null;
+  channelLayout: string | null;
+  sampleRateHz: number | null;
+  bitDepth: number | null;
+  sampleFmt: string | null;
+  bitrateBps: number | null;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  albumArtist: string | null;
+  year: string | null;
+  track: string | null;
+  genre: string | null;
+}
+
+export interface MediaDetailsResponse {
+  fileId: number;
+  createdAt: number | null;
+  exif: ImageViewerExif | null;
+  videoInfo?: VideoDetailsSummary | null;
+  audioInfo?: AudioDetailsSummary | null;
 }
 
 export interface MediaRecord {
@@ -595,6 +714,7 @@ export interface MediaRecord {
   favorite?: boolean;
   note?: string | null;
   tagIds?: number[];
+  links?: MediaLinkRecord[];
 }
 
 export interface MediaPositionResponse {
@@ -605,6 +725,7 @@ export interface TagRecord {
   id: number;
   name: string;
   color: string | null;
+  usageCount?: number;
 }
 
 export interface TagListResponse {
@@ -620,12 +741,18 @@ export interface DeleteTagResponse {
   deleted: boolean;
 }
 
+export interface MediaLinkRecord {
+  url: string;
+  label?: string | null;
+}
+
 export interface UserMetadataRecord {
   fileId: number;
   rating: number | null;
   favorite: boolean;
   note: string | null;
   tagIds: number[];
+  links?: MediaLinkRecord[];
   updatedAt: number;
 }
 
@@ -633,6 +760,7 @@ export interface UserMetadataUpdate {
   rating?: number | null;
   favorite?: boolean;
   note?: string | null;
+  links?: MediaLinkRecord[] | null;
 }
 
 export interface FileTagsResponse {
@@ -666,6 +794,8 @@ export interface ThumbnailResponse {
   outputFormat: "image/webp";
   width: number | null;
   height: number | null;
+  sourceWidth?: number | null;
+  sourceHeight?: number | null;
   byteSize: number | null;
   servedBy: "db_blob" | null;
   asset: ThumbnailAsset | null;
@@ -782,7 +912,7 @@ export interface ListFileOperationsParams {
   cursor?: string;
 }
 
-export type PluginCapability = "sync-provider.v1" | "file-decoder.v1" | "image-viewer.v1" | "todo-notes.v1" | "notebook.v1" | "infinite-desktop.v1";
+export type PluginCapability = "sync-provider.v1" | "file-decoder.v1" | "image-viewer.v1" | "todo-notes.v1" | "notebook.v1" | "infinite-desktop.v1" | "manga-translator.v1";
 export interface WorkspaceLeaseOpen {
   pluginId: "com.mangoo.infinite-desktop";
   requestId?: string;
@@ -1125,4 +1255,239 @@ export interface PluginHealthResponse {
 export interface PluginDiagnosticsResponse {
   generatedAt: number;
   entries: Record<string, unknown>[];
+}
+
+export type MangaTranslatorBackend = "vision-llm" | "local-onnx" | "external-server";
+export type MangaTranslatorExternalServerKind = "manga-translator-ui" | "koharu";
+export type MangaTranslatorModelState = "not_downloaded" | "downloading" | "ready" | "error";
+export type MangaFolderJobState = "idle" | "running" | "completed" | "cancelled" | "failed";
+
+export interface MangaTranslatorConfig {
+  backend: MangaTranslatorBackend;
+  sourceLanguage: string;
+  targetLanguage: string;
+  apiBaseUrl: string;
+  apiModel: string;
+  hasApiKey: boolean;
+  externalServerUrl: string;
+  externalServerKind: MangaTranslatorExternalServerKind;
+  huggingfaceMirror: string;
+  useGpu: boolean;
+  useInpainting: boolean;
+  autoLookahead: number;
+  folderConcurrency: number;
+  fontScale: number;
+  customPrompt: string;
+}
+
+export interface UpdateMangaTranslatorConfigRequest {
+  backend?: MangaTranslatorBackend;
+  sourceLanguage?: string;
+  targetLanguage?: string;
+  apiBaseUrl?: string;
+  apiModel?: string;
+  apiKey?: string | null;
+  externalServerUrl?: string;
+  externalServerKind?: MangaTranslatorExternalServerKind;
+  huggingfaceMirror?: string;
+  useGpu?: boolean;
+  useInpainting?: boolean;
+  autoLookahead?: number;
+  folderConcurrency?: number;
+  fontScale?: number;
+  customPrompt?: string;
+}
+
+export interface MangaTranslatorModelStatus {
+  id: string;
+  name: string;
+  description: string;
+  requiredForLocal: boolean;
+  state: MangaTranslatorModelState;
+  sizeBytes: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  error: string | null;
+}
+
+export interface MangaTranslatorModelListResponse {
+  modelsDir: string;
+  items: MangaTranslatorModelStatus[];
+}
+
+export interface MangaTextBlock {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  sourceText: string;
+  translatedText: string;
+  vertical: boolean;
+  backgroundColor: string;
+  textColor: string;
+  fontSizeRatio: number;
+}
+
+export interface MangaPageTranslation {
+  fileId: number;
+  translationKey: string;
+  backend: MangaTranslatorBackend;
+  sourceLanguage: string;
+  targetLanguage: string;
+  imageWidth: number;
+  imageHeight: number;
+  inpaintedDataUrl: string | null;
+  blocks: MangaTextBlock[];
+  elapsedMs: number;
+  cached: boolean;
+  createdAtMs: number;
+}
+
+export interface MangaPageTranslationLookup {
+  cached: boolean;
+  translation: MangaPageTranslation | null;
+}
+
+export interface TranslateMangaPageRequest {
+  force?: boolean;
+  priority?: "interactive" | "prefetch";
+}
+
+export interface StartMangaFolderJobRequest {
+  folderId?: number | null;
+  rootId?: number | null;
+  includeDescendants?: boolean;
+  fileIds?: number[];
+  force?: boolean;
+}
+
+export interface MangaFolderJobStatus {
+  jobId: string | null;
+  state: MangaFolderJobState;
+  total: number;
+  completed: number;
+  skipped: number;
+  failed: number;
+  currentFileId: number | null;
+  currentFileName: string | null;
+  lastError: string | null;
+  startedAtMs: number | null;
+  updatedAtMs: number;
+}
+
+export interface MangaTranslatorCacheClearResponse {
+  deletedEntries: number;
+  freedBytes: number;
+}
+
+export interface DatabaseHealthStats {
+  path: string;
+  fileBytes: number;
+  walBytes: number;
+  shmBytes: number;
+  pageSize: number;
+  pageCount: number;
+  freelistPages: number;
+  reclaimableBytes: number;
+  cacheBlobBytes: number;
+  estimatedCoreBytes: number;
+  journalMode: string;
+  integrityOk: boolean;
+}
+
+export interface DatabaseStatusResponse {
+  activeLibraryUuid: string | null;
+  activeLibraryName: string | null;
+  activeLibrary: DatabaseHealthStats | null;
+  host: DatabaseHealthStats | null;
+}
+
+export interface OptimizeDatabaseRequest {
+  reclaimSpace?: boolean;
+}
+
+export interface DatabaseOptimizeResult {
+  before: DatabaseHealthStats;
+  after: DatabaseHealthStats;
+  reclaimedBytes: number;
+  durationMs: number;
+  reclaimSpace: boolean;
+  integrityOk: boolean;
+}
+
+export interface DatabaseOptimizeAllResponse {
+  activeLibrary: DatabaseOptimizeResult | null;
+  host: DatabaseOptimizeResult | null;
+}
+
+export type BackupScope = "all" | "active";
+export type BackupTriggerKind = "auto" | "manual" | "pre_restore";
+export type BackupTargetKind = "library" | "host";
+
+export interface BackupConfigResponse {
+  enabled: boolean;
+  intervalHours: number;
+  maxBackupsPerLibrary: number;
+  backupScope: BackupScope;
+  includeHostRegistry: boolean;
+  customDirectory: string | null;
+  resolvedDirectory: string;
+  lastAutoCheckAt: number | null;
+  updatedAt: number;
+}
+
+export interface BackupConfigPatch {
+  enabled?: boolean;
+  intervalHours?: number;
+  maxBackupsPerLibrary?: number;
+  backupScope?: BackupScope;
+  includeHostRegistry?: boolean;
+  customDirectory?: string | null;
+}
+
+export interface BackupRecord {
+  backupId: string;
+  targetKind: BackupTargetKind;
+  libraryUuid: string | null;
+  libraryName: string;
+  triggerKind: BackupTriggerKind;
+  filePath: string;
+  fileName: string;
+  sizeBytes: number;
+  sourceSizeBytes: number;
+  coreTableCount: number;
+  coreRowCount: number;
+  sha256: string;
+  createdAt: number;
+  fileExists: boolean;
+}
+
+export interface BackupListResponse {
+  items: BackupRecord[];
+  resolvedDirectory: string;
+}
+
+export interface RunBackupRequest {
+  scope?: BackupScope;
+  includeHostRegistry?: boolean;
+}
+
+export interface CoreBackupRunResult {
+  created: BackupRecord[];
+  prunedCount: number;
+  directory: string;
+  errors: string[];
+}
+
+export interface DeleteBackupResponse {
+  deleted: boolean;
+}
+
+export interface CoreBackupRestoreResult {
+  restoredBackupId: string;
+  libraryUuid: string;
+  libraryName: string;
+  preRestoreBackup: BackupRecord | null;
+  reactivated: boolean;
+  contextRevision: number;
 }
