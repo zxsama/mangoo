@@ -55,6 +55,26 @@ export function resolveOverlayAnchorOffset(anchor: OverlayAnchor, nested: boolea
     : ROOT_OVERLAY_OFFSET_PX;
 }
 
+export function resolveAnchoredTriggerRect(
+  trigger: OverlayRect,
+  parentSurface: OverlayRect | null,
+  placement: OverlayPlacement
+): OverlayRect {
+  if (!parentSurface || (placement !== "right-start" && placement !== "left-start")) {
+    return trigger;
+  }
+  const left = Math.min(trigger.left, parentSurface.left);
+  const right = Math.max(trigger.right, parentSurface.right);
+  return {
+    left,
+    top: trigger.top,
+    right,
+    bottom: trigger.bottom,
+    width: Math.max(0, right - left),
+    height: trigger.height
+  };
+}
+
 export function pointOverlayAnchor(x: number, y: number): OverlayVirtualAnchor {
   const value: OverlayRect = {
     left: x,

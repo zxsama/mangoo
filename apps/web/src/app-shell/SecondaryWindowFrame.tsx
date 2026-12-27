@@ -1,8 +1,10 @@
 import { X } from "../design/icons";
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
+  useState,
   type PointerEvent as ReactPointerEvent,
   type ReactNode
 } from "react";
@@ -12,6 +14,7 @@ import {
   type DesktopSecondaryWindowRole
 } from "../core/desktop";
 import { LiquidGlassLayer, LiquidGlassSurface } from "../design/liquid-glass";
+import { useDampedWheelScroll } from "./useDampedWheelScroll";
 
 export function SecondaryWindowFrame({
   bodyClassName,
@@ -30,16 +33,45 @@ export function SecondaryWindowFrame({
 }) {
   const controls = getDesktopBridge()?.windowControls;
   const frameRef = useRef<HTMLElement | null>(null);
+  const [closing, setClosing] = useState(false);
+  const closingRef = useRef(false);
+  const closeTimerRef = useRef<number | null>(null);
+  useDampedWheelScroll();
+
+  const handleAnimatedClose = useCallback(() => {
+    if (closingRef.current) return;
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) {
+      void onRequestClose();
+      return;
+    }
+    closingRef.current = true;
+    setClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      void onRequestClose();
+    }, 110);
+  }, [onRequestClose]);
+
+  useEffect(() => () => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     function handleKey(event: KeyboardEvent) {
       if (event.key !== "Escape") return;
       event.preventDefault();
-      void onRequestClose();
+      handleAnimatedClose();
     }
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, [onRequestClose]);
+  }, [handleAnimatedClose]);
 
   useLayoutEffect(() => {
     let contentRevealFrame = 0;
@@ -97,6 +129,7 @@ export function SecondaryWindowFrame({
       <LiquidGlassSurface
         as="div"
         className={`secondary-window${windowClassName ? ` ${windowClassName}` : ""}`}
+        data-secondary-closing={closing ? "true" : undefined}
         data-secondary-content-visible="false"
         ref={frameRef}
         tone="chrome"
@@ -111,7 +144,7 @@ export function SecondaryWindowFrame({
           <button
             aria-label="关闭"
             className="secondary-window-close no-drag"
-            onClick={() => void onRequestClose()}
+            onClick={handleAnimatedClose}
             type="button"
           >
             <X aria-hidden="true" size={16} />

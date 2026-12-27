@@ -6,22 +6,58 @@ import {
   type OverlayRegionalRect,
   type OverlayRegionalTargetGeometry
 } from "./overlayRegionalBlurPlan";
-import type { OverlayLayerRegistration } from "./overlayTypes";
+import type { OverlayLayerKind, OverlayLayerRegistration } from "./overlayTypes";
 
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const APP_ROOT_TARGET_ID = "app-root";
 const SOLID_FALLBACK_FILL = "--overlay-solid-fallback-fill";
 const ROUNDED_MASK_SIGMA_RATIO = 0.54;
+const ROUNDED_MASK_PILL_SIGMA_RATIO = 0.7;
 const ROUNDED_MASK_ALPHA_SLOPE = 16;
+const MAX_SHADOW_OUTSET_PX = 256;
 let controllerSequence = 0;
+
+function approxErf(x: number): number {
+  const sign = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const poly =
+    (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t +
+      0.254829592) *
+    t;
+  return sign * (1 - poly * Math.exp(-ax * ax));
+}
+
+export interface OverlayPassiveBlurSurface {
+  id: string;
+  surface: HTMLElement | null;
+  placement?: "below-layers" | "above-layers";
+}
 
 export interface OverlayRegionalBlurController {
   setLayers(layers: readonly OverlayLayerRegistration[]): void;
+  setPassiveSurfaces(surfaces: readonly OverlayPassiveBlurSurface[]): void;
+  scheduleRefresh(): void;
   destroy(): void;
 }
 
+interface OverlayRegionalFilterOutset {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+const ZERO_FILTER_OUTSET: OverlayRegionalFilterOutset = {
+  left: 0,
+  top: 0,
+  right: 0,
+  bottom: 0
+};
+
 interface RegionalTarget extends OverlayRegionalTargetGeometry {
   element: HTMLElement;
+  filterOutset: OverlayRegionalFilterOutset;
 }
 
 interface PreparedRegionalFilter {
@@ -44,6 +80,54 @@ function toRegionalRect(rect: DOMRect): OverlayRegionalRect {
 function cssNumber(value: string, fallback: number): number {
   const parsed = Number.parseFloat(value);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function splitTopLevelCommas(value: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const ch = value[index];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      parts.push(value.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  const tail = value.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function parseBoxShadowOutset(boxShadow: string): OverlayRegionalFilterOutset {
+  if (!boxShadow || boxShadow === "none") return ZERO_FILTER_OUTSET;
+  let left = 0;
+  let top = 0;
+  let right = 0;
+  let bottom = 0;
+  for (const layer of splitTopLevelCommas(boxShadow)) {
+    if (!layer || /\binset\b/i.test(layer)) continue;
+    const withoutFunctions = layer.replace(/[a-z-]+\([^)]*\)/gi, " ");
+    const lengths = [...withoutFunctions.matchAll(/(-?\d*\.?\d+)(?:px)?\b/gi)]
+      .map((match) => Number.parseFloat(match[1]))
+      .filter((number) => Number.isFinite(number));
+    if (lengths.length < 2) continue;
+    const [offsetX, offsetY, blur = 0, spread = 0] = lengths;
+    const blurPad = Math.ceil(Math.max(0, blur) * 2 + Math.max(0, spread));
+    left = Math.max(left, blurPad - offsetX);
+    right = Math.max(right, blurPad + offsetX);
+    top = Math.max(top, blurPad - offsetY);
+    bottom = Math.max(bottom, blurPad + offsetY);
+  }
+  const clamp = (value: number) =>
+    Math.min(MAX_SHADOW_OUTSET_PX, Math.max(0, Math.ceil(value)));
+  return {
+    left: clamp(left),
+    top: clamp(top),
+    right: clamp(right),
+    bottom: clamp(bottom)
+  };
 }
 
 function setAttributes(element: Element, attributes: Record<string, string | number>): void {
@@ -101,7 +185,13 @@ function appendRoundedMaskPrimitives(
     filter.append(flood);
     if (mask.radius <= 0) return sourceResult;
 
-    const maskSigma = mask.radius * ROUNDED_MASK_SIGMA_RATIO;
+    const minDim = Math.min(mask.width, mask.height);
+    const pillRatio = minDim > 0 ? Math.min(1, (mask.radius * 2) / minDim) : 0;
+    const pillBlend = Math.max(0, Math.min(1, (pillRatio - 0.5) / 0.5));
+    const sigmaRatio =
+      ROUNDED_MASK_SIGMA_RATIO +
+      (ROUNDED_MASK_PILL_SIGMA_RATIO - ROUNDED_MASK_SIGMA_RATIO) * pillBlend * pillBlend;
+    const maskSigma = mask.radius * sigmaRatio;
     const bounds = maskPrimitiveBounds(mask, maskSigma);
     const softenedResult = `regional-mask-${index}-softened`;
     const softened = svgElement(ownerDocument, "feGaussianBlur");
@@ -118,10 +208,14 @@ function appendRoundedMaskPrimitives(
     const rounded = svgElement(ownerDocument, "feComponentTransfer");
     setAttributes(rounded, { in: softenedResult, ...bounds, result: roundedUnclippedResult });
     const alpha = svgElement(ownerDocument, "feFuncA");
+    const centerAlpha = pillBlend > 0
+      ? approxErf(minDim / (2 * Math.SQRT2 * maskSigma))
+      : 1;
+    const alphaThreshold = 0.5 * centerAlpha;
     setAttributes(alpha, {
       type: "linear",
       slope: ROUNDED_MASK_ALPHA_SLOPE,
-      intercept: -(ROUNDED_MASK_ALPHA_SLOPE - 1) / 2
+      intercept: 0.5 - ROUNDED_MASK_ALPHA_SLOPE * alphaThreshold
     });
     rounded.append(alpha);
     const clippedResult = `regional-mask-${index}-clipped`;
@@ -155,14 +249,19 @@ function buildFilterElement(
   sigma: number,
   saturation: number
 ): SVGFilterElement {
-  const { filterId, plan } = prepared;
+  const { filterId, plan, target } = prepared;
+  const outset = target.filterOutset;
+  const filterX = -outset.left;
+  const filterY = -outset.top;
+  const filterWidth = plan.targetRect.width + outset.left + outset.right;
+  const filterHeight = plan.targetRect.height + outset.top + outset.bottom;
   const filter = svgElement(ownerDocument, "filter");
   setAttributes(filter, {
     id: filterId,
-    x: 0,
-    y: 0,
-    width: plan.targetRect.width,
-    height: plan.targetRect.height,
+    x: filterX,
+    y: filterY,
+    width: filterWidth,
+    height: filterHeight,
     filterUnits: "userSpaceOnUse",
     primitiveUnits: "userSpaceOnUse",
     "color-interpolation-filters": "sRGB",
@@ -211,15 +310,27 @@ function buildFilterElement(
     in: "SourceGraphic",
     in2: maskResult,
     operator: "out",
+    x: filterX,
+    y: filterY,
+    width: filterWidth,
+    height: filterHeight,
     result: "clear-outside"
   });
 
-  const merge = svgElement(ownerDocument, "feMerge");
-  for (const input of ["clear-outside", "blurred-inside"]) {
-    const node = svgElement(ownerDocument, "feMergeNode");
-    node.setAttribute("in", input);
-    merge.append(node);
-  }
+  const merge = svgElement(ownerDocument, "feComposite");
+  setAttributes(merge, {
+    in: "blurred-inside",
+    in2: "clear-outside",
+    operator: "arithmetic",
+    x: filterX,
+    y: filterY,
+    width: filterWidth,
+    height: filterHeight,
+    k1: 0,
+    k2: 1,
+    k3: 1,
+    k4: 0
+  });
 
   filter.append(blurredInside, clearOutside, merge);
   return filter;
@@ -271,21 +382,58 @@ export function createOverlayRegionalBlurController(
 ): OverlayRegionalBlurController {
   const view = ownerDocument.defaultView;
   if (!view) {
-    return { setLayers: () => undefined, destroy: () => undefined };
+    return {
+      setLayers: () => undefined,
+      setPassiveSurfaces: () => undefined,
+      scheduleRefresh: () => undefined,
+      destroy: () => undefined
+    };
   }
   const runtimeView = view;
 
   const sequence = ++controllerSequence;
   let currentLayers: readonly OverlayLayerRegistration[] = [];
+  let currentPassiveSurfaces: readonly OverlayPassiveBlurSurface[] = [];
   let destroyed = false;
   let scheduledFrame = 0;
   let filterRevision = 0;
   let installedSignature: string | null = null;
   let definitions: SVGSVGElement | null = null;
+  let scrollListening = false;
   const previousInlineFilters = new Map<HTMLElement, string>();
   const observedSurfaces = new Set<HTMLElement>();
   const elementIds = new WeakMap<HTMLElement, number>();
   let nextElementId = 0;
+
+  const allBlurLayers = (): Array<{
+    id: string;
+    kind: OverlayLayerKind;
+    surface: HTMLElement | null;
+  }> => {
+    const belowPassive: Array<{
+      id: string;
+      kind: OverlayLayerKind;
+      surface: HTMLElement | null;
+    }> = [];
+    const abovePassive: Array<{
+      id: string;
+      kind: OverlayLayerKind;
+      surface: HTMLElement | null;
+    }> = [];
+    for (const entry of currentPassiveSurfaces) {
+      const layer = {
+        id: `passive:${entry.id}`,
+        kind: "root" as const,
+        surface: entry.surface
+      };
+      if (entry.placement === "above-layers") {
+        abovePassive.push(layer);
+      } else {
+        belowPassive.push(layer);
+      }
+    }
+    return [...belowPassive, ...currentLayers, ...abovePassive];
+  };
 
   const elementIdentity = (element: HTMLElement): number => {
     const existing = elementIds.get(element);
@@ -329,13 +477,27 @@ export function createOverlayRegionalBlurController(
   const handleWindowResize = () => scheduleRefresh();
 
   const handleScroll = (event: Event) => {
+    const layers = allBlurLayers();
+    if (layers.length === 0 && previousInlineFilters.size === 0) {
+      return;
+    }
     if (
       event.target instanceof Node &&
-      currentLayers.some((layer) => layer.surface?.contains(event.target as Node))
+      layers.some((layer) => layer.surface?.contains(event.target as Node))
     ) {
       return;
     }
     scheduleRefresh();
+  };
+
+  const syncScrollListener = (active: boolean) => {
+    if (active === scrollListening) return;
+    scrollListening = active;
+    if (active) {
+      view.addEventListener("scroll", handleScroll, { capture: true, passive: true });
+    } else {
+      view.removeEventListener("scroll", handleScroll, true);
+    }
   };
 
   const cancelScheduledFrame = () => {
@@ -358,12 +520,12 @@ export function createOverlayRegionalBlurController(
 
   const materialSettings = () => {
     const rootStyle = view.getComputedStyle(ownerDocument.documentElement);
+    const rawSaturation =
+      rootStyle.getPropertyValue("--glass-dialog-saturation").trim() ||
+      rootStyle.getPropertyValue("--glass-center-saturation").trim();
     return {
       fallback: rootStyle.getPropertyValue(SOLID_FALLBACK_FILL).trim() !== "",
-      saturation: Math.max(
-        0,
-        cssNumber(rootStyle.getPropertyValue("--glass-center-saturation"), 1)
-      ),
+      saturation: Math.max(0, cssNumber(rawSaturation, 1)),
       sigma: Math.max(
         0,
         Math.min(128, cssNumber(rootStyle.getPropertyValue("--glass-dialog-blur"), 0))
@@ -382,11 +544,11 @@ export function createOverlayRegionalBlurController(
     const appRoot = ownerDocument.getElementById("root");
     if (!(appRoot instanceof view.HTMLElement)) return null;
     const visibleLayers: Array<{
-      layer: OverlayLayerRegistration & { surface: HTMLElement };
+      layer: { id: string; kind: OverlayLayerKind; surface: HTMLElement };
       rect: OverlayRegionalRect;
       style: CSSStyleDeclaration;
     }> = [];
-    for (const layer of currentLayers) {
+    for (const layer of allBlurLayers()) {
       const surface = layer.surface;
       if (!(surface instanceof view.HTMLElement) || !surface.isConnected) continue;
       const style = view.getComputedStyle(surface);
@@ -405,7 +567,7 @@ export function createOverlayRegionalBlurController(
         continue;
       }
       visibleLayers.push({
-        layer: layer as OverlayLayerRegistration & { surface: HTMLElement },
+        layer: { id: layer.id, kind: layer.kind, surface },
         rect,
         style
       });
@@ -433,15 +595,17 @@ export function createOverlayRegionalBlurController(
       id: APP_ROOT_TARGET_ID,
       layerIndex: -1,
       rect: appRootRect,
-      element: appRoot
+      element: appRoot,
+      filterOutset: ZERO_FILTER_OUTSET
     }];
     for (let index = 0; index < visibleLayers.length - 1; index += 1) {
-      const { layer, rect } = visibleLayers[index];
+      const { layer, rect, style } = visibleLayers[index];
       targets.push({
         id: `layer:${layer.id}`,
         layerIndex: index,
         rect,
-        element: layer.surface
+        element: layer.surface,
+        filterOutset: parseBoxShadowOutset(style.boxShadow)
       });
     }
     return { layerGeometry, targets };
@@ -466,6 +630,7 @@ export function createOverlayRegionalBlurController(
         id: target.id,
         layerIndex: target.layerIndex,
         rect: target.rect,
+        filterOutset: target.filterOutset,
         element: elementIdentity(target.element)
       })),
       plans
@@ -561,7 +726,7 @@ export function createOverlayRegionalBlurController(
       surface.removeEventListener("transitionend", handleGeometrySettled);
     }
     observedSurfaces.clear();
-    for (const layer of currentLayers) {
+    for (const layer of allBlurLayers()) {
       const surface = layer.surface;
       if (!(surface instanceof view.HTMLElement)) continue;
       resizeObserver?.observe(surface);
@@ -573,6 +738,7 @@ export function createOverlayRegionalBlurController(
       });
       observedSurfaces.add(surface);
     }
+    syncScrollListener(observedSurfaces.size > 0);
   };
 
   rootMutationObserver?.observe(ownerDocument.documentElement, {
@@ -580,7 +746,6 @@ export function createOverlayRegionalBlurController(
     attributeFilter: ["style", "data-overlay-solid-fallback"]
   });
   view.addEventListener("resize", handleWindowResize, { passive: true });
-  view.addEventListener("scroll", handleScroll, { capture: true, passive: true });
   reducedTransparency?.addEventListener?.("change", handleGeometrySettled);
 
   return {
@@ -589,6 +754,15 @@ export function createOverlayRegionalBlurController(
       currentLayers = [...layers];
       resetSurfaceObservers();
       refreshImmediately();
+    },
+    setPassiveSurfaces(surfaces) {
+      if (destroyed) return;
+      currentPassiveSurfaces = [...surfaces];
+      resetSurfaceObservers();
+      refreshImmediately();
+    },
+    scheduleRefresh() {
+      scheduleRefresh();
     },
     destroy() {
       if (destroyed) return;
@@ -603,10 +777,11 @@ export function createOverlayRegionalBlurController(
       }
       observedSurfaces.clear();
       view.removeEventListener("resize", handleWindowResize);
-      view.removeEventListener("scroll", handleScroll, true);
+      syncScrollListener(false);
       reducedTransparency?.removeEventListener?.("change", handleGeometrySettled);
       clearAppliedFilters();
       currentLayers = [];
+      currentPassiveSurfaces = [];
     }
   };
 }

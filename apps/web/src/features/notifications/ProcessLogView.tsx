@@ -4,7 +4,9 @@ import {
   Pause,
   Play,
   Radio,
-  Trash2
+  Search,
+  Trash2,
+  X
 } from "../../design/icons";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -339,11 +341,29 @@ export function ProcessLogView({
       </header>
 
       <div aria-label="进程日志筛选和操作" className="notification-log-toolbar">
-        <div className="notification-filter-search notification-log-search">
+        <div
+          className="notification-filter-search notification-log-search"
+          data-has-value={search ? "true" : undefined}
+        >
           <OverlayField
             aria-label="搜索进程日志"
+            leadingIcon={<Search aria-hidden="true" size={14} />}
             onChange={(event) => setSearch(event.currentTarget.value)}
             placeholder="搜索本次运行日志"
+            trailingAction={
+              search ? (
+                <button
+                  aria-label="清空搜索"
+                  className="notification-search-clear"
+                  data-interactive-pointer-target="true"
+                  onClick={() => setSearch("")}
+                  onMouseDown={(event) => event.preventDefault()}
+                  type="button"
+                >
+                  <X aria-hidden="true" size={13} />
+                </button>
+              ) : undefined
+            }
             type="search"
             value={search}
           />
@@ -429,6 +449,7 @@ export function ProcessLogView({
               return request ? (
                 <button
                   {...common}
+                  data-interactive-pointer-target="true"
                   key={virtualRow.key}
                   onClick={() => void handleFocusMedia(row)}
                   title={`在主窗口定位 ${content.path ?? "媒体"}`}

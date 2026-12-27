@@ -1,3 +1,4 @@
+import { formatByteSize } from "../media-grid/fileFormat";
 import { CircleDashed, Image, ListTodo } from "../../design/icons";
 import { useRef, type CSSProperties, type ReactNode } from "react";
 import type {
@@ -17,11 +18,12 @@ import {
 } from "./notificationPopoverPresentation";
 
 interface NotificationPopoverProps {
-  anchor: HTMLElement;
+  anchor: HTMLElement | null;
   autoFocus?: boolean;
   model: CompactNotificationModel;
   onClose: () => void;
   onOpenCenter: (intent?: NotificationWindowIntent) => void;
+  open?: boolean;
 }
 
 export function NotificationPopover({
@@ -29,7 +31,8 @@ export function NotificationPopover({
   autoFocus = false,
   model,
   onClose,
-  onOpenCenter
+  onOpenCenter,
+  open = true
 }: NotificationPopoverProps) {
   const openCenterButtonRef = useRef<HTMLButtonElement | null>(null);
   const presentation = compactNotificationPresentation(model);
@@ -102,7 +105,7 @@ export function NotificationPopover({
       id="notifications-root"
       initialFocusRef={openCenterButtonRef}
       onDismiss={onClose}
-      open
+      open={open}
       placement="bottom-end"
       preferredWidth={360}
       role="status"
@@ -253,7 +256,7 @@ function ThumbnailSummaryRow({ summary }: { summary: DesktopThumbnailCacheSummar
               ))
             : "已同步"}
         </span>
-        {summary.totalCacheBytes == null ? null : <span>{formatBytes(summary.totalCacheBytes)}</span>}
+        {summary.totalCacheBytes == null ? null : <span>{formatByteSize(summary.totalCacheBytes)}</span>}
       </div>
     </div>
   );
@@ -261,17 +264,4 @@ function ThumbnailSummaryRow({ summary }: { summary: DesktopThumbnailCacheSummar
 
 function progressStyle(percent: number): CSSProperties {
   return { "--notification-progress": `${percent}%` } as CSSProperties;
-}
-
-function formatBytes(value: number): string {
-  if (value <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let amount = value;
-  let unitIndex = 0;
-  while (amount >= 1024 && unitIndex < units.length - 1) {
-    amount /= 1024;
-    unitIndex += 1;
-  }
-  const digits = amount >= 10 || unitIndex === 0 ? 0 : 1;
-  return `${amount.toFixed(digits)} ${units[unitIndex]}`;
 }

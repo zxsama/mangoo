@@ -2,7 +2,7 @@ import type { CSSProperties, ReactNode } from "react";
 
 export const OVERLAY_VIEWPORT_GUTTER_PX = 12;
 export const ROOT_OVERLAY_OFFSET_PX = 6;
-export const NESTED_OVERLAY_OFFSET_PX = 4;
+export const NESTED_OVERLAY_OFFSET_PX = 2;
 
 export type OverlayRootId =
   | "library"
@@ -12,10 +12,14 @@ export type OverlayRootId =
   | "sort"
   | "layout"
   | "preview-render"
+  | "manga-translator"
   | "notifications"
   | "context-menu"
   | "file-operation"
-  | "select";
+  | "quick-search"
+  | "select"
+  | "inspector-tags-editor"
+  | "inspector-folder-appearance";
 
 export type OverlayLayerKind = "root" | "nested" | "modal";
 export type OverlaySurfaceRole = "popover" | "nested" | "modal" | "secondary-content";
@@ -66,6 +70,7 @@ export interface OverlayLayerRegistration {
   parentId?: string;
   kind: OverlayLayerKind;
   trigger: HTMLElement | null;
+  restoreFocusTarget?: HTMLElement | null;
   surface: HTMLElement | null;
   dismissOnEscape: boolean;
   dismissOnFocusOutside: boolean;

@@ -2,8 +2,8 @@ export const workbenchLayout = {
   navWidth: 72,
   sidebarWidth: 292,
   tileMinWidth: 148,
-  tileGap: 7,
-  tileLabelHeight: 17
+  tileGap: 10,
+  tileLabelHeight: 18
 } as const;
 
 export const radiusTokens = {

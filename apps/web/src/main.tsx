@@ -1,10 +1,23 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { getDesktopBridge, notifyDesktopShellReady } from "./core/desktop";
+import {
+  getDesktopBridge,
+  notifyDesktopShellReady,
+  subscribeNonClientPointerDown
+} from "./core/desktop";
 import { applyInterfaceStyleVariables, readInterfaceStyle } from "./design/liquid-glass";
-import { OverlayProvider } from "./design/overlays";
+import {
+  OVERLAY_NON_CLIENT_POINTER_DOWN_EVENT,
+  OverlayProvider,
+  TooltipShortcutProvider
+} from "./design/overlays";
 import { installSyncWakeBridge, queryClient } from "./core/queryClient";
+import {
+  formatShortcutDisplay,
+  useShortcutBindings,
+  type ShortcutActionId
+} from "./features/shortcuts/shortcutBindings";
 import "./styles.css";
 import "./design/overlays/overlay.css";
 
@@ -15,9 +28,32 @@ applyInterfaceStyleVariables(readInterfaceStyle());
 installSyncWakeBridge();
 
 function ApplicationProviders({ children }: { children: React.ReactNode }) {
+  const { bindings } = useShortcutBindings();
+  const resolveShortcut = React.useCallback(
+    (actionId: string) => {
+      const raw = bindings[actionId as ShortcutActionId];
+      return raw ? formatShortcutDisplay(raw) : null;
+    },
+    [bindings]
+  );
+  const shortcutRevision = React.useMemo(() => JSON.stringify(bindings), [bindings]);
+
+  React.useEffect(
+    () =>
+      subscribeNonClientPointerDown(() => {
+        window.dispatchEvent(new Event(OVERLAY_NON_CLIENT_POINTER_DOWN_EVENT));
+      }),
+    []
+  );
+
   return (
     <QueryClientProvider client={queryClient}>
-      <OverlayProvider>{children}</OverlayProvider>
+      <TooltipShortcutProvider
+        resolveShortcut={resolveShortcut}
+        shortcutRevision={shortcutRevision}
+      >
+        <OverlayProvider>{children}</OverlayProvider>
+      </TooltipShortcutProvider>
     </QueryClientProvider>
   );
 }

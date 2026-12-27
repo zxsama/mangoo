@@ -139,23 +139,38 @@ export function NotificationWindow() {
           className="notification-window-tabs"
           role="tablist"
         >
-          {PAGES.map(({ id, icon: Icon, label }) => (
-            <button
-              aria-controls={`notification-panel-${id}`}
-              aria-selected={page === id}
-              className={`notification-window-tab${page === id ? " active" : ""}`}
-              id={`notification-tab-${id}`}
-              key={id}
-              onClick={() => selectPage(id)}
-              onKeyDown={handleTabKeyDown}
-              role="tab"
-              tabIndex={page === id ? 0 : -1}
-              type="button"
-            >
-              <Icon aria-hidden="true" size={16} />
-              <span>{label}</span>
-            </button>
-          ))}
+          {PAGES.map(({ id, icon: Icon, label }) => {
+            const activeCount = id === "status" ? notifications.compact.active.length : 0;
+            const hasFailure =
+              id === "status" && notifications.compact.indicator === "failure";
+            return (
+              <button
+                aria-controls={`notification-panel-${id}`}
+                aria-selected={page === id}
+                className={`notification-window-tab${page === id ? " active" : ""}`}
+                data-interactive-pointer-target="true"
+                id={`notification-tab-${id}`}
+                key={id}
+                onClick={() => selectPage(id)}
+                onKeyDown={handleTabKeyDown}
+                role="tab"
+                tabIndex={page === id ? 0 : -1}
+                type="button"
+              >
+                <Icon aria-hidden="true" size={16} />
+                <span>{label}</span>
+                {hasFailure ? (
+                  <span aria-hidden="true" className="notification-tab-badge" data-tone="failure">
+                    异常
+                  </span>
+                ) : activeCount > 0 ? (
+                  <span aria-hidden="true" className="notification-tab-badge" data-tone="active">
+                    {activeCount}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
         </div>
         <p className="notification-window-nav-note">跨资源库状态与本次运行日志</p>
       </nav>
@@ -175,6 +190,7 @@ export function NotificationWindow() {
               model={notifications.compact}
               onOpenFailureLogs={applyIntent}
               refreshCompact={notifications.refreshCompact}
+              retry={notifications.retry}
               reviewManagedRoot={notifications.reviewManagedRoot}
             >
               <NotificationPluginSection

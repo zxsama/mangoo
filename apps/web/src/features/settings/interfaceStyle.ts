@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { broadcastPreference, subscribePreference } from "../../core/preferenceSync.ts";
-import { themeAccentColors } from "../../design/themeColors.ts";
+import { deriveThemeColorPalette, mixHexColors, themeAccentColors } from "../../design/themeColors.ts";
 
 export const INTERFACE_STYLE_STORAGE_KEY = "mangoo.interfaceStyle";
 
@@ -12,17 +12,19 @@ export const INTERFACE_STYLE_STORAGE_KEY = "mangoo.interfaceStyle";
 //   - glow radius (visible halo, ≤ sensing):     sensing * pointerResponseRadius
 export const POINTER_SENSING_DISTANCE_BASE_PX = 80;
 
+// Distinct-hue functional colors editable independently from the primary theme hue.
+// Same-hue-family tokens (info, tinted text, primary shimmer, dark slates) derive from accentColor.
 export const INTERFACE_COLOR_ROLES = [
   { role: "success", label: "成功", token: "--status-success", defaultColor: "#8fd3a2" },
   { role: "warning", label: "警告", token: "--status-warning", defaultColor: "#e7b66b" },
   { role: "danger", label: "错误", token: "--status-danger", defaultColor: "#ef8d7f" },
-  { role: "info", label: "信息", token: "--status-info", defaultColor: "#9bc4f1" },
   { role: "favorite", label: "收藏", token: "--item-favorite", defaultColor: "#ff6384" },
-  { role: "rating", label: "评分", token: "--item-rating", defaultColor: "#ffc857" }
+  { role: "rating", label: "评分", token: "--item-rating", defaultColor: "#ffc857" },
+  { role: "shimmerAccent", label: "流光辅色", token: "--tile-shimmer-secondary", defaultColor: "#d2a5ff" }
 ] as const;
 
 type InterfaceRoleColors = Record<(typeof INTERFACE_COLOR_ROLES)[number]["role"], string>;
-type InterfaceColorField = "accentColor" | "sideOverlayColor" | "centerOverlayColor" | keyof InterfaceRoleColors;
+type InterfaceColorField = "accentColor" | "sideOverlayColor" | "centerOverlayColor" | "menuOverlayColor" | keyof InterfaceRoleColors;
 type ColorPreview = { id: string; field: InterfaceColorField; color: string | null };
 
 function normalizeRoleColors(input: unknown): InterfaceRoleColors {
@@ -36,30 +38,37 @@ export interface InterfaceStylePreference {
   accentColor: string;
   roleColors: InterfaceRoleColors;
   windowCornerRadius: number;
-  panelControlCornerRadius: number;
+  panelCornerRadius: number;
+  controlCornerRadius: number;
   contentCornerRadius: number;
-  sideBlur: number;
+  compactCornerRadius: number;
   sideOpacity: number;
-  sideOverlayStrength: number;
   sideOverlayColor: string;
-  sideSaturation: number;
   sideStrokeOpacity: number;
-  centerBlur: number;
   centerOpacity: number;
-  centerOverlayStrength: number;
   centerOverlayColor: string;
-  centerSaturation: number;
   centerStrokeOpacity: number;
+  menuOpacity: number;
+  menuOverlayColor: string;
+  menuStrokeOpacity: number;
   ditherOpacity: number;
   backdropGradientStrength: number;
+  horizontalGradientStrength: number;
+  dividerGradientStrength: number;
   edgeHighlightBrightness: number;
   haloBrightness: number;
   pointerResponseRadius: number;
   pointerSensingDistance: number;
   pointerFalloff: number;
+  scrubberFrostStrength: number;
+  scrubberDistortStrength: number;
+  scrubberDistortRange: number;
+  scrubberPrismStrength: number;
+  scrubberWaveAmp: number;
+  scrubberWaveSpeed: number;
   dialogBlur: number;
+  dialogSaturation: number;
   dialogOpacity: number;
-  dialogOverlayStrength: number;
   dialogBackdropDim: number;
 }
 
@@ -70,57 +79,70 @@ export const DEFAULT_INTERFACE_STYLE: InterfaceStylePreference = {
   // windows at 8px). The CSS content clip must equal the native radius, else a
   // larger CSS radius curves inside the native corner and shows a double corner.
   windowCornerRadius: 8,
-  panelControlCornerRadius: 8,
+  panelCornerRadius: 8,
+  controlCornerRadius: 8,
   contentCornerRadius: 8,
-  sideBlur: 1,
-  sideOpacity: 1,
-  sideOverlayStrength: 1,
+  compactCornerRadius: 4,
+  sideOpacity: 0.3,
   sideOverlayColor: "#080c10",
-  sideSaturation: 1.55,
   sideStrokeOpacity: 1,
-  centerBlur: 1,
-  centerOpacity: 1,
-  centerOverlayStrength: 1,
+  centerOpacity: 0.8,
   centerOverlayColor: "#080c10",
-  centerSaturation: 1.55,
   centerStrokeOpacity: 1,
+  menuOpacity: 0.6,
+  menuOverlayColor: "#080c10",
+  menuStrokeOpacity: 0.6,
   ditherOpacity: 1,
   backdropGradientStrength: 0.75,
-  edgeHighlightBrightness: 6.5,
+  horizontalGradientStrength: 0.1,
+  dividerGradientStrength: 1,
+  edgeHighlightBrightness: 0.5,
   haloBrightness: 1.45,
   pointerResponseRadius: 1,
   pointerSensingDistance: 1,
   pointerFalloff: 2.2,
+  scrubberFrostStrength: 1,
+  scrubberDistortStrength: 1.8,
+  scrubberDistortRange: 1.25,
+  scrubberPrismStrength: 1,
+  scrubberWaveAmp: 1.8,
+  scrubberWaveSpeed: 1,
   dialogBlur: 1,
+  dialogSaturation: 1.55,
   dialogOpacity: 1,
-  dialogOverlayStrength: 1,
   dialogBackdropDim: 0.52
 };
 
 export const INTERFACE_STYLE_LIMITS = {
   windowCornerRadius: { min: 0, max: 16, step: 1 },
-  panelControlCornerRadius: { min: 0, max: 16, step: 1 },
-  contentCornerRadius: { min: 0, max: 18, step: 1 },
-  sideBlur: { min: 0, max: 2, step: 0.05 },
-  sideOpacity: { min: 0, max: 2, step: 0.05 },
-  sideOverlayStrength: { min: 0, max: 2, step: 0.05 },
-  sideSaturation: { min: 1, max: 2.2, step: 0.05 },
+  panelCornerRadius: { min: 0, max: 20, step: 1 },
+  controlCornerRadius: { min: 0, max: 16, step: 1 },
+  contentCornerRadius: { min: 0, max: 20, step: 1 },
+  compactCornerRadius: { min: 0, max: 12, step: 1 },
+  sideOpacity: { min: 0, max: 3, step: 0.05 },
   sideStrokeOpacity: { min: 0, max: 2, step: 0.05 },
-  centerBlur: { min: 0, max: 2, step: 0.05 },
-  centerOpacity: { min: 0, max: 2, step: 0.05 },
-  centerOverlayStrength: { min: 0, max: 2, step: 0.05 },
-  centerSaturation: { min: 1, max: 2.2, step: 0.05 },
+  centerOpacity: { min: 0, max: 3, step: 0.05 },
   centerStrokeOpacity: { min: 0, max: 2, step: 0.05 },
+  menuOpacity: { min: 0, max: 3, step: 0.05 },
+  menuStrokeOpacity: { min: 0, max: 2, step: 0.05 },
   ditherOpacity: { min: 0, max: 2, step: 0.05 },
   backdropGradientStrength: { min: 0, max: 1.5, step: 0.05 },
-  edgeHighlightBrightness: { min: 0, max: 8, step: 0.25 },
+  horizontalGradientStrength: { min: 0, max: 1, step: 0.05 },
+  dividerGradientStrength: { min: 0, max: 1, step: 0.05 },
+  edgeHighlightBrightness: { min: 0, max: 8, step: 0.1 },
   haloBrightness: { min: 0, max: 2, step: 0.05 },
   pointerResponseRadius: { min: 0.4, max: 2, step: 0.05 },
   pointerSensingDistance: { min: 0.4, max: 2.5, step: 0.05 },
   pointerFalloff: { min: 1, max: 4, step: 0.1 },
+  scrubberFrostStrength: { min: 0, max: 1, step: 0.05 },
+  scrubberDistortStrength: { min: 0.2, max: 1.8, step: 0.05 },
+  scrubberDistortRange: { min: 0.35, max: 1.4, step: 0.05 },
+  scrubberPrismStrength: { min: 0, max: 1, step: 0.05 },
+  scrubberWaveAmp: { min: 0, max: 1.8, step: 0.05 },
+  scrubberWaveSpeed: { min: 0, max: 2.2, step: 0.05 },
   dialogBlur: { min: 0, max: 2, step: 0.05 },
-  dialogOpacity: { min: 0, max: 2, step: 0.05 },
-  dialogOverlayStrength: { min: 0, max: 2, step: 0.05 },
+  dialogSaturation: { min: 0.5, max: 2.2, step: 0.05 },
+  dialogOpacity: { min: 0, max: 3, step: 0.05 },
   dialogBackdropDim: { min: 0, max: 0.85, step: 0.01 }
 } as const;
 
@@ -138,6 +160,10 @@ export interface InterfaceStyleController {
 
 export function normalizeInterfaceStyle(input: unknown): InterfaceStylePreference {
   const source = isRecord(input) ? input : {};
+  const legacyCombinedRadius =
+    typeof source.panelControlCornerRadius === "number" && Number.isFinite(source.panelControlCornerRadius)
+      ? source.panelControlCornerRadius
+      : undefined;
   return {
     accentColor: normalizeColor(source.accentColor, DEFAULT_INTERFACE_STYLE.accentColor),
     roleColors: normalizeRoleColors(source.roleColors),
@@ -146,70 +172,72 @@ export function normalizeInterfaceStyle(input: unknown): InterfaceStylePreferenc
       INTERFACE_STYLE_LIMITS.windowCornerRadius,
       DEFAULT_INTERFACE_STYLE.windowCornerRadius
     ),
-    panelControlCornerRadius: clampNumber(
-      source.panelControlCornerRadius,
-      INTERFACE_STYLE_LIMITS.panelControlCornerRadius,
-      DEFAULT_INTERFACE_STYLE.panelControlCornerRadius
+    panelCornerRadius: clampNumber(
+      source.panelCornerRadius ?? legacyCombinedRadius,
+      INTERFACE_STYLE_LIMITS.panelCornerRadius,
+      DEFAULT_INTERFACE_STYLE.panelCornerRadius
+    ),
+    controlCornerRadius: clampNumber(
+      source.controlCornerRadius ?? legacyCombinedRadius,
+      INTERFACE_STYLE_LIMITS.controlCornerRadius,
+      DEFAULT_INTERFACE_STYLE.controlCornerRadius
     ),
     contentCornerRadius: clampNumber(
       legacyValue(source, "contentCornerRadius", "contentRadius"),
       INTERFACE_STYLE_LIMITS.contentCornerRadius,
       DEFAULT_INTERFACE_STYLE.contentCornerRadius
     ),
-    sideBlur: clampNumber(
-      legacyValue(source, "sideBlur", "glassBlur"),
-      INTERFACE_STYLE_LIMITS.sideBlur,
-      DEFAULT_INTERFACE_STYLE.sideBlur
+    compactCornerRadius: clampNumber(
+      source.compactCornerRadius ?? (legacyCombinedRadius !== undefined ? Math.max(0, legacyCombinedRadius - 4) : undefined),
+      INTERFACE_STYLE_LIMITS.compactCornerRadius,
+      DEFAULT_INTERFACE_STYLE.compactCornerRadius
     ),
-    sideOpacity: clampNumber(
-      legacyValue(source, "sideOpacity", "glassOpacity"),
+    sideOpacity: migrateCombinedOpacity(
+      source,
+      "sideOpacity",
+      "glassOpacity",
+      "sideOverlayStrength",
+      "glassOverlayStrength",
       INTERFACE_STYLE_LIMITS.sideOpacity,
       DEFAULT_INTERFACE_STYLE.sideOpacity
     ),
-    sideOverlayStrength: clampNumber(
-      legacyValue(source, "sideOverlayStrength", "glassOverlayStrength"),
-      INTERFACE_STYLE_LIMITS.sideOverlayStrength,
-      DEFAULT_INTERFACE_STYLE.sideOverlayStrength
-    ),
     sideOverlayColor: normalizeColor(source.sideOverlayColor, DEFAULT_INTERFACE_STYLE.sideOverlayColor),
-    sideSaturation: clampNumber(
-      legacyValue(source, "sideSaturation", "glassSaturation"),
-      INTERFACE_STYLE_LIMITS.sideSaturation,
-      DEFAULT_INTERFACE_STYLE.sideSaturation
-    ),
     sideStrokeOpacity: clampNumber(
       source.sideStrokeOpacity,
       INTERFACE_STYLE_LIMITS.sideStrokeOpacity,
       DEFAULT_INTERFACE_STYLE.sideStrokeOpacity
     ),
-    centerBlur: clampNumber(
-      legacyValue(source, "centerBlur", "glassBlur"),
-      INTERFACE_STYLE_LIMITS.centerBlur,
-      DEFAULT_INTERFACE_STYLE.centerBlur
-    ),
-    centerOpacity: clampNumber(
-      legacyValue(source, "centerOpacity", "glassOpacity"),
+    centerOpacity: migrateCombinedOpacity(
+      source,
+      "centerOpacity",
+      "glassOpacity",
+      "centerOverlayStrength",
+      "glassOverlayStrength",
       INTERFACE_STYLE_LIMITS.centerOpacity,
       DEFAULT_INTERFACE_STYLE.centerOpacity
-    ),
-    centerOverlayStrength: clampNumber(
-      legacyValue(source, "centerOverlayStrength", "glassOverlayStrength"),
-      INTERFACE_STYLE_LIMITS.centerOverlayStrength,
-      DEFAULT_INTERFACE_STYLE.centerOverlayStrength
     ),
     centerOverlayColor: normalizeColor(
       source.centerOverlayColor,
       DEFAULT_INTERFACE_STYLE.centerOverlayColor
     ),
-    centerSaturation: clampNumber(
-      legacyValue(source, "centerSaturation", "glassSaturation"),
-      INTERFACE_STYLE_LIMITS.centerSaturation,
-      DEFAULT_INTERFACE_STYLE.centerSaturation
-    ),
     centerStrokeOpacity: clampNumber(
       source.centerStrokeOpacity,
       INTERFACE_STYLE_LIMITS.centerStrokeOpacity,
       DEFAULT_INTERFACE_STYLE.centerStrokeOpacity
+    ),
+    menuOpacity: clampNumber(
+      source.menuOpacity,
+      INTERFACE_STYLE_LIMITS.menuOpacity,
+      DEFAULT_INTERFACE_STYLE.menuOpacity
+    ),
+    menuOverlayColor: normalizeColor(
+      source.menuOverlayColor,
+      DEFAULT_INTERFACE_STYLE.menuOverlayColor
+    ),
+    menuStrokeOpacity: clampNumber(
+      source.menuStrokeOpacity,
+      INTERFACE_STYLE_LIMITS.menuStrokeOpacity,
+      DEFAULT_INTERFACE_STYLE.menuStrokeOpacity
     ),
     ditherOpacity: clampNumber(
       source.ditherOpacity,
@@ -220,6 +248,16 @@ export function normalizeInterfaceStyle(input: unknown): InterfaceStylePreferenc
       source.backdropGradientStrength,
       INTERFACE_STYLE_LIMITS.backdropGradientStrength,
       DEFAULT_INTERFACE_STYLE.backdropGradientStrength
+    ),
+    horizontalGradientStrength: clampNumber(
+      source.horizontalGradientStrength,
+      INTERFACE_STYLE_LIMITS.horizontalGradientStrength,
+      DEFAULT_INTERFACE_STYLE.horizontalGradientStrength
+    ),
+    dividerGradientStrength: clampNumber(
+      source.dividerGradientStrength,
+      INTERFACE_STYLE_LIMITS.dividerGradientStrength,
+      DEFAULT_INTERFACE_STYLE.dividerGradientStrength
     ),
     edgeHighlightBrightness: clampNumber(
       source.edgeHighlightBrightness,
@@ -246,20 +284,54 @@ export function normalizeInterfaceStyle(input: unknown): InterfaceStylePreferenc
       INTERFACE_STYLE_LIMITS.pointerFalloff,
       DEFAULT_INTERFACE_STYLE.pointerFalloff
     ),
+    scrubberFrostStrength: clampNumber(
+      source.scrubberFrostStrength,
+      INTERFACE_STYLE_LIMITS.scrubberFrostStrength,
+      DEFAULT_INTERFACE_STYLE.scrubberFrostStrength
+    ),
+    scrubberDistortStrength: clampNumber(
+      source.scrubberDistortStrength,
+      INTERFACE_STYLE_LIMITS.scrubberDistortStrength,
+      DEFAULT_INTERFACE_STYLE.scrubberDistortStrength
+    ),
+    scrubberDistortRange: clampNumber(
+      source.scrubberDistortRange,
+      INTERFACE_STYLE_LIMITS.scrubberDistortRange,
+      DEFAULT_INTERFACE_STYLE.scrubberDistortRange
+    ),
+    scrubberPrismStrength: clampNumber(
+      source.scrubberPrismStrength,
+      INTERFACE_STYLE_LIMITS.scrubberPrismStrength,
+      DEFAULT_INTERFACE_STYLE.scrubberPrismStrength
+    ),
+    scrubberWaveAmp: clampNumber(
+      source.scrubberWaveAmp,
+      INTERFACE_STYLE_LIMITS.scrubberWaveAmp,
+      DEFAULT_INTERFACE_STYLE.scrubberWaveAmp
+    ),
+    scrubberWaveSpeed: clampNumber(
+      source.scrubberWaveSpeed,
+      INTERFACE_STYLE_LIMITS.scrubberWaveSpeed,
+      DEFAULT_INTERFACE_STYLE.scrubberWaveSpeed
+    ),
     dialogBlur: clampNumber(
       legacyValue(source, "dialogBlur", "glassBlur"),
       INTERFACE_STYLE_LIMITS.dialogBlur,
       DEFAULT_INTERFACE_STYLE.dialogBlur
     ),
-    dialogOpacity: clampNumber(
-      legacyValue(source, "dialogOpacity", "glassOpacity"),
+    dialogSaturation: clampNumber(
+      source.dialogSaturation ?? source.centerSaturation ?? source.glassSaturation,
+      INTERFACE_STYLE_LIMITS.dialogSaturation,
+      DEFAULT_INTERFACE_STYLE.dialogSaturation
+    ),
+    dialogOpacity: migrateCombinedOpacity(
+      source,
+      "dialogOpacity",
+      "glassOpacity",
+      "dialogOverlayStrength",
+      "glassOverlayStrength",
       INTERFACE_STYLE_LIMITS.dialogOpacity,
       DEFAULT_INTERFACE_STYLE.dialogOpacity
-    ),
-    dialogOverlayStrength: clampNumber(
-      legacyValue(source, "dialogOverlayStrength", "glassOverlayStrength"),
-      INTERFACE_STYLE_LIMITS.dialogOverlayStrength,
-      DEFAULT_INTERFACE_STYLE.dialogOverlayStrength
     ),
     dialogBackdropDim: clampNumber(
       source.dialogBackdropDim,
@@ -291,57 +363,53 @@ export function interfaceStyleToCssVariables(
   value: InterfaceStylePreference
 ): Record<string, string> {
   const normalized = normalizeInterfaceStyle(value);
-  const accent = themeAccentColors(normalized.accentColor);
-  const tightRadius = clampRounded(
-    normalized.panelControlCornerRadius - 4,
-    0,
-    normalized.panelControlCornerRadius
-  );
+  const palette = deriveThemeColorPalette(normalized.accentColor, normalized.centerOverlayColor);
+  const { accent } = palette;
+  const controlInnerRadius = Math.max(0, normalized.controlCornerRadius - 2);
+  const microRadius = Math.max(0, Math.round(normalized.compactCornerRadius * 0.75));
   const sideOverlay = colorWithAlpha(
     normalized.sideOverlayColor,
-    0.38 * normalized.sideOverlayStrength * normalized.sideOpacity
+    0.38 * normalized.sideOpacity
   );
   const sideOverlayStrong = colorWithAlpha(
     normalized.sideOverlayColor,
-    0.5 * normalized.sideOverlayStrength * normalized.sideOpacity
+    0.5 * normalized.sideOpacity
   );
+  const horizontalGradient = normalized.horizontalGradientStrength;
+  const paneLightAlphaFactor = 0.38 * (1 - horizontalGradient);
+  const paneMidAlphaFactor = 0.38 * (1 - 0.48 * horizontalGradient);
+  const paneEndAlphaFactor = 0.38;
   const secondaryWindowPaneDarkColor = mixHexColors(
     normalized.sideOverlayColor,
     "#000000",
     0.24
   );
-  const secondaryWindowPaneLightColor = mixHexColors(
-    normalized.sideOverlayColor,
-    "#ffffff",
-    0.18
-  );
-  const secondaryWindowPaneEndColor = mixHexColors(
-    normalized.sideOverlayColor,
-    "#000000",
-    0.12
-  );
   const secondaryWindowPaneDark = colorWithAlpha(
     secondaryWindowPaneDarkColor,
-    0.56 * normalized.sideOverlayStrength * normalized.sideOpacity
+    0.56 * normalized.sideOpacity
   );
   const secondaryWindowPaneLight = colorWithAlpha(
-    secondaryWindowPaneLightColor,
-    0.2 * normalized.sideOverlayStrength * normalized.sideOpacity
+    normalized.sideOverlayColor,
+    paneLightAlphaFactor * normalized.sideOpacity
+  );
+  const secondaryWindowPaneMid = colorWithAlpha(
+    normalized.sideOverlayColor,
+    paneMidAlphaFactor * normalized.sideOpacity
   );
   const secondaryWindowPaneEnd = colorWithAlpha(
-    secondaryWindowPaneEndColor,
-    0.48 * normalized.sideOverlayStrength * normalized.sideOpacity
+    normalized.sideOverlayColor,
+    paneEndAlphaFactor * normalized.sideOpacity
   );
   const centerOverlay = colorWithAlpha(
     normalized.centerOverlayColor,
-    0.38 * normalized.centerOverlayStrength * normalized.centerOpacity
+    0.38 * normalized.centerOpacity
   );
   const centerOverlayStrong = colorWithAlpha(
     normalized.centerOverlayColor,
-    0.5 * normalized.centerOverlayStrength * normalized.centerOpacity
+    0.5 * normalized.centerOpacity
   );
   const controlAlpha = 0.085 * normalized.centerOpacity;
-  const clearDimAlpha = 0.52 * normalized.centerOverlayStrength;
+  const clearDimAlpha = 0.52 * Math.min(2, normalized.centerOpacity);
   const pointerSensingDistance = POINTER_SENSING_DISTANCE_BASE_PX * normalized.pointerSensingDistance;
   // The visible glow radius. Sensing distance is the detection/gate radius (how far
   // from an element the glow ignites); the glow itself is drawn at this radius,
@@ -369,29 +437,50 @@ export function interfaceStyleToCssVariables(
     normalized.pointerFalloff,
     "transparent"
   );
-  const dialogPaneLightColor = mixHexColors(
-    normalized.centerOverlayColor,
-    "#ffffff",
-    0.18
-  );
-  const dialogPaneEndColor = mixHexColors(
-    normalized.centerOverlayColor,
-    "#000000",
-    0.12
-  );
   const dialogPaneLight = colorWithAlpha(
-    dialogPaneLightColor,
-    0.2 * normalized.dialogOverlayStrength * normalized.dialogOpacity
+    normalized.centerOverlayColor,
+    paneLightAlphaFactor * normalized.dialogOpacity
   );
   const dialogPaneMid = colorWithAlpha(
     normalized.centerOverlayColor,
-    0.38 * normalized.dialogOverlayStrength * normalized.dialogOpacity
+    paneMidAlphaFactor * normalized.dialogOpacity
   );
   const dialogPaneEnd = colorWithAlpha(
-    dialogPaneEndColor,
-    0.48 * normalized.dialogOverlayStrength * normalized.dialogOpacity
+    normalized.centerOverlayColor,
+    paneEndAlphaFactor * normalized.dialogOpacity
   );
+  const menuPaneLight = colorWithAlpha(
+    normalized.menuOverlayColor,
+    paneLightAlphaFactor * normalized.menuOpacity
+  );
+  const menuPaneMid = colorWithAlpha(
+    normalized.menuOverlayColor,
+    paneMidAlphaFactor * normalized.menuOpacity
+  );
+  const menuPaneEnd = colorWithAlpha(
+    normalized.menuOverlayColor,
+    paneEndAlphaFactor * normalized.menuOpacity
+  );
+  const menuStroke = rgbWithAlpha(255, 255, 255, 0.14 * normalized.menuStrokeOpacity);
+  const dialogSaturationCss = String(roundCssNumber(normalized.dialogSaturation));
   const ditherOpacity = 0.055 * normalized.ditherOpacity;
+  const dividerGradientStop = roundCssNumber(normalized.dividerGradientStrength * 50);
+  const dividerGradientEdge = rgbWithAlpha(
+    255,
+    255,
+    255,
+    0.14 * normalized.centerStrokeOpacity * (1 - normalized.dividerGradientStrength)
+  );
+  const gradientDivider =
+    `linear-gradient(90deg, ${dividerGradientEdge} 0%, var(--glass-center-stroke) ${dividerGradientStop}%, var(--glass-center-stroke) ${roundCssNumber(100 - dividerGradientStop)}%, ${dividerGradientEdge} 100%)`;
+  const menuDividerGradientEdge = rgbWithAlpha(
+    255,
+    255,
+    255,
+    0.14 * normalized.menuStrokeOpacity * (1 - normalized.dividerGradientStrength)
+  );
+  const menuGradientDivider =
+    `linear-gradient(90deg, ${menuDividerGradientEdge} 0%, var(--glass-menu-stroke) ${dividerGradientStop}%, var(--glass-menu-stroke) ${roundCssNumber(100 - dividerGradientStop)}%, ${menuDividerGradientEdge} 100%)`;
   return {
     ...Object.fromEntries(INTERFACE_COLOR_ROLES.map(({ role, token }) => [
       token, themeAccentColors(normalized.roleColors[role]).foreground
@@ -400,41 +489,72 @@ export function interfaceStyleToCssVariables(
     "--accent-primary": accent.foreground,
     "--accent-rgb": accent.channels,
     "--on-accent": accent.onFill,
+    "--status-info": palette.info,
+    "--text-primary": palette.textPrimary,
+    "--text-highlight": palette.textHighlight,
+    "--tile-shimmer-primary": palette.shimmerPrimary,
+    "--surface-elevated": palette.surfaceElevated,
+    "--native-select-popup-background": palette.nativeSelectBackground,
+    "--media-backdrop-base": palette.mediaBackdropBase,
+    "--doc-bg": palette.docBackground,
+    "--doc-surface": palette.docSurface,
+    "--doc-surface-elevated": palette.docSurfaceElevated,
+    "--doc-border": palette.docBorder,
+    "--doc-scrollbar": palette.docScrollbar,
+    "--doc-selection": palette.docSelection,
     "--radius-window": `${roundCssNumber(normalized.windowCornerRadius)}px`,
-    "--radius-overlay": `${roundCssNumber(normalized.panelControlCornerRadius)}px`,
-    "--radius-panel": `${roundCssNumber(normalized.panelControlCornerRadius)}px`,
-    "--radius-surface": `${roundCssNumber(normalized.panelControlCornerRadius)}px`,
-    "--radius-control": `${roundCssNumber(normalized.panelControlCornerRadius)}px`,
+    "--radius-overlay": `${roundCssNumber(normalized.panelCornerRadius)}px`,
+    "--radius-panel": `${roundCssNumber(normalized.panelCornerRadius)}px`,
+    "--radius-surface": `${roundCssNumber(normalized.panelCornerRadius)}px`,
+    "--radius-control": `${roundCssNumber(normalized.controlCornerRadius)}px`,
+    "--radius-control-inner": `${roundCssNumber(controlInnerRadius)}px`,
     "--radius-content": `${roundCssNumber(normalized.contentCornerRadius)}px`,
-    "--radius-tight": `${roundCssNumber(tightRadius)}px`,
-    "--glass-side-blur": `${roundCssNumber(26 * normalized.sideBlur)}px`,
+    "--radius-tight": `${roundCssNumber(normalized.compactCornerRadius)}px`,
+    "--radius-micro": `${roundCssNumber(microRadius)}px`,
+    "--glass-side-blur": "26px",
     "--glass-side-fill": sideOverlay,
     "--glass-side-fill-strong": sideOverlayStrong,
     "--secondary-window-pane-dark": secondaryWindowPaneDark,
     "--secondary-window-pane-light": secondaryWindowPaneLight,
+    "--secondary-window-pane-mid": secondaryWindowPaneMid,
     "--secondary-window-pane-end": secondaryWindowPaneEnd,
-    "--glass-side-saturation": String(roundCssNumber(normalized.sideSaturation)),
+    "--glass-side-saturation": "1.55",
     "--glass-side-stroke": rgbWithAlpha(255, 255, 255, 0.14 * normalized.sideStrokeOpacity),
-    "--glass-center-blur": `${roundCssNumber(26 * normalized.centerBlur)}px`,
+    "--glass-center-blur": "26px",
     "--glass-center-fill": centerOverlay,
     "--glass-center-fill-strong": centerOverlayStrong,
-    "--glass-center-saturation": String(roundCssNumber(normalized.centerSaturation)),
+    "--glass-center-saturation": dialogSaturationCss,
     "--glass-center-stroke": rgbWithAlpha(255, 255, 255, 0.14 * normalized.centerStrokeOpacity),
     "--glass-dither-opacity": String(roundCssNumber(ditherOpacity)),
     "--glass-backdrop-gradient-opacity": String(roundCssNumber(normalized.backdropGradientStrength)),
+    "--glass-horizontal-gradient-strength": String(
+      roundCssNumber(normalized.horizontalGradientStrength)
+    ),
+    "--glass-divider-gradient-strength": String(
+      roundCssNumber(normalized.dividerGradientStrength)
+    ),
+    "--glass-divider-gradient-stop": `${dividerGradientStop}%`,
+    "--glass-gradient-divider": gradientDivider,
+    "--glass-menu-fill": menuPaneMid,
+    "--glass-menu-pane-light": menuPaneLight,
+    "--glass-menu-pane-mid": menuPaneMid,
+    "--glass-menu-pane-end": menuPaneEnd,
+    "--glass-menu-stroke": menuStroke,
+    "--glass-menu-gradient-divider": menuGradientDivider,
     "--glass-edge-highlight-brightness": String(
       roundCssNumber(normalized.edgeHighlightBrightness)
     ),
     "--glass-dialog-blur": `${roundCssNumber(34 * normalized.dialogBlur)}px`,
+    "--glass-dialog-saturation": dialogSaturationCss,
     "--glass-dialog-fill": dialogPaneMid,
     "--glass-dialog-pane-light": dialogPaneLight,
     "--glass-dialog-pane-mid": dialogPaneMid,
     "--glass-dialog-pane-end": dialogPaneEnd,
     "--dialog-backdrop-dim": rgbWithAlpha(2, 5, 8, normalized.dialogBackdropDim),
-    "--glass-blur": `${roundCssNumber(26 * normalized.centerBlur)}px`,
+    "--glass-blur": "26px",
     "--glass-elevated-blur": `${roundCssNumber(34 * normalized.dialogBlur)}px`,
-    "--glass-control-blur": `${roundCssNumber(18 * normalized.centerBlur)}px`,
-    "--glass-saturation": String(roundCssNumber(normalized.centerSaturation)),
+    "--glass-control-blur": "18px",
+    "--glass-saturation": dialogSaturationCss,
     "--glass-background-glow-brightness": String(roundCssNumber(normalized.haloBrightness)),
     "--glass-control": rgbWithAlpha(246, 252, 255, controlAlpha),
     "--glass-readable-surface": centerOverlay,
@@ -444,7 +564,13 @@ export function interfaceStyleToCssVariables(
     "--glass-pointer-sensing-distance": `${roundCssNumber(pointerSensingDistance)}px`,
     "--glass-pointer-fill-opacity": String(roundCssNumber(pointerFillOpacity)),
     "--glass-pointer-fill-stops": pointerFillGradient,
-    "--glass-pointer-border-stops": pointerBorderGradient
+    "--glass-pointer-border-stops": pointerBorderGradient,
+    "--scrubber-frost-strength": String(roundCssNumber(normalized.scrubberFrostStrength)),
+    "--scrubber-distort-strength": String(roundCssNumber(normalized.scrubberDistortStrength)),
+    "--scrubber-distort-range": String(roundCssNumber(normalized.scrubberDistortRange)),
+    "--scrubber-prism-strength": String(roundCssNumber(normalized.scrubberPrismStrength)),
+    "--scrubber-wave-amp": String(roundCssNumber(normalized.scrubberWaveAmp)),
+    "--scrubber-wave-speed": String(roundCssNumber(normalized.scrubberWaveSpeed))
   };
 }
 
@@ -454,6 +580,7 @@ export function applyInterfaceStyleVariables(
 ) {
   const variables = interfaceStyleToCssVariables(value);
   const paletteChanged = target.style.getPropertyValue("--accent-fill") !== variables["--accent-fill"] ||
+    target.style.getPropertyValue("--status-info") !== variables["--status-info"] ||
     INTERFACE_COLOR_ROLES.some(({ token }) => target.style.getPropertyValue(token) !== variables[token]);
   for (const [name, cssValue] of Object.entries(variables)) {
     target.style.setProperty(name, cssValue);
@@ -488,7 +615,7 @@ export function useInterfaceStyle(): InterfaceStyleController {
       if (preview.current?.id !== id) return;
       preview.current = null;
     } else {
-      if (!["accentColor", "sideOverlayColor", "centerOverlayColor"].includes(field) && !Object.hasOwn(committed.current.roleColors, field)) return;
+      if (!["accentColor", "sideOverlayColor", "centerOverlayColor", "menuOverlayColor"].includes(field) && !Object.hasOwn(committed.current.roleColors, field)) return;
       if (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)) return;
       preview.current = { id, field: field as InterfaceColorField, color };
     }
@@ -557,6 +684,25 @@ function legacyValue(
   return source[preferredKey] ?? source[legacyKey];
 }
 
+function migrateCombinedOpacity(
+  source: Record<string, unknown>,
+  opacityKey: string,
+  legacyOpacityKey: string,
+  legacyStrengthKey: string,
+  fallbackStrengthKey: string,
+  limits: { min: number; max: number },
+  fallback: number
+) {
+  const rawOpacity = source[opacityKey] ?? source[legacyOpacityKey];
+  const rawStrength = source[legacyStrengthKey] ?? source[fallbackStrengthKey];
+  if (typeof rawStrength === "number" && Number.isFinite(rawStrength)) {
+    const baseOpacity =
+      typeof rawOpacity === "number" && Number.isFinite(rawOpacity) ? rawOpacity : fallback;
+    return clampNumber(baseOpacity * rawStrength, limits, fallback);
+  }
+  return clampNumber(rawOpacity, limits, fallback);
+}
+
 function clampNumber(value: unknown, limits: { min: number; max: number }, fallback: number) {
   const number = typeof value === "number" && Number.isFinite(value) ? value : fallback;
   return Math.min(limits.max, Math.max(limits.min, number));
@@ -582,24 +728,6 @@ function hexToRgb(color: string) {
     green: Number.parseInt(normalized.slice(3, 5), 16),
     blue: Number.parseInt(normalized.slice(5, 7), 16)
   };
-}
-
-function mixHexColors(startColor: string, endColor: string, ratio: number) {
-  const start = hexToRgb(startColor);
-  const end = hexToRgb(endColor);
-  const clampedRatio = Math.min(1, Math.max(0, ratio));
-  const mixChannel = (startChannel: number, endChannel: number) =>
-    Math.round(startChannel + (endChannel - startChannel) * clampedRatio);
-  const channels = [
-    mixChannel(start.red, end.red),
-    mixChannel(start.green, end.green),
-    mixChannel(start.blue, end.blue)
-  ];
-  return `#${channels.map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
-}
-
-function clampRounded(value: number, min: number, max: number) {
-  return Math.min(max, Math.max(min, value));
 }
 
 // Produce the color-stop list for a pointer-glow radial gradient with a pow()

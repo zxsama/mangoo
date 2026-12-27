@@ -44,6 +44,20 @@ const POINTER_OPACITY_HIDDEN = "0";
 // `--glass-pointer-sensing-distance` var. The live, settings-adjustable radius is
 // read from that var each frame in pointerEdgeProximity().
 const GLASS_POINTER_EDGE_PROXIMITY_PX = 112;
+const SCROLL_GLOW_SETTLE_MS = 220;
+const LAYOUT_TRANSITION_SETTLE_MS = 420;
+const LAYOUT_TRANSITION_PROPERTIES = new Set([
+  "top",
+  "left",
+  "right",
+  "bottom",
+  "width",
+  "height",
+  "transform",
+  "margin-top",
+  "margin-left",
+  "grid-template-columns"
+]);
 
 // Per-element bounding-rect cache for the interactive-affordance hover glow.
 // The glow recomputes on every pointer-move frame; without a cache it called
@@ -56,26 +70,53 @@ const GLASS_POINTER_EDGE_PROXIMITY_PX = 112;
 // swaps loading->image, so caching rects and invalidating only on scroll/resize is
 // correct and turns the per-frame cost from O(targets) reflows into cheap math.
 let affordanceRectCache = new WeakMap<HTMLElement, DOMRect>();
+let bypassRectCacheUntil = 0;
+const measuredBorderInsetTargets = new WeakSet<HTMLElement>();
+let cachedAffordanceTargetIndex: {
+  sidebar: HTMLElement | null;
+  sidebarTargets: HTMLElement[];
+  otherTargets: HTMLElement[];
+  borderOnlyTargets: HTMLElement[];
+} | null = null;
 
 function invalidateAffordanceRectCache() {
   affordanceRectCache = new WeakMap();
 }
 
-function cachedBoundingRect(target: HTMLElement): DOMRect {
-  const cached = affordanceRectCache.get(target);
-  if (cached) return cached;
-  const rect = target.getBoundingClientRect();
-  // Pseudo-elements use the padding box; align both pointer layers with the
-  // native border so proximity and keyboard focus never draw parallel edges.
-  // Read only on geometry-cache misses, never on each pointer frame.
-  const style = getComputedStyle(target);
-  const sides = ["top", "right", "bottom", "left"] as const;
-  const widths = sides.map((side) => Number.parseFloat(style.getPropertyValue(`border-${side}-width`) || "0"));
-  for (const [index, side] of sides.entries()) {
-    target.style.setProperty(`--interactive-pointer-${side}`, `${-widths[index]}px`);
+function markAffordanceLayoutTransition(durationMs = LAYOUT_TRANSITION_SETTLE_MS) {
+  invalidateAffordanceRectCache();
+  if (typeof performance !== "undefined") {
+    bypassRectCacheUntil = Math.max(bypassRectCacheUntil, performance.now() + durationMs);
   }
-  affordanceRectCache.set(target, rect);
+}
+
+function invalidateAffordanceTargetIndex() {
+  cachedAffordanceTargetIndex = null;
+}
+
+function cachedBoundingRect(target: HTMLElement, forceLive = false): DOMRect {
+  const bypass =
+    forceLive || (typeof performance !== "undefined" && performance.now() < bypassRectCacheUntil);
+  if (!bypass) {
+    const cached = affordanceRectCache.get(target);
+    if (cached) return cached;
+  }
+  // Pure read only: never interleave style writes inside the geometry read pass.
+  const rect = target.getBoundingClientRect();
+  if (!bypass) {
+    affordanceRectCache.set(target, rect);
+  }
   return rect;
+}
+
+function readBorderInsets(target: HTMLElement): readonly [number, number, number, number] {
+  const style = getComputedStyle(target);
+  return [
+    Number.parseFloat(style.getPropertyValue("border-top-width") || "0"),
+    Number.parseFloat(style.getPropertyValue("border-right-width") || "0"),
+    Number.parseFloat(style.getPropertyValue("border-bottom-width") || "0"),
+    Number.parseFloat(style.getPropertyValue("border-left-width") || "0")
+  ];
 }
 const INTERACTIVE_POINTER_TARGET_SELECTOR_ATTRIBUTE = "data-interactive-pointer-target-selector";
 const INTERACTIVE_AFFORDANCE_OWNER_SELECTOR = [
@@ -113,6 +154,9 @@ export function LiquidGlassLayer({ children }: { children: ReactNode }) {
     // cursor, so we re-run the driver at this position after invalidating the rect
     // cache — otherwise the glow stays anchored to where the rows used to be.
     let lastCursor: { x: number; y: number } | null = null;
+    let scrollActive = false;
+    let scrollSettleTimer = 0;
+    let pendingTargetIndexInvalidation = false;
 
     function clearPointerFrame() {
       latestPointer = null;
@@ -123,37 +167,96 @@ export function LiquidGlassLayer({ children }: { children: ReactNode }) {
     }
 
     function requestPointerUpdate(x: number, y: number) {
-      latestPointer = { x, y };
       lastCursor = { x, y };
+      if (scrollActive) {
+        return;
+      }
+      latestPointer = { x, y };
       if (animationFrame) return;
-        animationFrame = window.requestAnimationFrame(() => {
-          animationFrame = 0;
-          if (latestPointer) {
-            updateInteractiveAffordancePointers(latestPointer.x, latestPointer.y);
-          }
-        });
+      animationFrame = window.requestAnimationFrame(() => {
+        animationFrame = 0;
+        if (latestPointer && !scrollActive) {
+          updateInteractiveAffordancePointers(latestPointer.x, latestPointer.y);
+        }
+      });
     }
 
     // A layout shift moved the affordances under the cursor; re-anchor the glow to
-    // the same cursor against the fresh geometry. We wait TWO animation frames
-    // before re-measuring: the first frame lets the browser finish the reflow the
-    // shift triggered (including sticky tree-header repositioning, which resolves a
-    // frame after the row insert), so getBoundingClientRect returns settled values
-    // instead of stale-by-a-row coordinates.
+    // the same cursor against the fresh geometry. Bypass the rect cache throughout
+    // the layout transition window and schedule a post-transition refresh so cards
+    // shifted downward (e.g. after expanding subfolders) never retain stale rects.
     let layoutSettleFrame = 0;
-    function handleLayoutShift() {
-      invalidateAffordanceRectCache();
-      if (!lastCursor) return;
+    let layoutSettleTimer = 0;
+    function schedulePointerReanchor() {
+      if (!lastCursor || scrollActive) return;
       if (layoutSettleFrame) return;
       layoutSettleFrame = window.requestAnimationFrame(() => {
         layoutSettleFrame = window.requestAnimationFrame(() => {
           layoutSettleFrame = 0;
+          if (scrollActive) return;
           invalidateAffordanceRectCache();
           if (lastCursor) {
             updateInteractiveAffordancePointers(lastCursor.x, lastCursor.y);
           }
         });
       });
+    }
+
+    function handleLayoutShift() {
+      markAffordanceLayoutTransition(LAYOUT_TRANSITION_SETTLE_MS);
+      schedulePointerReanchor();
+      if (layoutSettleTimer) {
+        window.clearTimeout(layoutSettleTimer);
+      }
+      layoutSettleTimer = window.setTimeout(() => {
+        layoutSettleTimer = 0;
+        invalidateAffordanceRectCache();
+        schedulePointerReanchor();
+      }, LAYOUT_TRANSITION_SETTLE_MS + 24);
+    }
+
+    function handleTransitionStart(event: TransitionEvent) {
+      if (!LAYOUT_TRANSITION_PROPERTIES.has(event.propertyName)) return;
+      markAffordanceLayoutTransition(LAYOUT_TRANSITION_SETTLE_MS);
+    }
+
+    function handleTransitionSettled(event: TransitionEvent) {
+      if (!LAYOUT_TRANSITION_PROPERTIES.has(event.propertyName)) return;
+      invalidateAffordanceRectCache();
+      schedulePointerReanchor();
+    }
+
+    function handleAnimationSettled() {
+      invalidateAffordanceRectCache();
+      schedulePointerReanchor();
+    }
+
+    // Suspend affordance layout measurements during active scrolling so virtualized
+    // scroll bursts stay free of querySelectorAll / getBoundingClientRect reflows,
+    // then re-anchor once scrolling settles.
+    function handleScroll() {
+      invalidateAffordanceRectCache();
+      if (!scrollActive) {
+        scrollActive = true;
+        clearPointerFrame();
+        if (layoutSettleFrame) {
+          window.cancelAnimationFrame(layoutSettleFrame);
+          layoutSettleFrame = 0;
+        }
+        hideInteractiveAffordancePointers();
+      }
+      if (scrollSettleTimer) {
+        window.clearTimeout(scrollSettleTimer);
+      }
+      scrollSettleTimer = window.setTimeout(() => {
+        scrollSettleTimer = 0;
+        scrollActive = false;
+        if (pendingTargetIndexInvalidation) {
+          pendingTargetIndexInvalidation = false;
+          invalidateAffordanceTargetIndex();
+        }
+        handleLayoutShift();
+      }, SCROLL_GLOW_SETTLE_MS);
     }
 
     function handlePointerMove(event: globalThis.PointerEvent) {
@@ -175,41 +278,84 @@ export function LiquidGlassLayer({ children }: { children: ReactNode }) {
 
     window.addEventListener("pointermove", handlePointerMove, { passive: true });
     window.addEventListener("mousemove", handleMouseMove, { passive: true });
+    window.addEventListener("pointerdown", handlePointerMove, { capture: true, passive: true });
+    window.addEventListener("mousedown", handleMouseMove, { capture: true, passive: true });
+    window.addEventListener("contextmenu", handleMouseMove, { capture: true, passive: true });
     window.addEventListener("pointerleave", handlePointerExit);
     window.addEventListener("blur", handlePointerExit);
-    // Affordance target rects are cached across pointer-move frames; their POSITIONS
-    // change on scroll (capture phase catches inner scrollers like the media grid
-    // and the sidebar tree), on resize, and on any LAYOUT change that shifts rows —
-    // expanding/collapsing a folder inserts/removes rows and moves everything below
-    // it WITHOUT firing scroll or resizing <body> (the tree scrolls inside its own
-    // overflow container, so body height is unchanged). A MutationObserver on the
-    // subtree catches those row insert/removes; a ResizeObserver catches container
-    // reflows. Both route through handleLayoutShift, which re-anchors the glow to
-    // the stationary cursor against fresh geometry. Invalidating is O(1).
-    window.addEventListener("scroll", handleLayoutShift, { capture: true, passive: true });
+    window.addEventListener("scroll", handleScroll, { capture: true, passive: true });
     // A native disclosure changes the positions of existing controls without
     // inserting children or resizing the window.
     document.addEventListener("toggle", handleLayoutShift, true);
+    document.addEventListener("transitionstart", handleTransitionStart, true);
+    document.addEventListener("transitionend", handleTransitionSettled, true);
+    document.addEventListener("transitioncancel", handleTransitionSettled, true);
+    document.addEventListener("animationend", handleAnimationSettled, true);
     window.addEventListener("resize", handleLayoutShift, { passive: true });
     const resizeObserver =
       typeof ResizeObserver === "undefined" ? null : new ResizeObserver(handleLayoutShift);
     resizeObserver?.observe(document.body);
     const mutationObserver =
-      typeof MutationObserver === "undefined" ? null : new MutationObserver(handleLayoutShift);
+      typeof MutationObserver === "undefined"
+        ? null
+        : new MutationObserver((records) => {
+            // Thumbnail images and fade underlays swap inside fixed-size boxes
+            // without changing any interactive target's membership or position.
+            let affectsTargets = false;
+            let onlyVirtualGridMutations = true;
+            for (const record of records) {
+              const target = record.target;
+              if (
+                target instanceof Element &&
+                target.closest(".tile-thumb, .subfolder-card-cover")
+              ) {
+                continue;
+              }
+              affectsTargets = true;
+              if (
+                !(
+                  target instanceof Element &&
+                  target.closest(".virtual-grid-spacer, .virtual-grid")
+                )
+              ) {
+                onlyVirtualGridMutations = false;
+                break;
+              }
+            }
+            if (!affectsTargets) return;
+            if (scrollActive && onlyVirtualGridMutations) {
+              pendingTargetIndexInvalidation = true;
+              return;
+            }
+            pendingTargetIndexInvalidation = false;
+            invalidateAffordanceTargetIndex();
+            handleLayoutShift();
+          });
     mutationObserver?.observe(document.body, { childList: true, subtree: true });
 
     return () => {
       clearPointerFrame();
       window.removeEventListener("pointermove", handlePointerMove);
       window.removeEventListener("mousemove", handleMouseMove);
+      window.removeEventListener("pointerdown", handlePointerMove, { capture: true });
+      window.removeEventListener("mousedown", handleMouseMove, { capture: true });
+      window.removeEventListener("contextmenu", handleMouseMove, { capture: true });
       window.removeEventListener("pointerleave", handlePointerExit);
       window.removeEventListener("blur", handlePointerExit);
-      window.removeEventListener("scroll", handleLayoutShift, { capture: true });
+      window.removeEventListener("scroll", handleScroll, { capture: true });
       document.removeEventListener("toggle", handleLayoutShift, true);
+      document.removeEventListener("transitionstart", handleTransitionStart, true);
+      document.removeEventListener("transitionend", handleTransitionSettled, true);
+      document.removeEventListener("transitioncancel", handleTransitionSettled, true);
+      document.removeEventListener("animationend", handleAnimationSettled, true);
       window.removeEventListener("resize", handleLayoutShift);
       resizeObserver?.disconnect();
       mutationObserver?.disconnect();
+      invalidateAffordanceTargetIndex();
+      invalidateAffordanceRectCache();
+      if (scrollSettleTimer) window.clearTimeout(scrollSettleTimer);
       if (layoutSettleFrame) window.cancelAnimationFrame(layoutSettleFrame);
+      if (layoutSettleTimer) window.clearTimeout(layoutSettleTimer);
       hideInteractiveAffordancePointers();
     };
   }, []);
@@ -509,6 +655,42 @@ function distanceToGlassEdge(clientX: number, clientY: number, rect: DOMRect) {
   return Math.hypot(clientX - edgePoint.x, clientY - edgePoint.y);
 }
 
+function distanceToRect(clientX: number, clientY: number, rect: DOMRect) {
+  const dx =
+    clientX < rect.left ? rect.left - clientX : clientX > rect.right ? clientX - rect.right : 0;
+  const dy =
+    clientY < rect.top ? rect.top - clientY : clientY > rect.bottom ? clientY - rect.bottom : 0;
+  return Math.hypot(dx, dy);
+}
+
+
+function isOccludedFolderTarget(
+  ownerCell: Element,
+  rect: DOMRect,
+  clientX: number,
+  clientY: number
+): boolean {
+  if (typeof document.elementFromPoint !== "function") {
+    return false;
+  }
+  const insetX = Math.min(2, rect.width / 4);
+  const insetY = Math.min(2, rect.height / 4);
+  const sampleX = clamp(clientX, rect.left + insetX, rect.right - insetX);
+  const sampleY = clamp(clientY, rect.top + insetY, rect.bottom - insetY);
+  const hit = document.elementFromPoint(sampleX, sampleY);
+  if (!hit || ownerCell.contains(hit)) {
+    return false;
+  }
+  const hitCell = hit.closest(".folder-gridcell");
+  if (hitCell && hitCell !== ownerCell) {
+    return true;
+  }
+  return Boolean(
+    hit.closest(
+      ".overlay-popover, .overlay-dialog, .virtual-grid-section-header, .titlebar, .library-sidebar"
+    )
+  );
+}
 
 // Targets lit (opacity > 0) on the previous pointer frame. We only write style to
 // targets that ENTER, STAY IN, or LEAVE the ignite radius — the hundreds of
@@ -520,31 +702,100 @@ function distanceToGlassEdge(clientX: number, clientY: number, rect: DOMRect) {
 let litAffordanceTargets = new Set<HTMLElement>();
 
 function updateInteractiveAffordancePointers(clientX: number, clientY: number) {
-  const targets = interactiveAffordanceTargets();
+  const index = resolveAffordanceTargetIndex();
   const maxDistance = pointerEdgeProximity();
-  const nextLit = new Set<HTMLElement>();
-  for (const target of targets) {
-    if (!target.dataset.interactivePointerTarget) {
-      target.dataset.interactivePointerTarget = "true";
+  const pendingWrites: Array<{
+    target: HTMLElement;
+    localX: number;
+    localY: number;
+    insets: readonly [number, number, number, number] | null;
+    borderOnly: boolean;
+  }> = [];
+
+  // Phase 1 (pure layout reads — zero style/attribute writes): inspect targets
+  // without interleaving DOM writes that would force synchronous reflows.
+  const inspectTargets = (list: HTMLElement[], clipRect: DOMRect | null) => {
+    for (const target of list) {
+      if (!target.isConnected) continue;
+      const folderCell = target.closest(".folder-gridcell");
+      const rect = cachedBoundingRect(target, folderCell !== null);
+      if (rect.width <= 0 || rect.height <= 0) {
+        continue;
+      }
+      if (
+        clipRect &&
+        (rect.bottom < clipRect.top - maxDistance ||
+          rect.top > clipRect.bottom + maxDistance ||
+          rect.right < clipRect.left - maxDistance ||
+          rect.left > clipRect.right + maxDistance)
+      ) {
+        continue;
+      }
+      const distance = distanceToGlassEdge(clientX, clientY, rect);
+      if (distance > maxDistance || interactiveAffordanceDisabled(target)) {
+        continue;
+      }
+      if (folderCell && isOccludedFolderTarget(folderCell, rect, clientX, clientY)) {
+        continue;
+      }
+      // Single screen-space circle model: every target renders the SAME circle
+      // (centred on the real cursor, radius = sensing distance in absolute px). We
+      // write the cursor position in this element's LOCAL pixel space — it can fall
+      // outside the element (negative / larger than the box), which is what lets the
+      // one circle span neighbouring rows/buttons instead of each element lighting
+      // up on its own. The radial gradient in CSS does ALL the falloff, so the
+      // element-level opacity is just an on/off gate (no per-element dimming that
+      // would flatten the circle into a vertical band).
+      const localX = clientX - rect.left;
+      const localY = clientY - rect.top;
+      const insets = measuredBorderInsetTargets.has(target) ? null : readBorderInsets(target);
+      pendingWrites.push({ target, localX, localY, insets, borderOnly: false });
     }
-    const rect = cachedBoundingRect(target);
+  };
+
+  inspectTargets(index.otherTargets, null);
+
+  for (const target of index.borderOnlyTargets) {
+    if (!target.isConnected) continue;
+    const rect = cachedBoundingRect(target, true);
     if (rect.width <= 0 || rect.height <= 0) {
       continue;
     }
     const distance = distanceToGlassEdge(clientX, clientY, rect);
-    if (distance > maxDistance || interactiveAffordanceDisabled(target)) {
+    if (distance > maxDistance) {
       continue;
     }
-    // Single screen-space circle model: every target renders the SAME circle
-    // (centred on the real cursor, radius = sensing distance in absolute px). We
-    // write the cursor position in this element's LOCAL pixel space — it can fall
-    // outside the element (negative / larger than the box), which is what lets the
-    // one circle span neighbouring rows/buttons instead of each element lighting
-    // up on its own. The radial gradient in CSS does ALL the falloff, so the
-    // element-level opacity is just an on/off gate (no per-element dimming that
-    // would flatten the circle into a vertical band).
     const localX = clientX - rect.left;
     const localY = clientY - rect.top;
+    pendingWrites.push({ target, localX, localY, insets: null, borderOnly: true });
+  }
+
+  if (index.sidebar && index.sidebar.isConnected && index.sidebarTargets.length > 0) {
+    const sidebarRect = cachedBoundingRect(index.sidebar);
+    if (
+      sidebarRect.width > 0 &&
+      sidebarRect.height > 0 &&
+      distanceToRect(clientX, clientY, sidebarRect) <= maxDistance
+    ) {
+      inspectTargets(index.sidebarTargets, sidebarRect);
+    }
+  }
+
+  // Phase 2 (pure writes): only elements entering/staying/leaving the sensing
+  // radius receive data-interactive-pointer-target and inline CSS vars, keeping
+  // hundreds of off-screen folder rows free of mask-composite pseudo-layers.
+  const nextLit = new Set<HTMLElement>();
+  for (const { target, localX, localY, insets, borderOnly } of pendingWrites) {
+    if (!borderOnly && !target.dataset.interactivePointerTarget) {
+      target.dataset.interactivePointerTarget = "true";
+    }
+    if (insets) {
+      target.style.setProperty("--interactive-pointer-top", `${-insets[0]}px`);
+      target.style.setProperty("--interactive-pointer-right", `${-insets[1]}px`);
+      target.style.setProperty("--interactive-pointer-bottom", `${-insets[2]}px`);
+      target.style.setProperty("--interactive-pointer-left", `${-insets[3]}px`);
+      measuredBorderInsetTargets.add(target);
+    }
     target.style.setProperty("--interactive-pointer-x", `${localX.toFixed(1)}px`);
     target.style.setProperty("--interactive-pointer-y", `${localY.toFixed(1)}px`);
     target.style.setProperty("--interactive-pointer-opacity", "1");
@@ -559,6 +810,28 @@ function updateInteractiveAffordancePointers(clientX: number, clientY: number) {
   litAffordanceTargets = nextLit;
 }
 
+function resolveAffordanceTargetIndex() {
+  if (cachedAffordanceTargetIndex) {
+    return cachedAffordanceTargetIndex;
+  }
+  const targets = interactiveAffordanceTargets();
+  const sidebar = document.querySelector<HTMLElement>(".library-sidebar");
+  const sidebarTargets: HTMLElement[] = [];
+  const otherTargets: HTMLElement[] = [];
+  for (const target of targets) {
+    if (sidebar && sidebar.contains(target)) {
+      sidebarTargets.push(target);
+    } else {
+      otherTargets.push(target);
+    }
+  }
+  const borderOnlyTargets = Array.from(
+    document.querySelectorAll<HTMLElement>('[data-pointer-border-only="true"]')
+  ).filter((target) => !targets.has(target));
+  cachedAffordanceTargetIndex = { sidebar, sidebarTargets, otherTargets, borderOnlyTargets };
+  return cachedAffordanceTargetIndex;
+}
+
 function interactiveAffordanceTargets() {
   const candidates = document.querySelectorAll<HTMLElement>(INTERACTIVE_AFFORDANCE_SELECTOR);
   const targets = new Set<HTMLElement>();
@@ -571,12 +844,11 @@ function interactiveAffordanceTargets() {
       continue;
     }
     const owner = candidate.closest<HTMLElement>(INTERACTIVE_AFFORDANCE_OWNER_SELECTOR);
-    let target = candidate;
-    if (owner && owner !== candidate) {
-      clearInteractiveAffordancePointer(candidate);
-      target = owner;
-    }
+    const target = owner ?? candidate;
     const visualTarget = interactiveAffordanceVisualTarget(target);
+    if (owner && owner !== candidate && candidate !== visualTarget) {
+      clearInteractiveAffordancePointer(candidate);
+    }
     if (visualTarget !== target) {
       clearInteractiveAffordancePointer(target);
     }

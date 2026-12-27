@@ -52,15 +52,16 @@ export function ShellNotificationOverlay({
   onCloseNotifications,
   onOpenNotificationCenter
 }: ShellNotificationOverlayProps) {
-  return notificationsOpen && notificationAnchor ? (
+  return (
     <SyncAwareNotificationPopover
       anchor={notificationAnchor}
       autoFocus={notificationAutoFocus}
       model={notificationModel}
       onClose={onCloseNotifications}
       onOpenCenter={onOpenNotificationCenter}
+      open={notificationsOpen && Boolean(notificationAnchor)}
     />
-  ) : null;
+  );
 }
 
 function SyncAwareNotificationPopover(props: ComponentProps<typeof NotificationPopover>) {
@@ -95,15 +96,14 @@ export function ShellOverlayHost({
         onOpenNotificationCenter={onOpenNotificationCenter}
       />
 
-      {contextMenu ? (
-        <ContextMenu
-          items={contextMenu.items}
-          onDismiss={onDismissContextMenu}
-          restoreFocusTarget={contextMenuReturnFocusRef.current}
-          x={contextMenu.x}
-          y={contextMenu.y}
-        />
-      ) : null}
+      <ContextMenu
+        items={contextMenu?.items ?? []}
+        onDismiss={onDismissContextMenu}
+        open={Boolean(contextMenu)}
+        restoreFocusTarget={contextMenuReturnFocusRef.current}
+        x={contextMenu?.x ?? 0}
+        y={contextMenu?.y ?? 0}
+      />
 
       <RenameDialog
         busy={fileOps.rename.busy}
@@ -111,7 +111,7 @@ export function ShellOverlayHost({
         kind={renameTarget?.kind === "folder" ? "folder" : "file"}
         onCancel={fileOps.closeAll}
         onSubmit={(newName) => void fileOps.submitRename(newName)}
-        open={renameTarget !== null}
+        open={renameTarget !== null && fileOps.rename.mode === "dialog"}
         restoreFocusRef={contextMenuReturnFocusRef}
         serverError={fileOps.rename.serverError}
       />
@@ -138,7 +138,8 @@ export function ShellOverlayHost({
         fileCount={removeTarget ? targetCounts(removeTarget).files : 0}
         folderCount={removeTarget ? targetCounts(removeTarget).folders : 0}
         onCancel={fileOps.closeAll}
-        onConfirm={() => void fileOps.submitDelete()}
+        onConfirm={(permanent) => void fileOps.submitDelete(permanent)}
+        onPermanentChange={fileOps.setDeletePermanent}
         open={removeTarget !== null}
         permanent={fileOps.remove.permanent}
         restoreFocusRef={contextMenuReturnFocusRef}

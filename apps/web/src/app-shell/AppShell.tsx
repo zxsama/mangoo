@@ -6,12 +6,13 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent,
+  type MouseEvent,
   type PointerEvent,
   type ReactNode
 } from "react";
-import { useDampedWheelScroll } from "./useDampedWheelScroll";
 import { CHANNEL_MATRICES } from "../features/preview/previewRenderSettings";
 import { LiquidGlassSurface } from "../design/liquid-glass";
+import { useDampedWheelScroll } from "./useDampedWheelScroll";
 
 const SHELL_LEFT_WIDTH_STORAGE_KEY = "mangoo.shell.left-width";
 const SHELL_RIGHT_WIDTH_STORAGE_KEY = "mangoo.shell.right-width";
@@ -53,7 +54,7 @@ export function AppShell({
   overlays
 }: AppShellProps) {
   const shellRef = useRef<HTMLElement | null>(null);
-  useDampedWheelScroll(shellRef);
+  useDampedWheelScroll();
   const [leftWidth, setLeftWidth] = useState(() =>
     readStoredShellColumnWidth(SHELL_LEFT_WIDTH_STORAGE_KEY, SHELL_LEFT_DEFAULT_WIDTH)
   );
@@ -66,7 +67,7 @@ export function AppShell({
     document.body.dataset.shellResizing = "false";
     return () => {
       document.body.dataset.shellResizing = "false";
-      window.dispatchEvent(new Event("mangoo:shell-resize-state"));
+      window.dispatchEvent(new CustomEvent("mangoo:shell-resize-state", { detail: { resizing: false } }));
     };
   }, []);
 
@@ -110,16 +111,30 @@ export function AppShell({
 
   const handleColumnResizePointerDown = useCallback(
     (side: ShellResizeSide, event: PointerEvent<HTMLElement>) => {
+      if (event.button !== 0 || event.detail >= 2) {
+        return;
+      }
       event.currentTarget.focus({ preventScroll: true });
       event.preventDefault();
       event.stopPropagation();
       event.currentTarget.setPointerCapture(event.pointerId);
       document.body.dataset.shellResizing = "true";
-      window.dispatchEvent(new Event("mangoo:shell-resize-state"));
+      window.dispatchEvent(new CustomEvent("mangoo:shell-resize-state", { detail: { resizing: true } }));
       setActiveResizeSide(side);
       resizeColumnAtPointer(side, event);
     },
     [resizeColumnAtPointer]
+  );
+
+  const handleColumnResizeDoubleClick = useCallback(
+    (side: ShellResizeSide, event: MouseEvent<HTMLElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const defaultWidth = side === "left" ? SHELL_LEFT_DEFAULT_WIDTH : SHELL_RIGHT_DEFAULT_WIDTH;
+      updateColumnWidth(side, defaultWidth);
+      event.currentTarget.blur();
+    },
+    [updateColumnWidth]
   );
 
   const handleColumnResizePointerMove = useCallback(
@@ -139,7 +154,7 @@ export function AppShell({
     // otherwise :focus-visible can keep the divider highlighted after hover ends.
     event.currentTarget.blur();
     document.body.dataset.shellResizing = "false";
-    window.dispatchEvent(new Event("mangoo:shell-resize-state"));
+    window.dispatchEvent(new CustomEvent("mangoo:shell-resize-state", { detail: { resizing: false } }));
     setActiveResizeSide(null);
   }, []);
 
@@ -162,6 +177,7 @@ export function AppShell({
       ref={shellRef}
       className="app-shell"
       data-layout={layout}
+      data-resizing={activeResizeSide ? "true" : undefined}
       data-sidebars-hidden={sidebarsHidden ? "true" : "false"}
       data-inspector-hidden={inspectorHidden || undefined}
       style={shellStyle}
@@ -193,6 +209,7 @@ export function AppShell({
             aria-valuenow={leftWidth}
             className={`shell-column-resizer shell-column-resizer-left${activeResizeSide === "left" ? " active" : ""}`}
             data-no-drag="true"
+            onDoubleClick={(event) => handleColumnResizeDoubleClick("left", event)}
             onKeyDown={(event) => handleColumnResizeKeyDown("left", event)}
             onPointerCancel={handleColumnResizePointerEnd}
             onPointerDown={(event) => handleColumnResizePointerDown("left", event)}
@@ -200,6 +217,7 @@ export function AppShell({
             onPointerUp={handleColumnResizePointerEnd}
             role="separator"
             tabIndex={0}
+            title="拖动调整宽度，双击恢复默认宽度"
           />
           {!inspectorHidden && <div
             aria-label="Resize right sidebar"
@@ -209,6 +227,7 @@ export function AppShell({
             aria-valuenow={rightWidth}
             className={`shell-column-resizer shell-column-resizer-right${activeResizeSide === "right" ? " active" : ""}`}
             data-no-drag="true"
+            onDoubleClick={(event) => handleColumnResizeDoubleClick("right", event)}
             onKeyDown={(event) => handleColumnResizeKeyDown("right", event)}
             onPointerCancel={handleColumnResizePointerEnd}
             onPointerDown={(event) => handleColumnResizePointerDown("right", event)}
@@ -216,6 +235,7 @@ export function AppShell({
             onPointerUp={handleColumnResizePointerEnd}
             role="separator"
             tabIndex={0}
+            title="拖动调整宽度，双击恢复默认宽度"
           />}
         </>
       )}

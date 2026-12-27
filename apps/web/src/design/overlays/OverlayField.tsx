@@ -35,7 +35,10 @@ export function OverlayField({
   return (
     <div className="overlay-field" data-disabled={disabled || undefined}>
       {label ? <label className="overlay-field-label" htmlFor={inputId}>{label}</label> : null}
-      <div className="overlay-field-control">
+      <div
+        className="overlay-field-control"
+        data-has-value={props.value ? "true" : undefined}
+      >
         {leadingIcon ? (
           <span className="overlay-field-leading" aria-hidden="true">{leadingIcon}</span>
         ) : null}

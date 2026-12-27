@@ -71,13 +71,75 @@ const ACTIVE_STATUSES = new Set<DesktopNotificationOperation["status"]>([
   "running"
 ]);
 
+const KNOWN_TITLE_LABELS: Record<string, string> = {
+  "Scan library": "扫描资源库",
+  "Scan folder": "扫描文件夹",
+  "Scan folders": "扫描文件夹",
+  "Remove library": "移除资源库",
+  "Rename files": "重命名文件",
+  "Move files": "移动文件",
+  "Move files to recycle bin": "移至回收站",
+  "Delete files": "永久删除文件"
+};
+
+const KNOWN_PHASE_LABELS: Record<string, string> = {
+  queued: "排队中",
+  working: "进行中",
+  completed: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+  unknown: "未知状态"
+};
+
+const KNOWN_KIND_LABELS: Record<string, string> = {
+  root_scan: "资源库扫描",
+  interactive_folder_scan: "文件夹扫描",
+  root_purge: "移除资源库",
+  rename: "重命名文件",
+  move: "移动文件",
+  delete_recycle: "移至回收站",
+  delete_permanent: "永久删除",
+  core_backup: "核心内容备份",
+  core_restore: "核心内容恢复",
+  database_optimize: "数据库优化",
+  restore: "云端同步恢复",
+  sync_enable: "开启同步",
+  sync_unbind: "解除同步",
+  managed_root_placement: "同步目录位置确认",
+  renderer_error: "界面运行异常",
+  thumbnail_cache: "缩略图缓存"
+};
+
+const KNOWN_ERROR_DETAIL_LABELS: Record<string, string> = {
+  "Core stopped before the operation completed": "核心服务在操作完成前已停止"
+};
+
+export function localizeNotificationTitle(title: string): string {
+  return KNOWN_TITLE_LABELS[title] ?? title;
+}
+
+export function localizeNotificationPhase(phase: string | null | undefined): string {
+  const trimmed = phase?.trim();
+  if (!trimmed) return "处理中";
+  return KNOWN_PHASE_LABELS[trimmed.toLowerCase()] ?? trimmed;
+}
+
+export function localizeNotificationKind(kind: string): string {
+  return KNOWN_KIND_LABELS[kind] ?? kind.replaceAll("_", " ");
+}
+
+export function localizeNotificationErrorDetail(detail: string | null | undefined): string | null {
+  if (!detail) return null;
+  return KNOWN_ERROR_DETAIL_LABELS[detail] ?? detail;
+}
+
 export function progressView(operation: DesktopNotificationOperation): ProgressViewModel {
   const total = operation.totalValue;
   if (total == null || total <= 0) {
     return {
       determinate: false,
       percent: null,
-      label: operation.phase?.trim() || "处理中"
+      label: localizeNotificationPhase(operation.phase)
     };
   }
   const percent = Math.max(
@@ -138,7 +200,11 @@ export function buildCompactNotificationModel(
       (operation) =>
         !ACTIVE_STATUSES.has(operation.status) && operation.presentation === "important"
     )
-    .sort(compareTerminalOperations)
+    .sort(
+      (left, right) =>
+        (left.status === "failed" ? 0 : 1) - (right.status === "failed" ? 0 : 1) ||
+        compareTerminalOperations(left, right)
+    )
     .slice(0, 3)
     .map(operationViewModel);
   return {
@@ -202,6 +268,9 @@ function operationViewModel(
   };
   return {
     ...operation,
+    title: localizeNotificationTitle(operation.title),
+    phase: operation.phase ? localizeNotificationPhase(operation.phase) : operation.phase,
+    errorDetail: localizeNotificationErrorDetail(operation.errorDetail),
     libraryLabel: operation.libraryName || operation.libraryId,
     progress: progressView(operation),
     sourceOperations: presentation.sourceOperations ?? [operation],
@@ -236,8 +305,8 @@ function aggregateInteractiveFolderScans(
     operationId: "presentation:interactive-folder-scans",
     libraryId: libraries.size === 1 ? base.libraryId : "presentation:multiple-libraries",
     libraryName: libraries.size === 1 ? base.libraryName : `${libraries.size} 个资源库`,
-    title: "Scan folders",
-    summary: `${scans.length} folders`,
+    title: "扫描文件夹",
+    summary: `${scans.length} 个文件夹`,
     currentValue,
     totalValue,
     cancellable: scans.some((operation) => operation.cancellable),

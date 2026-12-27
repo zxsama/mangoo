@@ -1,4 +1,5 @@
 export * from "./AnchoredOverlay";
+export * from "./GlobalTooltipHost";
 export * from "./OverlayDialog";
 export * from "./OverlayField";
 export * from "./OverlayMenu";
@@ -10,5 +11,6 @@ export * from "./overlayPresence";
 export * from "./overlayRuntime";
 export * from "./overlayStack";
 export * from "./overlayTypes";
+export * from "./tooltipModel";
 export * from "./useOverlayFocusTrap";
 export * from "./useOverlayPresence";

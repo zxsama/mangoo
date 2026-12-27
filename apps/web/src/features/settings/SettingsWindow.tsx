@@ -4,8 +4,14 @@ import { useOverlayScrollbars } from "../../app-shell/useOverlayScrollbars";
 import { useSecondaryWindowInterfaceStyle } from "../../app-shell/useSecondaryWindowInterfaceStyle";
 import { getDesktopBridge, listLibraries, subscribeLibraryPhase } from "../../core/desktop";
 import { createLibraryContextTracker } from "../../core/libraryContextTracker";
-import { broadcastPreference } from "../../core/preferenceSync";
-import { useLibraryData } from "../../core/useLibraryData";
+import { broadcastPreference, subscribePreference } from "../../core/preferenceSync";
+import {
+  readStoredShowChildFolderContents,
+  SHOW_SUBFOLDER_CONTENTS_CHANGED_EVENT,
+  SHOW_SUBFOLDER_CONTENTS_STORAGE_KEY,
+  storeShowChildFolderContents
+} from "../../core/useLibraryData";
+import { useThumbnailCacheManager } from "../../core/useThumbnailCacheManager";
 import {
   readStoredLibraryGridPreferences,
   storeLibraryGridPreferences,
@@ -29,6 +35,9 @@ export function SettingsWindow() {
   const [previewPreferences, setPreviewPreferences] = useState<PreviewPreferences>(() =>
     readStoredPreviewPreferences()
   );
+  const [showChildFolderContents, setShowChildFolderContents] = useState<boolean>(() =>
+    readStoredShowChildFolderContents()
+  );
   const [activeLibraryContext, setActiveLibraryContext] = useState<{
     libraryId: string;
     libraryName: string;
@@ -49,14 +58,44 @@ export function SettingsWindow() {
     };
   }, []);
 
-  // The thumbnails tab needs cache stats + generation actions, which live on the
-  // library hook. Running it here is fine — the settings window is occasional and
-  // gets its own Core client from the preload bridge.
-  const library = useLibraryData({
+  useEffect(() => {
+    const offPreview = subscribePreference("preview", (value) =>
+      setPreviewPreferences(value as PreviewPreferences)
+    );
+    const offGrid = subscribePreference("grid", (value) =>
+      setGridPreferences(value as LibraryGridPreferences)
+    );
+    return () => {
+      offPreview();
+      offGrid();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === SHOW_SUBFOLDER_CONTENTS_STORAGE_KEY) {
+        setShowChildFolderContents(readStoredShowChildFolderContents());
+      }
+    };
+    const onChanged = (event: Event) => {
+      const detail = (event as CustomEvent<boolean>).detail;
+      if (typeof detail === "boolean") {
+        setShowChildFolderContents(detail);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(SHOW_SUBFOLDER_CONTENTS_CHANGED_EVENT, onChanged);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(SHOW_SUBFOLDER_CONTENTS_CHANGED_EVENT, onChanged);
+    };
+  }, []);
+
+  // Settings only needs thumbnail-cache stats/actions and diagnostics, avoiding a
+  // duplicate full library media/folder/watch session in the secondary window.
+  const thumbnailCache = useThumbnailCacheManager({
     activeLibraryId: activeLibraryContext?.libraryId ?? null,
-    activeLibraryName: activeLibraryContext?.libraryName ?? null,
-    persistentThumbnailCacheAutoRefresh: previewPreferences.persistentThumbnailCacheAutoRefresh,
-    thumbnailGenerationMode: previewPreferences.thumbnailGenerationMode
+    activeLibraryName: activeLibraryContext?.libraryName ?? null
   });
 
   const handleClose = useCallback(async () => {
@@ -90,6 +129,11 @@ export function SettingsWindow() {
     });
   }, []);
 
+  const handleShowChildFolderContentsChange = useCallback((next: boolean) => {
+    setShowChildFolderContents(next);
+    storeShowChildFolderContents(next);
+  }, []);
+
   return (
     <SecondaryWindowFrame
       bodyClassName="settings-window-body"
@@ -99,12 +143,15 @@ export function SettingsWindow() {
       windowClassName="settings-window"
     >
       <SettingsPanels
+        activeLibraryName={activeLibraryContext?.libraryName ?? null}
         gridPreferences={gridPreferences}
         interfaceStyle={interfaceStyle}
-        library={library}
+        library={thumbnailCache}
         onGridPreferencesChange={handleGridChange}
         onPreviewPreferencesChange={handlePreviewChange}
+        onShowChildFolderContentsChange={handleShowChildFolderContentsChange}
         previewPreferences={previewPreferences}
+        showChildFolderContents={showChildFolderContents}
       />
     </SecondaryWindowFrame>
   );

@@ -131,11 +131,24 @@ export function useSettingsNavigation<T extends string>(sectionIds: readonly T[]
     let width = scroller.clientWidth;
     let height = scroller.clientHeight;
     let reading: { id: T; offset: number } | undefined;
+    let updateFrame = 0;
+    let cachedSections: HTMLElement[] | null = null;
+    const readSections = () => {
+      if (cachedSections && cachedSections.every((section) => section.isConnected)) {
+        return cachedSections;
+      }
+      cachedSections = [...scroller.querySelectorAll<HTMLElement>("[data-section]")].filter((section) =>
+        ids.has(section.dataset.section!)
+      );
+      return cachedSections;
+    };
     const scrollTopFor = (section: HTMLElement, offset: number) => {
       const top = scroller.scrollTop + section.getBoundingClientRect().top - scroller.getBoundingClientRect().top - offset;
       return Math.max(0, Math.min(top, scroller.scrollHeight - scroller.clientHeight));
     };
-    const sectionById = (id: T) => scroller.querySelector<HTMLElement>(`[data-section="${CSS.escape(id)}"]`);
+    const sectionById = (id: T) =>
+      readSections().find((section) => section.dataset.section === id) ??
+      scroller.querySelector<HTMLElement>(`[data-section="${CSS.escape(id)}"]`);
     const update = () => {
       if (!height || width !== scroller.clientWidth || height !== scroller.clientHeight) return;
       if (destination.current) {
@@ -143,11 +156,12 @@ export function useSettingsNavigation<T extends string>(sectionIds: readonly T[]
         if (target && Math.abs(scroller.scrollTop - scrollTopFor(target, 12)) > 1) return;
         destination.current = null;
       }
-      const sections = [...scroller.querySelectorAll<HTMLElement>("[data-section]")].filter((section) => ids.has(section.dataset.section!));
+      const sections = readSections();
       if (!sections.length) return;
       let current = sections[0];
+      const scrollerTop = scroller.getBoundingClientRect().top;
       if (scroller.scrollTop > 0) {
-        const edge = scroller.getBoundingClientRect().top + 28;
+        const edge = scrollerTop + 28;
         const bottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
         for (const section of sections) {
           if (!bottom && section.getBoundingClientRect().top > edge) break;
@@ -155,8 +169,15 @@ export function useSettingsNavigation<T extends string>(sectionIds: readonly T[]
         }
       }
       const id = current.dataset.section as T;
-      reading = { id, offset: current.getBoundingClientRect().top - scroller.getBoundingClientRect().top };
-      setActive(id);
+      reading = { id, offset: current.getBoundingClientRect().top - scrollerTop };
+      setActive((previous) => (previous === id ? previous : id));
+    };
+    const scheduleUpdate = () => {
+      if (updateFrame) return;
+      updateFrame = window.requestAnimationFrame(() => {
+        updateFrame = 0;
+        update();
+      });
     };
     syncPosition.current = update;
     const cancelJump = () => {
@@ -180,6 +201,7 @@ export function useSettingsNavigation<T extends string>(sectionIds: readonly T[]
       update();
     };
     const resize = new ResizeObserver(() => {
+      cachedSections = null;
       if (width !== scroller.clientWidth || height !== scroller.clientHeight) {
         width = scroller.clientWidth;
         height = scroller.clientHeight;
@@ -195,16 +217,17 @@ export function useSettingsNavigation<T extends string>(sectionIds: readonly T[]
     });
     resize.observe(scroller);
     if (scroller.firstElementChild) resize.observe(scroller.firstElementChild);
-    scroller.addEventListener("scroll", update, { passive: true });
+    scroller.addEventListener("scroll", scheduleUpdate, { passive: true });
     scroller.addEventListener("scrollend", finishJump);
     document.addEventListener("wheel", onScrollInput, { capture: true, passive: true });
     document.addEventListener("pointerdown", onScrollInput, true);
     scroller.addEventListener("keydown", cancelJump);
     update();
     return () => {
+      if (updateFrame) window.cancelAnimationFrame(updateFrame);
       resize.disconnect();
       syncPosition.current = null;
-      scroller.removeEventListener("scroll", update);
+      scroller.removeEventListener("scroll", scheduleUpdate);
       scroller.removeEventListener("scrollend", finishJump);
       document.removeEventListener("wheel", onScrollInput, true);
       document.removeEventListener("pointerdown", onScrollInput, true);

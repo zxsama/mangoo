@@ -2,6 +2,7 @@ import {
   useEffect,
   useLayoutEffect,
   useRef,
+  useState,
   type ButtonHTMLAttributes,
   type FocusEvent,
   type HTMLAttributes,
@@ -10,7 +11,7 @@ import {
   type ReactNode,
   type Ref
 } from "react";
-import { ChevronRight, Search } from "../icons";
+import { ChevronRight, Search, X } from "../icons";
 import { useOverlayFamilyFocus, useOverlayStack } from "./OverlayProvider";
 import {
   findOverlayMenuTypeaheadMatch,
@@ -83,12 +84,58 @@ export interface OverlayMenuListProps extends HTMLAttributes<HTMLDivElement> {
 /** The same compact searchable header used by the Library switcher. */
 export function OverlayMenuSearchField({
   inputRef,
+  onClear,
   ...props
-}: InputHTMLAttributes<HTMLInputElement> & { inputRef?: Ref<HTMLInputElement> }) {
+}: InputHTMLAttributes<HTMLInputElement> & {
+  inputRef?: Ref<HTMLInputElement>;
+  onClear?: () => void;
+}) {
+  const internalInputRef = useRef<HTMLInputElement | null>(null);
+  const assignRef = (node: HTMLInputElement | null) => {
+    internalInputRef.current = node;
+    if (typeof inputRef === "function") {
+      inputRef(node);
+    } else if (inputRef && "current" in inputRef) {
+      (inputRef as { current: HTMLInputElement | null }).current = node;
+    }
+  };
+  const hasValue = typeof props.value === "string" && props.value.length > 0;
+  const canClear = Boolean(onClear || props.onChange);
+
+  const handleClear = () => {
+    if (onClear) {
+      onClear();
+    } else if (internalInputRef.current && props.onChange) {
+      const input = internalInputRef.current;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, "");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    internalInputRef.current?.focus();
+  };
+
   return (
-    <div className="library-switcher-search">
-      <Search size={14} aria-hidden="true" />
-      <input {...props} ref={inputRef} />
+    <div
+      className="library-switcher-search"
+      data-has-value={hasValue ? "true" : undefined}
+    >
+      <span aria-hidden="true" className="overlay-search-leading-icon">
+        <Search aria-hidden="true" size={14} />
+      </span>
+      <input {...props} ref={assignRef} />
+      {hasValue && canClear ? (
+        <button
+          aria-label="清空搜索"
+          className="library-switcher-search-clear"
+          data-interactive-pointer-target="true"
+          disabled={props.disabled}
+          onClick={handleClear}
+          onMouseDown={(event) => event.preventDefault()}
+          type="button"
+        >
+          <X aria-hidden="true" size={13} />
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -96,6 +143,8 @@ export function OverlayMenuSearchField({
 export interface OverlayMenuItemProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   checked?: boolean;
   danger?: boolean;
+  disclosure?: boolean;
+  expanded?: boolean;
   icon?: ReactNode;
   selected?: boolean;
   secondary?: ReactNode;
@@ -331,6 +380,8 @@ export function OverlayMenuItem({
   className,
   danger = false,
   disabled,
+  disclosure = false,
+  expanded = false,
   icon,
   onClick,
   onPointerDown,
@@ -352,10 +403,12 @@ export function OverlayMenuItem({
       {...props}
       aria-checked={checked}
       aria-disabled={ariaDisabled}
+      aria-expanded={disclosure ? expanded : props["aria-expanded"]}
       aria-haspopup={submenu ? "menu" : props["aria-haspopup"]}
       aria-selected={resolvedRole === "option" ? selected : props["aria-selected"]}
       className={`overlay-menu-item${className ? ` ${className}` : ""}`}
       data-danger={danger || undefined}
+      data-expanded={disclosure && expanded ? "true" : undefined}
       data-interactive-pointer-target={!isDisabled ? "true" : undefined}
       data-overlay-menu-item="true"
       data-selected={selected || undefined}
@@ -387,7 +440,86 @@ export function OverlayMenuItem({
         {secondary ? <span className="overlay-menu-item-secondary">{secondary}</span> : null}
       </span>
       {shortcut ? <span data-button-content className="overlay-menu-item-shortcut">{shortcut}</span> : null}
+      {disclosure ? (
+        <span
+          aria-hidden="true"
+          className="overlay-menu-item-disclosure"
+          data-button-content
+          data-expanded={expanded ? "true" : "false"}
+        >
+          <ChevronRight size="0.7em" />
+        </span>
+      ) : null}
       {submenu ? <span data-button-content className="overlay-menu-item-submenu" aria-hidden="true"><ChevronRight size="0.7em" /></span> : null}
     </button>
+  );
+}
+
+export interface OverlayMenuExpandableSectionProps {
+  ariaLabel?: string;
+  children: ReactNode;
+  className?: string;
+  expanded: boolean;
+  id?: string;
+  role?: string;
+}
+
+export function OverlayMenuExpandableSection({
+  ariaLabel,
+  children,
+  className,
+  expanded,
+  id,
+  role,
+}: OverlayMenuExpandableSectionProps) {
+  const [mounted, setMounted] = useState(expanded);
+  const [visible, setVisible] = useState(expanded);
+
+  useEffect(() => {
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (expanded) {
+      setMounted(true);
+      if (reducedMotion) {
+        setVisible(true);
+        return;
+      }
+      const frame = window.requestAnimationFrame(() => {
+        setVisible(true);
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+    setVisible(false);
+    if (reducedMotion) {
+      setMounted(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setMounted(false);
+    }, 240);
+    return () => window.clearTimeout(timer);
+  }, [expanded]);
+
+  if (!mounted) return null;
+
+  return (
+    <div
+      aria-label={ariaLabel}
+      className={`overlay-menu-expandable-wrap${className ? ` ${className}` : ""}`}
+      data-expanded={visible ? "true" : "false"}
+      data-overlay-state={expanded ? "open" : "closing"}
+      id={id}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" && event.key !== "Tab") {
+          event.stopPropagation();
+        }
+      }}
+      role={role}
+    >
+      <div className="overlay-menu-expandable-inner">
+        {children}
+      </div>
+    </div>
   );
 }

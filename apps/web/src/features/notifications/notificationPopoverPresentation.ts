@@ -1,7 +1,8 @@
-import type {
-  CompactNotificationModel,
-  NotificationOperationViewModel
-} from "./notificationModel";
+import {
+  localizeNotificationPhase,
+  type CompactNotificationModel,
+  type NotificationOperationViewModel
+} from "./notificationModel.ts";
 
 export interface ActiveOperationPresentation {
   phase: string;
@@ -45,7 +46,7 @@ export function activeOperationPresentation(
   operation: NotificationOperationViewModel
 ): ActiveOperationPresentation {
   return {
-    phase: operation.phase?.trim() || "处理中",
+    phase: localizeNotificationPhase(operation.phase),
     progressLabel: operation.progress.label,
     percentLabel:
       operation.progress.determinate && operation.progress.percent != null

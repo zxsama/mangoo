@@ -63,7 +63,7 @@ export function ModalSurface({
       id,
       rootId,
       kind: "modal",
-      trigger: restoreFocusRef?.current ?? null,
+      trigger: null,
       surface: containerRef.current,
       dismissOnEscape: !busy,
       dismissOnFocusOutside: false,
@@ -79,7 +79,6 @@ export function ModalSurface({
     open,
     presence.present,
     registerLayer,
-    restoreFocusRef,
     rootId
   ]);
 

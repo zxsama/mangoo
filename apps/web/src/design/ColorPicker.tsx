@@ -1,6 +1,6 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef, type PointerEvent, type ReactNode } from "react";
 import { hexToHsv, hsvToHex, normalizePickerHex, type HsvColor } from "./colorPickerValues";
-import { X } from "./icons";
+import { RotateCcw, X } from "./icons";
 import { ParameterSlider } from "./ParameterSlider";
 import { LiquidGlassButton } from "./liquid-glass";
 import { AnchoredOverlay, useOverlayStack, type OverlayRootId } from "./overlays";
@@ -10,6 +10,10 @@ interface Props {
   id?: string;
   label: string;
   value: string;
+  valueText?: string;
+  resetValue?: string;
+  resetDisabled?: boolean;
+  onReset?(): void;
   onChange(value: string): void;
   onPreview?(value: string | null): void;
   live?: boolean;
@@ -41,7 +45,7 @@ interface PickerSession {
   parentId?: string;
 }
 
-export function ColorPicker({ id, label, value, onChange, onPreview, live = false, renderTrigger, disabled = false, showValue = false, zh = true }: Props) {
+export function ColorPicker({ id, label, value, valueText, resetValue, resetDisabled, onReset, onChange, onPreview, live = false, renderTrigger, disabled = false, showValue = false, zh = true }: Props) {
   const generatedId = useId();
   const popupId = (id ?? generatedId) + "-color-popup";
   const { getContainingLayer } = useOverlayStack();
@@ -117,7 +121,49 @@ export function ColorPicker({ id, label, value, onChange, onPreview, live = fals
   const hexLabel = text("HEX 颜色", "HEX color");
   const hueLabel = text("色相", "Hue");
   const sampleColor = edited.current ? draft : session?.original ?? value;
+  const normalizedReset = resetValue ? normalizePickerHex(resetValue) : null;
+  const hasResetAction = normalizedReset !== null || Boolean(onReset);
+  const atDefault = resetDisabled !== undefined
+    ? resetDisabled && !edited.current
+    : normalizedReset !== null && sampleColor.toLowerCase() === normalizedReset.toLowerCase();
+  const inlineResetDisabled = disabled || (
+    resetDisabled !== undefined
+      ? resetDisabled
+      : normalizedReset !== null && value.toLowerCase() === normalizedReset.toLowerCase()
+  );
+  function resetToDefault() {
+    if (onReset && !normalizedReset) {
+      close();
+      onReset();
+      return;
+    }
+    if (!normalizedReset) return;
+    setHsv(hexToHsv(normalizedReset, hsv.hue));
+    setHexText(normalizedReset.toUpperCase());
+    preview(normalizedReset);
+  }
+  function handleInlineReset() {
+    if (inlineResetDisabled) return;
+    clearPreview();
+    if (onReset) {
+      if (open) setOpen(false);
+      onReset();
+      return;
+    }
+    if (!normalizedReset) return;
+    if (open) {
+      setHsv(hexToHsv(normalizedReset, hsv.hue));
+      setHexText(normalizedReset.toUpperCase());
+      setDraft(normalizedReset);
+      edited.current = false;
+    }
+    onChange(normalizedReset);
+  }
   const triggerColor = open ? sampleColor : value;
+  const displayValue = valueText && (!open || !edited.current) ? valueText : triggerColor.toUpperCase();
+  const resetTitle = normalizedReset
+    ? text(`还原默认 (${normalizedReset.toUpperCase()})`, `Reset to default (${normalizedReset.toUpperCase()})`)
+    : text("还原默认值", "Reset to default");
   const triggerProps: ComponentPropsWithoutRef<"button"> = {
     id, type: "button", title: label, disabled,
     "aria-label": label, "aria-description": triggerColor, "aria-haspopup": "dialog",
@@ -126,19 +172,54 @@ export function ColorPicker({ id, label, value, onChange, onPreview, live = fals
   };
 
   return <>
-    {renderTrigger ? renderTrigger(triggerProps) : <button {...triggerProps}
+    {renderTrigger ? renderTrigger(triggerProps) : hasResetAction ? (
+      <div className="color-picker-composite" data-disabled={disabled || undefined} data-show-value={showValue || undefined}>
+        <button {...triggerProps}
+          className="color-picker-trigger" data-interactive-pointer-target="true" data-show-value={showValue || undefined}>
+          <span className="color-picker-chip" style={{ backgroundColor: triggerColor }} />
+          {showValue && <span data-button-content className="color-picker-trigger-value">{displayValue}</span>}
+        </button>
+        <span aria-hidden="true" className="color-picker-composite-divider" />
+        <button
+          aria-label={text(`还原${label}默认值`, `Reset ${label} to default`)}
+          className="color-picker-inline-reset"
+          data-interactive-pointer-target="true"
+          disabled={inlineResetDisabled}
+          onClick={handleInlineReset}
+          title={resetTitle}
+          type="button"
+        >
+          <RotateCcw size={13} aria-hidden="true" />
+        </button>
+      </div>
+    ) : <button {...triggerProps}
       className="color-picker-trigger" data-interactive-pointer-target="true" data-show-value={showValue || undefined}>
       <span className="color-picker-chip" style={{ backgroundColor: triggerColor }} />
-      {showValue && <span data-button-content className="color-picker-trigger-value">{triggerColor.toUpperCase()}</span>}
+      {showValue && <span data-button-content className="color-picker-trigger-value">{displayValue}</span>}
     </button>}
     {session && <AnchoredOverlay key={session.sequence} anchor={session.anchor} ariaLabel={label} autoFocus className="color-picker-popup"
       fitToViewport id={popupId} initialFocusRef={initialFocus} minWidth={232} onDismiss={close} open={open}
       parentId={session.parentId} placement="bottom-end" preferredWidth={344} role="dialog" rootId={session.rootId}>
       <div className="color-picker-body" data-live={live || undefined}>
         <header className="color-picker-heading"><strong>{label}</strong>
-          <button className="color-picker-close" type="button" aria-label={text("关闭", "Close")} onClick={close}>
-            <X size={16} aria-hidden="true" />
-          </button>
+          <div className="color-picker-heading-actions">
+            {normalizedReset && (
+              <button
+                className="color-picker-reset"
+                data-interactive-pointer-target="true"
+                disabled={atDefault}
+                type="button"
+                aria-label={text("还原默认值", "Reset to default")}
+                title={text(`还原默认 (${normalizedReset.toUpperCase()})`, `Reset to default (${normalizedReset.toUpperCase()})`)}
+                onClick={resetToDefault}
+              >
+                <RotateCcw size={14} aria-hidden="true" />
+              </button>
+            )}
+            <button className="color-picker-close" data-interactive-pointer-target="true" type="button" aria-label={text("关闭", "Close")} onClick={close}>
+              <X size={16} aria-hidden="true" />
+            </button>
+          </div>
         </header>
         <div className="color-picker-mixer">
           <div className="color-picker-plane" aria-hidden="true" data-pointer-glow="off"

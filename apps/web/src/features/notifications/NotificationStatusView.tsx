@@ -4,6 +4,7 @@ import {
   Image,
   Layers3,
   Radio,
+  RotateCcw,
   Square,
   type AppIcon
 } from "../../design/icons";
@@ -45,6 +46,7 @@ export function NotificationStatusView({
   dismissManagedRoot,
   model,
   onOpenFailureLogs,
+  retry,
   reviewManagedRoot,
   refreshCompact
 }: {
@@ -53,6 +55,7 @@ export function NotificationStatusView({
   dismissManagedRoot: ManagedRootAction;
   model: CompactNotificationModel;
   onOpenFailureLogs(intent: NotificationWindowIntent): void;
+  retry?: NotificationAction;
   reviewManagedRoot: ManagedRootAction;
   refreshCompact(): Promise<NotificationRequestResult<boolean>>;
 }) {
@@ -201,6 +204,90 @@ export function NotificationStatusView({
         </StatusSection>
       ) : null}
 
+      {model.results.length > 0 ? (
+        <StatusSection
+          className="notification-status-results"
+          count={model.results.length}
+          headingId="notification-status-results-title"
+          icon={Layers3}
+          title="需关注与最近重要结果"
+        >
+          <div className="notification-status-result-list">
+            {model.results.map((operation) => {
+              const actionKey = notificationOperationActionKey(
+                operation.libraryId,
+                operation.operationId
+              );
+              const actionState = actionStates.get(actionKey);
+              const retrying = actionState?.pendingAction === "retry";
+              const retryError = actionState?.errors.retry ?? null;
+              return (
+                <article
+                  className={`notification-status-result status-${operation.status}`}
+                  key={`${operation.libraryId}:${operation.operationId}`}
+                >
+                  <div className="notification-status-row-heading">
+                    <div className="notification-status-result-title">
+                      <strong>{operation.title}</strong>
+                      <span className={`notification-status-pill status-${operation.status}`}>
+                        {statusLabel(operation.status)}
+                      </span>
+                    </div>
+                    <span>{operation.libraryLabel}</span>
+                  </div>
+                  <p>{operation.errorDetail || operation.summary || statusLabel(operation.status)}</p>
+                  <div className="notification-status-result-footer">
+                    <time dateTime={new Date(operation.updatedAt).toISOString()}>
+                      {formatDateTime(operation.updatedAt)}
+                    </time>
+                    {operation.retryable && retry ? (
+                      <LiquidGlassButton
+                        aria-label={`重试 ${operation.title}`}
+                        disabled={retrying}
+                        onClick={async () => {
+                          const requestId = ++actionRequestIdRef.current;
+                          const started = beginNotificationAction(
+                            actionStatesRef.current,
+                            actionKey,
+                            "retry",
+                            requestId
+                          );
+                          if (!started.started) return;
+                          commitActionStates(started.states);
+                          const result = await retry(
+                            operation.libraryId,
+                            operation.operationId
+                          );
+                          await refreshCompact();
+                          commitActionStates(
+                            settleNotificationAction(
+                              actionStatesRef.current,
+                              actionKey,
+                              "retry",
+                              requestId,
+                              result.ok ? null : result.message || "重试失败"
+                            )
+                          );
+                        }}
+                        type="button"
+                      >
+                        <RotateCcw aria-hidden="true" size={12} />
+                        <span>{retrying ? "重试中…" : "重试"}</span>
+                      </LiquidGlassButton>
+                    ) : null}
+                  </div>
+                  {retryError ? (
+                    <p className="notification-row-action-error" role="alert">
+                      重试：{retryError}
+                    </p>
+                  ) : null}
+                </article>
+              );
+            })}
+          </div>
+        </StatusSection>
+      ) : null}
+
       {model.thumbnail.summaries.length > 0 ? (
         <StatusSection
           className="notification-status-thumbnails"
@@ -210,41 +297,25 @@ export function NotificationStatusView({
           title="缩略图缓存"
         >
           <div className="notification-thumbnail-grid">
-            {model.thumbnail.summaries.map((summary) => (
-              <ThumbnailStatus
-                key={summary.libraryId}
-                onOpenFailureLogs={onOpenFailureLogs}
-                summary={summary}
-              />
-            ))}
-          </div>
-        </StatusSection>
-      ) : null}
-
-      {model.results.length > 0 ? (
-        <StatusSection
-          className="notification-status-results"
-          count={model.results.length}
-          headingId="notification-status-results-title"
-          icon={Layers3}
-          title="最近重要结果"
-        >
-          <div className="notification-status-result-list">
-            {model.results.map((operation) => (
-              <article
-                className={`notification-status-result status-${operation.status}`}
-                key={`${operation.libraryId}:${operation.operationId}`}
-              >
-                <div className="notification-status-row-heading">
-                  <strong>{operation.title}</strong>
-                  <span>{operation.libraryLabel}</span>
-                </div>
-                <p>{operation.errorDetail || operation.summary || statusLabel(operation.status)}</p>
-                <time dateTime={new Date(operation.updatedAt).toISOString()}>
-                  {formatDateTime(operation.updatedAt)}
-                </time>
-              </article>
-            ))}
+            {[...model.thumbnail.summaries]
+              .sort((left, right) => {
+                const leftScore =
+                  (left.failedCount > 0 ? 4 : 0) +
+                  (left.pendingCount > 0 || left.activeBulkTaskCount > 0 ? 2 : 0) +
+                  (left.missingCount > 0 || left.staleCount > 0 ? 1 : 0);
+                const rightScore =
+                  (right.failedCount > 0 ? 4 : 0) +
+                  (right.pendingCount > 0 || right.activeBulkTaskCount > 0 ? 2 : 0) +
+                  (right.missingCount > 0 || right.staleCount > 0 ? 1 : 0);
+                return rightScore - leftScore;
+              })
+              .map((summary) => (
+                <ThumbnailStatus
+                  key={summary.libraryId}
+                  onOpenFailureLogs={onOpenFailureLogs}
+                  summary={summary}
+                />
+              ))}
           </div>
         </StatusSection>
       ) : null}
@@ -397,8 +468,18 @@ function ThumbnailStatus({
     (summary.totalCandidateCount > 0
       ? Math.round((summary.cachedCount / summary.totalCandidateCount) * 100)
       : 0);
+  const isSettledIdle =
+    summary.failedCount === 0 &&
+    summary.pendingCount === 0 &&
+    summary.activeBulkTaskCount === 0 &&
+    summary.staleCount === 0 &&
+    summary.missingCount === 0;
   return (
-    <article className="notification-thumbnail-card">
+    <article
+      className="notification-thumbnail-card"
+      data-idle={isSettledIdle ? "true" : undefined}
+      data-has-failure={summary.failedCount > 0 ? "true" : undefined}
+    >
       <div className="notification-status-row-heading">
         <strong>{summary.libraryName || summary.libraryId}</strong>
         <span>{percent}%</span>
@@ -422,6 +503,7 @@ function ThumbnailStatus({
             {summary.failedCount > 0 && !unavailableMessage ? (
               <button
                 className="notification-thumbnail-failure-action"
+                data-interactive-pointer-target="true"
                 onClick={() => activateThumbnailFailureLogs(summary, onOpenFailureLogs)}
                 type="button"
               >

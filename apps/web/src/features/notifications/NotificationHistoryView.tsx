@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, RefreshCw, RotateCcw, Square } from "../../design/icons";
+import { ChevronDown, ChevronRight, RefreshCw, RotateCcw, Search, Square, X } from "../../design/icons";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   useCallback,
@@ -28,8 +28,24 @@ import {
   settleNotificationAction,
   type NotificationActionStates
 } from "./notificationActionModel";
+import {
+  localizeNotificationErrorDetail,
+  localizeNotificationKind,
+  localizeNotificationPhase,
+  localizeNotificationTitle
+} from "./notificationModel";
 
 const PAGE_SIZE = 100;
+
+const QUICK_STATUS_PRESETS: ReadonlyArray<{
+  value: DesktopNotificationStatus | "";
+  label: string;
+}> = [
+  { value: "", label: "全部" },
+  { value: "failed", label: "仅失败" },
+  { value: "running", label: "进行中" },
+  { value: "succeeded", label: "已完成" }
+];
 
 type NotificationAction = (
   libraryId: string,
@@ -193,6 +209,10 @@ export function NotificationHistoryView({
     setActionStates(settled);
   };
 
+  const hasActiveFilters = Boolean(
+    search.trim() || libraryId || status || category || source || kind
+  );
+
   const resetFilters = () => {
     setSearch("");
     setLibraryId("");
@@ -219,12 +239,46 @@ export function NotificationHistoryView({
         </div>
       </header>
 
+      <div aria-label="快捷筛选" className="notification-history-quick-filters" role="group">
+        {QUICK_STATUS_PRESETS.map((preset) => (
+          <button
+            aria-pressed={status === preset.value}
+            className="notification-quick-filter-chip"
+            data-active={status === preset.value ? "true" : undefined}
+            data-interactive-pointer-target="true"
+            key={preset.label}
+            onClick={() => setStatus(preset.value)}
+            type="button"
+          >
+            <span>{preset.label}</span>
+          </button>
+        ))}
+      </div>
+
       <div aria-label="通知历史筛选" className="notification-history-filters" role="search">
-        <div className="notification-filter-search">
+        <div
+          className="notification-filter-search"
+          data-has-value={search ? "true" : undefined}
+        >
           <OverlayField
             aria-label="搜索通知"
+            leadingIcon={<Search aria-hidden="true" size={14} />}
             onChange={(event) => setSearch(event.currentTarget.value)}
             placeholder="搜索标题、目标或错误"
+            trailingAction={
+              search ? (
+                <button
+                  aria-label="清空搜索"
+                  className="notification-search-clear"
+                  data-interactive-pointer-target="true"
+                  onClick={() => setSearch("")}
+                  onMouseDown={(event) => event.preventDefault()}
+                  type="button"
+                >
+                  <X aria-hidden="true" size={13} />
+                </button>
+              ) : undefined
+            }
             type="search"
             value={search}
           />
@@ -272,7 +326,7 @@ export function NotificationHistoryView({
           <option value="">所有类型</option>
           {facets.kinds.map((value) => <option key={value} value={value}>{kindLabel(value)}</option>)}
         </FilterSelect>
-        <LiquidGlassButton onClick={resetFilters} type="button">
+        <LiquidGlassButton disabled={!hasActiveFilters} onClick={resetFilters} type="button">
           重置
         </LiquidGlassButton>
       </div>
@@ -300,6 +354,9 @@ export function NotificationHistoryView({
               const retryPending = actionState?.pendingAction === "retry";
               const actionPending = Boolean(actionState?.pendingAction);
               const isExpanded = expanded.has(operationKey);
+              const localizedTitle = localizeNotificationTitle(operation.title);
+              const localizedError = localizeNotificationErrorDetail(operation.errorDetail);
+              const briefDetail = localizedError || operation.summary?.trim() || null;
               return (
                 <div
                   className="notification-virtual-row"
@@ -316,8 +373,9 @@ export function NotificationHistoryView({
                   >
                     <button
                       aria-expanded={isExpanded}
-                      aria-label={`${isExpanded ? "收起" : "展开"}${operation.title}`}
+                      aria-label={`${isExpanded ? "收起" : "展开"}${localizedTitle}`}
                       className="notification-history-disclosure"
+                      data-interactive-pointer-target="true"
                       onClick={() => toggleExpanded(operationKey)}
                       type="button"
                     >
@@ -325,11 +383,19 @@ export function NotificationHistoryView({
                     </button>
                     <div className="notification-history-summary">
                       <div className="notification-history-title-row">
-                        <strong>{operation.title}</strong>
+                        <strong>{localizedTitle}</strong>
                         <span className={`notification-status-pill status-${operation.status}`}>
                           {statusLabel(operation.status)}
                         </span>
                       </div>
+                      {briefDetail ? (
+                        <p
+                          className={`notification-history-brief${localizedError ? " is-error" : ""}`}
+                          title={briefDetail}
+                        >
+                          {briefDetail}
+                        </p>
+                      ) : null}
                       <div className="notification-history-meta">
                         <span>{operation.libraryName || operation.libraryId}</span>
                         <span>{categoryLabel(operation.category)}</span>
@@ -353,7 +419,7 @@ export function NotificationHistoryView({
                     <div className="notification-history-actions">
                       {operation.cancellable ? (
                         <LiquidGlassButton
-                          aria-label={`取消 ${operation.title}`}
+                          aria-label={`取消 ${localizedTitle}`}
                           disabled={actionPending}
                           onClick={() => void runAction("cancel", operation)}
                           tone="danger"
@@ -365,7 +431,7 @@ export function NotificationHistoryView({
                       ) : null}
                       {operation.retryable ? (
                         <LiquidGlassButton
-                          aria-label={`重试 ${operation.title}`}
+                          aria-label={`重试 ${localizedTitle}`}
                           disabled={actionPending}
                           onClick={() => void runAction("retry", operation)}
                           type="button"
@@ -428,23 +494,27 @@ function FilterSelect({
 
 function OperationDetails({ operation }: { operation: DesktopNotificationOperation }) {
   const target = [
-    operation.rootId == null ? null : `Root ${operation.rootId}`,
-    operation.folderId == null ? null : `Folder ${operation.folderId}`,
-    operation.fileId == null ? null : `File ${operation.fileId}`
+    operation.rootId == null ? null : `根目录 #${operation.rootId}`,
+    operation.folderId == null ? null : `文件夹 #${operation.folderId}`,
+    operation.fileId == null ? null : `文件 #${operation.fileId}`
   ].filter(Boolean).join(" / ");
+  const localizedPhase = operation.phase
+    ? localizeNotificationPhase(operation.phase)
+    : operation.summary || "-";
+  const localizedError = localizeNotificationErrorDetail(operation.errorDetail);
   return (
     <dl className="notification-history-details">
       <div><dt>来源</dt><dd>{originLabel(operation.origin)}</dd></div>
       <div><dt>目标</dt><dd>{target || "全局操作"}</dd></div>
-      <div><dt>阶段</dt><dd>{operation.phase || operation.summary || "-"}</dd></div>
+      <div><dt>阶段</dt><dd>{localizedPhase}</dd></div>
       <div><dt>尝试</dt><dd>{operation.attempt}</dd></div>
       <div><dt>开始</dt><dd>{formatDateTime(operation.startedAt)}</dd></div>
       <div><dt>更新</dt><dd>{formatDateTime(operation.updatedAt)}</dd></div>
       {operation.completedAt == null ? null : (
         <div><dt>完成</dt><dd>{formatDateTime(operation.completedAt)}</dd></div>
       )}
-      {operation.errorDetail ? (
-        <div className="notification-history-error-detail"><dt>详情</dt><dd>{operation.errorDetail}</dd></div>
+      {localizedError ? (
+        <div className="notification-history-error-detail"><dt>详情</dt><dd>{localizedError}</dd></div>
       ) : null}
     </dl>
   );
@@ -463,7 +533,7 @@ function originLabel(value: DesktopNotificationOperation["origin"]): string {
 }
 
 function kindLabel(value: string): string {
-  return value.replaceAll("_", " ");
+  return localizeNotificationKind(value);
 }
 
 function formatDateTime(value: number): string {

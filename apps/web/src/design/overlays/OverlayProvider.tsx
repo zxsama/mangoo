@@ -30,6 +30,7 @@ import {
 } from "./overlayRuntime";
 import {
   createOverlayRegionalBlurController,
+  type OverlayPassiveBlurSurface,
   type OverlayRegionalBlurController
 } from "./overlayRegionalBlur";
 import type {
@@ -37,7 +38,10 @@ import type {
   OverlayRootId,
   OverlayStackApi
 } from "./overlayTypes";
+import { GlobalTooltipHost } from "./GlobalTooltipHost";
 import { resolveOverlayScrollbarOwner } from "./overlayScrollbarOwner";
+
+export const OVERLAY_NON_CLIENT_POINTER_DOWN_EVENT = "mangoo:non-client-pointer-down";
 
 const OverlayStackContext = createContext<OverlayStackApi | null>(null);
 
@@ -47,33 +51,70 @@ interface OverlayFamilyFocusApi {
 
 const OverlayFamilyFocusContext = createContext<OverlayFamilyFocusApi | null>(null);
 
+export interface OverlayPassiveBlurApi {
+  registerSurface: (
+    id: string,
+    surface: HTMLElement | null,
+    placement?: "below-layers" | "above-layers"
+  ) => () => void;
+  refreshGeometry: () => void;
+}
+
+const OverlayPassiveBlurContext = createContext<OverlayPassiveBlurApi | null>(null);
+
+function isValidFocusOwner(element: HTMLElement | null | undefined): element is HTMLElement {
+  return Boolean(
+    element &&
+    element !== document.body &&
+    element !== document.documentElement
+  );
+}
+
 function targetBelongsToLayer(layer: OverlayLayerRegistration, target: EventTarget | null): boolean {
   if (!(target instanceof Node)) return false;
   const owner = resolveOverlayScrollbarOwner(target) ?? target;
-  return Boolean(layer.surface?.contains(owner) || layer.trigger?.contains(owner));
+  if (layer.surface?.contains(owner)) return true;
+  if (layer.kind === "modal") return false;
+  if (!isValidFocusOwner(layer.trigger)) return false;
+  return layer.trigger.contains(owner);
 }
 
 function restoreLayerFocus(layer: OverlayLayerRegistration, reason: OverlayDismissReason): void {
   if (!shouldRestoreOverlayFocus(layer, reason)) return;
-  resolveOverlayFocusRestoreTarget(layer.trigger, null)?.focus();
+  const focusTarget =
+    layer.restoreFocusTarget !== undefined ? layer.restoreFocusTarget : layer.trigger;
+  if (!isValidFocusOwner(focusTarget)) return;
+  resolveOverlayFocusRestoreTarget(focusTarget, null)?.focus();
 }
 
 export function OverlayProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<OverlayStackState>(createOverlayStackState);
   const stateRef = useRef(state);
   const regionalBlurControllerRef = useRef<OverlayRegionalBlurController | null>(null);
+  const passiveSurfacesRef = useRef<
+    Map<string, { surface: HTMLElement; placement?: "below-layers" | "above-layers" }>
+  >(new Map());
+
+  const syncPassiveSurfaces = useCallback(() => {
+    const entries: OverlayPassiveBlurSurface[] = [];
+    for (const [id, entry] of passiveSurfacesRef.current) {
+      entries.push({ id, surface: entry.surface, placement: entry.placement });
+    }
+    regionalBlurControllerRef.current?.setPassiveSurfaces(entries);
+  }, []);
 
   useLayoutEffect(() => {
     const controller = createOverlayRegionalBlurController(document);
     regionalBlurControllerRef.current = controller;
     controller.setLayers(stateRef.current.layers);
+    syncPassiveSurfaces();
     return () => {
       controller.destroy();
       if (regionalBlurControllerRef.current === controller) {
         regionalBlurControllerRef.current = null;
       }
     };
-  }, []);
+  }, [syncPassiveSurfaces]);
 
   useLayoutEffect(() => {
     regionalBlurControllerRef.current?.setLayers(state.layers);
@@ -274,10 +315,37 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
         return dismissLayer(layer, reason);
       }
     });
+    const handleNonClientPointerDown = () => {
+      const current = stateRef.current;
+      const layer = topOverlayLayer(current);
+      if (!layer) return;
+      if (current.layers.some((item) => item.isDismissLocked?.())) return;
+      if (layer.kind === "modal") {
+        if (shouldDismissOverlayLayer(layer, "outside-pointer", false)) {
+          dismissLayer(layer, "outside-pointer");
+        }
+        return;
+      }
+      const familyIndex = current.layers.findIndex((item) => item.dismissOnFamilyExit);
+      if (familyIndex >= 0) {
+        dismissLayer(current.layers[familyIndex], "outside-pointer");
+        return;
+      }
+      const dismissibleNonModal = current.layers.find(
+        (item) => item.kind !== "modal" && item.dismissOnOutsidePointer
+      );
+      if (dismissibleNonModal) {
+        dismissLayer(dismissibleNonModal, "outside-pointer");
+      } else if (shouldDismissOverlayLayer(layer, "outside-pointer", false)) {
+        dismissLayer(layer, "outside-pointer");
+      }
+    };
+    window.addEventListener(OVERLAY_NON_CLIENT_POINTER_DOWN_EVENT, handleNonClientPointerDown);
     return () => {
       cancelAnimationFrame(focusFrame);
       document.removeEventListener("focusout", handleLostFocus, true);
       unbind();
+      window.removeEventListener(OVERLAY_NON_CLIENT_POINTER_DOWN_EVENT, handleNonClientPointerDown);
     };
   }, [commitState, dismissLayer, hasLayers]);
 
@@ -311,12 +379,35 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
     }
   }), []);
 
+  const passiveBlurApi = useMemo<OverlayPassiveBlurApi>(() => ({
+    registerSurface: (id, surface, placement = "below-layers") => {
+      if (surface) {
+        passiveSurfacesRef.current.set(id, { surface, placement });
+      } else {
+        passiveSurfacesRef.current.delete(id);
+      }
+      syncPassiveSurfaces();
+      return () => {
+        if (!surface || passiveSurfacesRef.current.get(id)?.surface === surface) {
+          passiveSurfacesRef.current.delete(id);
+          syncPassiveSurfaces();
+        }
+      };
+    },
+    refreshGeometry: () => {
+      regionalBlurControllerRef.current?.scheduleRefresh();
+    }
+  }), [syncPassiveSurfaces]);
+
   return (
-    <OverlayFamilyFocusContext.Provider value={familyFocusApi}>
-      <OverlayStackContext.Provider value={api}>
-        {children}
-      </OverlayStackContext.Provider>
-    </OverlayFamilyFocusContext.Provider>
+    <OverlayPassiveBlurContext.Provider value={passiveBlurApi}>
+      <OverlayFamilyFocusContext.Provider value={familyFocusApi}>
+        <OverlayStackContext.Provider value={api}>
+          {children}
+          <GlobalTooltipHost />
+        </OverlayStackContext.Provider>
+      </OverlayFamilyFocusContext.Provider>
+    </OverlayPassiveBlurContext.Provider>
   );
 }
 
@@ -339,4 +430,9 @@ export function useOverlayFamilyFocus(): OverlayFamilyFocusApi {
 /** Optional family coordination for independently usable focus primitives. */
 export function useOptionalOverlayFamilyFocus(): OverlayFamilyFocusApi | null {
   return useContext(OverlayFamilyFocusContext);
+}
+
+/** Optional passive regional-blur coordination for non-modal floating chrome. */
+export function useOptionalOverlayPassiveBlur(): OverlayPassiveBlurApi | null {
+  return useContext(OverlayPassiveBlurContext);
 }

@@ -1,6 +1,11 @@
 import { useEffect } from "react";
 import { normalizeWheelDelta } from "../core/dampedMotion";
 import { registerOverlayScrollbarOwner, resolveOverlayScrollbarOwner } from "../design/overlays/overlayScrollbarOwner";
+import {
+  notifyProgrammaticScroll,
+  nudgeDampedScroll,
+  stopDampedScroll
+} from "./useDampedWheelScroll";
 
 type ScrollAxis = "vertical" | "horizontal";
 
@@ -15,6 +20,25 @@ interface DragState {
   scrollStart: number;
   scrollRange: number;
   thumbTravel: number;
+}
+
+interface CachedOverlayMetrics {
+  element: HTMLElement;
+  visible: boolean;
+  rect: DOMRect;
+  inlineInset: number;
+  clientWidth: number;
+  clientHeight: number;
+  scrollWidth: number;
+  scrollHeight: number;
+  canScrollVertical: boolean;
+  canScrollHorizontal: boolean;
+  thumbHeight: number;
+  thumbWidth: number;
+  thumbTravelVertical: number;
+  thumbTravelHorizontal: number;
+  scrollRangeVertical: number;
+  scrollRangeHorizontal: number;
 }
 
 const SCROLLBAR_RAIL_SIZE_PX = 10;
@@ -32,6 +56,7 @@ export function useOverlayScrollbars(primaryViewportSelector?: string) {
     let scrollIdleFrame = 0;
     let scrollActiveUntil = 0;
     let visibilityObserver: MutationObserver | null = null;
+    let cachedMetrics: CachedOverlayMetrics | null = null;
 
     document.body.append(vertical.rail, horizontal.rail);
     const unregisterOwners = [vertical, horizontal].map((scrollbar) =>
@@ -67,6 +92,10 @@ export function useOverlayScrollbars(primaryViewportSelector?: string) {
       });
     }
 
+    function invalidateMetrics() {
+      cachedMetrics = null;
+    }
+
     function setActiveElement(element: HTMLElement | null) {
       if (element === activeElement) {
         scheduleOverlaySync();
@@ -74,6 +103,7 @@ export function useOverlayScrollbars(primaryViewportSelector?: string) {
       }
       activeElement?.removeEventListener("scroll", scheduleOverlaySync);
       activeElement = element;
+      cachedMetrics = null;
       activeElement?.addEventListener("scroll", scheduleOverlaySync, { passive: true });
       scheduleOverlaySync();
     }
@@ -82,17 +112,94 @@ export function useOverlayScrollbars(primaryViewportSelector?: string) {
       if (scrollIdleFrame) return;
       const tickScrollActivity = (now: number) => {
         scrollIdleFrame = 0;
-        scheduleOverlaySync();
-        if (now < scrollActiveUntil) {
-          scrollIdleFrame = window.requestAnimationFrame(tickScrollActivity);
+        if (now >= scrollActiveUntil) {
+          scheduleOverlaySync();
+          return;
         }
+        scrollIdleFrame = window.requestAnimationFrame(tickScrollActivity);
       };
       scrollIdleFrame = window.requestAnimationFrame(tickScrollActivity);
     }
 
     function markScrollActivity() {
+      const wasActive = performance.now() < scrollActiveUntil;
       scrollActiveUntil = performance.now() + SCROLLBAR_SCROLL_IDLE_MS;
+      if (!wasActive) {
+        scheduleOverlaySync();
+      }
       scheduleScrollIdleCheck();
+    }
+
+    function resolveMetrics(element: HTMLElement): CachedOverlayMetrics {
+      const clientWidth = element.clientWidth;
+      const clientHeight = element.clientHeight;
+      const scrollWidth = element.scrollWidth;
+      const scrollHeight = element.scrollHeight;
+      if (
+        cachedMetrics &&
+        cachedMetrics.element === element &&
+        cachedMetrics.clientWidth === clientWidth &&
+        cachedMetrics.clientHeight === clientHeight &&
+        cachedMetrics.scrollWidth === scrollWidth &&
+        cachedMetrics.scrollHeight === scrollHeight
+      ) {
+        return cachedMetrics;
+      }
+
+      const elementStyle = getComputedStyle(element);
+      const visible =
+        elementStyle.visibility !== "hidden" &&
+        elementStyle.display !== "none" &&
+        element.getClientRects().length > 0;
+      const rect = visible ? element.getBoundingClientRect() : new DOMRect();
+      const inlineInset = visible ? readOverlayScrollbarInset(element, "--scrollbar-edge-inset") : 0;
+      const canScrollVertical = scrollHeight > clientHeight + 1;
+      const canScrollHorizontal = scrollWidth > clientWidth + 1;
+      const railHeight = Math.max(0, rect.height);
+      const railWidth = Math.max(0, rect.width);
+      const thumbHeight = resolveThumbSize(clientHeight, scrollHeight, railHeight);
+      const thumbWidth = resolveThumbSize(clientWidth, scrollWidth, railWidth);
+
+      const nextMetrics: CachedOverlayMetrics = {
+        element,
+        visible,
+        rect,
+        inlineInset,
+        clientWidth,
+        clientHeight,
+        scrollWidth,
+        scrollHeight,
+        canScrollVertical,
+        canScrollHorizontal,
+        thumbHeight,
+        thumbWidth,
+        thumbTravelVertical: Math.max(1, railHeight - thumbHeight),
+        thumbTravelHorizontal: Math.max(1, railWidth - thumbWidth),
+        scrollRangeVertical: Math.max(1, scrollHeight - clientHeight),
+        scrollRangeHorizontal: Math.max(1, scrollWidth - clientWidth)
+      };
+
+      if (visible) {
+        if (canScrollVertical) {
+          vertical.rail.style.left = `${Math.round(rect.right - SCROLLBAR_RAIL_SIZE_PX - inlineInset)}px`;
+          vertical.rail.style.top = `${Math.round(rect.top)}px`;
+          vertical.rail.style.width = `${SCROLLBAR_RAIL_SIZE_PX}px`;
+          vertical.rail.style.height = `${Math.round(rect.height)}px`;
+          vertical.thumb.style.width = "";
+          vertical.thumb.style.height = `${Math.round(thumbHeight)}px`;
+        }
+        if (canScrollHorizontal) {
+          horizontal.rail.style.left = `${Math.round(rect.left)}px`;
+          horizontal.rail.style.top = `${Math.round(rect.bottom - SCROLLBAR_RAIL_SIZE_PX - inlineInset)}px`;
+          horizontal.rail.style.width = `${Math.round(rect.width)}px`;
+          horizontal.rail.style.height = `${SCROLLBAR_RAIL_SIZE_PX}px`;
+          horizontal.thumb.style.width = `${Math.round(thumbWidth)}px`;
+          horizontal.thumb.style.height = "";
+        }
+      }
+
+      cachedMetrics = nextMetrics;
+      return nextMetrics;
     }
 
     function syncOverlay() {
@@ -113,12 +220,9 @@ export function useOverlayScrollbars(primaryViewportSelector?: string) {
         setOverlayVisible(horizontal, false);
         return;
       }
-      const elementStyle = getComputedStyle(element);
-      if (
-        elementStyle.visibility === "hidden" ||
-        elementStyle.display === "none" ||
-        element.getClientRects().length === 0
-      ) {
+
+      const metrics = resolveMetrics(element);
+      if (!metrics.visible) {
         if (element !== primaryViewport && primaryViewport?.isConnected) {
           setActiveElement(primaryViewport);
           return;
@@ -136,64 +240,33 @@ export function useOverlayScrollbars(primaryViewportSelector?: string) {
         horizontal.rail.dataset.scrollbarAreaHover === "true";
       const overlayVisible = element === primaryViewport || Boolean(dragging) || scrollActive || scrollbarHovered;
 
-      const rect = element.getBoundingClientRect();
-      const canScrollVertical = element.scrollHeight > element.clientHeight + 1;
-      const canScrollHorizontal = element.scrollWidth > element.clientWidth + 1;
-      updateScrollbar(vertical, "vertical", element, rect, canScrollVertical, overlayVisible);
-      updateScrollbar(horizontal, "horizontal", element, rect, canScrollHorizontal, overlayVisible);
+      updateScrollbar(vertical, "vertical", element, metrics, overlayVisible);
+      updateScrollbar(horizontal, "horizontal", element, metrics, overlayVisible);
     }
 
     function updateScrollbar(
       scrollbar: ScrollbarElements,
       axis: ScrollAxis,
       element: HTMLElement,
-      rect: DOMRect,
-      canScroll: boolean,
+      metrics: CachedOverlayMetrics,
       overlayVisible: boolean
     ) {
+      const canScroll = axis === "vertical" ? metrics.canScrollVertical : metrics.canScrollHorizontal;
       if (scrollbar.rail.hidden === canScroll) scrollbar.rail.hidden = !canScroll;
       setOverlayVisible(scrollbar, canScroll && overlayVisible);
-      scrollbar.rail.setAttribute(
-        "data-scrollbar-dragging",
-        dragging?.axis === axis ? "true" : "false"
-      );
+      const draggingFlag = dragging?.axis === axis ? "true" : "false";
+      if (scrollbar.rail.getAttribute("data-scrollbar-dragging") !== draggingFlag) {
+        scrollbar.rail.setAttribute("data-scrollbar-dragging", draggingFlag);
+      }
       if (!canScroll) return;
 
       if (axis === "vertical") {
-        const inlineInset = readOverlayScrollbarInset(element, "--scrollbar-edge-inset");
-        const viewportSize = element.clientHeight;
-        const scrollSize = element.scrollHeight;
-        const railSize = Math.max(0, rect.height);
-        const thumbSize = resolveThumbSize(viewportSize, scrollSize, railSize);
-        const thumbTravel = Math.max(1, railSize - thumbSize);
-        const scrollRange = Math.max(1, scrollSize - viewportSize);
-        const thumbOffset = (element.scrollTop / scrollRange) * thumbTravel;
-
-        scrollbar.rail.style.left = `${Math.round(rect.right - SCROLLBAR_RAIL_SIZE_PX - inlineInset)}px`;
-        scrollbar.rail.style.top = `${Math.round(rect.top)}px`;
-        scrollbar.rail.style.width = `${SCROLLBAR_RAIL_SIZE_PX}px`;
-        scrollbar.rail.style.height = `${Math.round(rect.height)}px`;
-        scrollbar.thumb.style.width = "";
-        scrollbar.thumb.style.height = `${Math.round(thumbSize)}px`;
+        const thumbOffset = (element.scrollTop / metrics.scrollRangeVertical) * metrics.thumbTravelVertical;
         scrollbar.thumb.style.transform = `translate3d(0, ${Math.round(thumbOffset)}px, 0)`;
         return;
       }
 
-      const viewportSize = element.clientWidth;
-      const scrollSize = element.scrollWidth;
-      const railSize = Math.max(0, rect.width);
-      const thumbSize = resolveThumbSize(viewportSize, scrollSize, railSize);
-      const thumbTravel = Math.max(1, railSize - thumbSize);
-      const scrollRange = Math.max(1, scrollSize - viewportSize);
-      const thumbOffset = (element.scrollLeft / scrollRange) * thumbTravel;
-
-      scrollbar.rail.style.left = `${Math.round(rect.left)}px`;
-      const inlineInset = readOverlayScrollbarInset(element, "--scrollbar-edge-inset");
-      scrollbar.rail.style.top = `${Math.round(rect.bottom - SCROLLBAR_RAIL_SIZE_PX - inlineInset)}px`;
-      scrollbar.rail.style.width = `${Math.round(rect.width)}px`;
-      scrollbar.rail.style.height = `${SCROLLBAR_RAIL_SIZE_PX}px`;
-      scrollbar.thumb.style.width = `${Math.round(thumbSize)}px`;
-      scrollbar.thumb.style.height = "";
+      const thumbOffset = (element.scrollLeft / metrics.scrollRangeHorizontal) * metrics.thumbTravelHorizontal;
       scrollbar.thumb.style.transform = `translate3d(${Math.round(thumbOffset)}px, 0, 0)`;
     }
 
@@ -207,6 +280,7 @@ export function useOverlayScrollbars(primaryViewportSelector?: string) {
       } else {
         activeElement.scrollLeft = dragging.scrollStart + scrollDelta;
       }
+      notifyProgrammaticScroll(activeElement);
       scheduleOverlaySync();
     }
 
@@ -215,6 +289,7 @@ export function useOverlayScrollbars(primaryViewportSelector?: string) {
       if (!activeElement || resolveOverlayScrollbarOwner(event.target) !== activeElement) return;
 
       event.preventDefault();
+      stopDampedScroll(activeElement);
       const rail = axis === "vertical" ? vertical.rail : horizontal.rail;
       const thumb = axis === "vertical" ? vertical.thumb : horizontal.thumb;
       const railRect = rail.getBoundingClientRect();
@@ -249,7 +324,20 @@ export function useOverlayScrollbars(primaryViewportSelector?: string) {
 
     function handleScroll(event: Event) {
       const target = event.target;
-      if (target instanceof HTMLElement && isScrollableElement(target)) {
+      if (!(target instanceof HTMLElement)) return;
+      if (usesNativeScrollbar(target)) {
+        if (activeElement) {
+          scrollActiveUntil = 0;
+          setActiveElement(null);
+        }
+        return;
+      }
+      if (target === activeElement) {
+        markScrollActivity();
+        scheduleOverlaySync();
+        return;
+      }
+      if (isScrollableElement(target)) {
         setActiveElement(target);
         markScrollActivity();
       }
@@ -257,17 +345,28 @@ export function useOverlayScrollbars(primaryViewportSelector?: string) {
 
     function handleRailWheel(event: WheelEvent) {
       const owner = resolveOverlayScrollbarOwner(event.target);
-      if (!owner || event.ctrlKey || event.defaultPrevented) return;
-      const lineHeight = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? parseFloat(getComputedStyle(owner).lineHeight) || 16 : 16;
+      if (!owner || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
+      const lineHeight =
+        event.deltaMode === WheelEvent.DOM_DELTA_LINE
+          ? parseFloat(getComputedStyle(owner).lineHeight) || 18
+          : 18;
+      let deltaX = normalizeWheelDelta(event.deltaX, event.deltaMode, lineHeight, owner.clientWidth);
+      let deltaY = normalizeWheelDelta(event.deltaY, event.deltaMode, lineHeight, owner.clientHeight);
+      if ((event.currentTarget === horizontal.rail || event.shiftKey) && deltaX === 0 && deltaY !== 0) {
+        deltaX = deltaY;
+        deltaY = 0;
+      }
+      if (deltaX === 0 && deltaY === 0) return;
       event.preventDefault();
-      owner.scrollBy({
-        left: normalizeWheelDelta(event.deltaX, event.deltaMode, lineHeight, owner.clientWidth),
-        top: normalizeWheelDelta(event.deltaY, event.deltaMode, lineHeight, owner.clientHeight),
-        behavior: "instant"
-      });
+      const isTrackpadMicroDelta =
+        event.deltaMode === WheelEvent.DOM_DELTA_PIXEL &&
+        Math.abs(deltaX) < 36 &&
+        Math.abs(deltaY) < 36;
+      nudgeDampedScroll(owner, deltaX, deltaY, { instant: isTrackpadMicroDelta });
     }
 
     function handleShellResizeState() {
+      invalidateMetrics();
       if (document.body.dataset.shellResizing === "true") {
         scrollActiveUntil = 0;
         setActiveElement(null);
@@ -279,6 +378,7 @@ export function useOverlayScrollbars(primaryViewportSelector?: string) {
     }
 
     function handleResize() {
+      invalidateMetrics();
       scheduleOverlaySync();
     }
 
@@ -336,8 +436,31 @@ export function useOverlayScrollbars(primaryViewportSelector?: string) {
     horizontal.rail.addEventListener("pointerleave", handleHorizontalRailLeave);
 
     if (typeof MutationObserver !== "undefined") {
-      visibilityObserver = new MutationObserver(() => {
-        scheduleOverlaySync();
+      visibilityObserver = new MutationObserver((records) => {
+        for (const record of records) {
+          const target = record.target;
+          if (!(target instanceof HTMLElement)) continue;
+          if (target === vertical.rail || target === horizontal.rail || target === vertical.thumb || target === horizontal.thumb) {
+            continue;
+          }
+          if (
+            target === activeElement ||
+            target === primaryViewport ||
+            (activeElement !== null && target.contains(activeElement)) ||
+            (primaryViewport !== null && target.contains(primaryViewport))
+          ) {
+            invalidateMetrics();
+            scheduleOverlaySync();
+            return;
+          }
+          if (
+            target.classList.contains("virtual-grid-spacer") &&
+            (target.parentElement === activeElement || target.parentElement === primaryViewport)
+          ) {
+            scheduleOverlaySync();
+            return;
+          }
+        }
       });
       visibilityObserver.observe(document.body, {
         attributes: true,
@@ -400,10 +523,17 @@ function createScrollbar(axis: ScrollAxis): ScrollbarElements {
 }
 
 function setOverlayVisible(scrollbar: ScrollbarElements, visible: boolean) {
-  scrollbar.rail.setAttribute("data-scrollbar-visible", visible ? "true" : "false");
+  const next = visible ? "true" : "false";
+  if (scrollbar.rail.getAttribute("data-scrollbar-visible") !== next) {
+    scrollbar.rail.setAttribute("data-scrollbar-visible", next);
+  }
   if (!visible) {
-    scrollbar.rail.setAttribute("data-scrollbar-hover", "false");
-    scrollbar.rail.setAttribute("data-scrollbar-area-hover", "false");
+    if (scrollbar.rail.getAttribute("data-scrollbar-hover") !== "false") {
+      scrollbar.rail.setAttribute("data-scrollbar-hover", "false");
+    }
+    if (scrollbar.rail.getAttribute("data-scrollbar-area-hover") !== "false") {
+      scrollbar.rail.setAttribute("data-scrollbar-area-hover", "false");
+    }
   }
 }
 
@@ -412,7 +542,14 @@ function resolveThumbSize(viewportSize: number, scrollSize: number, railSize: nu
   return Math.max(SCROLLBAR_MIN_THUMB_PX, (viewportSize / scrollSize) * railSize);
 }
 
+function usesNativeScrollbar(element: HTMLElement) {
+  return Boolean(element.closest('[data-native-scrollbar="true"]'));
+}
+
 function isScrollableElement(element: HTMLElement) {
+  if (usesNativeScrollbar(element)) {
+    return false;
+  }
   const style = window.getComputedStyle(element);
   const canScrollY =
     element.scrollHeight > element.clientHeight + 1 &&

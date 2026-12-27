@@ -21,7 +21,10 @@ import { LayoutMenu } from "../features/library/LayoutMenu";
 import { SearchBar } from "../features/library/SearchBar";
 import { SortMenu } from "../features/library/SortMenu";
 import { LibraryGlyph } from "../features/library/libraryGlyph";
-import { type LibraryLayoutMode } from "../features/media-grid/layoutMode";
+import {
+  type FolderLayoutMode,
+  type LibraryLayoutMode
+} from "../features/media-grid/layoutMode";
 import { WindowChrome } from "../features/window-chrome/WindowChrome";
 
 type FilterMenuProps = ComponentProps<typeof FilterMenu>;
@@ -35,10 +38,14 @@ interface LibraryTitlebarToolbarProps {
   filters: FilterMenuProps["value"];
   onApplyFilters: FilterMenuProps["onApply"];
   filterOpen: boolean;
+  folderCoverStacked?: boolean;
+  folderLayoutMode?: FolderLayoutMode;
   mediaCount: number;
   layoutMode: LibraryLayoutMode;
   layoutOpen: boolean;
   onFilterOpenChange: (open: boolean) => void;
+  onFolderCoverStackedChange?: (stacked: boolean) => void;
+  onFolderLayoutModeChange?: (mode: FolderLayoutMode) => void;
   onLayoutModeChange: (mode: LibraryLayoutMode) => void;
   onLayoutOpenChange: (open: boolean) => void;
   onNavigateFolderBack: () => void;
@@ -102,9 +109,10 @@ export function ShellSidebarToggle({
       aria-label={accessibleLabel}
       aria-pressed={sidebarsHidden}
       className="titlebar-icon-button shell-titlebar-utility-button shell-sidebar-toggle no-drag"
+      data-shortcut-action="toggleSidebars"
       data-titlebar-control="toggle-sidebars"
       onClick={onToggleSidebars}
-      title={label ?? `${accessibleLabel} (Tab)`}
+      title={label ?? accessibleLabel}
       tone="control"
       type="button"
     >
@@ -186,6 +194,7 @@ export function ShellTitlebarPrimaryActions({
         <LiquidGlassButton
           aria-label="Open settings"
           className="titlebar-icon-button shell-titlebar-utility-button shell-settings-button no-drag"
+          data-shortcut-action="openSettings"
           data-titlebar-control="open-settings"
           onClick={onOpenSettings}
           title="Settings"
@@ -226,10 +235,14 @@ export function LibraryTitlebarToolbar({
   filters,
   onApplyFilters,
   filterOpen,
+  folderCoverStacked,
+  folderLayoutMode,
   layoutMode,
   layoutOpen,
   mediaCount,
   onFilterOpenChange,
+  onFolderCoverStackedChange,
+  onFolderLayoutModeChange,
   onLayoutModeChange,
   onLayoutOpenChange,
   onNavigateFolderBack,
@@ -261,6 +274,7 @@ export function LibraryTitlebarToolbar({
         <LiquidGlassButton
           aria-label="Back to previous folder"
           className="titlebar-icon-button library-folder-nav-button"
+          data-shortcut-action="navigateFolderBack"
           data-titlebar-control="library-folder-back"
           disabled={!canNavigateFolderBack}
           onClick={onNavigateFolderBack}
@@ -273,6 +287,7 @@ export function LibraryTitlebarToolbar({
         <LiquidGlassButton
           aria-label="Forward to next folder"
           className="titlebar-icon-button library-folder-nav-button"
+          data-shortcut-action="navigateFolderForward"
           data-titlebar-control="library-folder-forward"
           disabled={!canNavigateFolderForward}
           onClick={onNavigateFolderForward}
@@ -295,9 +310,13 @@ export function LibraryTitlebarToolbar({
           />
         </div>
         <LayoutMenu
+          folderCoverStacked={folderCoverStacked}
+          folderLayoutMode={folderLayoutMode}
           iconOnly
           open={layoutOpen}
           onChange={onLayoutModeChange}
+          onFolderCoverStackedChange={onFolderCoverStackedChange}
+          onFolderLayoutModeChange={onFolderLayoutModeChange}
           onOpenChange={onLayoutOpenChange}
           titlebarControlId="library-layout"
           value={layoutMode}
@@ -332,7 +351,11 @@ export function PreviewTitlebarToolbar({
   renderActions,
   onToggleActualSize
 }: PreviewTitlebarToolbarProps) {
-  const previewScale = `${Math.round(scale * 100)}%`;
+  const scalePercent = scale * 100;
+  const previewScale =
+    scalePercent > 0 && scalePercent < 1
+      ? `${Math.max(0.1, Math.round(scalePercent * 10) / 10).toFixed(1)}%`
+      : `${Math.round(scalePercent)}%`;
   const modeAction = mode === "actual" ? "Fit long edge" : "Actual size";
   const ModeIcon = mode === "actual" ? Maximize2 : Minimize2;
 
@@ -349,6 +372,7 @@ export function PreviewTitlebarToolbar({
         <LiquidGlassButton
           aria-label="Back to library"
           className="titlebar-icon-button library-toolbar-back"
+          data-shortcut-action="closeOrReturn"
           data-titlebar-control="preview-back"
           onClick={onBack}
           title="Back"
@@ -361,6 +385,7 @@ export function PreviewTitlebarToolbar({
         <LiquidGlassButton
           aria-label="Previous media"
           className="titlebar-icon-button"
+          data-shortcut-action="previewPrevious"
           data-titlebar-control="preview-previous"
           disabled={!canGoPrevious}
           onClick={onGoPrevious}
@@ -373,6 +398,7 @@ export function PreviewTitlebarToolbar({
         <LiquidGlassButton
           aria-label="Next media"
           className="titlebar-icon-button"
+          data-shortcut-action="previewNext"
           data-titlebar-control="preview-next"
           disabled={!canGoNext}
           onClick={onGoNext}
@@ -387,6 +413,7 @@ export function PreviewTitlebarToolbar({
           aria-pressed={mode === "actual"}
           active={mode === "actual"}
           className="titlebar-icon-button titlebar-preview-mode"
+          data-shortcut-action={mode === "actual" ? "zoomReset" : "zoomActualSize"}
           data-titlebar-control="preview-mode"
           onClick={onToggleActualSize}
           title={modeAction}

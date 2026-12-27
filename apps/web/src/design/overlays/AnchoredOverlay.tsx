@@ -13,6 +13,7 @@ import { OverlaySurface } from "./OverlaySurface";
 import { measureOverlayIntrinsicWidth } from "./overlayMeasurement";
 import {
   resolveAnchoredOverlayLayout,
+  resolveAnchoredTriggerRect,
   resolveOverlayAnchorOffset,
   type AnchoredOverlayLayoutResult
 } from "./overlayPosition";
@@ -40,6 +41,7 @@ export interface AnchoredOverlayProps {
   initialFocusRef?: RefObject<HTMLElement | null>;
   integratedHeader?: ReactNode;
   interactivePointerOwner?: boolean;
+  maxWidth?: number;
   minWidth?: number;
   onDismiss: () => void;
   onPresenceChange?: (present: boolean) => void;
@@ -86,6 +88,7 @@ export function AnchoredOverlay({
   initialFocusRef,
   integratedHeader,
   interactivePointerOwner = false,
+  maxWidth,
   minWidth,
   onDismiss,
   onPresenceChange,
@@ -103,14 +106,22 @@ export function AnchoredOverlay({
   const autoFocusCompletedRef = useRef(false);
   const surfaceRef = useRef<HTMLElement | null>(null);
   const retainedAnchorRef = useRef<OverlayAnchor | null>(anchor);
+  const retainedChildrenRef = useRef<ReactNode>(children);
+  const retainedHeaderRef = useRef<ReactNode>(integratedHeader);
   const [layout, setLayout] = useState<AnchoredOverlayLayoutResult | null>(null);
   const { openRoot, registerLayer } = useOverlayStack();
   const resolvedSurfaceRole = surfaceRole ?? (parentId ? "nested" : "popover");
   const kind = resolvedSurfaceRole === "nested" ? "nested" : "root";
   const presence = useOverlayPresence(open, kind);
   if (anchor) retainedAnchorRef.current = anchor;
+  if (open) {
+    retainedChildrenRef.current = children;
+    retainedHeaderRef.current = integratedHeader;
+  }
   const renderedAnchor = anchor ?? retainedAnchorRef.current;
-  const integratedAnchor = integratedHeader !== undefined;
+  const renderedChildren = open ? children : retainedChildrenRef.current;
+  const renderedHeader = open ? integratedHeader : retainedHeaderRef.current;
+  const integratedAnchor = renderedHeader !== undefined;
 
   useLayoutEffect(() => {
     // The integrated header replaces the trigger. Keep that trigger painted
@@ -124,6 +135,8 @@ export function AnchoredOverlay({
       autoFocusCompletedRef.current = false;
       setLayout(null);
       retainedAnchorRef.current = null;
+      retainedChildrenRef.current = null;
+      retainedHeaderRef.current = undefined;
     }
     return () => {
       surfaceRef.current = null;
@@ -181,18 +194,29 @@ export function AnchoredOverlay({
     if (kind === "root") {
       openRoot(rootId);
     }
-    const trigger = restoreFocusTarget !== undefined
-      ? restoreFocusTarget
-      : typeof HTMLElement !== "undefined" && anchor instanceof HTMLElement
+    const anchorElement =
+      typeof HTMLElement !== "undefined" &&
+      anchor instanceof HTMLElement &&
+      anchor !== document.body &&
+      anchor !== document.documentElement
         ? anchor
         : null;
+    const resolvedRestoreFocusTarget =
+      restoreFocusTarget !== undefined
+        ? (restoreFocusTarget &&
+            restoreFocusTarget !== document.body &&
+            restoreFocusTarget !== document.documentElement
+            ? restoreFocusTarget
+            : null)
+        : anchorElement;
 
     return registerLayer({
       id,
       rootId,
       parentId,
       kind,
-      trigger,
+      trigger: anchorElement,
+      restoreFocusTarget: resolvedRestoreFocusTarget,
       surface,
       dismissOnEscape: !busy,
       dismissOnFocusOutside: !busy,
@@ -200,7 +224,7 @@ export function AnchoredOverlay({
       dismissOnOutsidePointer: !busy,
       dismissOnWindowBlur: !busy,
       isDismissLocked,
-      restoreFocus: restoreFocus && trigger !== null,
+      restoreFocus: restoreFocus && resolvedRestoreFocusTarget !== null,
       onDismiss
     });
   }, [
@@ -221,15 +245,27 @@ export function AnchoredOverlay({
     rootId
   ]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open || !presence.present || !anchor) return;
     const surface = surfaceRef.current;
     if (!surface) return;
 
     let frame = 0;
+    const resolveParentSurface = (): HTMLElement | null => {
+      if (kind !== "nested" || !parentId) return null;
+      const candidate = document.getElementById(parentId);
+      if (!candidate || candidate.dataset.overlayLayerKind === "modal") return null;
+      return candidate;
+    };
     const measure = () => {
       frame = 0;
-      const triggerRect = anchor.getBoundingClientRect();
+      const rawTriggerRect = anchor.getBoundingClientRect();
+      const parentSurface = resolveParentSurface();
+      const triggerRect = resolveAnchoredTriggerRect(
+        rawTriggerRect,
+        parentSurface ? parentSurface.getBoundingClientRect() : null,
+        placement
+      );
       const intrinsicWidth = measureOverlayIntrinsicWidth(surface);
       const surfaceRect = surface.getBoundingClientRect();
       const optionsViewport = surface.querySelector<HTMLElement>(".overlay-scroll-viewport");
@@ -241,6 +277,8 @@ export function AnchoredOverlay({
         0,
         viewport.width - OVERLAY_VIEWPORT_GUTTER_PX * 2
       );
+      const resolvedMaxWidth =
+        maxWidth !== undefined ? Math.min(viewportMaxWidth, Math.max(0, maxWidth)) : viewportMaxWidth;
       const next = resolveAnchoredOverlayLayout({
         trigger: triggerRect,
         overlay: { measuredWidth: intrinsicWidth, height: measuredHeight },
@@ -249,7 +287,7 @@ export function AnchoredOverlay({
         preferredPlacement: placement,
         preferredWidth,
         minWidth,
-        maxWidth: viewportMaxWidth,
+        maxWidth: resolvedMaxWidth,
         offset: resolveOverlayAnchorOffset(anchor, kind === "nested"),
         gutter: OVERLAY_VIEWPORT_GUTTER_PX,
         fitToViewport
@@ -279,9 +317,13 @@ export function AnchoredOverlay({
     if (typeof HTMLElement !== "undefined" && anchor instanceof HTMLElement) {
       resizeObserver.observe(anchor);
     }
+    const parentSurface = resolveParentSurface();
+    if (parentSurface) {
+      resizeObserver.observe(parentSurface);
+    }
     window.addEventListener("resize", resizeViewport);
     window.addEventListener("scroll", handleScroll, true);
-    scheduleMeasure();
+    measure();
 
     return () => {
       if (frame) cancelAnimationFrame(frame);
@@ -289,11 +331,15 @@ export function AnchoredOverlay({
       window.removeEventListener("resize", resizeViewport);
       window.removeEventListener("scroll", handleScroll, true);
     };
-  }, [anchor, fitToViewport, integratedAnchor, kind, minWidth, open, placement, preferredWidth, presence.present]);
+  }, [anchor, fitToViewport, integratedAnchor, kind, maxWidth, minWidth, open, parentId, placement, preferredWidth, presence.present]);
 
   if (!presence.present || !renderedAnchor) return null;
 
-  const fallbackMaxWidth = Math.max(0, window.innerWidth - OVERLAY_VIEWPORT_GUTTER_PX * 2);
+  const viewportFallbackMaxWidth = Math.max(0, window.innerWidth - OVERLAY_VIEWPORT_GUTTER_PX * 2);
+  const fallbackMaxWidth =
+    maxWidth !== undefined
+      ? Math.min(viewportFallbackMaxWidth, Math.max(0, maxWidth))
+      : viewportFallbackMaxWidth;
   const fallbackMaxHeight = Math.max(0, window.innerHeight - OVERLAY_VIEWPORT_GUTTER_PX * 2);
   const style: AnchoredOverlayStyle = {
     position: "fixed",
@@ -322,7 +368,7 @@ export function AnchoredOverlay({
       style={style}
       surfaceRole={resolvedSurfaceRole}
     >
-      {integratedHeader}
+      {renderedHeader}
       <div
         className="overlay-scroll-viewport"
         data-overlay-scroll-viewport="true"
@@ -330,7 +376,7 @@ export function AnchoredOverlay({
           ? Math.min(320, Math.max(0, (layout?.maxHeight ?? fallbackMaxHeight) - (layout?.anchorHeight ?? 0)))
           : layout?.maxHeight ?? fallbackMaxHeight }}
       >
-        {children}
+        {renderedChildren}
       </div>
     </OverlaySurface>,
     document.body
