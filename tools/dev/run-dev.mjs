@@ -77,9 +77,27 @@ function electronCommand() {
   return createRequire(import.meta.url)("electron");
 }
 
+function terminateChildTree(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === "win32" && typeof child.pid === "number") {
+    const result = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true
+    });
+    if (result.status === 0) return;
+  }
+  if (!child.killed) {
+    try {
+      child.kill();
+    } catch {
+      // Child already exited.
+    }
+  }
+}
+
 function shutdown() {
   for (const child of children) {
-    if (!child.killed) child.kill();
+    terminateChildTree(child);
   }
 }
 

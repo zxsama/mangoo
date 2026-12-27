@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { buildVisibleSubfolderEntries } from "../../apps/web/src/features/library/subfolderHierarchy.ts";
-import { normalizeLibraryGridPreferences } from "../../apps/web/src/features/media-grid/gridPreferences.ts";
+import {
+  computeGridLabelBlockHeight,
+  GRID_LABEL_DESCENDER_BUFFER_PX,
+  normalizeLibraryGridPreferences
+} from "../../apps/web/src/features/media-grid/gridPreferences.ts";
 
 const webSource = (file) => readFileSync(new URL(`../../apps/web/src/${file}`, import.meta.url), "utf8");
 const stripSource = webSource("features/library/SubfolderStrip.tsx");
@@ -179,13 +183,28 @@ assert.match(
 );
 assert.match(
   styles,
-  /\.subfolder-card-main\s*\{[^}]*grid-template-rows:\s*var\(--subfolder-cover-height, auto\) var\(--subfolder-label-height, auto\);[^}]*height:\s*var\(--subfolder-card-body-height\);[^}]*padding:\s*0;/s,
-  "root folder button body should start exactly at the cover edge and reserve name spacing through a row"
+  /\.subfolder-card-motion-body\s*\{[^}]*height:\s*var\(--subfolder-card-body-height\);/s,
+  "root folder card motion wrapper should align to the folder visual body height"
 );
 assert.match(
   styles,
-  /\.subfolder-card\[data-nested="true"\] \.subfolder-card-main\s*\{[^}]*grid-template-rows:\s*var\(--subfolder-nested-cover-height\) var\(--subfolder-label-height, auto\);[^}]*height:\s*var\(--subfolder-nested-body-height\)/s,
-  "nested cards should center their smaller cover and name slot inside the inherited background"
+  /\.subfolder-card\[data-nested="true"\] \.subfolder-card-motion-body\s*\{[^}]*height:\s*var\(--subfolder-nested-body-height\)/s,
+  "nested cards should center their smaller cover body inside the inherited background"
+);
+assert.match(
+  stripSource,
+  /className="subfolder-card-cover-stage"[\s\S]*className="subfolder-card-main"[\s\S]*className="subfolder-card-expand"/,
+  "folder card tilt stage should enclose both the cover button and the expand overlay button"
+);
+assert.match(
+  stripSource,
+  /className="subfolder-card-magazine-footer"[\s\S]*className="subfolder-card-magazine-stats"[\s\S]*MediaLoadingRing/,
+  "folder cover bottom-left footer should host merged count statistics and loading ring"
+);
+assert.doesNotMatch(
+  stripSource,
+  /className="subfolder-card-copy"/,
+  "folder cards should not render an extra external name/stats block below the cover"
 );
 assert.match(
   stripSource,
@@ -220,25 +239,37 @@ assert.deepEqual(
 );
 assert.deepEqual(
   normalizeLibraryGridPreferences({ tileGap: 0, labelGap: -1, labelLineHeight: 30, folderEdgeShadowAlpha: 100 }),
-  { tileGap: 4, labelGap: 0, labelLineHeight: 26, folderEdgeShadowAlpha: 75 },
+  { tileGap: 6, labelGap: 3, labelLineHeight: 26, folderEdgeShadowAlpha: 75 },
   "out-of-range settings must stay within the grid and shadow limits"
+);
+assert.equal(
+  computeGridLabelBlockHeight({ labelGap: 6, labelLineHeight: 18 }),
+  6 + 18 * 2 + GRID_LABEL_DESCENDER_BUFFER_PX,
+  "label block height must reserve label gap, two full lines, and descender clearance"
 );
 assert.match(
   mediaGridSource,
-  /const labelBlockHeight\s*=\s*gridPreferences\.labelGap\s*\+\s*gridPreferences\.labelLineHeight\s*\*\s*2/,
-  "grid rows should reserve the label gap and two lines"
+  /const labelBlockHeight\s*=\s*computeGridLabelBlockHeight\(gridPreferences\)/,
+  "grid rows should reserve the label gap, two lines, and descender buffer"
 );
-for (const geometry of ["buildLayoutGeometry", "buildWindowedMediaGeometry", "buildFolderWindowGeometry"]) {
+for (const geometry of ["buildLayoutGeometry", "buildWindowedMediaGeometry"]) {
   const options = mediaGridSource.match(new RegExp(`^\\s*${geometry}\\(\\{([^}]*)`, "m"))?.[1];
   assert.ok(
     options && /gap:\s*gridPreferences\.tileGap\b/.test(options) && /labelHeight:\s*labelBlockHeight\b/.test(options),
     `${geometry} must use the shared tile gap and label height`
   );
 }
+{
+  const folderOptions = mediaGridSource.match(/^\s*buildFolderWindowGeometry\(\{([^}]*)/m)?.[1];
+  assert.ok(
+    folderOptions && /gap:\s*gridPreferences\.tileGap\b/.test(folderOptions) && /labelHeight:\s*0\b/.test(folderOptions),
+    "buildFolderWindowGeometry must use the shared tile gap and zero external label height"
+  );
+}
 assert.match(
   mediaGridSource,
-  /"--subfolder-label-height":\s*`\$\{labelBlockHeight\}px`/,
-  "folder labels should use the same two-line height as the grid geometry"
+  /"--subfolder-label-height":\s*"0px"/,
+  "folder cards should reserve 0px external label height now that title and counts live on the cover"
 );
 assert.match(
   mediaGridSource,
@@ -263,7 +294,7 @@ for (const [id, field] of [
 }
 assert.match(
   styles,
-  /\.subfolder-card\s*\{[^}]*--subfolder-cover-radius-top-left:\s*10px;[^}]*--subfolder-cover-radius-bottom-left:\s*10px;/s,
+  /\.subfolder-card\s*\{[^}]*--subfolder-cover-radius-top-left:\s*var\(--radius-content\);[^}]*--subfolder-cover-radius-bottom-left:\s*var\(--radius-content\);/s,
   "subfolder covers should use shared radius variables so image clipping and selection highlight stay aligned"
 );
 assert.match(
@@ -283,12 +314,12 @@ assert.match(
 );
 assert.match(
   styles,
-  /\.subfolder-card\[data-nested-position="first"\],\s*\.subfolder-card\[data-nested-position="single"\]\s*\{[^}]*--subfolder-cover-radius-top-left:\s*10px;[^}]*--subfolder-cover-radius-bottom-left:\s*10px;/s,
+  /\.subfolder-card\[data-nested-position="first"\],\s*\.subfolder-card\[data-nested-position="single"\]\s*\{[^}]*--subfolder-cover-radius-top-left:\s*var\(--radius-content\);[^}]*--subfolder-cover-radius-bottom-left:\s*var\(--radius-content\);/s,
   "only the first or single nested folder cover should round the stitched group left edge"
 );
 assert.match(
   styles,
-  /\.subfolder-card\[data-nested-position="last"\],\s*\.subfolder-card\[data-nested-position="single"\]\s*\{[^}]*--subfolder-cover-radius-top-right:\s*10px;[^}]*--subfolder-cover-radius-bottom-right:\s*10px;/s,
+  /\.subfolder-card\[data-nested-position="last"\],\s*\.subfolder-card\[data-nested-position="single"\]\s*\{[^}]*--subfolder-cover-radius-top-right:\s*var\(--radius-content\);[^}]*--subfolder-cover-radius-bottom-right:\s*var\(--radius-content\);/s,
   "only the last or single nested folder cover should round the stitched group right edge"
 );
 assert.doesNotMatch(

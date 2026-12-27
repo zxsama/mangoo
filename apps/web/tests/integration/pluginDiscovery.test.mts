@@ -110,7 +110,7 @@ describe("plugin automatic discovery", () => {
 
   it("keeps the current selection when possible and otherwise selects the first plugin", () => {
     const plugins = [
-      { pluginId: "com.mangoo.fake-sync" },
+      { pluginId: "com.mangoo.syncthing" },
       { pluginId: "com.mangoo.configurable-sync" }
     ] as Parameters<typeof pluginDataModule.reconcilePluginSelection>[1];
 
@@ -120,9 +120,9 @@ describe("plugin automatic discovery", () => {
     );
     assert.equal(
       pluginDataModule.reconcilePluginSelection("com.mangoo.removed", plugins),
-      "com.mangoo.fake-sync"
+      "com.mangoo.syncthing"
     );
-    assert.equal(pluginDataModule.reconcilePluginSelection(null, plugins), "com.mangoo.fake-sync");
+    assert.equal(pluginDataModule.reconcilePluginSelection(null, plugins), "com.mangoo.syncthing");
     assert.equal(pluginDataModule.reconcilePluginSelection("com.mangoo.configurable-sync", []), null);
   });
 

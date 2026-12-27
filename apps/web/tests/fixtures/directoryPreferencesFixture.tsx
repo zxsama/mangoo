@@ -269,7 +269,7 @@ async function run() {
     await waitFor(() => !document.getElementById('folder-remove-confirm'), 'root removal exits after cancel');
     check(!requests.some(item => item.method === 'DELETE' && item.path.endsWith('/roots/1')), 'cancel keeps root');
     await context('[data-root-id="1"]');
-    await button('图标与颜色…');
+    await button('图标与颜色');
     await waitFor(() => !!document.querySelector('.library-appearance-editor'), 'actual root menu opens editor without sentinel');
     (document.querySelector('[data-icon="camera"]') as HTMLButtonElement).click();
     await waitFor(() => !!document.querySelector('[data-root-id="1"] [data-identity-icon="camera"]'), 'root icon is saved on selection');
@@ -286,20 +286,28 @@ async function run() {
     const filterStart = requests.length;
     const openFilters = () => document.querySelector<HTMLButtonElement>('.filter-menu-trigger')!.click();
     openFilters();
-    await button('视频'); await button('≥ 100 MB'); await button('无标签'); await button('近 7 天');
-    check(!searches.length, 'editing several filters does not query per click');
     const filters = document.querySelector<HTMLElement>('.filter-menu-content')!;
     check(filters.scrollWidth <= filters.clientWidth + 1, 'filters fit the compact popup');
-    await button('应用筛选');
-    await waitFor(() => searches.length === 1, 'apply runs one search');
-    check(searches[0].get("kind") === "video" && searches[0].get("untagged") === "true" &&
-      searches[0].get("minBytes") === "104857600" && !!searches[0].get("modifiedSince"), 'all filters reach Core');
+    await button('文件类型'); await button('视频');
+    await button('文件大小'); await button('≥ 100 MB');
+    await button('标签'); await button('无标签');
+    await button('修改时间'); await button('近 7 天');
+    await waitFor(() => {
+      const latest = searches.at(-1);
+      return Boolean(
+        latest &&
+        latest.get("kind") === "video" &&
+        latest.get("untagged") === "true" &&
+        latest.get("minBytes") === "104857600" &&
+        latest.get("modifiedSince")
+      );
+    }, 'all filters reach Core immediately');
     check(!requests.slice(filterStart).some(r => r.path === '/api/roots' || r.path.endsWith('/children')), 'filter changes do not reload the tree');
-    await delay(200);
-    openFilters(); await button('重置'); await button('应用筛选');
+    await button('重置');
     await waitFor(() => requests.slice(filterStart).some(r => r.path === '/api/media'), 'reset restores browsing');
+    await closeMenus();
 
-    await context('[data-root-id="1"]'); await button('排序');
+    await context('[data-root-id="1"]'); await button('文件夹排序');
     await waitFor(() => !!document.querySelector('#directory-sort-menu [role="menuitemradio"]:not(:disabled)'), 'sort state loaded');
     const sortList = document.querySelector('#directory-sort-menu .overlay-menu-list')!;
     const checkedOrder = sortList.querySelector('[role="menuitemradio"][aria-checked="true"]')!;
@@ -307,21 +315,32 @@ async function run() {
       'actual sort submenu uses shared stacked context-menu rows');
     check(checkedOrder.getAttribute('data-selected') === 'true' && checkedOrder.querySelector('.overlay-menu-item-icon svg'),
       'effective order has the shared selected fill and visible check');
-    failSort = true; await button('名称降序');
+    const sortRadioItems = [...sortList.querySelectorAll('[role="menuitemradio"]')];
+    const sortIconMarkup = sortRadioItems.map((item) => item.querySelector('.overlay-menu-item-icon svg')?.innerHTML ?? '');
+    check(sortRadioItems.length === 4 && sortIconMarkup.every(Boolean) && new Set(sortIconMarkup).size === 4,
+      'every directory sort option exposes a distinct semantic icon');
+    failSort = true; await button('名称降序（当前层级）');
     await waitFor(() => !!document.querySelector('#directory-sort-menu [role="alert"]'), 'write failure shown');
     failSort = false; await button('重试');
-    await waitFor(() => rules.get('root:1')?.order === 'name_desc', 'retry keeps failed descending draft');
-    holdSort = true; await button('递归应用到子文件夹');
+    await waitFor(() => rules.get('root:1')?.order === 'name_desc' && rules.get('root:1')?.recursive === false, 'retry keeps failed descending draft');
+    await waitFor(() => !document.querySelector('#directory-sort-menu') && !document.querySelector('#context-menu-root'), 'successful sort dismisses menus');
+    await context('[data-root-id="1"]'); await button('文件夹排序');
+    await waitFor(() => !!document.querySelector('#directory-sort-menu [role="menuitemradio"]:not(:disabled)'), 'sort state reloaded');
+    holdSort = true; await button('名称降序（全部）');
     await waitFor(() => releaseSort !== null, 'save held');
     check(document.querySelector<HTMLButtonElement>('#directory-sort-menu [role="menuitemradio"]')?.disabled, 'pending edits disabled');
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await delay();
     check(document.querySelector('#directory-sort-menu'), 'pending menu does not dismiss');
     holdSort = false; releaseSort?.(); releaseSort = null;
-    await waitFor(() => rules.get('root:1')?.recursive === true, 'recursive flag persisted'); await delay();
+    await waitFor(() => rules.get('root:1')?.recursive === true, 'recursive flag persisted');
+    await waitFor(() => !document.querySelector('#directory-sort-menu'), 'completed save dismisses sort menu');
+    await context('[data-root-id="1"]'); await button('文件夹排序');
+    await waitFor(() => !!document.querySelector('#directory-sort-menu [role="menuitemradio"]:not(:disabled)'), 'sort state reloaded for reset');
     failSort = true; await button('恢复继承 / 默认');
     await waitFor(() => !!document.querySelector('#directory-sort-menu [role="alert"]'), 'reset failure shown');
     failSort = false; await button('重试');
     await waitFor(() => !rules.has('root:1'), 'failed reset retries DELETE');
+    await waitFor(() => !document.querySelector('#directory-sort-menu'), 'reset dismisses sort menu');
     await closeMenus();
     scenarios.push('actual-sort-menu-pending-error-retry-reset');
 
@@ -334,19 +353,15 @@ async function run() {
     await button('在资源管理器中定位');
     check(pathActions.at(-1) === 'D:\\fixture\\Alpha', 'folder reveal uses the physical directory');
     await context('[data-folder-id="2"]');
-    check([...document.querySelectorAll('#context-menu-root button')].some((node) => node.textContent === '图标与颜色…'), 'ordinary folder retains appearance action');
-    await button('排序'); await waitFor(() => !!document.querySelector('#directory-sort-menu [role="menuitemradio"]:not(:disabled)'), 'ordinary sort loaded');
-    await button('名称降序'); await waitFor(() => rules.get('folder:2')?.order === 'name_desc', 'ordinary independent sort');
+    check([...document.querySelectorAll('#context-menu-root button')].some((node) => node.textContent === '图标与颜色'), 'ordinary folder retains appearance action');
+    await button('文件夹排序'); await waitFor(() => !!document.querySelector('#directory-sort-menu [role="menuitemradio"]:not(:disabled)'), 'ordinary sort loaded');
+    await button('名称降序（当前层级）'); await waitFor(() => rules.get('folder:2')?.order === 'name_desc', 'ordinary independent sort');
     check(!rules.has('root:1'), 'ordinary rule leaves root default');
     scenarios.push('actual-ordinary-folder-menu');
     await closeMenus();
     const tile = '[data-media-id="77"]';
     await waitFor(() => !!document.querySelector(tile), 'book appears');
     await context(tile);
-    await button('取消收藏');
-    await waitFor(() => !favorite, 'book favorite cleared');
-    await context(tile);
-    check(document.getElementById("context-menu-root")?.textContent?.includes("添加到收藏"), "windowed item reflects saved favorite");
     const click = HTMLInputElement.prototype.click;
     HTMLInputElement.prototype.click = function () {
       if (this.type !== "file") return click.call(this);

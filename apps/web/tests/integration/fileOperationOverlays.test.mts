@@ -69,11 +69,19 @@ interface FileOperationOverlayResult {
     callCount: number;
     duplicateBlocked: boolean;
     failureVisible: boolean;
+    permanentCheckboxChecked: boolean;
     permanentInputFocused: boolean;
     recycleCancelFocused: boolean;
     recycleClosedOnSuccess: boolean;
+    recyclePermanentUnchecked: boolean;
+    recycleSubmittedPermanentFalse: boolean;
     restoredFocus: boolean;
     sharedAlertDialog: boolean;
+    toggledClosedOnSuccess: boolean;
+    toggledPermanentChecked: boolean;
+    toggledPermanentInputFocused: boolean;
+    toggledSubmittedPermanent: boolean;
+    toggledTypedConfirmationRequired: boolean;
     typedConfirmationRequired: boolean;
   };
   shortcuts: {
@@ -185,11 +193,19 @@ interface FixtureResult {
     callCount: number;
     duplicateBlocked: boolean;
     failureVisible: boolean;
+    permanentCheckboxChecked: boolean;
     permanentInputFocused: boolean;
     recycleCancelFocused: boolean;
     recycleClosedOnSuccess: boolean;
+    recyclePermanentUnchecked: boolean;
+    recycleSubmittedPermanentFalse: boolean;
     restoredFocus: boolean;
     sharedAlertDialog: boolean;
+    toggledClosedOnSuccess: boolean;
+    toggledPermanentChecked: boolean;
+    toggledPermanentInputFocused: boolean;
+    toggledSubmittedPermanent: boolean;
+    toggledTypedConfirmationRequired: boolean;
     typedConfirmationRequired: boolean;
   };
   shortcuts?: {
@@ -543,6 +559,7 @@ function ShortcutScenario({
     openRename: recordOpen,
     remove: { busy: false, permanent: false, serverError: null, target: null },
     rename: { busy: false, serverError: null, target: null },
+    setDeletePermanent: () => undefined,
     submitDelete: async () => undefined,
     submitMove: async () => undefined,
     submitRename: async () => undefined,
@@ -1311,7 +1328,9 @@ async function runDeleteScenario() {
   await requestNativeClick(permanentTrigger);
   const dialog = await waitForDialog("delete-dialog", "delete-dialog-title");
   await settle(30);
-  const input = await findElement("input", dialog) as HTMLInputElement;
+  const permanentCheckbox = await findElement('input[type="checkbox"]', dialog) as HTMLInputElement;
+  const permanentCheckboxChecked = permanentCheckbox.checked;
+  const input = await findElement('input[type="text"]', dialog) as HTMLInputElement;
   const permanentInputFocused = document.activeElement === input;
   const deleteButton = await findButton("永久删除", dialog);
   const disabledBefore = deleteButton.disabled;
@@ -1348,22 +1367,59 @@ async function runDeleteScenario() {
   await settle(30);
   const recycleCancel = await findButton("取消", recycleDialog);
   const recycleCancelFocused = document.activeElement === recycleCancel;
-  await requestNativeClick(await findButton("移入回收站", recycleDialog));
+  const recycleCheckbox = await findElement('input[type="checkbox"]', recycleDialog) as HTMLInputElement;
+  const recycleSubmitButton = await findButton("移入回收站", recycleDialog);
+  const recyclePermanentUnchecked = !recycleCheckbox.checked && !recycleSubmitButton.disabled;
+  await requestNativeClick(recycleSubmitButton);
   await settle(20);
+  const recycleSubmittedPermanentFalse = control.deleteCalls[1]?.permanent === false;
   control.deleteRequests[1]?.resolve({ ok: true });
   await waitForDialogRemoval("delete-dialog", "delete-dialog-title");
   const recycleClosedOnSuccess = currentDialog("delete-dialog", "delete-dialog-title") === null;
+
+  await requestNativeClick(recycleTrigger);
+  const toggleDialog = await waitForDialog("delete-dialog", "delete-dialog-title");
+  await settle(30);
+  const toggleCheckbox = await findElement('input[type="checkbox"]', toggleDialog) as HTMLInputElement;
+  const toggleLabel = toggleCheckbox.closest("label");
+  if (!(toggleLabel instanceof HTMLElement)) {
+    throw new Error("Permanent delete toggle label is unavailable");
+  }
+  await requestNativeClick(toggleLabel);
+  await settle(30);
+  const toggledPermanentChecked = toggleCheckbox.checked;
+  const toggledInput = await findElement('input[type="text"]', toggleDialog) as HTMLInputElement;
+  const toggledPermanentInputFocused = document.activeElement === toggledInput;
+  const toggledDeleteButton = await findButton("永久删除", toggleDialog);
+  const toggledDisabledBefore = toggledDeleteButton.disabled;
+  await act(async () => setInputValue(toggledInput, "1"));
+  await settle();
+  const toggledTypedConfirmationRequired = toggledDisabledBefore && !toggledDeleteButton.disabled;
+  await requestNativeClick(toggledDeleteButton);
+  await settle(20);
+  const toggledSubmittedPermanent = control.deleteCalls[2]?.permanent === true;
+  control.deleteRequests[2]?.resolve({ ok: true });
+  await waitForDialogRemoval("delete-dialog", "delete-dialog-title");
+  const toggledClosedOnSuccess = currentDialog("delete-dialog", "delete-dialog-title") === null;
 
   const result = {
     busyBlockedDismissal,
     callCount: control.deleteCalls.length,
     duplicateBlocked,
     failureVisible,
+    permanentCheckboxChecked,
     permanentInputFocused,
     recycleCancelFocused,
     recycleClosedOnSuccess,
+    recyclePermanentUnchecked,
+    recycleSubmittedPermanentFalse,
     restoredFocus,
     sharedAlertDialog,
+    toggledClosedOnSuccess,
+    toggledPermanentChecked,
+    toggledPermanentInputFocused,
+    toggledSubmittedPermanent,
+    toggledTypedConfirmationRequired,
     typedConfirmationRequired,
   };
   await unmountScenario(mounted);
@@ -1528,6 +1584,8 @@ describe("file-operation overlay migration", () => {
 
   it("preserves destructive confirmation and move exclusions", () => {
     assert.match(deleteSource, /confirmText\.trim\(\) === expected/);
+    assert.match(deleteSource, /type="checkbox"/);
+    assert.match(deleteSource, /onPermanentChange/);
     assert.match(deleteSource, /busy=\{busy\}/);
     assert.match(deleteSource, /role="alertdialog"/);
     assert.match(moveSource, /excludedFolderIds/);
@@ -1623,14 +1681,22 @@ describe("mounted file-operation overlays", () => {
   it("keeps permanent and recycle deletion busy, deduplicated, and recoverable", () => {
     assert.deepEqual(mountedResult.remove, {
       busyBlockedDismissal: true,
-      callCount: 2,
+      callCount: 3,
       duplicateBlocked: true,
       failureVisible: true,
+      permanentCheckboxChecked: true,
       permanentInputFocused: true,
       recycleCancelFocused: true,
       recycleClosedOnSuccess: true,
+      recyclePermanentUnchecked: true,
+      recycleSubmittedPermanentFalse: true,
       restoredFocus: true,
       sharedAlertDialog: true,
+      toggledClosedOnSuccess: true,
+      toggledPermanentChecked: true,
+      toggledPermanentInputFocused: true,
+      toggledSubmittedPermanent: true,
+      toggledTypedConfirmationRequired: true,
       typedConfirmationRequired: true,
     });
   });

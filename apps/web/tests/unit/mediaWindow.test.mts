@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  applyMediaWindowSlots,
   excludeMediaSlots,
   folderCoverWindow,
   folderScanCovered,
@@ -99,5 +100,37 @@ describe("media window loading", () => {
     assert.deepEqual(missingMediaWindow(filled, 411, 420, 435, 48), { start: 412, end: 435 });
     assert.deepEqual(missingMediaWindow([{ start: 12, end: 40 }], 5, 28, 80, 48), { start: 0, end: 12 });
     assert.deepEqual(missingMediaWindow(loaded, 180, 324, 500, 48), { start: 180, end: 324 });
+  });
+
+  it("deduplicates shifted media ids across slots and reports displaced indexes", () => {
+    const initial = new Map([
+      [21984, { id: 100 }],
+      [21985, { id: 101 }],
+      [21986, { id: 102 }],
+      [71337, { id: 999 }]
+    ]);
+    const { slots, displacedIndexes } = applyMediaWindowSlots(
+      initial,
+      71337,
+      21986,
+      [{ id: 101 }, { id: 102 }, { id: 103 }]
+    );
+    assert.deepEqual([...displacedIndexes].sort((a, b) => a - b), [21985, 71337]);
+    assert.equal(slots.has(21985), false);
+    assert.equal(slots.has(71337), false);
+    assert.equal(slots.get(21984)?.id, 100);
+    assert.equal(slots.get(21986)?.id, 101);
+    assert.equal(slots.get(21987)?.id, 102);
+    assert.equal(slots.get(21988)?.id, 103);
+
+    const updatedRanges = mergeLoadedMediaRanges(
+      excludeMediaSlots([{ start: 21984, end: 21987 }], displacedIndexes),
+      21986,
+      21989
+    );
+    assert.deepEqual(updatedRanges, [
+      { start: 21984, end: 21985 },
+      { start: 21986, end: 21989 }
+    ]);
   });
 });

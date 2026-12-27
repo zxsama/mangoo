@@ -11,7 +11,7 @@ const positioningApi = overlayPosition as typeof overlayPosition & {
     trigger: ReturnType<typeof rect>;
     overlay: { measuredWidth: number; height: number };
     viewport: { width: number; height: number };
-    preferredPlacement: "bottom-start";
+    preferredPlacement: "bottom-start" | "right-start" | "left-start";
     preferredWidth?: number;
     minWidth?: number;
     maxWidth?: number;
@@ -19,9 +19,15 @@ const positioningApi = overlayPosition as typeof overlayPosition & {
     gutter: number;
   }) => {
     left: number;
+    top: number;
     maxWidth: number;
     width: number;
   };
+  resolveAnchoredTriggerRect: (
+    trigger: ReturnType<typeof rect>,
+    parentSurface: ReturnType<typeof rect> | null,
+    placement: "bottom-start" | "right-start" | "left-start"
+  ) => ReturnType<typeof rect>;
   resolveOverlayAnchorOffset: (
     anchor: { getBoundingClientRect: () => ReturnType<typeof rect> },
     nested: boolean
@@ -217,8 +223,29 @@ describe("resolveOverlayPosition", () => {
     const elementAnchor = { getBoundingClientRect: () => rect(100, 20, 28, 28) };
     assert.equal(positioningApi.resolveOverlayAnchorOffset(point, false), 0);
     assert.equal(positioningApi.resolveOverlayAnchorOffset(elementAnchor, false), 6);
-    assert.equal(positioningApi.resolveOverlayAnchorOffset(elementAnchor, true), 4);
-    assert.equal(positioningApi.resolveOverlayAnchorOffset(point, true), 4);
+    assert.equal(positioningApi.resolveOverlayAnchorOffset(elementAnchor, true), 2);
+    assert.equal(positioningApi.resolveOverlayAnchorOffset(point, true), 2);
+
+    const alignedTrigger = positioningApi.resolveAnchoredTriggerRect(
+      rect(107, 48, 186, 32),
+      rect(100, 20, 200, 220),
+      "right-start"
+    );
+    assert.equal(alignedTrigger.left, 100);
+    assert.equal(alignedTrigger.right, 300);
+    assert.equal(alignedTrigger.top, 48);
+    assert.equal(alignedTrigger.height, 32);
+
+    const submenuLayout = positioningApi.resolveAnchoredOverlayLayout({
+      trigger: alignedTrigger,
+      overlay: { measuredWidth: 240, height: 180 },
+      viewport: { width: 800, height: 600 },
+      preferredPlacement: "right-start",
+      offset: positioningApi.resolveOverlayAnchorOffset(elementAnchor, true),
+      gutter: 12
+    });
+    assert.equal(submenuLayout.left, 302);
+    assert.equal(submenuLayout.top, 48);
 
     const result = resolveOverlayPosition({
       trigger: point.getBoundingClientRect(),

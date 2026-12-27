@@ -88,7 +88,7 @@ foreach ($file in $images) {
     $relative = RelativePath $file.FullName
     $imports = @(RuntimeImports $file.FullName)
     $external = $relative -match '^resources/core/bundled-plugins/' -and
-                $relative -notmatch '^resources/core/bundled-plugins/com\.mangoo\.(ppm-decoder|fake-sync)/'
+                $relative -notmatch '^resources/core/bundled-plugins/com\.mangoo\.(ppm-decoder|syncthing)/'
     $binaries += [ordered]@{ file = $relative; vcImports = $imports; externalPlugin = $external }
     if (!$imports.Count) { continue }
     if ($external) {

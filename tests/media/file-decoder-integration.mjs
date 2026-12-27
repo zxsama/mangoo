@@ -1,7 +1,7 @@
 // Real accountless decoder/Host integration; fresh fixture files only.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, writeFile, readFile, stat, utimes } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, stat, utimes } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
@@ -43,10 +43,8 @@ try{
  await addExistingMediaRoot({baseUrl:base,token,contextRevision:revision,mediaRoot:media});
  const files=await wait(async()=>{const p=await api('/media?limit=100');return p.items.length===3?p.items:null;},'scan');
  const red=files.find(f=>f.name==='red.ppm'), blue=files.find(f=>f.name==='blue.ppm'), invalid=files.find(f=>f.name==='invalid.ppm');
- assert.equal((await thumb(red.id)).state,'unavailable');assert.equal(red.kind,null);
- const plugin='/plugins/com.mangoo.ppm-decoder';const manifest=JSON.parse(await readFile(path.join(process.env.MANGOO_PLUGINS_DIR ?? path.join(path.dirname(resolveCoreBinary({ root })), 'bundled-plugins'), 'com.mangoo.ppm-decoder', 'plugin.json')));
- await api(plugin+'/enable',{});await api(plugin+'/grants',{permissions:manifest.requestedPermissions},'PUT');
- await wait(async()=>{const p=await api(plugin);assert.equal(p.accountUuid,null);return p.runtimeState==='ready';},'decoder ready');
+ const plugin='/plugins/com.mangoo.ppm-decoder';
+ await wait(async()=>{const p=await api(plugin);assert.equal(p.accountUuid,null);assert.equal(p.enabledIntent,true);return p.runtimeState==='ready';},'decoder ready by default');
  await wait(async()=>{const t=await thumb(red.id);return t.state==='ready'?t:null;},'red thumbnail');
  await wait(async()=>{const t=await thumb(blue.id);return t.state==='ready'?t:null;},'blue thumbnail');
  report.red=await color((await blob(red.id)).bytes,0);report.blue=await color((await blob(blue.id)).bytes,2);

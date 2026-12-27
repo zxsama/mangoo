@@ -31,6 +31,8 @@ HOST_MIGRATIONS = [
     ROOT / "crates" / "core" / "host_migrations" / "0023_host_plugin_records.sql",
     ROOT / "crates" / "core" / "host_migrations" / "0024_notebook_libraries.sql",
     ROOT / "crates" / "core" / "host_migrations" / "0025_workspace_leases.sql",
+    ROOT / "crates" / "core" / "host_migrations" / "0026_default_enable_ppm_and_cleanup_fake_sync.sql",
+    ROOT / "crates" / "core" / "host_migrations" / "0027_core_backup.sql",
 ]
 MIGRATIONS = [
     ROOT / "crates" / "core" / "migrations" / "0001_initial.sql",
@@ -86,6 +88,10 @@ MIGRATIONS = [
     ROOT / "crates" / "core" / "migrations" / "0052_custom_thumbnails.sql",
     ROOT / "crates" / "core" / "migrations" / "0053_remote_media_index.sql",
     ROOT / "crates" / "core" / "migrations" / "0054_file_size_order.sql",
+    ROOT / "crates" / "core" / "migrations" / "0055_natural_name_sort.sql",
+    ROOT / "crates" / "core" / "migrations" / "0056_metadata_links_indexes_and_search.sql",
+    ROOT / "crates" / "core" / "migrations" / "0057_folder_metadata.sql",
+    ROOT / "crates" / "core" / "migrations" / "0058_folder_manual_sort.sql",
 ]
 
 TASK_PROGRESS_COLUMNS = {
@@ -113,12 +119,15 @@ REQUIRED_TABLES = {
     "files",
     "media",
     "user_metadata",
+    "folder_metadata",
     "tags",
     "file_tags",
+    "folder_tags",
     "thumbs",
     "tasks",
     "file_operations",
     "media_fts",
+    "media_fts_trigram",
     "thumb_blobs",
     "custom_thumbnails",
     "preview_blobs",
@@ -150,6 +159,7 @@ REQUIRED_TABLES = {
     "sync_bulk_operations",
     "sync_bulk_items",
     "sync_local_file_identities",
+    "sync_local_folder_identities",
     "sync_identity_conflicts",
     "media_chunks",
     "media_packs",
@@ -193,26 +203,29 @@ REQUIRED_INDEXES = {
     "idx_sync_file_os_identity",
     "idx_sync_file_fingerprint",
     "idx_sync_file_path_candidates",
-    "idx_files_browse_root_name",
     "idx_files_browse_root_mtime",
-    "idx_files_browse_folder_name",
     "idx_files_browse_folder_mtime",
-    "idx_files_browse_name",
     "idx_files_browse_mtime",
     "idx_folders_root_parent_name",
-    "idx_files_folder_status_name_id",
     "idx_files_folder_status_mtime_id",
     "idx_folders_parent_status_id",
-    "idx_folders_parent_status_name_id",
-    "idx_files_root_status_name_id",
     "idx_files_root_status_mtime_id",
     "idx_files_global_mtime_id",
-    "idx_files_global_name_id",
-    "idx_files_ext",
+    "idx_folders_parent_status_natural_name_id",
+    "idx_folders_parent_status_manual_name_id",
+    "idx_files_folder_status_natural_name_id",
+    "idx_files_root_status_natural_name_id",
+    "idx_files_global_natural_name_id",
+    "idx_files_browse_folder_natural_name",
+    "idx_files_browse_root_natural_name",
+    "idx_files_browse_natural_name",
     "idx_media_kind_file",
     "idx_user_metadata_rating",
     "idx_user_metadata_favorite",
     "idx_file_tags_tag_file",
+    "idx_folder_metadata_rating",
+    "idx_folder_metadata_favorite",
+    "idx_folder_tags_tag_folder",
     "idx_thumbs_profile_state",
     "idx_thumbs_state_updated",
     "idx_tasks_status_priority",
@@ -240,10 +253,16 @@ REQUIRED_INDEXES = {
     "ux_files_asset_uuid",
     "ux_tags_tag_uuid",
     "idx_sync_outbox_pending",
+    "idx_sync_outbox_segment",
     "idx_sync_inbox_ready",
     "idx_sync_publication_retry",
     "idx_sync_checkpoint_watermark_actor",
     "idx_sync_bulk_items_pending",
+    "idx_sync_set_removals_observed_add",
+    "idx_sync_location_supersedes_observed",
+    "idx_sync_tombstone_removals_observed",
+    "idx_asset_content_supersedes_observed",
+    "idx_sync_conflicts_entity_kind_open",
     "idx_media_chunks_pack",
     "idx_media_manifests_content",
     "idx_media_publication_work",
@@ -1357,9 +1376,11 @@ def verify_host_sync_root_binding_contract() -> None:
         for table in ("host_plugin_records", "host_plugin_record_revisions", "host_plugin_mirror_state"):
             if table not in host_tables:
                 fail(f"host migrations missing {table}")
-        if conn.execute("SELECT schema_version FROM host_meta WHERE singleton=1").fetchone()[0] != 25:
+        if conn.execute("SELECT schema_version FROM host_meta WHERE singleton=1").fetchone()[0] != 27:
             fail("managed-root orchestration migrations did not update schema_version")
         expected_host_tables = {
+            "host_backup_config",
+            "host_backup_records",
             "library_list_visibility",
             "library_open_journal",
             "library_local_settings",
@@ -1553,6 +1574,14 @@ def verify_file_sort_indexes(conn: sqlite3.Connection, indexes: set[str]) -> Non
         "idx_files_root_status_mtime_id_asc",
         "idx_files_folder_status_name_id_desc",
         "idx_files_folder_status_mtime_id_asc",
+        "idx_files_global_name_id",
+        "idx_files_root_status_name_id",
+        "idx_files_folder_status_name_id",
+        "idx_files_browse_root_name",
+        "idx_files_browse_folder_name",
+        "idx_files_browse_name",
+        "idx_files_ext",
+        "idx_folders_parent_status_name_id",
     }
     if indexes & redundant:
         fail(f"redundant file indexes: {sorted(indexes & redundant)}")
@@ -1571,12 +1600,15 @@ def verify_file_sort_indexes(conn: sqlite3.Connection, indexes: set[str]) -> Non
     if not folder_names:
         fail("missing unique folder/name lookup")
     orders = [(folder_names, "WHERE folder_id=1", "name")]
-    for key in ("name", "mtime"):
-        orders.append((f"idx_files_global_{key}_id", "", key))
+    for suffix, key, global_where in (
+        ("natural_name", "name_sort_key", "WHERE status='active'"),
+        ("mtime", "mtime", ""),
+    ):
+        orders.append((f"idx_files_global_{suffix}_id", global_where, key))
         for scope in ("folder", "root"):
             for status in ("active", "missing"):
                 where = f"WHERE {scope}_id=1 AND status='{status}'"
-                orders.append((f"idx_files_{scope}_status_{key}_id", where, key))
+                orders.append((f"idx_files_{scope}_status_{suffix}_id", where, key))
     for index, where, key in orders:
         for direction in ("ASC", "DESC"):
             sql = (f"SELECT id FROM files INDEXED BY {index} {where} "
@@ -1590,8 +1622,8 @@ def verify_file_sort_indexes(conn: sqlite3.Connection, indexes: set[str]) -> Non
     for scope in ("root", "folder", ""):
         prefix = f"{scope}_" if scope else ""
         where = f"{scope}_id = 1 AND " if scope else ""
-        for key in ("name", "mtime"):
-            index = f"idx_files_browse_{prefix}{key}"
+        for suffix, key in (("natural_name", "name_sort_key"), ("mtime", "mtime")):
+            index = f"idx_files_browse_{prefix}{suffix}"
             for direction in ("ASC", "DESC"):
                 sql = (f"SELECT id FROM files INDEXED BY {index} WHERE {where}status='active' AND browse_kind=? "
                        f"ORDER BY {key} {direction}, id {direction} LIMIT 96")
@@ -2106,6 +2138,8 @@ def main() -> None:
             "sync_reconnect_plans",
             "sync_restore_plans",
             "sync_restore_preflights",
+            "host_backup_config",
+            "host_backup_records",
         }
         required_host_tables |= REQUIRED_HOST_SYNC_ROOT_TABLES
         missing_host_tables = required_host_tables - host_tables
@@ -2119,7 +2153,7 @@ def main() -> None:
             kind = columns.get("kind")
             if not kind or not kind[3] or kind[4] != "'media'":
                 fail(f"{table}.kind must keep existing media libraries readable")
-        if meta != (25, None, 0, "stopped"):
+        if meta != (27, None, 0, "stopped"):
             fail(f"unexpected Host Registry metadata seed: {meta}")
         auth_flow_columns = {
             row[1]
@@ -2430,13 +2464,24 @@ def main() -> None:
                 for column in ("directory_sort_revision", "directory_sort_subtree_revision"):
                     if column not in columns or columns[column][2] != "INTEGER" or columns[column][3] != 1:
                         fail(f"{table}.{column} must be required INTEGER")
-            sort_index = [row[2] for row in conn.execute("PRAGMA index_info(idx_folders_parent_status_name_id)")]
-            if sort_index != ["parent_id", "status", "name", "id"]:
-                fail("directory pagination index must cover parent, status, name and id")
+            sort_index = [row[2] for row in conn.execute("PRAGMA index_info(idx_folders_parent_status_natural_name_id)")]
+            if sort_index != ["parent_id", "status", "name_sort_key", "id"]:
+                fail("directory pagination index must cover parent, status, name_sort_key and id")
+            if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=56").fetchone():
+                fail("migration version 56 was not recorded")
+            if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=57").fetchone():
+                fail("migration version 57 was not recorded")
+            if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=58").fetchone():
+                fail("migration version 58 was not recorded")
+            metadata_columns = {row[1]: row for row in conn.execute("PRAGMA table_info(user_metadata)")}
+            if "links_json" not in metadata_columns or metadata_columns["links_json"][2] != "TEXT":
+                fail("user_metadata.links_json must be nullable TEXT")
             folder_columns = {row[1]: row for row in conn.execute("PRAGMA table_info(folders)")}
             for column in ("icon", "color"):
                 if column not in folder_columns or folder_columns[column][2] != "TEXT" or folder_columns[column][3] != 0:
                     fail(f"folders.{column} must be nullable TEXT")
+            if "manual_sort_order" not in folder_columns or folder_columns["manual_sort_order"][2] != "INTEGER" or folder_columns["manual_sort_order"][3] != 0:
+                fail("folders.manual_sort_order must be nullable INTEGER")
             version = conn.execute(
                 "SELECT version FROM schema_migrations WHERE version = 31"
             ).fetchone()
@@ -2974,6 +3019,60 @@ def main() -> None:
             ).fetchall()
             if page != [(file_id, "image.jpg")]:
                 fail("paged media smoke query returned unexpected rows")
+            expect_integrity_error(
+                conn,
+                "INSERT INTO user_metadata(file_id, rating, favorite, note, links_json, updated_at) VALUES (?, NULL, 0, NULL, '{\"url\":\"https://example.com\"}', 1)",
+                (file_id,),
+            )
+            conn.execute(
+                "INSERT INTO user_metadata(file_id, rating, favorite, note, links_json, updated_at) VALUES (?, NULL, 0, NULL, '[{\"url\":\"https://example.com\",\"label\":\"Docs\"}]', 1)",
+                (file_id,),
+            )
+            expect_integrity_error(
+                conn,
+                "INSERT INTO folder_metadata(folder_id, rating, favorite, note, links_json, updated_at) VALUES (?, 0, 0, NULL, NULL, 1)",
+                (folder_id,),
+            )
+            expect_integrity_error(
+                conn,
+                "INSERT INTO folder_metadata(folder_id, rating, favorite, note, links_json, updated_at) VALUES (?, 6, 0, NULL, NULL, 1)",
+                (folder_id,),
+            )
+            expect_integrity_error(
+                conn,
+                "INSERT INTO folder_metadata(folder_id, rating, favorite, note, links_json, updated_at) VALUES (?, NULL, 2, NULL, NULL, 1)",
+                (folder_id,),
+            )
+            expect_integrity_error(
+                conn,
+                "INSERT INTO folder_metadata(folder_id, rating, favorite, note, links_json, updated_at) VALUES (?, NULL, 0, NULL, '{\"url\":\"https://example.com\"}', 1)",
+                (folder_id,),
+            )
+            conn.execute(
+                "INSERT INTO folder_metadata(folder_id, rating, favorite, note, links_json, updated_at) VALUES (?, 5, 1, 'folder note', '[{\"url\":\"https://example.com\",\"label\":\"Docs\"}]', 1)",
+                (folder_id,),
+            )
+            conn.execute("INSERT INTO tags(name, color) VALUES ('folder-tag', '#123456')")
+            folder_tag_id = conn.execute("SELECT id FROM tags WHERE name = 'folder-tag'").fetchone()[0]
+            conn.execute(
+                "INSERT INTO folder_tags(folder_id, tag_id) VALUES (?, ?)",
+                (folder_id, folder_tag_id),
+            )
+            expect_integrity_error(
+                conn,
+                "INSERT INTO sync_local_folder_identities(volume_identity, folder_identity, folder_uuid, last_path, last_seen_at) VALUES (X'01', X'02', randomblob(15), 'D:/Pictures', 1)",
+            )
+            conn.execute(
+                "INSERT INTO sync_local_folder_identities(volume_identity, folder_identity, folder_uuid, last_path, last_seen_at) VALUES (X'01', X'02', randomblob(16), 'D:/Pictures', 1)",
+            )
+            conn.execute(
+                "INSERT INTO media_fts_trigram(rowid, name, note, tags) VALUES (?, 'image.jpg', '', '')",
+                (file_id,),
+            )
+            if conn.execute(
+                "SELECT rowid FROM media_fts_trigram WHERE media_fts_trigram MATCH '\"age\"'"
+            ).fetchall() != [(file_id,)]:
+                fail("media_fts_trigram must match substrings")
         finally:
             conn.close()
 

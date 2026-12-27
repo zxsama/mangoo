@@ -2,6 +2,7 @@ import { strict as assert } from "node:assert";
 import { describe, test } from "node:test";
 
 import {
+  formatDoublePagePreviewTitle,
   formatPreviewTitle,
   resolvePreviewTitlePosition
 } from "../../src/app/previewTitle.ts";
@@ -41,6 +42,40 @@ describe("preview title media position", () => {
         selectedMediaId: 11
       }),
       { current: 2, total: 31 }
+    );
+  });
+
+  test("selects the lowest valid slot index deterministically regardless of insertion order", () => {
+    const mediaSlots = new Map([
+      [21985, { id: 42 }],
+      [21984, { id: 42 }]
+    ]);
+
+    assert.deepEqual(
+      resolvePreviewTitlePosition({
+        media: [],
+        mediaSlots,
+        mediaTotalCount: 71337,
+        selectedMediaId: 42
+      }),
+      { current: 21985, total: 71337 }
+    );
+  });
+
+  test("formats double-page spread titles in visual order with page range", () => {
+    assert.equal(
+      formatDoublePagePreviewTitle(
+        [
+          { name: "003.jpg", pageNumber: 3 },
+          { name: "002.jpg", pageNumber: 2 }
+        ],
+        40
+      ),
+      "003.jpg | 002.jpg [2–3/40]"
+    );
+    assert.equal(
+      formatDoublePagePreviewTitle([{ name: "001.jpg", pageNumber: 1 }], 40),
+      "001.jpg [1/40]"
     );
   });
 });

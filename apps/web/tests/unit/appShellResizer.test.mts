@@ -57,3 +57,15 @@ test("divider cleanup preserves keyboard resizing and seam geometry", () => {
   assert.ok(workbenchColumnAfter, "workbench column seam override must remain present");
   assert.doesNotMatch(workbenchColumnAfter, /inset\s+0\s+0\s+\d+px/);
 });
+
+test("double-clicking either divider resets its sidebar width to default", () => {
+  assert.equal(
+    appShellSource.match(/onDoubleClick=\{\(event\) => handleColumnResizeDoubleClick\("(?:left|right)", event\)\}/g)?.length,
+    2,
+    "both dividers must reset their width on double click"
+  );
+  assert.match(
+    appShellSource,
+    /side === "left" \? SHELL_LEFT_DEFAULT_WIDTH : SHELL_RIGHT_DEFAULT_WIDTH/
+  );
+});

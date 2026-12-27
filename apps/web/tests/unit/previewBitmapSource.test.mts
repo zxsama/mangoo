@@ -11,9 +11,12 @@ const {
   configurePreviewBitmapBudget,
   createDecodeDispatcher,
   createDispatcherHolder,
+  createLatestWinsFetchGate,
   decodeBlobOnMainThread,
+  prefetchPreviewBitmap,
   previewBitmapPool,
-  previewPrefetchBudgetBytes
+  previewPrefetchBudgetBytes,
+  requestPreviewBitmap
 } = await import(
   "../../src/features/preview/previewBitmapSource.ts"
 );
@@ -293,6 +296,134 @@ describe("abandoned decode adoption", () => {
     reply({ id: sent[0].id, ok: true, bitmap: late });
 
     assert.equal(late.closed, true, "an unadoptable bitmap must not leak");
+  });
+});
+
+describe("latest-wins interactive fetch gate", () => {
+  it("drops queued aborted scrubs before fetching and runs the newest target first", async () => {
+    const gate = createLatestWinsFetchGate(1);
+    const started: string[] = [];
+    let releaseFirst!: () => void;
+    const first = gate.run(
+      () => new Promise<string>((resolve) => {
+        started.push("first");
+        releaseFirst = () => resolve("first");
+      })
+    );
+
+    const skippedController = new AbortController();
+    const skipped = gate.run(async () => {
+      started.push("skipped");
+      return "skipped";
+    }, skippedController.signal);
+    const older = gate.run(async () => {
+      started.push("older");
+      return "older";
+    });
+    const newest = gate.run(async () => {
+      started.push("newest");
+      return "newest";
+    });
+
+    skippedController.abort();
+    await assert.rejects(skipped, /abort/i);
+    assert.equal(gate.queuedCount(), 2);
+
+    releaseFirst();
+    assert.equal(await first, "first");
+    assert.equal(await newest, "newest");
+    assert.equal(await older, "older");
+    assert.deepEqual(started, ["first", "newest", "older"]);
+  });
+});
+
+describe("empty preview source fast-fail", () => {
+  it("rejects 0-byte images without dispatching a network request", async () => {
+    const originalFetch = globalThis.fetch;
+    let fetches = 0;
+    globalThis.fetch = (async () => {
+      fetches += 1;
+      return new Response(new Uint8Array());
+    }) as typeof fetch;
+    try {
+      const emptyMedia = {
+        id: 2798,
+        rootId: 1,
+        folderId: 2,
+        name: "2798.jpg",
+        ext: "jpg",
+        size: 0,
+        mtime: 100,
+        kind: "image" as const,
+        width: null,
+        height: null
+      };
+      prefetchPreviewBitmap(emptyMedia, { viewportLongPx: 1024 });
+      await assert.rejects(
+        requestPreviewBitmap(emptyMedia, { viewportLongPx: 1024 }),
+        /empty preview image/
+      );
+      assert.equal(fetches, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("evicts an aborted in-flight request so an immediate retry succeeds instead of inheriting AbortError", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCreateImageBitmap = globalThis.createImageBitmap;
+    let releaseFirstFetch!: () => void;
+    let fetchCount = 0;
+    globalThis.fetch = (async () => {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstFetch = resolve;
+        });
+      }
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { "x-mangoo-preview-tier": "original" }
+      });
+    }) as typeof fetch;
+    globalThis.createImageBitmap = (async () => fakeBitmap() as unknown as ImageBitmap) as typeof createImageBitmap;
+
+    try {
+      configurePreviewBitmapBudget(64 * 1024 * 1024);
+      const media = {
+        id: 99123,
+        rootId: 1,
+        folderId: 2,
+        name: "strictmode.png",
+        ext: "png",
+        size: 1234,
+        mtime: 200,
+        kind: "image" as const,
+        width: 800,
+        height: 1200
+      };
+      const firstController = new AbortController();
+      const firstPromise = requestPreviewBitmap(media, {
+        viewportLongPx: 1024,
+        signal: firstController.signal
+      });
+      firstController.abort();
+      await assert.rejects(firstPromise, /abort/i);
+
+      const secondController = new AbortController();
+      const secondPromise = requestPreviewBitmap(media, {
+        viewportLongPx: 1024,
+        signal: secondController.signal
+      });
+      releaseFirstFetch();
+      const frame = await secondPromise;
+      assert.equal(frame.bitmap.width, 10);
+      assert.equal(frame.bitmap.height, 10);
+      assert.equal(fetchCount, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+      globalThis.createImageBitmap = originalCreateImageBitmap;
+    }
   });
 });
 

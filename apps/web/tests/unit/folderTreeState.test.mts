@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  collapseFolderBranchExpandedIds,
+  collectLoadedBranchFolderIds,
+  expandFolderBranchExpandedIds,
   expandFolderPath,
   compareFolderRecords,
   folderShowsOpenIcon,
@@ -31,14 +34,22 @@ function folder(id: number, name: string, parentId: number | null): {
 }
 
 describe("folder tree interaction state", () => {
-  it("keeps descending keyset pages and hydrated ancestors in SQLite BINARY name/id order", () => {
-    const rows = [folder(1, "a", 10), folder(2, "A", 10), folder(3, "\uE000", 10), folder(4, "😀", 10), folder(5, "a", 10)];
+  it("keeps descending keyset pages and hydrated ancestors in natural name/id order", () => {
+    const rows = [
+      folder(1, "a", 10),
+      folder(2, "A", 10),
+      folder(3, "\uE000", 10),
+      folder(4, "😀", 10),
+      folder(5, "a", 10),
+      folder(6, "img2", 10),
+      folder(7, "img10", 10)
+    ];
     const sorted = [...rows].sort((a, b) => compareFolderRecords(a, b, "name_desc"));
-    assert.deepEqual(sorted.map(({ id }) => id), [4, 3, 5, 1, 2]);
+    assert.deepEqual(sorted.map(({ id }) => id), [4, 3, 7, 6, 5, 1, 2]);
     const first = { 10: sorted.slice(0, 2) };
     const hydrated = mergeFolderChildrenByParent(first, 10, [rows[0]], "name_desc");
     const paged = mergeFolderChildrenByParent(hydrated, 10, sorted.slice(2), "name_desc");
-    assert.deepEqual(paged[10].map(({ id }) => id), [4, 3, 5, 1, 2]);
+    assert.deepEqual(paged[10].map(({ id }) => id), [4, 3, 7, 6, 5, 1, 2]);
   });
   it("opens only the currently selected leaf icon", () => {
     assert.equal(
@@ -107,7 +118,7 @@ describe("folder tree interaction state", () => {
 
   it("merges an ancestor path without replacing or duplicating paged children", () => {
     const existing = {
-      10: [folder(12, "bravo", 10), folder(11, "alpha", 10)]
+      10: [folder(11, "alpha", 10), folder(12, "bravo", 10)]
     };
     const merged = mergeFolderAncestorPath(existing, [
       folder(10, "root", null),
@@ -117,11 +128,27 @@ describe("folder tree interaction state", () => {
 
     assert.deepEqual(
       merged[10].map((item) => item.id),
-      [11, 12]
+      [12, 11]
     );
     assert.deepEqual(merged[11].map((item) => item.id), [20]);
-    assert.deepEqual(existing[10].map((item) => item.id), [12, 11]);
+    assert.deepEqual(existing[10].map((item) => item.id), [11, 12]);
     assert.equal(mergeFolderChildrenByParent(merged, 11, [merged[11][0]]), merged);
+  });
+
+  it("preserves manual sibling order when updating existing items or appending next pages", () => {
+    const initial = {
+      10: [folder(12, "bravo", 10), folder(11, "alpha", 10)]
+    };
+    const refreshed = mergeFolderChildrenByParent(
+      initial,
+      10,
+      [folder(11, "alpha", 10), folder(13, "charlie", 10)],
+      "manual"
+    );
+    assert.deepEqual(
+      refreshed[10].map((item) => item.id),
+      [12, 11, 13]
+    );
   });
 
   it("expands every ancestor but not the target and preserves existing state", () => {
@@ -131,5 +158,25 @@ describe("folder tree interaction state", () => {
 
     assert.deepEqual([...expanded], [99, 10, 11]);
     assert.equal(expandFolderPath(expanded, path), expanded);
+  });
+
+  it("recursively expands and collapses a folder branch without affecting sibling branches", () => {
+    const childrenByParent = {
+      10: [folder(11, "a", 10), folder(12, "b", 10)],
+      11: [folder(111, "a1", 11)],
+      111: [folder(1111, "a1a", 111)],
+      20: [folder(21, "other", 20)]
+    };
+
+    const branch = collectLoadedBranchFolderIds(childrenByParent, 10);
+    assert.deepEqual(branch, [10, 11, 12, 111, 1111]);
+
+    const expanded = expandFolderBranchExpandedIds(new Set([20]), [10, 11, 111]);
+    assert.deepEqual([...expanded].sort((a, b) => a - b), [10, 11, 20, 111]);
+    assert.equal(expandFolderBranchExpandedIds(expanded, [10, 11]), expanded);
+
+    const collapsed = collapseFolderBranchExpandedIds(expanded, childrenByParent, 10);
+    assert.deepEqual([...collapsed], [20]);
+    assert.equal(collapseFolderBranchExpandedIds(collapsed, childrenByParent, 10), collapsed);
   });
 });

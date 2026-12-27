@@ -3,11 +3,14 @@ import { describe, test } from "node:test";
 
 import {
   attemptVideoAutoplay,
+  bufferedProgress,
   clampSeekTime,
+  EMPTY_VIDEO_PLAYBACK_SNAPSHOT,
   formatMediaTime,
   normalizeVolume,
   playbackProgress
 } from "../../src/features/preview/videoPlayback.ts";
+import { waitForVideoFrameReady } from "../../src/features/preview/videoFrameReady.ts";
 
 describe("video playback helpers", () => {
   test("formats safe media times", () => {
@@ -24,6 +27,22 @@ describe("video playback helpers", () => {
     assert.equal(playbackProgress(5, 0), 0);
     assert.equal(normalizeVolume(-1), 0);
     assert.equal(normalizeVolume(2), 1);
+  });
+
+  test("computes buffered progress for covering and fallback ranges", () => {
+    const ranges = (pairs: Array<[number, number]>) => ({
+      length: pairs.length,
+      start: (index: number) => pairs[index][0],
+      end: (index: number) => pairs[index][1]
+    });
+    assert.equal(EMPTY_VIDEO_PLAYBACK_SNAPSHOT.bufferedFraction, 0);
+    assert.equal(EMPTY_VIDEO_PLAYBACK_SNAPSHOT.buffering, false);
+    assert.equal(bufferedProgress(null, 5, 100), 0);
+    assert.equal(bufferedProgress(ranges([]), 5, 100), 0);
+    assert.equal(bufferedProgress(ranges([[0, 30], [60, 90]]), 10, 100), 0.3);
+    assert.equal(bufferedProgress(ranges([[0, 30], [60, 90]]), 70, 100), 0.9);
+    assert.equal(bufferedProgress(ranges([[0, 30], [60, 90]]), 45, 100), 0.9);
+    assert.equal(bufferedProgress(ranges([[0, 120]]), 10, 100), 1);
   });
 
   test("autoplays with sound when permitted", async () => {
@@ -71,5 +90,84 @@ describe("video playback helpers", () => {
     assert.equal(await attemptVideoAutoplay(video), "blocked");
     assert.equal(video.muted, true);
     assert.equal(attempts, 2);
+  });
+
+  test("commits standby video once requestVideoFrameCallback fires and cleans up cancellation", () => {
+    let vfcCallback: (() => void) | null = null;
+    let cancelledHandle: number | null = null;
+    let readyCount = 0;
+    let clearedTimer = false;
+    const video = {
+      muted: false,
+      play: async () => undefined,
+      requestVideoFrameCallback: (cb: () => void) => {
+        vfcCallback = cb;
+        return 7;
+      },
+      cancelVideoFrameCallback: (handle: number) => {
+        cancelledHandle = handle;
+      }
+    };
+
+    const cancel = waitForVideoFrameReady(video, () => {
+      readyCount += 1;
+    }, {
+      setTimer: () => 42,
+      clearTimer: () => {
+        clearedTimer = true;
+      }
+    });
+
+    assert.equal(video.muted, true);
+    assert.equal(readyCount, 0);
+    vfcCallback?.();
+    assert.equal(readyCount, 1);
+    assert.equal(clearedTimer, true);
+    cancel();
+
+    vfcCallback = null;
+    cancelledHandle = null;
+    clearedTimer = false;
+    readyCount = 0;
+    const cancelEarly = waitForVideoFrameReady(video, () => {
+      readyCount += 1;
+    }, {
+      setTimer: () => 43,
+      clearTimer: () => {
+        clearedTimer = true;
+      }
+    });
+    cancelEarly();
+    assert.equal(cancelledHandle, 7);
+    assert.equal(clearedTimer, true);
+    vfcCallback?.();
+    assert.equal(readyCount, 0);
+  });
+
+  test("falls back to two animation frames when requestVideoFrameCallback is unavailable", () => {
+    const frames: Array<() => void> = [];
+    let readyCount = 0;
+    const video = {
+      muted: true,
+      play: async () => undefined
+    };
+
+    waitForVideoFrameReady(video, () => {
+      readyCount += 1;
+    }, {
+      scheduleFrame: (cb) => {
+        frames.push(cb);
+        return frames.length;
+      },
+      cancelFrame: () => undefined
+    });
+
+    assert.equal(readyCount, 0);
+    assert.equal(frames.length, 1);
+    frames[0]();
+    assert.equal(readyCount, 0);
+    assert.equal(frames.length, 2);
+    frames[1]();
+    assert.equal(readyCount, 1);
   });
 });

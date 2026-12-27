@@ -651,13 +651,14 @@ const requiredDirs = [
   "apps/web/tests/unit",
   "contracts/core-api",
   "contracts/plugins",
-  "bundled-plugins/com.mangoo.fake-sync",
   "bundled-plugins/com.mangoo.syncthing",
   "bundled-plugins/com.mangoo.ppm-decoder",
   "bundled-plugins/com.mangoo.image-viewer",
   "bundled-plugins/com.mangoo.image-viewer/src/desktop",
   "bundled-plugins/com.mangoo.image-viewer/src/web",
   "bundled-plugins/com.mangoo.image-viewer/src/shared",
+  "bundled-plugins/com.mangoo.manga-translator",
+  "bundled-plugins/com.mangoo.manga-translator/src/web",
   "bundled-plugins/com.mangoo.notebook",
   "bundled-plugins/com.mangoo.infinite-desktop/src/desktop",
   "bundled-plugins/com.mangoo.infinite-desktop/src/web",
@@ -672,10 +673,8 @@ const requiredDirs = [
   "crates/core/tests",
   "crates/core/migrations",
   "crates/core/host_migrations",
-  "crates/fake-provider/src",
   "crates/provider-wire/src",
   "crates/syncthing-provider/src",
-  "crates/fake-provider/tests",
   "docs/performance-results/raw/2026-05-16",
   "packages/core-client",
   "packages/notification-contract",
@@ -735,7 +734,6 @@ const requiredFiles = [
   "contracts/plugins/fixtures/invalid-v1-manifest.json",
   "contracts/plugins/fixtures/invalid-entry-traversal.json",
   "contracts/plugins/fixtures/invalid-permission-field.json",
-  "bundled-plugins/com.mangoo.fake-sync/plugin.template.json",
   "bundled-plugins/com.mangoo.syncthing/plugin.template.json",
   "bundled-plugins/com.mangoo.ppm-decoder/plugin.template.json",
   "bundled-plugins/com.mangoo.image-viewer/plugin.template.json",
@@ -746,6 +744,10 @@ const requiredFiles = [
   "bundled-plugins/com.mangoo.image-viewer/src/web/ImageViewerWindow.tsx",
   "bundled-plugins/com.mangoo.image-viewer/src/shared/ipc.ts",
   "contracts/plugins/fixtures/valid-host-image-viewer-v2.json",
+  "bundled-plugins/com.mangoo.manga-translator/plugin.template.json",
+  "bundled-plugins/com.mangoo.manga-translator/package.json",
+  "bundled-plugins/com.mangoo.manga-translator/README.md",
+  "contracts/plugins/fixtures/valid-host-manga-translator-v2.json",
   "bundled-plugins/com.mangoo.notebook/plugin.template.json",
   "bundled-plugins/com.mangoo.todo-notes/plugin.template.json",
   "bundled-plugins/com.mangoo.todo-notes/package.json",
@@ -806,9 +808,6 @@ const requiredFiles = [
   "crates/syncthing-provider/src/store.rs",
   "crates/syncthing-provider/src/index.rs",
   "crates/syncthing-provider/src/tests.rs",
-  "crates/fake-provider/Cargo.toml",
-  "crates/fake-provider/src/main.rs",
-  "crates/fake-provider/tests/process_conformance.rs",
   "docs/project-structure.md",
   "docs/performance-results/managed-library-lifecycle-2026-08-16.md",
   "docs/performance-results/plugin-runtime-sync-provider-2026-08-21.md",
@@ -939,13 +938,18 @@ const rootCargo = readFileSync(path.join(root, "Cargo.toml"), "utf8");
 if (!rootCargo.includes('"crates/core"')) {
   fail("Cargo workspace must include crates/core");
 }
-if (!rootCargo.includes('"crates/fake-provider"')) {
-  fail("Cargo workspace must include the portable fake Provider conformance crate");
+if (!rootCargo.includes('"crates/syncthing-provider"')) {
+  fail("Cargo workspace must include the bundled Syncthing Provider crate");
 }
-if (rootCargo.includes('"crates/onedrive-provider"')) {
-  fail("provider implementations must remain outside the Host Cargo workspace");
+if (rootCargo.includes('"crates/onedrive-provider"') || rootCargo.includes('"crates/fake-provider"')) {
+  fail("retired or vendor-specific providers must remain outside the Host Cargo workspace");
 }
-for (const retired of ["crates/onedrive-provider", "bundled-plugins/com.mangoo.onedrive"]) forbidLegacyPath(retired);
+for (const retired of [
+  "crates/onedrive-provider",
+  "bundled-plugins/com.mangoo.onedrive",
+  "crates/fake-provider",
+  "bundled-plugins/com.mangoo.fake-sync"
+]) forbidLegacyPath(retired);
 if (rootCargo.includes('"crates/indexer"') || rootCargo.includes('"crates/thumbnails"')) {
   fail("Phase 1 should not pre-split indexer/thumbnails into workspace crates");
 }
@@ -981,8 +985,8 @@ if (pluginManifest.additionalProperties !== false) {
 
 const dockerfile = readText("Dockerfile");
 for (const marker of [
-  "cargo test --release -p mangoo-fake-provider --test process_conformance",
   "cargo test --release -p mangoo-ppm-decoder --test process_conformance",
+  "cargo test --release -p mangoo-syncthing-provider",
   "cargo test --release -p mangoo-core --test plugin_runtime_process",
   "MANGOO_PLUGINS_DIR=/opt/mangoo/plugins",
   ".inventory.json",

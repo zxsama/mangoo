@@ -120,7 +120,7 @@ try {
   const added = await addExistingMediaRoot({ baseUrl: `${origin}/api`, token, contextRevision: created.contextRevision, mediaRoot });
   const media = await wait(async () => { const page = await api("/media?sort=name_asc&limit=100"); return page.items.length === expectedCount ? page.items : false; }, "all ordinary files indexed");
   const unknown = media.find((item) => item.name === "09-unknown.exampletype"), decoded = media.find((item) => item.name === "04-decoder.ppm");
-  assert.ok(unknown && decoded); assert.equal(decoded.presentation.thumbnail, "unavailable");
+  assert.ok(unknown && decoded);
   const search = await api("/search?q=exampletype"); assert.ok(search.items.some((item) => item.id === unknown.id));
   const roots = await api("/roots"); assert.ok(roots.items.some((item) => item.fileCount === expectedCount));
   const before = await api(`/media/${decoded.id}`);
@@ -470,7 +470,9 @@ try {
   const manager = await connect("#/plugins");
   await wait(() => evaluate(manager, "Boolean(document.getElementById('plugin-tab-com.mangoo.ppm-decoder'))"), "decoder card");
   await click(manager, '[id="plugin-tab-com.mangoo.ppm-decoder"]');
-  await click(manager, '[aria-label="启用插件"]');
+  if (!(await api("/plugins/com.mangoo.ppm-decoder")).enabledIntent) {
+    await click(manager, '[aria-label="启用插件"]');
+  }
   await wait(async () => (await api("/plugins/com.mangoo.ppm-decoder")).enabledIntent, "decoder enabled intent");
   if ((await api("/plugins/com.mangoo.ppm-decoder")).permissionRequired) {
     await wait(() => evaluate(manager, "[...document.querySelectorAll('button')].some(e=>e.textContent.trim()==='允许所列权限'&&!e.disabled)"), "decoder permissions");

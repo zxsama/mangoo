@@ -473,11 +473,11 @@ function ProductionLibrarySwitcherScenario({
   const overlays = useOverlayStack();
   const fileOperationRestoreFocusRef = useRef<HTMLElement | null>(null);
   const fileOps: FileOpsController = {
-    rename: { target: null, busy: false, serverError: null },
+    rename: { target: null, mode: "dialog", surface: "grid", busy: false, serverError: null },
     move: { target: null, busy: false, serverError: null, serverErrorCode: null },
     remove: { target: null, permanent: false, busy: false, serverError: null },
     openRename: () => undefined, openMove: () => undefined, openDelete: () => undefined,
-    closeAll: () => undefined,
+    cancelRename: () => undefined, closeAll: () => undefined,
     submitRename: async () => undefined, submitMove: async () => undefined, submitDelete: async () => undefined,
   };
   useShortcuts({
@@ -1063,6 +1063,8 @@ async function runRequestOwnershipScenario() {
   await requestNativeKey("Escape");
   await waitForLayerRemoval("library-appearance-editor");
   await requestNativeKey("Escape");
+  await waitForLayerRemoval(`library-actions-${ACTIVE_LIBRARY.libraryUuid}`);
+  await requestNativeKey("Escape");
   await waitForLayerRemoval("library-root");
   await act(async () => trigger.click());
   await waitFor(() => listRequests.length === 3, "new-session library request");
@@ -1354,7 +1356,11 @@ async function runMutationFailureScenario() {
   if (!addRoot) throw new Error("Library root did not reopen for add failure");
   await requestNativeClick(await findLibraryAction('button[aria-label="Add folder"]'));
   await settle(40);
+  await waitForLayerRemoval("library-root");
 
+  await act(async () => trigger.click());
+  const iconRoot = await findOpenSurface("library-root");
+  if (!iconRoot) throw new Error("Library root did not reopen for icon failure");
   await requestNativeClick(await findLibraryAction('button[aria-label="更改图标"]'));
   const iconSurface = await findOpenLayer("library-appearance-editor");
   if (!iconSurface) throw new Error("Icon menu did not open for icon failure");
@@ -1770,6 +1776,7 @@ async function runFollowupScenario(): Promise<string[]> {
         style.borderBottomWidth === "0px" && style.borderLeftWidth === "0px" && style.boxShadow === "none";
     }), "Action menu uses transparent shared controls without native button bevels");
     check(switches === 0, "More menu never activates a library");
+    check(!actionsSurface.querySelector('[aria-label="恢复默认"]'), 'Reset is absent from the more menu');
     const appearance = await findLibraryAction('button[aria-label="更改图标"]');
     await requestNativeClick(appearance);
     const appearanceSurface = await findOpenLayer("library-appearance-editor");
@@ -1789,7 +1796,6 @@ async function runFollowupScenario(): Promise<string[]> {
     "Selected swatch check is centered and visibly sized");
     const reset = await findElement('[aria-label="恢复默认"]', appearanceSurface!);
     const name = await findElement('.library-appearance-preview-name', appearanceSurface!);
-    check(!actionsSurface.querySelector('[aria-label="恢复默认"]'), 'Reset is absent from the more menu');
     check(reset.closest('.library-appearance-preview') === name.closest('.library-appearance-preview') &&
       reset.getBoundingClientRect().left >= name.getBoundingClientRect().right - 1 && reset.querySelector('svg') &&
       !reset.textContent?.trim(), 'Reset is a symbol to the right of the name');
@@ -1824,6 +1830,9 @@ async function runFollowupScenario(): Promise<string[]> {
     await settle(200);
     explorerFails = false;
     await requestNativeClick(await findButton("在文件资源管理器中打开"));
+    await waitForLayerRemoval("library-root");
+    await openFromTitlebar();
+    await findLibraryAction('button[aria-label="更改图标"]');
     await requestNativeKey("Escape");
     await waitForLayerRemoval(`library-actions-${ACTIVE_LIBRARY.libraryUuid}`);
     check(document.activeElement?.classList.contains("library-switcher-more"), "Menu Escape restores the row launcher");
@@ -2167,6 +2176,8 @@ async function runShortcutOwnershipScenario(): Promise<string[]> {
       'Real global shortcuts leave appearance Tab navigation to the overlay');
     await requestNativeKey('Escape');
     await waitForLayerRemoval('library-appearance-editor');
+    await requestNativeKey('Escape');
+    await waitForLayerRemoval(`library-actions-${ACTIVE_LIBRARY.libraryUuid}`);
     await requestNativeKey('Escape');
     await waitForLayerRemoval('library-root');
     const trigger = await findElement('.shell-library-switcher-button');

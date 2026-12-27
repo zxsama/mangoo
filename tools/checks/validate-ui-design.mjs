@@ -804,14 +804,16 @@ const virtualGridBlocks = cssBlocksForExactSelector(stylesForChecks, ".virtual-g
 if (
   !virtualGridBlocks.some(
     (block) =>
-      /width:\s*calc\(100%\s*\+\s*var\(--media-scrollbar-outset\)\)/.test(block) &&
+      /width:\s*calc\(100%\s*\+\s*var\(--media-grid-edge-bleed\)\s*\+\s*var\(--media-scrollbar-outset\)\)/.test(block) &&
       /max-width:\s*none/.test(block) &&
+      /padding-left:\s*var\(--media-grid-edge-bleed\)/.test(block) &&
+      /margin-left:\s*calc\(var\(--media-grid-edge-bleed\)\s*\*\s*-1\)/.test(block) &&
       /padding-right:\s*var\(--media-scrollbar-outset\)/.test(block) &&
       /margin-right:\s*calc\(var\(--media-scrollbar-outset\)\s*\*\s*-1\)/.test(block) &&
       /box-sizing:\s*border-box/.test(block)
   )
 ) {
-  fail("media grid scrollbar must overhang outside the content area without reducing layout width");
+  fail("media grid must provide symmetric left tilt bleed and right scrollbar overhang without reducing layout width");
 }
 
 if (
@@ -862,7 +864,7 @@ for (const value of [
 const appShellBlocks = cssBlocksForSelector(stylesForChecks, ".app-shell");
 const baseAppShellBlock = appShellBlocks[0] ?? "";
 if (
-  !/--shell-titlebar-height:\s*50px/.test(baseAppShellBlock) ||
+  !/--shell-titlebar-height:\s*40px/.test(baseAppShellBlock) ||
   !/--titlebar-control-size:\s*28px/.test(baseAppShellBlock) ||
   !/--titlebar-window-control-width:\s*32px/.test(baseAppShellBlock) ||
   !/--titlebar-window-control-height:\s*28px/.test(baseAppShellBlock) ||
@@ -876,7 +878,7 @@ if (
   !/overflow:\s*hidden/.test(baseAppShellBlock) ||
   !/clip-path:\s*inset\(0\s+round\s+var\(--radius-window\)\)/.test(baseAppShellBlock)
 ) {
-  fail("app shell must use the approved 50px/28px main-titlebar density and fill the native acrylic host");
+  fail("app shell must use the approved 40px/28px main-titlebar density and fill the native acrylic host");
 }
 
 for (const [selector, checks, message] of [
@@ -2003,7 +2005,7 @@ for (const retiredValue of [
 }
 
 for (const [label, source, rootId, overlayId, preferredWidth] of [
-  ["filter menu", filterMenu ?? "", "filter", "filter-root", 320],
+  ["filter menu", filterMenu ?? "", "filter", "filter-root", 204],
   ["sort menu", sortMenu, "sort", "sort-root", 180],
   ["layout menu", layoutMenu, "layout", "layout-root", 180]
 ]) {
@@ -2371,19 +2373,15 @@ for (const value of [
   "mangoo.interfaceStyle",
   "DEFAULT_INTERFACE_STYLE",
   "windowCornerRadius",
-  "panelControlCornerRadius",
+  "panelCornerRadius",
+  "controlCornerRadius",
   "contentCornerRadius",
-  "sideBlur",
+  "compactCornerRadius",
   "sideOpacity",
-  "sideOverlayStrength",
   "sideOverlayColor",
-  "sideSaturation",
   "sideStrokeOpacity",
-  "centerBlur",
   "centerOpacity",
-  "centerOverlayStrength",
   "centerOverlayColor",
-  "centerSaturation",
   "centerStrokeOpacity",
   "ditherOpacity",
   "backdropGradientStrength",
@@ -2393,8 +2391,8 @@ for (const value of [
   "pointerSensingDistance",
   "pointerFalloff",
   "dialogBlur",
+  "dialogSaturation",
   "dialogOpacity",
-  "dialogOverlayStrength",
   "dialogBackdropDim",
   "interfaceStyleToCssVariables",
   "applyInterfaceStyleVariables",
@@ -2411,7 +2409,11 @@ for (const value of [
   "--radius-panel",
   "--radius-surface",
   "--radius-control",
+  "--radius-control-inner",
   "--radius-content",
+  "--radius-tight",
+  "--radius-micro",
+  "--interactive-button-hover-wash",
   "--glass-side-blur",
   "--glass-side-fill",
   "--glass-side-stroke",
@@ -2424,6 +2426,7 @@ for (const value of [
   "--glass-pointer-glow-radius",
   "--glass-edge-highlight-brightness",
   "--glass-dialog-blur",
+  "--glass-dialog-saturation",
   "--glass-dialog-fill",
   "--glass-dialog-pane-light",
   "--glass-dialog-pane-mid",
@@ -2446,8 +2449,20 @@ if (!/windowCornerRadius:\s*8\b/.test(defaultInterfaceStyleBody)) {
   fail("default window corner radius must default to 8 to match Windows DWM's native host radius (user-adjustable at runtime)");
 }
 
-if (!/panelControlCornerRadius:\s*8\b/.test(defaultInterfaceStyleBody)) {
-  fail("combined panel and control corner radius must default to 8");
+if (
+  !/panelCornerRadius:\s*8\b/.test(defaultInterfaceStyleBody) ||
+  !/controlCornerRadius:\s*8\b/.test(defaultInterfaceStyleBody) ||
+  !/contentCornerRadius:\s*8\b/.test(defaultInterfaceStyleBody) ||
+  !/compactCornerRadius:\s*4\b/.test(defaultInterfaceStyleBody)
+) {
+  fail("semantic corner radii must default to 8px for panel/control/content and 4px for compact");
+}
+
+if (
+  !/sideOpacity:\s*0\.3\b/.test(defaultInterfaceStyleBody) ||
+  !/centerOpacity:\s*0\.8\b/.test(defaultInterfaceStyleBody)
+) {
+  fail("default overlay opacities must be 0.3 for sidebar and 0.8 for center workspace");
 }
 
 if (
@@ -2466,10 +2481,13 @@ if (
       /--radius-panel:\s*8px;/.test(block) &&
       /--radius-surface:\s*8px;/.test(block) &&
       /--radius-control:\s*8px;/.test(block) &&
-      /--radius-tight:\s*4px;/.test(block)
+      /--radius-control-inner:\s*6px;/.test(block) &&
+      /--radius-content:\s*8px;/.test(block) &&
+      /--radius-tight:\s*4px;/.test(block) &&
+      /--radius-micro:\s*3px;/.test(block)
   )
 ) {
-  fail("static interface radius defaults must use the combined 8px radius and 4px tight radius");
+  fail("static interface radius defaults must define all semantic radius tokens");
 }
 
 if (
@@ -2487,8 +2505,8 @@ if (!/haloBrightness:\s*(?:1\.[2-9]\d*|[2-9](?:\.\d+)?)\b/.test(defaultInterface
   fail("default halo brightness must be visibly stronger than the old 1x baseline");
 }
 
-if (!/edgeHighlightBrightness:\s*(?:6|7|8)(?:\.\d+)?\b/.test(defaultInterfaceStyleBody)) {
-  fail("default edge highlight brightness must be visibly stronger than the old 5x baseline");
+if (!/edgeHighlightBrightness:\s*0\.5\b/.test(defaultInterfaceStyleBody)) {
+  fail("default edge highlight brightness must default to 0.5");
 }
 
 if (!settingsView.includes("恢复默认外观") || !settingsView.includes("AppearanceTab")) {
@@ -2496,27 +2514,28 @@ if (!settingsView.includes("恢复默认外观") || !settingsView.includes("Appe
 }
 
 for (const value of [
+  "颜色",
   "圆角",
   "侧栏材质",
   "中央工作区材质",
   "玻璃平滑度",
   "交互高光",
   "对话框材质",
-  "面板与控件圆角",
+  "面板与浮层圆角",
+  "控件与按钮圆角",
+  "缩略图与卡片圆角",
+  "标签与微件圆角",
+  'label="子文件夹展开阴影"',
   'id="window-corner-radius"',
-  'id="panel-control-corner-radius"',
+  'id="panel-corner-radius"',
+  'id="control-corner-radius"',
   'id="content-corner-radius"',
-  'id="side-blur"',
+  'id="compact-corner-radius"',
   'id="side-opacity"',
-  'id="side-overlay-strength"',
   'id="side-overlay-color"',
-  'id="side-saturation"',
   'id="side-stroke-opacity"',
-  'id="center-blur"',
   'id="center-opacity"',
-  'id="center-overlay-strength"',
   'id="center-overlay-color"',
-  'id="center-saturation"',
   'id="center-stroke-opacity"',
   'id="dither-opacity"',
   'id="backdrop-gradient-strength"',
@@ -2526,8 +2545,8 @@ for (const value of [
   'id="pointer-sensing-distance"',
   'id="pointer-falloff"',
   'id="dialog-blur"',
+  'id="dialog-saturation"',
   'id="dialog-opacity"',
-  'id="dialog-overlay-strength"',
   'id="dialog-backdrop-dim"'
 ]) {
   if (!settingsView.includes(value)) {
@@ -2535,9 +2554,22 @@ for (const value of [
   }
 }
 
+for (const retiredSlider of [
+  'id="side-blur"',
+  'id="center-blur"',
+  'id="side-overlay-strength"',
+  'id="center-overlay-strength"',
+  'id="dialog-overlay-strength"',
+  'id="side-saturation"',
+  'id="center-saturation"'
+]) {
+  if (settingsView.includes(retiredSlider)) {
+    fail(`retired redundant/no-op material slider must not remain in Settings: ${retiredSlider}`);
+  }
+}
+
 for (const retired of [
   "surfaceCornerRadius",
-  "controlCornerRadius",
   "panelRadius",
   "controlRadius"
 ]) {
@@ -2546,7 +2578,7 @@ for (const retired of [
   }
 }
 
-for (const retiredSlider of ['id="surface-corner-radius"', 'id="control-corner-radius"']) {
+for (const retiredSlider of ['id="surface-corner-radius"', 'id="panel-control-corner-radius"']) {
   if (settingsView.includes(retiredSlider)) {
     fail(`retired radius slider must not remain in Settings: ${retiredSlider}`);
   }
@@ -3239,7 +3271,8 @@ if (
       latestBackgroundValue(block) === null &&
       latestDeclarationValue(block, "border-color") === null &&
       latestDeclarationValue(block, "box-shadow") === null &&
-      latestDeclarationValue(block, "color") === "#f8fdff"
+      (latestDeclarationValue(block, "color") === "#f8fdff" ||
+        latestDeclarationValue(block, "color") === "var(--text-highlight)")
   )
 ) {
   fail("direct-contact feedback must match titlebar tools by changing foreground only, without overriding background, border, or shadow");
@@ -3536,7 +3569,6 @@ if (/liquid-glass-tone-(primary|danger)[\s\S]*?--glass-pointer-light/.test(style
 
 for (const value of [
   "ExternalLink",
-  "Eye",
   "Pencil",
   "FolderInput",
   "Trash2",
@@ -3544,22 +3576,22 @@ for (const value of [
   "Copy",
   "FolderOpen",
   "overlay-menu-separator",
-  'label: "预览"',
   'label: "用默认应用打开"',
   'label: "重命名…"',
   'label: "移动到…"',
-  'label: "移入回收站"',
-  'label: shiftKey ? "永久删除"',
-  'label: "刷新文件夹"',
-  'label: "重新扫描根目录"',
+  'label: "删除…"',
+  'label: "刷新并重新扫描"',
   'label: "从资源库移除…"',
   'label: "复制路径"',
-  'label: "在资源管理器中打开"',
   'label: "在资源管理器中定位"'
 ]) {
   if (!app.includes(value) && !contextMenu.includes(value)) {
     fail(`context menu must expose Explorer-style management coverage: missing ${value}`);
   }
+}
+
+if (!deleteConfirm.includes('type="checkbox"') || !deleteConfirm.includes("永久删除")) {
+  fail("DeleteConfirm must expose an inline permanent-delete toggle inside the delete dialog");
 }
 
 for (const value of ["copyText", "revealPath", "openPath", "DesktopShellActions"]) {
@@ -4168,6 +4200,13 @@ if (/library-browser-content-toggle:active\s+\.library-browser-content-toggle-in
   fail("Show child-folder-content checkbox must not scale when toggled");
 }
 
+if (
+  !/<span[^>]*className="library-browser-content-toggle-indicator"[^>]*data-button-content\b[^>]*>/.test(subfolderStrip) ||
+  /<Check[^>]*className="library-browser-content-toggle-check"[^>]*data-button-content\b[^>]*>/.test(subfolderStrip)
+) {
+  fail("Show child-folder-content checkbox must place data-button-content on the checkbox frame rather than the inner checkmark");
+}
+
 for (const selector of [
   ".subfolder-strip-header-button",
   ".library-browser-content-toggle",
@@ -4318,14 +4357,21 @@ for (const selector of [
 
 for (const [selector, expectedToken] of [
   [".tile-label", "--library-item-name-color"],
-  [".subfolder-card-name", "--library-item-name-color"],
   [".media-tile.selected .tile-label", "--library-item-name-selected-color"],
-  [".subfolder-card.selected .subfolder-card-name", "--library-item-name-selected-color"]
+  [".subfolder-card.selected .subfolder-card-magazine-masthead", "--library-item-name-selected-color"]
 ]) {
   const blocks = cssBlocksForExactSelector(stylesForChecks, selector);
   if (!blocks.some((block) => new RegExp(`color:\\s*var\\(${expectedToken}\\)`).test(block))) {
     fail(`${selector} must use ${expectedToken} so thumbnail names are color-only and globally consistent`);
   }
+}
+
+if (
+  !cssBlocksForExactSelector(stylesForChecks, ".subfolder-card-magazine-masthead").some((block) =>
+    /color:\s*color-mix\([^;]*var\(--library-item-name-selected-color\)/.test(block)
+  )
+) {
+  fail(".subfolder-card-magazine-masthead must derive its translucent cover ink from --library-item-name-selected-color");
 }
 
 if (

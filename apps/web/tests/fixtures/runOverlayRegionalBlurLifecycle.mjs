@@ -337,11 +337,25 @@ async function main() {
       `document.querySelector("#regional-lifecycle-root")?.getAttribute("data-overlay-regional-blur") === "active"`,
       "lower nested target filter"
     );
-    const nested = await evaluate(fixtureWindow, `(() => ({
-      filterCount: document.querySelectorAll('svg[data-overlay-regional-blur-defs="true"] filter').length,
-      lowerSurfaceFiltered: document.querySelector('#regional-lifecycle-root')?.getAttribute('data-overlay-regional-blur') === 'active',
-      topSurfaceFiltered: document.querySelector('#regional-lifecycle-nested')?.getAttribute('data-overlay-regional-blur') === 'active'
-    }))()`);
+    const nested = await evaluate(fixtureWindow, `(() => {
+      const lowerSurface = document.querySelector('#regional-lifecycle-root');
+      const lowerFilter = document.querySelector('filter[data-overlay-regional-blur-target^="layer:"]');
+      const number = (element, name) => Number(element?.getAttribute(name) ?? NaN);
+      const lowerRect = lowerSurface?.getBoundingClientRect();
+      return {
+        filterCount: document.querySelectorAll('svg[data-overlay-regional-blur-defs="true"] filter').length,
+        lowerSurfaceFiltered: lowerSurface?.getAttribute('data-overlay-regional-blur') === 'active',
+        topSurfaceFiltered: document.querySelector('#regional-lifecycle-nested')?.getAttribute('data-overlay-regional-blur') === 'active',
+        lowerFilterExpandsForShadow: Boolean(
+          lowerFilter &&
+          lowerRect &&
+          number(lowerFilter, 'x') < 0 &&
+          number(lowerFilter, 'y') < 0 &&
+          number(lowerFilter, 'width') > lowerRect.width &&
+          number(lowerFilter, 'height') > lowerRect.height
+        )
+      };
+    })()`);
     const nestedMaskContract = await captureMaskContract(fixtureWindow, '#regional-lifecycle-root');
 
     await setPhase(fixtureWindow, "modal");

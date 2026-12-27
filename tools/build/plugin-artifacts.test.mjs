@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
-import { assertCoreTrust, assertSelectedInventory, currentPlatform, DEFAULT_PLUGIN_IDS, HOST_ENGINE_PLUGIN_IDS, INFINITE_DESKTOP_PLUGIN_ID, FAKE_PLUGIN_ID, IMAGE_VIEWER_PLUGIN_ID, PPM_PLUGIN_ID, SYNCTHING_PLUGIN_ID, INVENTORY_FILE, MAX_UI_DOCUMENT_BYTES, parsePluginArgs, readInventory, renderTrust, sha256, stageArtifacts, validateArtifact, validateSelection } from "./plugin-artifacts.mjs";
+import { assertCoreTrust, assertSelectedInventory, currentPlatform, DEFAULT_PLUGIN_IDS, HOST_ENGINE_PLUGIN_IDS, INFINITE_DESKTOP_PLUGIN_ID, IMAGE_VIEWER_PLUGIN_ID, PPM_PLUGIN_ID, SYNCTHING_PLUGIN_ID, INVENTORY_FILE, MAX_UI_DOCUMENT_BYTES, parsePluginArgs, readInventory, renderTrust, sha256, stageArtifacts, validateArtifact, validateSelection } from "./plugin-artifacts.mjs";
 
 import { runtimeReport, verifyWindowsRuntimes } from "./windows-release.mjs";
 import { dragFilename, helperDirectory, helperFilename, readDesktopHelper } from "./infinite-desktop-helper.mjs";
@@ -51,10 +51,9 @@ function syncthingArtifact(root) {
 
 test("default selection stages all built-in plugins and removes stale generated artifacts", (t) => {
   const root = fixture(t);
-  const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
   const ppm = validateArtifact(artifact(root, PPM_PLUGIN_ID, decoderFields()));
   const syncthing = syncthingArtifact(root);
-  const builtins = [fake, ppm, syncthing, ...HOST_ENGINE_PLUGIN_IDS.map((id) => validateArtifact(hostArtifact(root, {}, id)))];
+  const builtins = [ppm, syncthing, ...HOST_ENGINE_PLUGIN_IDS.map((id) => validateArtifact(hostArtifact(root, {}, id)))];
   const external = validateArtifact(artifact(root));
   const targetRoot = path.join(root, "target");
   stageArtifacts({ targetRoot, profile: "debug", artifacts: [...builtins, external] });
@@ -161,11 +160,10 @@ test("host-engine artifacts are exactly a schema-valid manifest pinned with the 
 
 test("explicit artifact selection preserves exact identity, platform, executable and manifest hashes", (t) => {
   const root = fixture(t);
-  const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
   const ppm = validateArtifact(artifact(root, PPM_PLUGIN_ID, decoderFields()));
   const external = validateArtifact(artifact(root));
   const host = HOST_ENGINE_PLUGIN_IDS.map((id) => validateArtifact(hostArtifact(root, {}, id)));
-  const inventory = stageArtifacts({ targetRoot: path.join(root, "target"), profile: "release", artifacts: [external, fake, ppm, syncthingArtifact(root), ...host] });
+  const inventory = stageArtifacts({ targetRoot: path.join(root, "target"), profile: "release", artifacts: [external, ppm, syncthingArtifact(root), ...host] });
   const loaded = readInventory(path.join(root, "target", "release", "bundled-plugins"));
   assert.deepEqual(loaded, inventory);
   assertSelectedInventory(loaded, [external]);
@@ -203,8 +201,8 @@ test("duplicate IDs and incomplete external CLI arguments are rejected", (t) => 
   const root = fixture(t);
   const selected = validateArtifact(artifact(root));
   assert.throws(() => validateSelection([selected, selected]), /duplicate plugin id/);
-  const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
-  assert.throws(() => assertSelectedInventory({ plugins: [fake.row] }, [fake]), /duplicate plugin id/);
+  const builtin = syncthingArtifact(root);
+  assert.throws(() => assertSelectedInventory({ plugins: [builtin.row] }, [builtin]), /duplicate plugin id/);
   assert.throws(() => parsePluginArgs(["--external-plugin"]), /incomplete/);
   assert.throws(() => parsePluginArgs(["--external-plugin", "--release"]), /incomplete/);
   assert.throws(() => parsePluginArgs(["--unexpected"]), /unknown/);
@@ -231,15 +229,15 @@ test("junction input, entry and generated output cannot escape their roots", (t)
 
 test("inventory rejects changed executable, changed manifest, missing and extra artifacts", (t) => {
   const root = fixture(t);
-  const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
+  const builtin = syncthingArtifact(root);
   const targetRoot = path.join(root, "target");
   const output = path.join(targetRoot, "debug", "bundled-plugins");
-  const reset = () => stageArtifacts({ targetRoot, profile: "debug", artifacts: [fake] });
+  const reset = () => stageArtifacts({ targetRoot, profile: "debug", artifacts: [builtin] });
   reset();
-  fs.writeFileSync(path.join(output, FAKE_PLUGIN_ID, entry), "modified");
+  fs.writeFileSync(path.join(output, SYNCTHING_PLUGIN_ID, entry), "modified");
   assert.throws(() => readInventory(output), /does not match/);
   reset();
-  fs.appendFileSync(path.join(output, FAKE_PLUGIN_ID, "plugin.json"), " ");
+  fs.appendFileSync(path.join(output, SYNCTHING_PLUGIN_ID, "plugin.json"), " ");
   assert.throws(() => readInventory(output), /stale plugin inventory/);
   reset();
   fs.mkdirSync(path.join(output, "com.example.stale"));
@@ -251,38 +249,38 @@ test("inventory rejects changed executable, changed manifest, missing and extra 
 
 test("inventory rejects duplicate rows and unlisted nested payloads", (t) => {
   const root = fixture(t);
-  const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
+  const builtin = syncthingArtifact(root);
   const targetRoot = path.join(root, "target");
   const output = path.join(targetRoot, "debug", "bundled-plugins");
-  const inventory = stageArtifacts({ targetRoot, profile: "debug", artifacts: [fake] });
-  fs.writeFileSync(path.join(output, INVENTORY_FILE), JSON.stringify({ ...inventory, plugins: [fake.row, fake.row] }));
+  const inventory = stageArtifacts({ targetRoot, profile: "debug", artifacts: [builtin] });
+  fs.writeFileSync(path.join(output, INVENTORY_FILE), JSON.stringify({ ...inventory, plugins: [builtin.row, builtin.row] }));
   assert.throws(() => readInventory(output), /duplicate plugin id/);
   fs.writeFileSync(path.join(output, INVENTORY_FILE), JSON.stringify(inventory));
-  fs.writeFileSync(path.join(output, FAKE_PLUGIN_ID, "bin", "unlisted"), "extra");
+  fs.writeFileSync(path.join(output, SYNCTHING_PLUGIN_ID, "bin", "unlisted"), "extra");
   assert.throws(() => readInventory(output), /outside the current inventory/);
 });
 
 test("staging rejects contained inputs and unknown existing output without changing files", (t) => {
   const root = fixture(t);
-  const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
+  const builtin = syncthingArtifact(root);
   const targetRoot = path.join(root, "target");
   const output = path.join(targetRoot, "debug", "bundled-plugins");
-  const inventory = stageArtifacts({ targetRoot, profile: "debug", artifacts: [fake] });
-  assert.throws(() => stageArtifacts({ targetRoot, profile: "debug", artifacts: [validateArtifact(path.join(output, FAKE_PLUGIN_ID))] }), /input must be outside/);
+  const inventory = stageArtifacts({ targetRoot, profile: "debug", artifacts: [builtin] });
+  assert.throws(() => stageArtifacts({ targetRoot, profile: "debug", artifacts: [validateArtifact(path.join(output, SYNCTHING_PLUGIN_ID))] }), /input must be outside/);
   assert.deepEqual(readInventory(output), inventory);
   const unknown = path.join(output, "notes.txt");
   fs.writeFileSync(unknown, "preserve");
-  assert.throws(() => stageArtifacts({ targetRoot, profile: "debug", artifacts: [fake] }), /unexpected file/);
+  assert.throws(() => stageArtifacts({ targetRoot, profile: "debug", artifacts: [builtin] }), /unexpected file/);
   assert.equal(fs.readFileSync(unknown, "utf8"), "preserve");
   assert.equal(fs.readFileSync(path.join(output, INVENTORY_FILE), "utf8"), `${JSON.stringify(inventory, null, 2)}\n`);
 });
 
 test("an identical fully validated inventory reuses its directory and exact trust bytes", (t) => {
   const root = fixture(t);
-  const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
+  const builtin = syncthingArtifact(root);
   const targetRoot = path.join(root, "target");
   const output = path.join(targetRoot, "debug", "bundled-plugins");
-  const stage = () => stageArtifacts({ targetRoot, profile: "debug", artifacts: [fake] });
+  const stage = () => stageArtifacts({ targetRoot, profile: "debug", artifacts: [builtin] });
   const expected = stage();
   const temporary = t.mock.method(fs, "mkdtempSync", () => { throw Error("unexpected generation"); });
   assert.deepEqual(stage(), expected);
@@ -296,12 +294,12 @@ test("an identical fully validated inventory reuses its directory and exact trus
 
 test("transient rename contention during backup, publication and rollback is retried", (t) => {
   const root = fixture(t);
-  const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
+  const builtin = syncthingArtifact(root);
   const external = validateArtifact(artifact(root));
   const targetRoot = path.join(root, "target");
   const output = path.join(targetRoot, "debug", "bundled-plugins");
   const stage = artifacts => stageArtifacts({ targetRoot, profile: "debug", artifacts });
-  stage([fake]);
+  stage([builtin]);
   const rename = fs.renameSync;
   const blocked = new Set();
   let rejectPublication = false;
@@ -313,28 +311,28 @@ test("transient rename contention during backup, publication and rollback is ret
     }
     return rename(from, to);
   });
-  const published = stage([fake, external]);
+  const published = stage([builtin, external]);
   assert.deepEqual(readInventory(output), published);
   assert.equal(blocked.size, 2);
   rejectPublication = true;
-  assert.throws(() => stage([fake]), /unrecoverable publish failure/);
+  assert.throws(() => stage([builtin]), /unrecoverable publish failure/);
   assert.deepEqual(readInventory(output), published);
   assert.equal(blocked.size, 3);
 });
 
 test("write and swap failures preserve the last usable generated inventory", (t) => {
   const root = fixture(t);
-  const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
+  const builtin = syncthingArtifact(root);
   const external = validateArtifact(artifact(root));
   const targetRoot = path.join(root, "target");
   const output = path.join(targetRoot, "debug", "bundled-plugins");
-  const inventory = stageArtifacts({ targetRoot, profile: "debug", artifacts: [fake] });
+  const inventory = stageArtifacts({ targetRoot, profile: "debug", artifacts: [builtin] });
   const write = fs.writeFileSync;
   const writeMock = t.mock.method(fs, "writeFileSync", (file, ...args) => {
     if (String(file).includes(".bundled-plugins-stage-") && path.basename(file) === INVENTORY_FILE) throw new Error("simulated write failure");
     return write(file, ...args);
   });
-  assert.throws(() => stageArtifacts({ targetRoot, profile: "debug", artifacts: [fake, external] }), /simulated write failure/);
+  assert.throws(() => stageArtifacts({ targetRoot, profile: "debug", artifacts: [builtin, external] }), /simulated write failure/);
   writeMock.mock.restore();
   assert.deepEqual(readInventory(output), inventory);
   const rename = fs.renameSync;
@@ -342,7 +340,7 @@ test("write and swap failures preserve the last usable generated inventory", (t)
     if (String(from).includes(".bundled-plugins-stage-") && to === output) throw new Error("simulated swap failure");
     return rename(from, to);
   });
-  assert.throws(() => stageArtifacts({ targetRoot, profile: "debug", artifacts: [fake, external] }), /simulated swap failure/);
+  assert.throws(() => stageArtifacts({ targetRoot, profile: "debug", artifacts: [builtin, external] }), /simulated swap failure/);
   renameMock.mock.restore();
   assert.deepEqual(readInventory(output), inventory);
   assert.equal(fs.readdirSync(path.dirname(output)).some((name) => name.startsWith(".bundled-plugins-stage-")), false);
@@ -357,12 +355,12 @@ test("Linux manifests cannot be staged under a normalized path different from th
 
 test("interleaved debug and release staging bind each Core to the inventory in its own target profile", (t) => {
   const root = fixture(t);
-  const fake = validateArtifact(artifact(root, FAKE_PLUGIN_ID));
+  const builtin = syncthingArtifact(root);
   const external = validateArtifact(artifact(root));
   const targetRoot = path.join(root, "custom target");
   const stage = (profile, artifacts) => stageArtifacts({ targetRoot, profile, artifacts });
-  const debug = stage("debug", [fake]);
-  const release = stage("release", [fake, external]);
+  const debug = stage("debug", [builtin]);
+  const release = stage("release", [builtin, external]);
   const fakeCore = path.join(root, "fixture-core");
   // Use the staged bytes in the same envelope layout as the Cargo build script.
   const compiled = profile => Buffer.concat([Buffer.from("binary-MANGOO-BUNDLED-TRUST-V1\0"),

@@ -1747,20 +1747,20 @@ try {
   await typeNumber("library-grid-gap", slider.value);
   await pressSettingKey("Enter", 13);
   await expectParameter("library-grid-gap", Number(slider.value));
-  const blurControl = await settingsCdp.evalJson(`(() => {
-    const input = document.getElementById('side-blur');
+  const opacityControl = await settingsCdp.evalJson(`(() => {
+    const input = document.getElementById('side-opacity');
     const group = input.closest('details');
     const open = group.open;
     group.open = true;
     return { value: input.value, open };
   })()`);
-  await typeNumber("side-blur", "0.73");
+  await typeNumber("side-opacity", "0.73");
   await pressSettingKey("Enter", 13);
-  await expectParameter("side-blur", 0.75);
-  await typeNumber("side-blur", blurControl.value);
+  await expectParameter("side-opacity", 0.75);
+  await typeNumber("side-opacity", opacityControl.value);
   await pressSettingKey("Enter", 13);
-  await expectParameter("side-blur", Number(blurControl.value));
-  if (!blurControl.open) await settingsCdp.evalJson("document.getElementById('side-blur').closest('details').open = false");
+  await expectParameter("side-opacity", Number(opacityControl.value));
+  if (!opacityControl.open) await settingsCdp.evalJson("document.getElementById('side-opacity').closest('details').open = false");
   const caption = await settingsCdp.evalJson(`(() => {
     const titlebar = document.querySelector('.secondary-window-titlebar');
     const scrollChain = [];

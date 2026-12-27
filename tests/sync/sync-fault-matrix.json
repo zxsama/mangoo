@@ -11,9 +11,9 @@
       "args": ["test", "-p", "mangoo-core", "--test", "plugin_runtime_process", "--", "--nocapture"],
       "timeoutMs": 900000
     },
-    "fake-provider": {
+    "syncthing-provider": {
       "command": "cargo",
-      "args": ["test", "-p", "mangoo-fake-provider", "--test", "process_conformance", "--", "--nocapture"],
+      "args": ["test", "-p", "mangoo-syncthing-provider", "--", "--nocapture"],
       "timeoutMs": 900000
     },
     "lifecycle": {
@@ -56,11 +56,11 @@
     { "id": "spool-registration-crash", "group": "core-atomicity", "injection": "durable spool and registration kill points", "expectedDurableState": "one durable segment registration", "retryOrAction": "idempotent rescan", "convergence": "required" },
     { "id": "checkpoint-promotion-crash", "group": "core-atomicity", "injection": "payload, watermark, and promotion kill points", "expectedDurableState": "no partial ready descriptor or promoted catalog", "retryOrAction": "invalidate/rebuild/promote", "convergence": "required" },
     { "id": "provider-crash-hang-tree", "group": "provider-process", "injection": "exit, hang, malformed stdout, descendant process", "expectedDurableState": "supervisor terminates the process tree without Catalog corruption", "retryOrAction": "restart provider", "convergence": "required" },
-    { "id": "provider-handshake-stream", "group": "fake-provider", "injection": "split framed RPC, range and immutable replay", "expectedDurableState": "correlated response and immutable hash fence", "retryOrAction": "restart/replay", "convergence": "required" },
+    { "id": "provider-handshake-stream", "group": "syncthing-provider", "injection": "split framed RPC, range and immutable replay", "expectedDurableState": "correlated response and immutable hash fence", "retryOrAction": "restart/replay", "convergence": "required" },
     { "id": "unbind-generation-fence", "group": "lifecycle", "injection": "cancel during a late media turn", "expectedDurableState": "stale generation cannot commit", "retryOrAction": "explicit reconnect creates a new epoch", "convergence": "required" },
     { "id": "account-switch-sign-out-reconnect", "group": "host-lifecycle", "injection": "account identity change, sign-out, reconnect fault and restore-plan fault", "expectedDurableState": "affected bindings pause or roll back atomically while unrelated Libraries remain usable", "retryOrAction": "reauthorize or explicitly reconnect", "convergence": "required" },
     { "id": "expired-upload-session", "group": "expired-upload", "injection": "expired resumable upload followed by stale writes", "expectedDurableState": "truncated bytes never commit and a new session restarts safely", "retryOrAction": "restart upload", "convergence": "required" },
-    { "id": "permission-loss", "group": "fake-provider", "injection": "framed Provider child rejects active synchronization with authorization_required", "expectedDurableState": "no remote object or cursor state changes", "retryOrAction": "restore permission and reauthorize", "convergence": "required" },
+    { "id": "permission-loss", "group": "syncthing-provider", "injection": "framed Provider child rejects active synchronization when folder access is unavailable", "expectedDurableState": "no remote object or cursor state changes", "retryOrAction": "restore permission and reauthorize", "convergence": "required" },
     { "id": "duplicate-reordered-delta-pages", "group": "reordered-delta", "injection": "duplicate and reordered Provider Delta objects and segments", "expectedDurableState": "objects remain idempotent and only the contiguous predecessor applies", "retryOrAction": "repeat enumeration", "convergence": "required" },
     { "id": "media-disk-full", "group": "media-disk-full", "injection": "temporary disk reservation is smaller than the production recovery requirement", "expectedDurableState": "no target is published and the limiter records the disk rejection", "retryOrAction": "free space and retry", "convergence": "required" },
     { "id": "short-range-response", "group": "short-range", "injection": "framed Provider returns fewer bytes than its declared Range response", "expectedDurableState": "the length mismatch is observable and the Core range validator refuses verification", "retryOrAction": "retry clean range", "convergence": "required" }

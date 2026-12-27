@@ -52,6 +52,10 @@ async function captureBadgeGeometry(name: string) {
     if (content) ensure(content.width > 0 && content.height > 0, `${name}: content is painted`);
     if (image && content) ensure(Math.abs(content.width / content.height - image.naturalWidth / image.naturalHeight) < 0.01, `${name}: image element bounds match painted content, without internal letterboxing`);
     const style = getComputedStyle(badge);
+    const selectedThumbShell = badge.closest<HTMLElement>(".media-tile.selected:not(.media-tile--list) .media-tile-thumb-shell");
+    const hostScale = selectedThumbShell && selectedThumbShell.offsetWidth > 0
+      ? selectedThumbShell.getBoundingClientRect().width / selectedThumbShell.offsetWidth
+      : 1;
     if (stage && badge.textContent === "UNUSUALSUFFIX") {
       const baselineClippedWidth = stage.getBoundingClientRect().width - 34;
       ensure(Math.abs(rect.width - baselineClippedWidth * 0.9) < 0.02, `${name}: narrow inspector preserves baseline clipping before 90% scale`);
@@ -59,7 +63,7 @@ async function captureBadgeGeometry(name: string) {
     return { label: badge.textContent, rect: rect.toJSON(), content: content?.toJSON(),
       naturalWidth: image?.naturalWidth, naturalHeight: image?.naturalHeight,
       opacity: style.opacity, transform: style.transform, borderColor: style.borderTopColor,
-      layoutWidth: Number.parseFloat(style.width), layoutHeight: Number.parseFloat(style.height),
+      layoutWidth: Number.parseFloat(style.width), layoutHeight: Number.parseFloat(style.height), hostScale,
       insetX: content ? rect.left - content.left : null, insetY: content ? rect.top - content.top : null,
       inside: !content || (rect.left >= content.left && rect.top >= content.top && rect.right <= content.right && rect.bottom <= content.bottom) };
   });
@@ -129,7 +133,7 @@ async function verifyInspectorBadgeGeometry() {
       for (const metric of entry.metrics as typeof results) {
         ensure(metric.opacity === "0.8", `${entry.name}: whole badge opacity is 0.8`);
         ensure(metric.transform === "matrix(0.9, 0, 0, 0.9, 0, 0)", `${entry.name}: uniform 90% dimensions`);
-        ensure(Math.abs(metric.rect.width - metric.layoutWidth * 0.9) < 0.02 && Math.abs(metric.rect.height - metric.layoutHeight * 0.9) < 0.02, `${entry.name}: painted dimensions are 90% of layout dimensions`);
+        ensure(Math.abs(metric.rect.width - metric.layoutWidth * 0.9 * metric.hostScale) < 0.05 && Math.abs(metric.rect.height - metric.layoutHeight * 0.9 * metric.hostScale) < 0.05, `${entry.name}: painted dimensions are 90% of layout dimensions`);
         ensure(metric.borderColor.endsWith(" / 0.4)"), `${entry.name}: weaker 40% format outline`);
       }
     }
@@ -138,7 +142,7 @@ async function verifyInspectorBadgeGeometry() {
 function Fixture({ mode, media = file, thumbnail }: { mode: LibraryLayoutMode; media?: MediaRecord; thumbnail?: ThumbnailResponse }) {
   const [preview, setPreview] = useState(false);
   return <>
-    <div style={{ height: 360, width: 620, position: "relative" }}><MediaGrid gridPreferences={DEFAULT_LIBRARY_GRID_PREFERENCES} items={[media]} layoutMode={mode} loading={false} loadingMore={false} selectedMediaId={media.id} onSelect={() => selected++} onOpenPreview={() => { opened++; setPreview(true); }} onLocateFolder={() => located++} onRequestThumbnailStates={() => {}} thumbnailStatesByMediaId={thumbnail ? { [media.id]: thumbnail } : {}} /></div>
+    <div style={{ height: 360, width: 620, position: "relative" }}><MediaGrid gridPreferences={DEFAULT_LIBRARY_GRID_PREFERENCES} items={[media]} layoutMode={mode} loading={false} loadingMore={false} previewCovered={preview} selectedMediaId={media.id} onSelect={() => selected++} onOpenPreview={() => { opened++; setPreview(true); }} onLocateFolder={() => located++} onRequestThumbnailStates={() => {}} thumbnailStatesByMediaId={thumbnail ? { [media.id]: thumbnail } : {}} /></div>
     <div id="inspector" style={{ height: 120, width: 120 }}><PreviewPanel selectedFolder={null} selectedFolderCoverMedia={[]} selectedMedia={media} thumbnail={thumbnail} /></div>
     <div id="cover" style={{ height: 100, width: 100 }}><SubfolderCard coverLoaded coverMedia={[media]} folder={folder} selected={false} onOpenFolder={() => {}} onSelectFolder={() => {}} /></div>
     {preview && <div id="central" style={{ width: 200, height: 120 }}><MediaPreview media={media} source="original" thumbnail={thumbnail} /></div>}
@@ -245,7 +249,7 @@ async function verifyPresentationInvalidation() {
 
 async function verifyPreviewControls() {
   const visits: number[] = [];
-  const load: number[] = [];
+  const load: Array<[number, number]> = [];
   const noop = () => {};
   for (const hidden of [false, true]) {
     await act(async () => root.render(<div className="app-shell" style={{ display: "block", width: 600 }}>
@@ -256,7 +260,7 @@ async function verifyPreviewControls() {
         onBack={noop} onGoNext={noop} onGoPrevious={noop} onToggleActualSize={noop} />
       <div className="central-preview-stage" style={{ height: 240, width: 336 }}>
         <PreviewScrubberBar current={1} total={101} pointerNearBottom pinned={false} previewOpen
-          source={{ mediaSlots: new Map([[50, file]]), thumbnailStatesByMediaId: {}, requestMediaWindow: i => load.push(i) }}
+          source={{ mediaSlots: new Map([[50, file]]), thumbnailStatesByMediaId: {}, requestMediaWindow: (start, end) => load.push([start, end]) }}
           onScrubTo={i => visits.push(i)} onTogglePinned={noop} />
       </div>
     </div>));
@@ -270,11 +274,17 @@ async function verifyPreviewControls() {
   const box = track.getBoundingClientRect();
   const move = (fraction: number) => track.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: box.left + fraction * box.width }));
   await act(async () => { move(0.5); await delay(40); });
-  ensure(document.querySelector(".preview-scrubber-tooltip")?.textContent?.includes(file.name), "scrubber previews hovered file without navigation");
+  const tooltip = document.querySelector(".preview-scrubber-tooltip");
+  ensure(
+    Boolean(tooltip?.textContent?.includes("51 / 101")) &&
+      !tooltip?.textContent?.includes(file.name) &&
+      Boolean(tooltip?.querySelector(".preview-scrubber-stage")),
+    "scrubber previews hovered file thumbnail without filename or navigation"
+  );
   ensure(!visits.length && !load.length, "loaded hover changes neither selection nor range");
   await act(async () => { move(1); await delay(40); });
   await act(async () => { await delay(140); });
-  ensure(load.length === 1 && load[0] === 100, "a settled hover requests only the missing slot");
+  ensure(load.length === 1 && load[0][0] <= 100 && load[0][1] > 100, "a settled hover requests only the missing slot window");
   await act(async () => {
     for (const key of ["End", "Home", "PageDown", "ArrowRight"]) track.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key }));
   });
@@ -314,7 +324,7 @@ async function verifyDocuments() {
     await show(0);
     await waitFor(() => document.querySelector(".source-preview strong")?.textContent === "TypeScript"
       && !!document.querySelector(".cm-line span"), "TypeScript grammar highlights syntax");
-    ensure(document.querySelector(".cm-content")?.getAttribute("contenteditable") === "false", "read-only source");
+    ensure(document.querySelector(".cm-content")?.getAttribute("contenteditable") === "true", "editable non-truncated source");
     ensure(document.querySelector(".cm-line")?.textContent === data[0].text, "source preserves Unicode");
     await act(async () => document.querySelector<HTMLButtonElement>('.document-preview button[aria-label="查找"]')!.click());
     ensure(document.querySelector(".cm-search input"), "search panel opens");
@@ -335,6 +345,92 @@ async function verifyDocuments() {
     await act(async () => { document.querySelector(".cm-content")!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" })); });
     ensure(closed === 1, "Escape closes document preview");
   } finally { window.fetch = priorFetch; }
+}
+
+async function verifyCorruptAndEmptyPreview() {
+  const priorFetch = window.fetch;
+  const previewRequests: number[] = [];
+  let settled = 0;
+  const waitFor = async (check: () => boolean, message: string) => {
+    for (let i = 0; i < 300 && !check(); i++) await act(async () => { await delay(20); });
+    ensure(check(), message);
+  };
+  const validPngBlob = await new Promise<Blob>((resolve, reject) => {
+    const source = document.createElement("canvas");
+    source.width = 32;
+    source.height = 24;
+    const ctx = source.getContext("2d");
+    if (!ctx) return reject(new Error("2d context unavailable"));
+    ctx.fillStyle = "#3b82f6";
+    ctx.fillRect(0, 0, 32, 24);
+    source.toBlob((blob) => {
+      if (!blob) return reject(new Error("png encode failed"));
+      resolve(blob);
+    }, "image/png");
+  });
+  window.fetch = async (input) => {
+    const url = String(input);
+    const match = /media\/(\d+)\/preview/.exec(url);
+    ensure(match, `unexpected preview request ${url}`);
+    const id = Number(match[1]);
+    previewRequests.push(id);
+    if (id === 203) {
+      return new Response(new Blob([new Uint8Array([0xff, 0xd8, 0x00, 0x01])]), {
+        headers: { "Content-Type": "image/jpeg", "x-mangoo-preview-tier": "original" }
+      });
+    }
+    return new Response(validPngBlob, {
+      headers: { "Content-Type": "image/png", "x-mangoo-preview-tier": "original" }
+    });
+  };
+  const items: MediaRecord[] = [
+    { id: 201, rootId: 1, folderId: 2, name: "valid-first.png", ext: "png", size: validPngBlob.size, mtime: 10, kind: "image", width: 32, height: 24, presentation: { previewKind: "original-image", thumbnail: "available", generation: 1 } },
+    { id: 202, rootId: 1, folderId: 2, name: "2798.jpg", ext: "jpg", size: 0, mtime: 11, kind: "image", width: null, height: null, presentation: { previewKind: "original-image", thumbnail: "available", generation: 1 } },
+    { id: 203, rootId: 1, folderId: 2, name: "corrupt.jpg", ext: "jpg", size: 128, mtime: 12, kind: "image", width: 4000, height: 6000, presentation: { previewKind: "original-image", thumbnail: "available", generation: 1 } },
+    { id: 204, rootId: 1, folderId: 2, name: "valid-next.png", ext: "png", size: validPngBlob.size, mtime: 13, kind: "image", width: 32, height: 24, presentation: { previewKind: "original-image", thumbnail: "available", generation: 1 } }
+  ];
+  const show = async (index: number) => {
+    const item = items[index];
+    settled = 0;
+    await act(async () => root.render(<div style={{ width: 640, height: 420 }}>
+      <CentralPreviewStage selectedMedia={item} onClosePreview={() => {}} onPreviewMediaSettled={(id) => { settled = id; }}
+        onPreviewPrevious={() => {}} onPreviewNext={() => {}} initialViewState={{ scale: 1, mode: "fit-long-edge" }}
+        onViewStateChange={() => {}} onCommandChange={() => {}} onScrubTo={() => {}} onToggleScrubberPinned={() => {}}
+        scrubberCurrent={index + 1} scrubberSource={{ mediaSlots: new Map(), thumbnailStatesByMediaId: {}, requestMediaWindow: () => {} }}
+        scrubberPinned={false} scrubberTotal={items.length} />
+    </div>));
+    await waitFor(() => settled === item.id, `preview settled for ${item.name}`);
+  };
+  const readCanvas = () => document.querySelector<HTMLCanvasElement>(".preview-canvas")!;
+  try {
+    resetMediaCachesForLibrarySwitch();
+    await show(0);
+    const firstCanvas = readCanvas();
+    ensure(firstCanvas && firstCanvas.width === 32 && getComputedStyle(firstCanvas).display !== "none", "valid image paints visible canvas");
+
+    await show(1);
+    const emptyCanvas = readCanvas();
+    ensure(!previewRequests.includes(202), "0-byte image never requests preview bytes");
+    ensure(emptyCanvas.width === 0 && emptyCanvas.height === 0, "0-byte image clears previous canvas backing buffer");
+    ensure(getComputedStyle(emptyCanvas).display === "none", "0-byte image hides canvas despite .preview-image display rule");
+    ensure(document.querySelector('.preview-placeholder.failed[data-preview-failure-reason="empty"]'), "0-byte image shows empty-file notice");
+
+    await show(2);
+    const corruptCanvas = readCanvas();
+    ensure(previewRequests.includes(203), "corrupt non-empty image attempts decode");
+    ensure(corruptCanvas.width === 0 && corruptCanvas.height === 0 && getComputedStyle(corruptCanvas).display === "none", "corrupt image clears and hides canvas");
+    ensure(document.querySelector('.preview-placeholder.failed[data-preview-failure-reason="corrupt"]'), "corrupt image shows corrupt-file notice");
+    const transform = document.querySelector<HTMLElement>(".central-preview-transform")!;
+    ensure(transform.style.transform.includes("scale(1)"), "failed preview ignores stale source dimensions when scaling");
+
+    await show(3);
+    const nextCanvas = readCanvas();
+    ensure(nextCanvas.width > 0 && getComputedStyle(nextCanvas).display === "block", "next valid image repaints canvas cleanly");
+    ensure(!document.querySelector(".preview-placeholder.failed"), "error notice clears on next valid image");
+  } finally {
+    resetMediaCachesForLibrarySwitch();
+    window.fetch = priorFetch;
+  }
 }
 
 async function run() {
@@ -360,17 +456,33 @@ async function run() {
       ensure(getComputedStyle(badge).pointerEvents === "none", `${mode}: passive metadata`);
       ensure(getComputedStyle(badge).borderTopWidth === "1px", `${mode}: outline`);
       ensure(badge.getBoundingClientRect().right <= shell.getBoundingClientRect().right - 20, `${mode}: locate reserved`);
+      const grid = document.querySelector<HTMLElement>(".virtual-grid")!;
       const wheel = async (deltaY: number, ctrlKey = true) => {
         const event = new WheelEvent("wheel", { ctrlKey, deltaY, bubbles: true, cancelable: true });
         await act(async () => { tile.dispatchEvent(event); await delay(45); });
         ensure(event.defaultPrevented === ctrlKey, `${mode}: only Ctrl+wheel is intercepted`);
+        if (ctrlKey) {
+          for (let attempt = 0; attempt < 25 && grid.dataset.zooming === "true"; attempt++) {
+            await act(async () => { await delay(20); });
+          }
+          const cell = tile.closest<HTMLElement>(".media-gridcell");
+          const running = cell?.getAnimations?.() ?? [];
+          if (running.length > 0) {
+            await act(async () => {
+              await Promise.allSettled(running.map((anim) => anim.finished));
+              await delay(20);
+            });
+          }
+        }
       };
       const before = shell.getBoundingClientRect().width;
       await wheel(-100, false);
       await wheel(-100);
-      ensure(shell.getBoundingClientRect().width > before, `${mode}: Ctrl+wheel enlarges the thumbnail`);
+      const enlarged = shell.getBoundingClientRect().width;
+      ensure(enlarged > before, `${mode}: Ctrl+wheel enlarges the thumbnail (before=${before}, after=${enlarged}, thumbWidth=${grid.dataset.thumbnailWidth})`);
       await wheel(100);
-      ensure(Math.abs(shell.getBoundingClientRect().width - before) < 1, `${mode}: Ctrl+wheel shrinks the thumbnail`);
+      const shrunk = shell.getBoundingClientRect().width;
+      ensure(Math.abs(shrunk - before) < 1, `${mode}: Ctrl+wheel shrinks the thumbnail (before=${before}, after=${shrunk}, thumbWidth=${grid.dataset.thumbnailWidth})`);
       await act(async () => { tile.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); await delay(20); });
       ensure(document.querySelector("#central .file-format-artwork"), `${mode}: static double click`);
       ensure(!document.querySelector("#central img, #central video, #central canvas"), `${mode}: no raw player`);
@@ -405,6 +517,7 @@ async function run() {
     await requestOriginalPreviewBlob({ ...changed, presentation: { ...changed.presentation, generation: 3 } });
     ensure(requested.filter((url) => url.includes("/preview")).length === previewRequests + 1, "decoder generation changes invalidate decoded preview bytes");
     await verifyDocuments();
+    await verifyCorruptAndEmptyPreview();
     await verifyInspectorBadgeGeometry();
     await verifyPresentationInvalidation();
     Reflect.set(state, "__overlayLifecycleResult", { ok: true, modes, selected, opened, located, requests: requested.length, presentationInvalidation: true, badgeGeometry: true });

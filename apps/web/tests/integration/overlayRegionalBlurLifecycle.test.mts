@@ -41,6 +41,7 @@ interface RegionalBlurLifecycleResult {
   };
   nested: {
     filterCount: number;
+    lowerFilterExpandsForShadow: boolean;
     lowerSurfaceFiltered: boolean;
     topSurfaceFiltered: boolean;
   };
@@ -219,11 +220,11 @@ describe("mounted overlay regional blur lifecycle", () => {
     );
   });
 
-  it("paints the historical border and gradient on the same mounted surface", () => {
+  it("paints the transparent cursor-glow border box and gradient on the same mounted surface", () => {
     assert.match(result.root.surfaceBackgroundImage ?? "", /linear-gradient\(108deg/);
     assert.equal(result.root.surfaceBorderWidth, "1px");
     assert.equal(result.root.surfaceBorderStyle, "solid");
-    assert.equal(result.root.surfaceBorderColor, "rgba(255, 255, 255, 0.3)");
+    assert.equal(result.root.surfaceBorderColor, "rgba(0, 0, 0, 0)");
     assert.equal(result.root.surfaceAfterBorderWidth, "0px");
     assert.equal(result.root.surfaceAfterBoxShadow, "none");
   });
@@ -232,6 +233,7 @@ describe("mounted overlay regional blur lifecycle", () => {
     assert.equal(result.nested.filterCount, 2);
     assert.equal(result.nested.lowerSurfaceFiltered, true);
     assert.equal(result.nested.topSurfaceFiltered, false);
+    assert.equal(result.nested.lowerFilterExpandsForShadow, true);
   });
 
   it("clips every rounded mask before union and feeds the union downstream", () => {

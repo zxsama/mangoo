@@ -4360,54 +4360,30 @@ async function controlledSolidFallbackEvidence(fixtureClient) {
 
 async function settingsAppearanceMatrix(settingsClient, mainClient) {
   const groups = {
-    side: ["side-blur", "side-opacity", "side-overlay-strength", "side-saturation", "side-stroke-opacity"],
-    center: ["center-blur", "center-opacity", "center-overlay-strength", "center-saturation", "center-stroke-opacity"],
-    dialog: ["dialog-blur", "dialog-opacity", "dialog-overlay-strength", "dialog-backdrop-dim"]
+    side: ["side-opacity", "side-stroke-opacity"],
+    center: ["center-opacity", "center-stroke-opacity"],
+    dialog: ["dialog-blur", "dialog-saturation", "dialog-opacity", "dialog-backdrop-dim"]
   };
   const groupVariables = {
-    side: ["--glass-side-blur", "--glass-side-fill", "--glass-side-saturation", "--glass-side-stroke"],
-    center: ["--glass-center-blur", "--glass-center-fill", "--glass-center-saturation", "--glass-center-stroke"],
-    dialog: ["--glass-dialog-blur", "--glass-dialog-fill", "--dialog-backdrop-dim"]
+    side: ["--glass-side-fill", "--glass-side-stroke"],
+    center: ["--glass-center-fill", "--glass-center-stroke"],
+    dialog: ["--glass-dialog-blur", "--glass-dialog-saturation", "--glass-dialog-fill", "--dialog-backdrop-dim"]
   };
   const sliderVariables = {
-    "side-blur": "--glass-side-blur",
     "side-opacity": "--glass-side-fill",
-    "side-overlay-strength": "--glass-side-fill",
-    "side-saturation": "--glass-side-saturation",
     "side-stroke-opacity": "--glass-side-stroke",
-    "center-blur": "--glass-center-blur",
     "center-opacity": "--glass-center-fill",
-    "center-overlay-strength": "--glass-center-fill",
-    "center-saturation": "--glass-center-saturation",
     "center-stroke-opacity": "--glass-center-stroke",
     "dialog-blur": "--glass-dialog-blur",
+    "dialog-saturation": "--glass-dialog-saturation",
     "dialog-opacity": "--glass-dialog-fill",
-    "dialog-overlay-strength": "--glass-dialog-fill",
     "dialog-backdrop-dim": "--dialog-backdrop-dim"
   };
   const expectations = {
-    "side-blur": {
-      required: ["side.libraryNavigation"],
-      allowed: ["side.libraryNavigation"],
-      stableGroups: ["center", "dialog", "shared", "unaffected"]
-    },
     "side-opacity": {
       required: ["side.libraryNavigation", "shared.notificationBody"],
       allowed: ["side.libraryNavigation", "shared.notificationBody"],
       stableGroups: ["center", "dialog", "unaffected"]
-    },
-    "side-overlay-strength": {
-      required: ["side.libraryNavigation", "shared.notificationBody"],
-      allowed: ["side.libraryNavigation", "shared.notificationBody"],
-      stableGroups: ["center", "dialog", "unaffected"]
-    },
-    "side-saturation": {
-      required: ["side.libraryNavigation.mapped.glassSaturation"],
-      allowed: [
-        "side.libraryNavigation.mapped.glassSaturation",
-        "side.libraryNavigation.effects.backdrop.saturation"
-      ],
-      stableGroups: ["center", "dialog", "shared", "unaffected"]
     },
     "side-stroke-opacity": {
       required: ["side.libraryNavigation.mapped.glassBorderCurrent"],
@@ -4416,14 +4392,6 @@ async function settingsAppearanceMatrix(settingsClient, mainClient) {
         "side.libraryNavigation.effects.backdrop.borderTopColor"
       ],
       stableGroups: ["center", "dialog", "shared", "unaffected"]
-    },
-    "center-blur": {
-      required: ["center.centerSurface.mapped.glassBlurCurrent"],
-      allowed: [
-        "center.centerSurface.mapped.glassBlurCurrent",
-        "center.centerSurface.effects.backdrop.blur"
-      ],
-      stableGroups: ["side", "dialog", "shared", "unaffected"]
     },
     "center-opacity": {
       required: [
@@ -4439,37 +4407,6 @@ async function settingsAppearanceMatrix(settingsClient, mainClient) {
         "center.readableInner"
       ],
       stableGroups: ["side", "dialog", "shared", "unaffected"]
-    },
-    "center-overlay-strength": {
-      required: [
-        "center.centerSurface.effects.backdrop.backgroundColor",
-        "center.fieldControl.effects.backgroundColor",
-        "center.selectControl.effects.backgroundColor",
-        "center.readableInner.effects.backgroundColor"
-      ],
-      allowed: [
-        "center.centerSurface",
-        "center.fieldControl",
-        "center.selectControl",
-        "center.readableInner"
-      ],
-      stableGroups: ["side", "dialog", "shared", "unaffected"]
-    },
-    "center-saturation": {
-      required: [
-        "center.centerSurface.mapped.glassSaturation",
-        "dialog.regional.saturation"
-      ],
-      allowed: [
-        "center.centerSurface.mapped.glassSaturation",
-        "center.centerSurface.effects.backdrop.saturation",
-        "dialog.popover.mapped.glassSaturation",
-        "dialog.nested.mapped.glassSaturation",
-        "dialog.context.mapped.glassSaturation",
-        "dialog.modal.mapped.glassSaturation",
-        "dialog.regional.saturation"
-      ],
-      stableGroups: ["side", "shared", "unaffected"]
     },
     "center-stroke-opacity": {
       required: [
@@ -4490,12 +4427,22 @@ async function settingsAppearanceMatrix(settingsClient, mainClient) {
       allowed: ["dialog"],
       stableGroups: ["side", "center", "shared", "unaffected"]
     },
-    "dialog-opacity": {
-      required: ["dialog.popover", "dialog.nested", "dialog.context", "dialog.modal"],
-      allowed: ["dialog.popover", "dialog.nested", "dialog.context", "dialog.modal"],
-      stableGroups: ["side", "center", "shared", "unaffected"]
+    "dialog-saturation": {
+      required: [
+        "dialog.regional.saturation"
+      ],
+      allowed: [
+        "center.centerSurface.mapped.glassSaturation",
+        "center.centerSurface.effects.backdrop.saturation",
+        "dialog.popover.mapped.glassSaturation",
+        "dialog.nested.mapped.glassSaturation",
+        "dialog.context.mapped.glassSaturation",
+        "dialog.modal.mapped.glassSaturation",
+        "dialog.regional.saturation"
+      ],
+      stableGroups: ["side", "shared", "unaffected"]
     },
-    "dialog-overlay-strength": {
+    "dialog-opacity": {
       required: ["dialog.popover", "dialog.nested", "dialog.context", "dialog.modal"],
       allowed: ["dialog.popover", "dialog.nested", "dialog.context", "dialog.modal"],
       stableGroups: ["side", "center", "shared", "unaffected"]
@@ -5085,7 +5032,7 @@ async function settingsInterfaceStyleEvidence(client) {
       `(() => {
         const section = document.querySelector('#settings-appearance');
         const scroll = section?.closest('.settings-dialog-content');
-        if (!scroll || !section.querySelector('#side-blur')) return false;
+        if (!scroll || !section.querySelector('#side-opacity')) return false;
         const top = section.getBoundingClientRect().top;
         const viewport = scroll.getBoundingClientRect();
         return document.querySelector('[aria-controls="settings-appearance"]')?.getAttribute('aria-current') === 'location' &&
@@ -5176,24 +5123,24 @@ async function settingsInterfaceStyleEvidence(client) {
       "Settings window focus before pointer probe"
     );
     await evaluate(settingsClient, `(async () => {
-      const section = document.querySelector("#side-blur").closest("details");
+      const section = document.querySelector("#side-opacity").closest("details");
       if (section && !section.open) section.querySelector("summary").click();
       const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
       await frame();
-      document.querySelector("#side-blur").scrollIntoView({ block: "center", behavior: "instant" });
+      document.querySelector("#side-opacity").scrollIntoView({ block: "center", behavior: "instant" });
       await frame();
       await frame();
     })()`);
     const pointSettingsSlider = await moveToSelector(
       settingsClient,
-      '[data-settings-slider-control="side-blur"]',
+      '[data-settings-slider-control="side-opacity"]',
       0.27,
       0.5
     );
     await waitFor(
       settingsClient,
       `(() => {
-        const element = document.querySelector('[data-settings-slider-control="side-blur"]');
+        const element = document.querySelector('[data-settings-slider-control="side-opacity"]');
         if (!element) return false;
         const style = getComputedStyle(element);
         const rect = element.getBoundingClientRect();
@@ -5208,7 +5155,7 @@ async function settingsInterfaceStyleEvidence(client) {
       "Settings slider production pointer driver"
     );
     const hoveredSlider = await evaluate(settingsClient, `(() => {
-      const input = document.querySelector('#side-blur');
+      const input = document.querySelector('#side-opacity');
       const capsule = input.closest('.settings-style-slider-control');
       const style = getComputedStyle(capsule);
       const rect = capsule.getBoundingClientRect();
@@ -5241,15 +5188,15 @@ async function settingsInterfaceStyleEvidence(client) {
       5000,
       "Settings window focus after appearance matrix"
     );
-    const beforeSideBlur = evidenceBefore.sideBlur;
+    const beforeSideFill = evidenceBefore.sideFill;
     const sliderChange = await evaluate(
       settingsClient,
       `(() => {
-        const input = document.querySelector("#side-blur");
-        if (!(input instanceof HTMLInputElement)) return { changed: false, reason: "side-blur slider missing" };
+        const input = document.querySelector("#side-opacity");
+        if (!(input instanceof HTMLInputElement)) return { changed: false, reason: "side-opacity slider missing" };
         const before = input.value;
         const min = input.getAttribute("min") ?? "0";
-        const max = input.getAttribute("max") ?? "2";
+        const max = input.getAttribute("max") ?? "3";
         const next = before === max ? min : max;
         const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
         valueSetter?.call(input, next);
@@ -5260,25 +5207,25 @@ async function settingsInterfaceStyleEvidence(client) {
     );
     await waitFor(
       client,
-      `getComputedStyle(document.documentElement).getPropertyValue("--glass-side-blur").trim() !== ${JSON.stringify(beforeSideBlur)}`,
+      `getComputedStyle(document.documentElement).getPropertyValue("--glass-side-fill").trim() !== ${JSON.stringify(beforeSideFill)}`,
       5000,
-      "main-window side shell blur sync"
+      "main-window side shell fill sync"
     );
     const evidenceAfter = await evaluate(settingsClient, settingsInterfaceStyleEvidenceExpression());
     const materialAfter = await glassMaterialEvidence(client);
-    // Leave side-blur at its edited value while resetting a neighbouring parameter.
-    const saturationSelector = "#side-saturation";
-    await evaluate(settingsClient, `document.querySelector("#side-saturation").scrollIntoView({ block: "center", behavior: "instant" })`);
-    const saturationPoint = await clickSelector(settingsClient, saturationSelector, 0.2, 0.5);
-    const saturation = `document.querySelector("#side-saturation").valueAsNumber`;
-    await waitFor(settingsClient, `${saturation} !== 1.55`, 3000, "single click adjusts saturation");
-    await doubleClickPoint(settingsClient, saturationPoint);
-    await waitFor(settingsClient, `${saturation} === 1.55`, 3000, "double-click restores saturation default");
+    // Leave side-opacity at its edited value while resetting a neighbouring parameter.
+    const strokeSelector = "#side-stroke-opacity";
+    await evaluate(settingsClient, `document.querySelector("#side-stroke-opacity").scrollIntoView({ block: "center", behavior: "instant" })`);
+    const strokePoint = await clickSelector(settingsClient, strokeSelector, 0.2, 0.5);
+    const stroke = `document.querySelector("#side-stroke-opacity").valueAsNumber`;
+    await waitFor(settingsClient, `${stroke} !== 1`, 3000, "single click adjusts stroke opacity");
+    await doubleClickPoint(settingsClient, strokePoint);
+    await waitFor(settingsClient, `${stroke} === 1`, 3000, "double-click restores stroke opacity default");
     await pressKey(settingsClient, "ArrowRight", "ArrowRight", 39);
-    await waitFor(settingsClient, `${saturation} === 1.6`, 3000, "arrow key steps saturation");
+    await waitFor(settingsClient, `${stroke} === 1.05`, 3000, "arrow key steps stroke opacity");
     await pressKey(settingsClient, "Enter", "Enter", 13);
-    await waitFor(settingsClient, `${saturation} === 1.55`, 3000, "Enter restores saturation default");
-    await waitFor(settingsClient, `document.querySelector("#side-blur").value === ${JSON.stringify(sliderChange.after)}`, 3000, "single-slider reset preserves edited side blur");
+    await waitFor(settingsClient, `${stroke} === 1`, 3000, "Enter restores stroke opacity default");
+    await waitFor(settingsClient, `document.querySelector("#side-opacity").value === ${JSON.stringify(sliderChange.after)}`, 3000, "single-slider reset preserves edited side opacity");
     await evaluate(
       settingsClient,
       `(() => {
@@ -5952,15 +5899,9 @@ function settingsInterfaceStyleEvidenceExpression() {
       "window-corner-radius",
       "panel-control-corner-radius",
       "content-corner-radius",
-      "side-blur",
       "side-opacity",
-      "side-overlay-strength",
-      "side-saturation",
       "side-stroke-opacity",
-      "center-blur",
       "center-opacity",
-      "center-overlay-strength",
-      "center-saturation",
       "center-stroke-opacity",
       "dither-opacity",
       "backdrop-gradient-strength",
@@ -5970,8 +5911,8 @@ function settingsInterfaceStyleEvidenceExpression() {
       "pointer-sensing-distance",
       "pointer-falloff",
       "dialog-blur",
+      "dialog-saturation",
       "dialog-opacity",
-      "dialog-overlay-strength",
       "dialog-backdrop-dim"
     ];
     const colorIds = [
@@ -6012,6 +5953,9 @@ function settingsInterfaceStyleEvidenceExpression() {
         .trim(),
       panelControlCornerRadius: getComputedStyle(document.documentElement)
         .getPropertyValue("--radius-panel")
+        .trim(),
+      sideFill: getComputedStyle(document.documentElement)
+        .getPropertyValue("--glass-side-fill")
         .trim(),
       sideBlur: getComputedStyle(document.documentElement)
         .getPropertyValue("--glass-side-blur")
@@ -7408,22 +7352,16 @@ try {
   }
   if (
     !summary.evidence.settingsInterfaceStyle.present ||
-    summary.evidence.settingsInterfaceStyle.rangeSliderCount < 28 ||
+    summary.evidence.settingsInterfaceStyle.rangeSliderCount < 22 ||
     summary.evidence.settingsInterfaceStyle.colorPickerCount < 2 ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["window-corner-radius"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["panel-control-corner-radius"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["content-corner-radius"]?.present ||
-    !summary.evidence.settingsInterfaceStyle.sliders?.["side-blur"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["side-opacity"]?.present ||
-    !summary.evidence.settingsInterfaceStyle.sliders?.["side-overlay-strength"]?.present ||
     !summary.evidence.settingsInterfaceStyle.colors?.["side-overlay-color"]?.present ||
-    !summary.evidence.settingsInterfaceStyle.sliders?.["side-saturation"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["side-stroke-opacity"]?.present ||
-    !summary.evidence.settingsInterfaceStyle.sliders?.["center-blur"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["center-opacity"]?.present ||
-    !summary.evidence.settingsInterfaceStyle.sliders?.["center-overlay-strength"]?.present ||
     !summary.evidence.settingsInterfaceStyle.colors?.["center-overlay-color"]?.present ||
-    !summary.evidence.settingsInterfaceStyle.sliders?.["center-saturation"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["center-stroke-opacity"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["dither-opacity"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["backdrop-gradient-strength"]?.present ||
@@ -7433,23 +7371,17 @@ try {
     !summary.evidence.settingsInterfaceStyle.sliders?.["pointer-sensing-distance"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["pointer-falloff"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["dialog-blur"]?.present ||
+    !summary.evidence.settingsInterfaceStyle.sliders?.["dialog-saturation"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["dialog-opacity"]?.present ||
-    !summary.evidence.settingsInterfaceStyle.sliders?.["dialog-overlay-strength"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["dialog-backdrop-dim"]?.present ||
     summary.evidence.settingsInterfaceStyle.sliders?.["window-corner-radius"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["panel-control-corner-radius"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["content-corner-radius"]?.type !== "range" ||
-    summary.evidence.settingsInterfaceStyle.sliders?.["side-blur"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["side-opacity"]?.type !== "range" ||
-    summary.evidence.settingsInterfaceStyle.sliders?.["side-overlay-strength"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.colors?.["side-overlay-color"]?.popup !== "dialog" ||
-    summary.evidence.settingsInterfaceStyle.sliders?.["side-saturation"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["side-stroke-opacity"]?.type !== "range" ||
-    summary.evidence.settingsInterfaceStyle.sliders?.["center-blur"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["center-opacity"]?.type !== "range" ||
-    summary.evidence.settingsInterfaceStyle.sliders?.["center-overlay-strength"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.colors?.["center-overlay-color"]?.popup !== "dialog" ||
-    summary.evidence.settingsInterfaceStyle.sliders?.["center-saturation"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["center-stroke-opacity"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["dither-opacity"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["backdrop-gradient-strength"]?.type !== "range" ||
@@ -7459,8 +7391,8 @@ try {
     summary.evidence.settingsInterfaceStyle.sliders?.["pointer-sensing-distance"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["pointer-falloff"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["dialog-blur"]?.type !== "range" ||
+    summary.evidence.settingsInterfaceStyle.sliders?.["dialog-saturation"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["dialog-opacity"]?.type !== "range" ||
-    summary.evidence.settingsInterfaceStyle.sliders?.["dialog-overlay-strength"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["dialog-backdrop-dim"]?.type !== "range"
   ) {
     hardFailures.push("Settings Interface style range sliders are missing or miswired");
@@ -7480,14 +7412,14 @@ try {
   if (!summary.evidence.settingsInterfaceStyle.resetButtonPresent) {
     hardFailures.push("Settings Interface style reset button is missing");
   }
-  if (summary.evidence.settingsInterfaceStyle.edgeHighlightBrightness !== "6.5") {
-    hardFailures.push("default glass edge highlight brightness is not 6.5 in Settings");
+  if (summary.evidence.settingsInterfaceStyle.edgeHighlightBrightness !== "0.5") {
+    hardFailures.push("default glass edge highlight brightness is not 0.5 in Settings");
   }
   if (
     !summary.evidence.settingsInterfaceStyle.sliderChange?.changed ||
-    summary.evidence.settingsInterfaceStyle.before?.sideBlur === summary.evidence.settingsInterfaceStyle.after?.sideBlur
+    summary.evidence.settingsInterfaceStyle.before?.sideFill === summary.evidence.settingsInterfaceStyle.after?.sideFill
   ) {
-    hardFailures.push("Settings side blur slider did not change --glass-side-blur");
+    hardFailures.push("Settings side opacity slider did not change --glass-side-fill");
   }
   const appearanceMatrix = summary.evidence.settingsInterfaceStyle.appearanceMatrix;
   const missingAppearanceSurfaces = Object.entries(appearanceMatrix?.requiredSurfaces ?? {})
@@ -7684,7 +7616,7 @@ try {
       [selection.before, selection.changed].some(sample => sample.menu !== sample.expected || sample.tab !== sample.expected)) {
     hardFailures.push("Selected menu and notification tab did not follow the active accent fill");
   }
-  for (const id of ["center-opacity", "center-overlay-strength"]) {
+  for (const id of ["center-opacity"]) {
     const samples = appearanceMatrix?.matrix?.center?.[id]?.production;
     if (["min", "default", "max"].some(level => {
       const center = samples?.[level]?.center;
@@ -8184,8 +8116,8 @@ try {
   if (!rectWithin(portraitFit.imageRect, portraitFit.stageRect)) {
     hardFailures.push("portrait central preview image is outside the stage bounds");
   }
-  if (pointerNearEdge.edgeHighlightBrightness !== "6.5") {
-    hardFailures.push("root glass edge highlight brightness is not 6.5 during pointer evidence");
+  if (pointerNearEdge.edgeHighlightBrightness !== "0.5") {
+    hardFailures.push("root glass edge highlight brightness is not 0.5 during pointer evidence");
   }
   if (pointerNearEdge.haloBrightness !== "") {
     hardFailures.push("retired root surface halo variable was restored");

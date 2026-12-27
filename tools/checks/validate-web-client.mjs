@@ -622,7 +622,7 @@ for (const [label, source, values] of [
   [
     "ShellOverlayHost notification anchor gating",
     shellOverlayHost,
-    ["notificationAnchor: HTMLElement | null", "notificationsOpen && notificationAnchor", "anchor={notificationAnchor}"]
+    ["notificationAnchor: HTMLElement | null", "notificationsOpen && Boolean(notificationAnchor)", "anchor={notificationAnchor}"]
   ],
   [
     "NotificationPopover live anchor",
@@ -916,7 +916,7 @@ if (/thumbnail\$\{query\(\{\s*profile/.test(coreClient) || /thumbnail\/blob\$\{q
   fail("core-client thumbnail helpers must not serialize the retired profile query");
 }
 if (
-  !/scheduleForegroundResourceRequest\(\s*resourcePriority,\s*\(signal\)\s*=>\s*fetchThumbnailBlob\(fileId,\s*versionKey,\s*signal,\s*coreRequestPriority,\s*sessionOnly\),\s*controller\s*\)/.test(
+  !/scheduleForegroundResourceRequest\(\s*resourcePriority,\s*\(signal\)\s*=>\s*fetchThumbnailBlob\(fileId,\s*versionKey,\s*signal,\s*coreRequestPriority,\s*sessionOnly,\s*allowBatch\),\s*controller\s*\)/.test(
     mediaResources
   )
 ) {
@@ -1054,7 +1054,7 @@ if (
 if (!/previousMediaOffsetRef/.test(mediaGrid) || !/mediaOffsetDelta/.test(mediaGrid)) {
   fail("MediaGrid must compensate scrollTop when late-loading subfolder sections change the media offset");
 }
-if (/leadingContent=/.test(libraryView) || /<SubfolderStrip[\s\S]*?folders=\{/.test(libraryView)) {
+if (/leadingContent=/.test(libraryView) || /<SubfolderStrip[^>]*\bfolders=\{/.test(libraryView)) {
   fail("LibraryCenterPane must pass folder rows into MediaGrid instead of rendering a static subfolder strip");
 }
 if (/folders\.map/.test(subfolderStrip)) {
@@ -1306,7 +1306,20 @@ if (
 ) {
   fail("ReadyThumbnail must reuse cached object URLs so remounted virtual tiles do not flash blank");
 }
-if (/function\s+ReadyPreviewMedia[\s\S]*?setSrc\(null\);/.test(mediaPreview)) {
+const readyPreviewMediaSource = sourceMatch(
+  mediaPreview,
+  /function\s+ReadyPreviewMedia\([\s\S]*?\n\}\n\nfunction\s+/
+);
+const setSrcNullMatches = [...readyPreviewMediaSource.matchAll(/setSrc\(null\);/g)];
+if (
+  setSrcNullMatches.some((match) => {
+    const around = readyPreviewMediaSource.slice(
+      Math.max(0, match.index - 220),
+      Math.min(readyPreviewMediaSource.length, match.index + 320)
+    );
+    return !(/flushSync\(\(\) => \{/.test(around) && /setAnimatedView\(\{/.test(around));
+  })
+) {
   fail("ReadyPreviewMedia must keep the previous preview visible while a new blob loads");
 }
 if (!/useLayoutEffect/.test(centralPreviewStage) || !/fitLongEdgeScaleForMedia/.test(centralPreviewStage)) {
@@ -1469,7 +1482,9 @@ if (
   fail("LibraryView subfolder tiles must single-click select for inspector and double-click open for navigation");
 }
 if (
-  !/selectedFolder=\{library\.selectedFolderInfo\}/.test(libraryView) ||
+  !(/selectedFolder=\{library\.selectedFolderInfo\}/.test(libraryView) ||
+    (/const\s+displayedFolder\s*=\s*displayedFolderSnapshot\?\.folder\s*\?\?\s*selectedFolder/.test(libraryView) &&
+      /selectedFolder=\{displayedFolder\}/.test(libraryView))) ||
   !/selectedFolderCoverMedia=/.test(libraryView) ||
   !/selectedFolder:\s*FolderRecord\s*\|\s*null/.test(previewPanel)
 ) {
@@ -1529,10 +1544,22 @@ function inspectSidebarPointerTargets(node) {
   ts.forEachChild(node, inspectSidebarPointerTargets);
 }
 inspectSidebarPointerTargets(sidebarSyntax);
+function findTreeLabelButton(node) {
+  if (
+    ts.isJsxElement(node) &&
+    node.openingElement.tagName.getText(sidebarSyntax) === "button" &&
+    sidebarAttributeText(node.openingElement, "className") === "tree-label"
+  ) {
+    return node;
+  }
+  let found = null;
+  ts.forEachChild(node, (child) => {
+    if (!found) found = findTreeLabelButton(child);
+  });
+  return found;
+}
 if (sidebarPointerOwners.length !== 2 || sidebarPointerOwners.some((node) => {
-  const content = ts.isJsxElement(node.parent) && node.parent.children.find((child) =>
-    ts.isJsxElement(child) && sidebarAttributeText(child.openingElement, "className") === "tree-label"
-  );
+  const content = ts.isJsxElement(node.parent) ? findTreeLabelButton(node.parent) : null;
   return sidebarAttributeText(node, "data-interactive-pointer-target-selector") !== ".tree-label"
     || !content || content.openingElement.tagName.getText(sidebarSyntax) !== "button"
     || sidebarAttributeText(content.openingElement, "data-pointer-glow") === "off";
@@ -2017,7 +2044,9 @@ if (
   !/const\s+request\s*=\s*scheduleForegroundResourceRequest\(\s*resourcePriority,\s*\(signal\)\s*=>\s*fetchOriginalPreviewBlob\(\s*mediaRecord,\s*mediaSignature,\s*requestEpoch,\s*signal,\s*coreRequestPriority\s*\),\s*controller\s*\)\.finally/.test(
     mediaResources
   ) ||
-  !/return\s+withSharedAbortSignal\(entry,\s*options\.signal\);/.test(mediaResources)
+  !/return\s+withSharedAbortSignal\(\s*entry,\s*options\.signal,\s*\(\)\s*=>\s*\{\s*if\s*\(entry\.abortWhenUnused\)\s*\{\s*controller\.abort\(\);\s*\}\s*\}\s*\);/.test(
+    mediaResources
+  )
 ) {
   fail("mediaResources original preview requests must coalesce abortable consumers through shared in-flight fetches");
 }
@@ -2031,11 +2060,15 @@ if (
   /return\s+fetchThumbnailBlob\(fileId,\s*versionKey,\s*options\.signal\)/.test(
     mediaResources
   ) ||
-  !/const\s+request\s*=\s*scheduleForegroundResourceRequest\(\s*resourcePriority,\s*\(signal\)\s*=>\s*fetchThumbnailBlob\(fileId,\s*versionKey,\s*signal,\s*coreRequestPriority,\s*sessionOnly\),\s*controller\s*\)\.finally/.test(
+  !/const\s+request\s*=\s*scheduleForegroundResourceRequest\(\s*resourcePriority,\s*\(signal\)\s*=>\s*fetchThumbnailBlob\(fileId,\s*versionKey,\s*signal,\s*coreRequestPriority,\s*sessionOnly,\s*allowBatch\),\s*controller\s*\)\.finally/.test(
     mediaResources
   ) ||
-  !/return\s+withSharedAbortSignal\(entry,\s*options\.signal,\s*sessionOnly \? \(\) => controller\.abort\(\) : undefined\);/.test(mediaResources) ||
-  !/return\s+withSharedAbortSignal\(inFlight,\s*options\.signal,\s*sessionOnly \? \(\) => inFlight\.controller\.abort\(\) : undefined\);/.test(mediaResources)
+  !/return\s+withSharedAbortSignal\(\s*entry,\s*options\.signal,\s*\(\)\s*=>\s*\{\s*if\s*\(entry\.abortWhenUnused\)\s*\{\s*controller\.abort\(\);\s*\}\s*\}\s*\);/.test(
+    mediaResources
+  ) ||
+  !/return\s+withSharedAbortSignal\(\s*inFlight,\s*options\.signal,\s*\(\)\s*=>\s*\{\s*if\s*\(inFlight\.abortWhenUnused\)\s*\{\s*inFlight\.controller\.abort\(\);\s*\}\s*\}\s*\);/.test(
+    mediaResources
+  )
 ) {
   fail("mediaResources thumbnail blob requests must coalesce abortable consumers through shared in-flight fetches");
 }
@@ -2049,17 +2082,14 @@ if (
   !/const entry: SharedRequest<ThumbnailResponse> = \{[\s\S]*?inFlightThumbnailRequests\.set\(requestKey, entry\);\s*return withThumbnailStateConsumer\(entry, options\.signal\);/.test(mediaResources) ||
   !/withThumbnailStateConsumer\(inFlight, options\.signal\);/.test(mediaResources) ||
   !/function withThumbnailStateConsumer\(\s*entry: SharedRequest<ThumbnailResponse>[\s\S]*?withSharedAbortSignal\(entry, signal, \(\) => entry\.controller\.abort\(\)\)/.test(mediaResources) ||
-  !/if \(!entry\.hasUnabortableConsumer && entry\.activeConsumers === 0\) onUnused\?\.\(\)/.test(mediaResources) ||
-  !/return\s+withSharedAbortSignal\(entry,\s*options\.signal\);/.test(
-    mediaResources
-  )
+  !/if \(!entry\.hasUnabortableConsumer && entry\.activeConsumers === 0\) onUnused\?\.\(\)/.test(mediaResources)
 ) {
   fail("mediaResources thumbnail state requests must coalesce abortable consumers through shared in-flight fetches");
 }
 if (!/thumbnailStateSchedulerPriority/.test(mediaResources)) {
   fail("Visible thumbnail state requests must have scheduler priority over original fallback blobs");
 }
-if (!/withSharedAbortSignal\(\s*inFlight,\s*options\.signal\s*\)/.test(mediaResources)) {
+if (!/withSharedAbortSignal\(\s*inFlight,\s*options\.signal\b/.test(mediaResources)) {
   fail("mediaResources original preview cache must apply AbortSignal through shared in-flight consumers");
 }
 if (!/hasLiveReadyThumbnail/.test(mediaPreview) || /thumbnail\?\.state\s*===\s*"ready"\s*\?\s*thumbnail\.fileId/.test(mediaPreview)) {
@@ -2321,10 +2351,10 @@ if (
 ) {
   fail("CentralPreviewStage must skip interactive preview pan targets before preventDefault and pointer capture");
 }
-if (!/MediaPreview[\s\S]{0,140}thumbnail=\{thumbnail\}/.test(previewPanel)) {
+if (!/MediaPreview[\s\S]{0,160}thumbnail=\{(?:thumbnail|stageMedia\.thumbnail)\}/.test(previewPanel)) {
   fail("PreviewPanel must keep using thumbnail state for the right inspector preview");
 }
-if (!/MediaPreview[\s\S]{0,180}source="thumbnail"[\s\S]{0,180}thumbnail=\{thumbnail\}/.test(previewPanel)) {
+if (!/MediaPreview[\s\S]{0,180}source="thumbnail"[\s\S]{0,180}thumbnail=\{(?:thumbnail|stageMedia\.thumbnail)\}/.test(previewPanel)) {
   fail("PreviewPanel must use the light thumbnail preview path, not original media");
 }
 if (!/MediaPreview[\s\S]{0,220}source="thumbnail"[\s\S]{0,220}preferOriginalWhilePending/.test(previewPanel)) {

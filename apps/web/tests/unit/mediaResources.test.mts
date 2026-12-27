@@ -26,7 +26,10 @@ const {
   requestThumbnailState,
   readCachedThumbnailStates,
   readCachedOriginalFallbackObjectUrl,
+  readCachedOriginalPreviewBlob,
   readCachedThumbnailObjectUrl,
+  readDecodedImageDimensions,
+  recordDecodedImageDimensions,
   registerMediaCacheResetListener,
   subscribeThumbnailMisses,
   rememberThumbnailObjectUrl,
@@ -707,5 +710,101 @@ describe("media cache reset listeners", () => {
     assert.equal(secondRan, true, "one bad listener must not strand the rest");
     unregister();
     unregisterSecond();
+  });
+});
+
+describe("empty media file resource guards", () => {
+  it("skips grid fallback and rejects original preview requests for 0-byte files", async () => {
+    const originalFetch = globalThis.fetch;
+    let fetches = 0;
+    globalThis.fetch = (async () => {
+      fetches += 1;
+      return new Response(new Uint8Array(), { status: 200, headers: { "content-type": "image/jpeg" } });
+    }) as typeof fetch;
+    try {
+      resetMediaCachesForLibrarySwitch();
+      const empty = { ...media(2798), name: "2798.jpg", size: 0 };
+      assert.equal(gridOriginalLoad(empty, "interactive", true), "none");
+      await assert.rejects(requestOriginalPreviewBlob(empty), /empty file/i);
+      assert.equal(fetches, 0);
+
+      const emptyResponseMedia = { ...media(2799), name: "2799.jpg", size: 512 };
+      await assert.rejects(requestOriginalPreviewBlob(emptyResponseMedia), /empty file/i);
+      assert.equal(originalPreviewBlobCache.has(emptyResponseMedia.id), false);
+    } finally {
+      resetMediaCachesForLibrarySwitch();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("cancels opt-in abortWhenUnused hover fetches when lone consumer leaves without disrupting shared callers", async () => {
+    const originalFetch = globalThis.fetch;
+    const signals: AbortSignal[] = [];
+    const responses = [deferred<Response>(), deferred<Response>(), deferred<Response>()];
+    let index = 0;
+    globalThis.fetch = ((_input: Request | string | URL, init?: RequestInit) => {
+      const slot = index++;
+      signals.push(init!.signal!);
+      return responses[slot].promise;
+    }) as typeof fetch;
+
+    try {
+      resetMediaCachesForLibrarySwitch();
+      const contentVersion = "e".repeat(64);
+
+      // Lone abortWhenUnused thumbnail request aborts immediately on leave.
+      const hoverThumb = new AbortController();
+      const thumbReq = requestThumbnailBlob(301, null, {
+        contentVersion,
+        requestPriority: "resource",
+        resourcePriority: "visible",
+        batch: false,
+        abortWhenUnused: true,
+        signal: hoverThumb.signal
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      hoverThumb.abort();
+      await assert.rejects(thumbReq, { name: "AbortError" });
+      assert.equal(signals[0]?.aborted, true);
+
+      // Lone abortWhenUnused original request aborts immediately on leave.
+      const hoverOriginal = new AbortController();
+      const originalReq = requestOriginalPreviewBlob(media(302), {
+        requestPriority: "resource",
+        resourcePriority: "visible",
+        abortWhenUnused: true,
+        signal: hoverOriginal.signal
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      hoverOriginal.abort();
+      await assert.rejects(originalReq, { name: "AbortError" });
+      assert.equal(signals[1]?.aborted, true);
+
+      // Shared with a durable caller: aborting the hover consumer keeps transport alive.
+      const sharedHover = new AbortController();
+      const sharedA = requestOriginalPreviewBlob(media(303), {
+        requestPriority: "resource",
+        resourcePriority: "visible",
+        abortWhenUnused: true,
+        signal: sharedHover.signal
+      });
+      const sharedB = requestOriginalPreviewBlob(media(303));
+      await new Promise((resolve) => setImmediate(resolve));
+      sharedHover.abort();
+      await assert.rejects(sharedA, { name: "AbortError" });
+      assert.equal(signals[2]?.aborted, false);
+      responses[2].resolve(new Response("ok", { status: 200 }));
+      assert.equal(await (await sharedB).text(), "ok");
+      assert.equal(await readCachedOriginalPreviewBlob(media(303))?.text(), "ok");
+
+      // Decoded image dimensions cache resets cleanly across library switches.
+      recordDecodedImageDimensions("blob:thumb-1", 320, 200);
+      assert.deepEqual(readDecodedImageDimensions("blob:thumb-1"), { width: 320, height: 200 });
+      resetMediaCachesForLibrarySwitch();
+      assert.equal(readDecodedImageDimensions("blob:thumb-1"), null);
+    } finally {
+      resetMediaCachesForLibrarySwitch();
+      globalThis.fetch = originalFetch;
+    }
   });
 });

@@ -111,7 +111,7 @@ describe("folder sync presentation", () => {
   });
 
   it("shows recognizable disabled icons without granting runtime capabilities or reordering live tabs", () => {
-    const plugins = ["fake-sync", "image-viewer", "syncthing"].map(
+    const plugins = ["ppm-decoder", "image-viewer", "syncthing"].map(
       (id) =>
         ({
           pluginId: "com.mangoo." + id,
@@ -119,7 +119,8 @@ describe("folder sync presentation", () => {
           requestedPermissions: id === "syncthing" ? [{ kind: "sync-folder", field: "folder" }] : []
         }) as unknown as HostPluginProjection
     );
-    assert.deepEqual(orderPlugins(plugins), [plugins[1], plugins[2], plugins[0]]);
+    assert.deepEqual(orderPlugins(plugins), [plugins[0], plugins[1], plugins[2]]);
+    assert.equal(presentationCapability(plugins[0]), "file-decoder.v1");
     assert.equal(presentationCapability(plugins[1]), "image-viewer.v1");
     assert.equal(presentationCapability(plugins[2]), "sync-provider.v1");
     assert.equal(plugins[2].capabilities.length, 0);

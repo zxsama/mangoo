@@ -324,4 +324,60 @@ describe("preview bitmap pool", () => {
     assert.equal(displayed.closed, true, "pin(null) must remove eviction immunity");
     assert.equal(pool.has("displayed"), false);
   });
+
+  it("supports concurrent ref-counted multi-page pins for Manga and Double-Page stages", () => {
+    const pool = new PreviewBitmapPool(ONE_MEGAPIXEL_BYTES * 2);
+    const page1 = fakeBitmap(1000, 1000);
+    const page2 = fakeBitmap(1000, 1000);
+    const page3 = fakeBitmap(1000, 1000);
+    pool.set("p1", page1);
+    pool.set("p2", page2);
+    pool.pinKey("p1");
+    pool.pinKey("p2");
+    pool.pinKey("p1");
+
+    pool.set("p3", page3);
+    assert.equal(page1.closed, false);
+    assert.equal(page2.closed, false);
+    assert.equal(pool.has("p1"), true);
+    assert.equal(pool.has("p2"), true);
+    assert.equal(pool.has("p3"), true);
+
+    pool.unpinKey("p1");
+    assert.equal(pool.isPinned("p1"), true, "duplicate pin must stay active until all owners release");
+    pool.unpinKey("p1");
+    assert.equal(pool.isPinned("p1"), false);
+
+    pool.set("p4", fakeBitmap(1000, 1000));
+    assert.equal(page1.closed, true, "unpinned page1 becomes evictable while page2 stays pinned");
+    assert.equal(page2.closed, false);
+  });
+
+  it("never closes an actively pinned bitmap when set() receives a duplicate decode for the same key", () => {
+    const pool = new PreviewBitmapPool(ONE_MEGAPIXEL_BYTES * 4);
+    const active = fakeBitmap(1000, 1000);
+    const redundant = fakeBitmap(1000, 1000);
+    pool.set("p1", active);
+    pool.pinKey("p1");
+
+    const returned = pool.set("p1", redundant);
+
+    assert.equal(returned, active, "must keep and return the live pinned bitmap");
+    assert.equal(active.closed, false, "pinned bitmap must never be closed while mounted canvases hold it");
+    assert.equal(redundant.closed, true, "redundant incoming decode must be released to avoid leaking");
+    assert.equal(pool.isPinned("p1"), true, "pin count must survive duplicate admission");
+  });
+
+  it("evicts detached zero-dimension bitmaps cleanly on get/peek instead of serving them", () => {
+    const pool = new PreviewBitmapPool(ONE_MEGAPIXEL_BYTES * 4);
+    const detached = fakeBitmap(1000, 1000);
+    pool.set("d1", detached);
+    detached.width = 0;
+    detached.height = 0;
+
+    assert.equal(pool.peek("d1"), null);
+    assert.equal(pool.get("d1"), null);
+    assert.equal(pool.has("d1"), false);
+    assert.equal(pool.sizeBytes, 0);
+  });
 });

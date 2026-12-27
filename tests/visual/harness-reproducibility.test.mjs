@@ -475,7 +475,8 @@ test("preview navigation cancels decode without aborting the bounded Core respon
 
   assert.ok(start >= 0 && end > start);
   assert.match(request, /getPreviewResource\(media\.id, \{[\s\S]*?signal: undefined/);
-  assert.match(request, /decodeBlob\(resource\.blob, options\.signal, key\)/);
+  assert.match(request, /decodeBlob\(resource\.blob, controller\.signal, key\)/);
+  assert.match(source, /if \(abortIfEmpty && entry\.waiters === 0\) \{\s*entry\.controller\.abort\(\);/);
 });
 
 test("DPI, preference, and appearance checks assert effective production state", async () => {

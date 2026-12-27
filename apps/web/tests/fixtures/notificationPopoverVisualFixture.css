@@ -9,7 +9,7 @@
 
 .notification-visual-fixture-titlebar {
   display: flex;
-  height: var(--shell-titlebar-height, 50px);
+  height: var(--shell-titlebar-height, 40px);
   align-items: center;
   justify-content: flex-end;
   padding: 0 18px;
@@ -28,7 +28,7 @@
 
 .notification-visual-fixture-stage {
   display: grid;
-  min-height: calc(100vh - var(--shell-titlebar-height, 50px));
+  min-height: calc(100vh - var(--shell-titlebar-height, 40px));
   place-items: center;
   color: var(--text-muted);
   font-size: 12px;

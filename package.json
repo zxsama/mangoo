@@ -11,6 +11,7 @@
     "packages/notification-contract",
     "packages/plugin-sdk",
     "bundled-plugins/com.mangoo.image-viewer",
+    "bundled-plugins/com.mangoo.manga-translator",
     "bundled-plugins/com.mangoo.todo-notes",
     "bundled-plugins/com.mangoo.notebook",
     "bundled-plugins/com.mangoo.infinite-desktop"

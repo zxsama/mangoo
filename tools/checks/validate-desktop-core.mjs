@@ -728,7 +728,7 @@ if (!rootPackage.includes('"build:desktop-package"') || !rootPackage.includes("b
   fail("build:desktop-package must build release Core, Providers, Web, and Desktop before packaging");
 }
 for (const value of [
-  "crates/fake-provider/src",
+  "crates/syncthing-provider/src",
   "bundled-plugins",
   "crates/core/build.rs",
   "assertCoreTrust",
