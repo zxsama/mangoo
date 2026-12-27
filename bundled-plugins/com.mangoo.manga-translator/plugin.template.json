@@ -1,0 +1,25 @@
+{
+  "manifestVersion": 2,
+  "id": "com.mangoo.manga-translator",
+  "name": "漫画翻译",
+  "version": "1.0.0",
+  "engine": "host",
+  "host": {
+    "capabilities": [
+      "manga-translator.v1"
+    ]
+  },
+  "activationEvents": [
+    "file-open-requested"
+  ],
+  "requestedPermissions": [
+    {
+      "kind": "local-files",
+      "access": "opened-folders"
+    },
+    {
+      "kind": "library-data",
+      "access": "plugin-records"
+    }
+  ]
+}

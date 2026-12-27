@@ -1,0 +1,22 @@
+{
+  "name": "@mangoo/plugin-manga-translator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Built-in Host-engine manga translation plugin for non-destructive browsing (com.mangoo.manga-translator).",
+  "type": "module",
+  "exports": {
+    "./web": {
+      "types": "./src/web/index.ts",
+      "default": "./src/web/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.web.json --noEmit"
+  },
+  "dependencies": {
+    "@mangoo/core-client": "*"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0"
+  }
+}

@@ -1,0 +1,485 @@
+/* Manga Translator plugin (com.mangoo.manga-translator).
+ * Uses shared Host design tokens and single-boundary rules for settings,
+ * preview popover, and non-destructive page translation overlays. */
+
+.mt-plugin-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.mt-plugin-intro {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--line);
+  background: var(--surface-subtle, rgba(255, 255, 255, 0.03));
+}
+
+.mt-plugin-intro-icon {
+  flex: 0 0 auto;
+  color: var(--accent);
+  margin-top: 2px;
+}
+
+.mt-plugin-intro strong {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13.5px;
+  color: var(--text-primary);
+}
+
+.mt-plugin-description {
+  margin: 0 0 6px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.mt-plugin-description:last-child {
+  margin-bottom: 0;
+}
+
+.mt-inline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-soft);
+  background: var(--surface-subtle, rgba(255, 255, 255, 0.035));
+  transition: border-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    background-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  animation: mt-surface-reveal 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.mt-inline-banner[data-tone="error"] {
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fca5a5;
+}
+
+.mt-inline-banner[data-tone="success"] {
+  border-color: rgba(74, 222, 128, 0.35);
+  color: #86efac;
+}
+
+.mt-text-input,
+.mt-select,
+.mt-textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  background: var(--surface-input, rgba(0, 0, 0, 0.16));
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+  box-sizing: border-box;
+  transition: border-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    background-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.mt-text-input:focus-visible,
+.mt-select:focus-visible,
+.mt-textarea:focus-visible {
+  border-color: var(--accent);
+}
+
+.mt-textarea {
+  resize: vertical;
+  min-height: 62px;
+  line-height: 1.45;
+}
+
+.mt-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mt-preset-chip {
+  padding: 4px 10px;
+  font-size: 11.5px;
+  border-radius: var(--radius-control);
+}
+
+.mt-key-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.mt-key-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.mt-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  max-width: 240px;
+}
+
+.mt-slider-row input[type="range"] {
+  flex: 1 1 auto;
+  accent-color: var(--accent);
+}
+
+.mt-slider-value {
+  flex: 0 0 auto;
+  min-width: 40px;
+  text-align: right;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-soft);
+}
+
+.mt-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.mt-action-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mt-models-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mt-model-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  background: var(--surface-subtle, rgba(255, 255, 255, 0.025));
+  transition: border-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    background-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.mt-model-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mt-model-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mt-model-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+
+.mt-model-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mt-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-soft);
+}
+
+.mt-badge[data-tone="accent"] {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: var(--text-primary);
+}
+
+.mt-badge[data-tone="ready"] {
+  background: rgba(74, 222, 128, 0.16);
+  color: #86efac;
+}
+
+.mt-badge[data-tone="error"] {
+  background: rgba(248, 113, 113, 0.18);
+  color: #fca5a5;
+}
+
+.mt-model-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.mt-model-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.mt-model-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mt-progress-track {
+  position: relative;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.mt-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 220ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.mt-models-dir {
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+/* Preview toolbar popover */
+
+.mt-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px 6px;
+}
+
+.mt-popover-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mt-popover-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mt-folder-job-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 10px 8px;
+}
+
+.mt-folder-job-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-soft);
+}
+
+.mt-folder-job-file {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mt-folder-job-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mt-folder-job-error {
+  font-size: 11px;
+  line-height: 1.4;
+  color: #fca5a5;
+  word-break: break-word;
+}
+
+/* Non-destructive page translation overlay */
+
+.manga-translation-overlay {
+  position: absolute;
+  inset: 0;
+  container-type: size;
+  pointer-events: none;
+  overflow: hidden;
+  user-select: none;
+  animation: mt-overlay-reveal 200ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.manga-translation-inpaint {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  pointer-events: none;
+  transition: opacity 200ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.manga-translation-block {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 0.45cqw 0.55cqw;
+  text-align: center;
+  line-height: 1.18;
+  font-weight: 600;
+  font-family: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.manga-translation-block[data-mode="bubble"] {
+  border-radius: 18% / 14%;
+}
+
+.manga-translation-block[data-vertical="true"] {
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+  letter-spacing: 0.02em;
+}
+
+.manga-translation-block-text {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.manga-translation-pill {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(360px, calc(100% - 24px));
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(18, 20, 26, 0.78);
+  backdrop-filter: blur(14px);
+  color: rgba(248, 250, 252, 0.94);
+  font-size: 12px;
+  line-height: 1.35;
+  pointer-events: none;
+  animation: mt-pill-reveal 200ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  transition: border-color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    color 180ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.manga-translation-pill[data-tone="error"] {
+  border-color: rgba(248, 113, 113, 0.42);
+  color: #fecaca;
+  pointer-events: auto;
+}
+
+.manga-translation-pill-button {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.1);
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 160ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    border-color 160ms var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@keyframes mt-surface-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes mt-overlay-reveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes mt-pill-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mt-inline-banner,
+  .mt-text-input,
+  .mt-select,
+  .mt-textarea,
+  .mt-model-card,
+  .mt-progress-fill,
+  .manga-translation-overlay,
+  .manga-translation-inpaint,
+  .manga-translation-pill,
+  .manga-translation-pill-button {
+    animation: none;
+    transition: none;
+  }
+}
