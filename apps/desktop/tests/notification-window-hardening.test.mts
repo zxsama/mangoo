@@ -252,6 +252,25 @@ function evaluatePreload(role: "main" | "settings" | "plugins" | "notifications"
   return { bridge: exposed, invokes, listeners, sent, calls };
 }
 
+test("only Settings can read or change main window close action", async () => {
+  const get = "mangoo:get-main-window-close-action";
+  const set = "mangoo:set-main-window-close-action";
+  const settings = evaluatePreload("settings");
+  await settings.bridge.getMainWindowCloseAction();
+  await settings.bridge.setMainWindowCloseAction("minimize-to-tray");
+  assert.deepEqual(settings.calls, [[get], [set, "minimize-to-tray"]]);
+  for (const role of ["settings", "main", "plugins", "notifications", "image-viewer", "todo-notes", null]) {
+    for (const channel of [get, set]) {
+      assert.equal(permissionsModule.canAccessDesktopIpc(role, channel), role === "settings");
+    }
+  }
+  for (const role of ["main", "plugins", "notifications", "unknown"] as const) {
+    const { bridge } = evaluatePreload(role);
+    assert.equal(bridge.getMainWindowCloseAction, undefined);
+    assert.equal(bridge.setMainWindowCloseAction, undefined);
+  }
+});
+
 test("only Settings can read or change inactive window acrylic", async () => {
   const get = "mangoo:get-keep-acrylic-when-inactive";
   const set = "mangoo:set-keep-acrylic-when-inactive";
@@ -418,13 +437,61 @@ test("Main role permissions reject notification senders for library and shell IP
     "mangoo:pick-new-library-path",
     "mangoo:shell-reveal-path",
     "mangoo:shell-open-path",
+    "mangoo:shell-open-external-url",
     "mangoo:open-plugin-external-link",
     "mangoo:request-oauth-return-focus"
   ]) {
     assert.equal(permissionsModule.canAccessDesktopIpc("notifications", channel), false);
+    assert.equal(permissionsModule.canAccessDesktopIpc("image-viewer", channel), false);
     assert.equal(permissionsModule.canAccessDesktopIpc("main", channel), true);
     assert.equal(permissionsModule.canAccessDesktopIpc("settings", channel), true);
   }
+});
+
+test("parseSafeExternalHttpUrl only permits valid http and https URLs", () => {
+  assert.ok(permissionsModule);
+  assert.equal(
+    permissionsModule.parseSafeExternalHttpUrl("  https://example.com/path?a=1#top  "),
+    "https://example.com/path?a=1#top"
+  );
+  assert.equal(
+    permissionsModule.parseSafeExternalHttpUrl("http://localhost:3000/test"),
+    "http://localhost:3000/test"
+  );
+  for (const rejected of [
+    "",
+    "   ",
+    "file:///C:/Windows/System32/cmd.exe",
+    "javascript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "vbscript:msgbox(1)",
+    "mailto:user@example.com",
+    "https://example.com/\nnewline",
+    "not a url",
+    null,
+    123
+  ]) {
+    assert.equal(permissionsModule.parseSafeExternalHttpUrl(rejected), null, `must reject ${String(rejected)}`);
+  }
+});
+
+test("preload exposes openExternalUrl on privileged shell bridge and non-client pointer-down on common bridge", async () => {
+  const main = evaluatePreload("main");
+  const shell = main.bridge.shell as { openExternalUrl?: (url: string) => Promise<unknown> };
+  assert.equal(typeof shell.openExternalUrl, "function");
+  await shell.openExternalUrl!("https://example.com");
+  assert.deepEqual(main.calls, [["mangoo:shell-open-external-url", "https://example.com"]]);
+
+  let clicks = 0;
+  const unsubscribe = (main.bridge.onNonClientPointerDown as (cb: () => void) => () => void)(() => {
+    clicks += 1;
+  });
+  for (const listener of main.listeners.get("mangoo:window-nc-pointer-down") ?? []) {
+    listener({});
+  }
+  assert.equal(clicks, 1);
+  unsubscribe();
+  assert.equal((main.listeners.get("mangoo:window-nc-pointer-down") ?? new Set()).size, 0);
 });
 
 test("restricted preload routes only narrow notification plugin IPC and buffers plugin-window intent", async () => {
@@ -554,6 +621,7 @@ test("hardening source contract uses shared DTOs, sender authorization, and fail
     "mangoo:pick-new-library-path",
     "mangoo:shell-reveal-path",
     "mangoo:shell-open-path",
+    "mangoo:shell-open-external-url",
     "mangoo:open-plugin-external-link"
   ]) {
     assert.match(main, new RegExp(`requireDesktopIpcAccess\\(event, "${channel}"\\)`));

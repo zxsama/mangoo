@@ -56,8 +56,9 @@ export class NotificationRuntime<T extends NotificationRuntimeService = Notifica
   }
 
   async detachLibrary(): Promise<void> {
-    const service = await this.start();
-    if (this.closed) throw new Error("Notification runtime is closed");
+    if (this.closed) return;
+    const service = this.service ?? (this.startPromise ? await this.startPromise : null);
+    if (!service || this.closed) return;
     await service.detachLibrary();
   }
 

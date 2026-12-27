@@ -199,6 +199,7 @@ export function startCoreProcess(
         : {}),
       MANGOO_SESSION_TOKEN: session.sessionToken,
       MANGOO_ALLOWED_ORIGIN: session.allowedOrigin,
+      MANGOO_PARENT_PID: process.env.MANGOO_PARENT_PID ?? String(process.pid),
       MANGOO_PLUGINS_DIR: process.env.MANGOO_PLUGINS_DIR ?? bundledPluginsDir()
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -313,7 +314,23 @@ export function attachCoreProcessLifecycle(
         }
       }
 
-      const didClose = await waitForCoreEvent(waitForExit, forceTimeoutMs);
+      const didClose = await waitForCoreEvent(
+        Promise.race([
+          waitForExit,
+          waitForTermination.then(async () => {
+            const closedDuringGrace = await waitForCoreEvent(
+              waitForExit,
+              CORE_POST_EXIT_CLOSE_GRACE_MS
+            );
+            if (!closedDuringGrace && !settled) {
+              child.stdout?.destroy();
+              child.stderr?.destroy();
+              settle(exitCode, exitSignal, processError);
+            }
+          })
+        ]),
+        forceTimeoutMs
+      );
       if (didClose) return;
       stdoutSplitter.flush();
       stderrSplitter.flush();
@@ -387,6 +404,7 @@ export async function stopCoreProcessesAndCloseLogger(
 
 const CORE_GRACEFUL_STOP_TIMEOUT_MS = 2_000;
 const CORE_FORCE_STOP_TIMEOUT_MS = 5_000;
+const CORE_POST_EXIT_CLOSE_GRACE_MS = 300;
 
 function formatCoreError(error: unknown): string {
   if (error instanceof Error) return `${error.name}: ${error.message}`;

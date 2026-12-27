@@ -7,11 +7,15 @@ import {
   clipboard,
   dialog,
   ipcMain,
+  Menu,
+  nativeImage,
   powerMonitor,
   screen,
   shell,
+  Tray,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
+  type MenuItemConstructorOptions,
   type WebContents
 } from "electron";
 import { spawn } from "node:child_process";
@@ -31,10 +35,16 @@ import { createCoreSession, type CoreSession } from "./core-session.js";
 import {
   assertDesktopIpcAccess,
   canAccessDesktopIpc,
+  parseSafeExternalHttpUrl,
   type DesktopIpcWindowRole
 } from "./desktop-ipc-permissions.js";
 import { desktopLogger, processLogBuffer } from "./desktop-logger.js";
 import { parseFolderPickerRequest, showFolderPicker } from "./folder-picker.js";
+import {
+  buildFallbackDragIconPng,
+  parseFileDragRequest,
+  resolveExistingDragFiles
+} from "./file-drag.js";
 import { createCoreClient } from "@mangoo/core-client/node";
 import * as electronModule from "electron";
 import { createImageViewerHost, type ImageViewerHost } from "@mangoo/plugin-image-viewer/desktop";
@@ -94,6 +104,10 @@ import {
 } from "./secondary-window-reveal.js";
 import { SecondaryWindowOpeningCoordinator } from "./secondary-window-opening.js";
 import { createWindowMaterial } from "./window-material.js";
+import {
+  createWindowCloseAction,
+  isMainWindowCloseAction
+} from "./window-close-action.js";
 import {
   configurePackagedRuntime,
   mainWindowSkipsTaskbarDuringBootstrap,
@@ -191,6 +205,9 @@ let coreReadyPromise: Promise<CoreSession> | null = null;
 const libraryLoadState = new LibraryLoadState();
 let cachedFfmpegAvailable: boolean | null = null;
 let persisted = false;
+let isQuitting = false;
+let mainWindowHiddenToTray = false;
+let appTray: Tray | null = null;
 let shutdownFinalized = false;
 let shutdownPromise: Promise<void> | null = null;
 const coreLifecycleQueue = new CoreLifecycleQueue();
@@ -236,6 +253,9 @@ const CHROMIUM_OVERLAY_SCROLLBAR_FEATURES = [
 ].join(",");
 
 app.commandLine.appendSwitch("enable-features", CHROMIUM_OVERLAY_SCROLLBAR_FEATURES);
+if (process.platform === "win32") {
+  app.commandLine.appendSwitch("disable-direct-composition-video-overlays");
+}
 
 interface WindowState {
   width: number;
@@ -392,7 +412,24 @@ function refreshActiveLibraryNotifications(session: CoreSession): Promise<void> 
 
 async function quiesceNotificationRuntime(): Promise<void> {
   const runtime = notificationRuntime;
-  if (runtime) await runtime.detachLibrary();
+  if (!runtime) return;
+  try {
+    await withShutdownTimeout(runtime.detachLibrary(), 2_000);
+  } catch (error) {
+    desktopLogger.warn("main", "[mangoo] notification quiesce skipped during shutdown:", error);
+  }
+}
+
+function withShutdownTimeout<T>(task: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    task,
+    new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), timeoutMs);
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 async function closeNotificationRuntime(): Promise<void> {
@@ -686,6 +723,53 @@ ipcMain.handle("mangoo:shell-open-path", async (event, targetPath: string) => {
   return error.length === 0;
 });
 
+ipcMain.handle("mangoo:shell-open-external-url", async (event, rawUrl: unknown) => {
+  requireDesktopIpcAccess(event, "mangoo:shell-open-external-url");
+  const safeUrl = parseSafeExternalHttpUrl(rawUrl);
+  if (!safeUrl) return false;
+  try {
+    await shell.openExternal(safeUrl);
+    return true;
+  } catch {
+    return false;
+  }
+});
+
+ipcMain.handle("mangoo:shell-start-drag", async (event, input: unknown) => {
+  requireDesktopIpcAccess(event, "mangoo:shell-start-drag");
+  if (event.senderFrame !== event.sender.mainFrame) return false;
+  const parsed = parseFileDragRequest(input);
+  if (!parsed) return false;
+  const validPaths = await resolveExistingDragFiles(parsed.paths);
+  if (validPaths.length === 0) return false;
+
+  let icon = parsed.iconDataUrl ? nativeImage.createFromDataURL(parsed.iconDataUrl) : nativeImage.createEmpty();
+  if (!icon.isEmpty()) {
+    const size = icon.getSize();
+    if (size.width > 96 || size.height > 96) {
+      icon = icon.resize(size.width >= size.height ? { width: 96 } : { height: 96 });
+    }
+  }
+  if (icon.isEmpty()) {
+    icon = nativeImage.createFromBuffer(buildFallbackDragIconPng());
+  }
+  if (event.sender.isDestroyed()) return false;
+  try {
+    event.sender.startDrag({
+      file: validPaths[0]!,
+      files: validPaths,
+      icon
+    });
+    return true;
+  } catch (error) {
+    desktopLogger.warn("main", "startDrag failed", {
+      error: error instanceof Error ? error.message : String(error),
+      count: validPaths.length
+    });
+    return false;
+  }
+});
+
 ipcMain.handle("mangoo:clipboard-write-text", async (event, text: string) => {
   requireDesktopIpcAccess(event, "mangoo:clipboard-write-text");
   if (typeof text !== "string") {
@@ -722,6 +806,18 @@ ipcMain.handle("mangoo:shell-ready", async (event) => {
       shellReadyRevealPromise = null;
     }
   }
+});
+
+ipcMain.handle("mangoo:get-main-window-close-action", (event) => {
+  requireDesktopIpcAccess(event, "mangoo:get-main-window-close-action");
+  return windowCloseAction.action;
+});
+
+ipcMain.handle("mangoo:set-main-window-close-action", (event, action: unknown) => {
+  requireDesktopIpcAccess(event, "mangoo:set-main-window-close-action");
+  if (!isMainWindowCloseAction(action)) throw new TypeError("Expected a valid main window close action");
+  windowCloseAction.setAction(action);
+  syncApplicationTray();
 });
 
 ipcMain.handle("mangoo:get-keep-acrylic-when-inactive", (event) => {
@@ -1224,8 +1320,8 @@ async function createWindow(): Promise<void> {
     height: placement.height,
     x: bootstrapPlacement.x,
     y: bootstrapPlacement.y,
-    minWidth: 1100,
-    minHeight: 720,
+    minWidth: 560,
+    minHeight: 420,
     backgroundMaterial: "acrylic",
     transparent: false,
     backgroundColor: "#00000000",
@@ -1326,8 +1422,24 @@ async function createWindow(): Promise<void> {
       activeWindowDrag = null;
     }
   });
-  window.on("close", closeAllSecondaryWindows);
-  window.on("close", () => infiniteDesktop?.invalidate());
+  window.on("show", () => {
+    mainWindowHiddenToTray = false;
+    syncApplicationTray();
+  });
+  window.on("close", (event) => {
+    if (!isQuitting && windowCloseAction.action === "minimize-to-tray" && syncApplicationTray(true)) {
+      event.preventDefault();
+      mainWindowHiddenToTray = true;
+      infiniteDesktop?.invalidate();
+      window.hide();
+      return;
+    }
+    infiniteDesktop?.invalidate();
+    closeAllSecondaryWindows();
+    if (!isQuitting) {
+      initiateApplicationExit(window);
+    }
+  });
   const endNativePresentation = () => infiniteDesktop?.returnToCanvas();
   window.on("focus", endNativePresentation);
   window.on("move", endNativePresentation);
@@ -2335,6 +2447,7 @@ if (identity.appUserModelId) {
 const hasSingleInstanceLock = !app.isPackaged || app.requestSingleInstanceLock();
 const windowMaterial = createWindowMaterial(userDataDir());
 const { applyWindowMaterial } = windowMaterial;
+const windowCloseAction = createWindowCloseAction(userDataDir());
 declare const __MANGOO_INFINITE_DESKTOP_SHA256__: string;
 declare const __MANGOO_HOST_DRAG_SHA256__: string;
 const helperProfile = process.env.MANGOO_CORE_PROFILE === "release" ? "release" : "debug";
@@ -2407,7 +2520,8 @@ const todoNotesHost: TodoNotesHost | null = hasSingleInstanceLock
           : rendererUrlForSession(session, route),
       applyWindowMaterial,
       openMainWindow: showOrCreateMainWindow,
-      quitApplication: () => app.quit(),
+      quitApplication: () => initiateApplicationExit(),
+      onTrayContributionChanged: () => syncApplicationTray(),
       authorizeHostWindow: (event, channel) => canAccessDesktopIpc(roleForWebContents(event.sender), channel),
       extraRendererArguments: () => (isVisualHarnessEnabled() ? ["--mangoo-visual-harness=1"] : []),
       log: (level, message, data) => desktopLogger[level]("main", `[mangoo] ${message}`, data ?? "")
@@ -2423,12 +2537,114 @@ app.on("open-file", (event, filePath) => {
   imageViewerHost.handleOpenFile(filePath);
 });
 
+function destroyApplicationTray(): void {
+  if (appTray && !appTray.isDestroyed()) {
+    appTray.destroy();
+  }
+  appTray = null;
+}
+
+function buildApplicationTrayIcon(iconPath: string) {
+  const source = nativeImage.createFromPath(iconPath);
+  if (source.isEmpty()) return null;
+  const image = nativeImage.createEmpty();
+  for (const scaleFactor of [1, 2, 3]) {
+    const size = 16 * scaleFactor;
+    image.addRepresentation({
+      scaleFactor,
+      width: size,
+      height: size,
+      buffer: source.resize({ width: size, height: size, quality: "best" }).toPNG()
+    });
+  }
+  return image;
+}
+
+function syncApplicationTray(forceWanted = false): boolean {
+  if (isQuitting) {
+    destroyApplicationTray();
+    return false;
+  }
+  const todoContribution = todoNotesHost?.trayContribution() ?? null;
+  const wanted =
+    forceWanted ||
+    mainWindowHiddenToTray ||
+    windowCloseAction.action === "minimize-to-tray" ||
+    Boolean(todoContribution);
+  const iconPath = windowIconPath(app.isPackaged, process.resourcesPath);
+  if (!wanted || !iconPath) {
+    destroyApplicationTray();
+    return false;
+  }
+  if (!appTray || appTray.isDestroyed()) {
+    const icon = buildApplicationTrayIcon(iconPath);
+    if (!icon) {
+      desktopLogger.warn("main", "[mangoo] application tray icon could not be loaded", { path: iconPath });
+      return false;
+    }
+    appTray = new Tray(icon);
+    appTray.on("click", () => {
+      const contribution = todoNotesHost?.trayContribution() ?? null;
+      const shouldShowMain =
+        mainWindowHiddenToTray ||
+        windowCloseAction.action === "minimize-to-tray" ||
+        !mainWindow ||
+        mainWindow.isDestroyed() ||
+        !mainWindow.isVisible();
+      if (shouldShowMain || !contribution) {
+        void showOrCreateMainWindow();
+      } else {
+        contribution.onClick();
+      }
+    });
+    appTray.on("double-click", () => {
+      const contribution = todoNotesHost?.trayContribution() ?? null;
+      if (mainWindowHiddenToTray || windowCloseAction.action === "minimize-to-tray" || !contribution) {
+        void showOrCreateMainWindow();
+      } else {
+        contribution.onDoubleClick();
+      }
+    });
+  }
+  const template: MenuItemConstructorOptions[] = [
+    { label: "显示主窗口", click: () => void showOrCreateMainWindow() }
+  ];
+  if (todoContribution) {
+    template.push({ type: "separator" }, ...todoContribution.menuItems);
+  }
+  template.push(
+    { type: "separator" },
+    { label: "退出 Mangoo", click: () => initiateApplicationExit() }
+  );
+  appTray.setToolTip(todoContribution ? todoContribution.tooltip : "Mangoo");
+  appTray.setContextMenu(Menu.buildFromTemplate(template));
+  return true;
+}
+
+function initiateApplicationExit(closingWindow?: BrowserWindow): void {
+  if (isQuitting) return;
+  isQuitting = true;
+  mainWindowHiddenToTray = false;
+  destroyApplicationTray();
+  imageViewerHost?.dispose();
+  todoNotesHost?.dispose();
+  closeAllSecondaryWindows();
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win === closingWindow || win.isDestroyed()) continue;
+    win.destroy();
+  }
+  app.quit();
+}
+
 async function showOrCreateMainWindow(): Promise<void> {
   const window = mainWindow;
   if (window && !window.isDestroyed()) {
+    mainWindowHiddenToTray = false;
     if (window.isMinimized()) window.restore();
     window.show();
+    applyWindowMaterial(window);
     window.focus();
+    syncApplicationTray();
     return;
   }
   await createWindow();
@@ -2455,6 +2671,7 @@ ipcMain.handle("mangoo:plugins-changed", async (event) => {
   }
   await imageViewerHost?.refresh();
   await todoNotesHost?.refresh();
+  syncApplicationTray();
   return true;
 });
 
@@ -2473,6 +2690,7 @@ if (hasSingleInstanceLock) app
     // any standalone image viewer; every other launch opens the Library.
     const viewerLaunch = imageViewerHost ? await imageViewerHost.start() : { openedViewer: false };
     await todoNotesHost?.start();
+    syncApplicationTray();
     // A login-item launch stays in the tray when the TODO plugin keeps one.
     const backgroundOnly = launchedInBackground && Boolean(todoNotesHost?.keepsAppAlive());
     if (!viewerLaunch.openedViewer && !backgroundOnly) await createWindow();
@@ -2724,8 +2942,12 @@ async function maybeAutoAddRoot(session: CoreSession): Promise<void> {
 }
 
 app.on("window-all-closed", () => {
-  // The TODO notes tray icon keeps Mangoo running without windows.
-  if (todoNotesHost?.keepsAppAlive()) return;
+  if (isQuitting) {
+    app.quit();
+    return;
+  }
+  // Keep Mangoo running headless only when hidden to tray or started as a background login item.
+  if (mainWindowHiddenToTray || (launchedInBackground && todoNotesHost?.keepsAppAlive())) return;
   if (process.platform !== "darwin") {
     app.quit();
   }
@@ -2738,6 +2960,9 @@ app.on("activate", () => {
 });
 
 app.on("before-quit", (event) => {
+  isQuitting = true;
+  mainWindowHiddenToTray = false;
+  destroyApplicationTray();
   oauthReturnFocusEntitlements.clear();
   imageViewerHost?.dispose();
   todoNotesHost?.dispose();
@@ -2754,8 +2979,10 @@ app.on("before-quit", (event) => {
     }
     void (async () => {
       try {
-        await infiniteDesktop?.close();
-        await persistWindowState();
+        if (infiniteDesktop) {
+          await withShutdownTimeout(infiniteDesktop.close(), 2_500);
+        }
+        await withShutdownTimeout(persistWindowState(), 2_500);
       } catch (error) {
         desktopLogger.warn("main", "[mangoo] window state persistence failed during shutdown:", error);
       } finally {

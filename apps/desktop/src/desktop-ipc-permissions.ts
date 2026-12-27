@@ -30,14 +30,26 @@ const COMMON_WINDOW_CHANNELS = new Set([
   "mangoo:window-drag-move",
   "mangoo:window-end-drag"
 ]);
-const MAIN_ONLY_CHANNELS = new Set(["mangoo:shell-ready", "mangoo:choose-catalog", "mangoo:web-preview", "mangoo:web-preview-cover"]);
-const SETTINGS_ONLY_CHANNELS = new Set(["mangoo:get-keep-acrylic-when-inactive", "mangoo:set-keep-acrylic-when-inactive"]);
+const MAIN_ONLY_CHANNELS = new Set([
+  "mangoo:shell-ready",
+  "mangoo:choose-catalog",
+  "mangoo:web-preview",
+  "mangoo:web-preview-cover",
+  "mangoo:shell-start-drag"
+]);
+const SETTINGS_ONLY_CHANNELS = new Set([
+  "mangoo:get-keep-acrylic-when-inactive",
+  "mangoo:set-keep-acrylic-when-inactive",
+  "mangoo:get-main-window-close-action",
+  "mangoo:set-main-window-close-action"
+]);
 const LIBRARY_MANAGEMENT_CHANNELS = new Set(["mangoo:resolve-library-creation-paths", "mangoo:library-context-settled"]);
 const PRIVILEGED_CHANNELS = new Set([
   "mangoo:pick-folder",
   "mangoo:diagnostics",
   "mangoo:shell-reveal-path",
   "mangoo:shell-open-path",
+  "mangoo:shell-open-external-url",
   "mangoo:open-plugin-external-link",
   "mangoo:request-oauth-return-focus",
   "mangoo:clipboard-write-text",
@@ -84,4 +96,28 @@ export function assertDesktopIpcAccess(
   if (!canAccessDesktopIpc(role, channel)) {
     throw new Error(`Desktop IPC access denied for ${role ?? "unknown"}: ${channel}`);
   }
+}
+
+const MAX_EXTERNAL_HTTP_URL_LENGTH = 8192;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+
+export function parseSafeExternalHttpUrl(input: unknown): string | null {
+  if (typeof input !== "string") return null;
+  const trimmed = input.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_EXTERNAL_HTTP_URL_LENGTH ||
+    CONTROL_CHAR_PATTERN.test(trimmed)
+  ) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (parsed.hostname.length === 0) return null;
+  return parsed.toString();
 }

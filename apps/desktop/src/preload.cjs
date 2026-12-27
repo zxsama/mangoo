@@ -172,6 +172,7 @@ const commonWindowBridge = {
   windowRole,
   notifySecondaryWindowReady: (role) =>
     ipcRenderer.invoke("mangoo:secondary-window-ready", role),
+  onNonClientPointerDown: (cb) => subscribe("mangoo:window-nc-pointer-down", () => cb()),
   windowControls
 };
 // Built-in image viewer plugin (com.mangoo.image-viewer). Channel names mirror
@@ -309,6 +310,10 @@ const fullBridge = {
   diagnostics: () => ipcRenderer.invoke("mangoo:diagnostics"),
   openSettingsWindow: () => ipcRenderer.invoke("mangoo:open-settings-window"),
   closeSettingsWindow: () => ipcRenderer.invoke("mangoo:close-settings-window"),
+  ...(windowRole === "settings" ? {
+    getMainWindowCloseAction: () => ipcRenderer.invoke("mangoo:get-main-window-close-action"),
+    setMainWindowCloseAction: (action) => ipcRenderer.invoke("mangoo:set-main-window-close-action", action)
+  } : {}),
   ...(windowRole === "settings" && process.platform === "win32" ? {
     getKeepAcrylicWhenInactive: () => ipcRenderer.invoke("mangoo:get-keep-acrylic-when-inactive"),
     setKeepAcrylicWhenInactive: (enabled) => ipcRenderer.invoke("mangoo:set-keep-acrylic-when-inactive", enabled)
@@ -321,6 +326,10 @@ const fullBridge = {
   shell: {
     revealPath: (path) => ipcRenderer.invoke("mangoo:shell-reveal-path", path),
     openPath: (path) => ipcRenderer.invoke("mangoo:shell-open-path", path),
+    openExternalUrl: (url) => ipcRenderer.invoke("mangoo:shell-open-external-url", url),
+    ...(windowRole === "main" ? {
+      startFileDrag: (request) => ipcRenderer.invoke("mangoo:shell-start-drag", request)
+    } : {}),
     openPluginExternalLink: (request) =>
       ipcRenderer.invoke("mangoo:open-plugin-external-link", request),
     requestOAuthReturnFocus: () =>
