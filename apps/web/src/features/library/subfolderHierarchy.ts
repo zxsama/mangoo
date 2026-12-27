@@ -3,6 +3,7 @@ import type { FolderRecord } from "@mangoo/core-client";
 export type SubfolderSiblingPosition = "single" | "first" | "middle" | "last";
 
 export interface VisibleSubfolderEntry {
+  ancestorGroupPositions: SubfolderSiblingPosition[];
   depth: number;
   folder: FolderRecord;
   inheritedGroupPosition: SubfolderSiblingPosition | null;
@@ -38,6 +39,7 @@ export function buildVisibleSubfolderEntries({
       }
       visited.add(folder.id);
       entries.push({
+        ancestorGroupPositions: [],
         depth,
         folder,
         inheritedGroupPosition: null,
@@ -53,33 +55,48 @@ export function buildVisibleSubfolderEntries({
   };
 
   appendChildren(parentFolderId, 0);
-  assignInheritedGroupPositions(entries);
+  assignAncestorGroupPositions(entries);
   return entries;
 }
 
-function assignInheritedGroupPositions(entries: VisibleSubfolderEntry[]) {
-  let runStart = -1;
-  const flushRun = (exclusiveEnd: number) => {
-    if (runStart < 0) {
-      return;
+function assignAncestorGroupPositions(entries: VisibleSubfolderEntry[]) {
+  let maxDepth = 0;
+  for (const entry of entries) {
+    if (entry.depth > maxDepth) {
+      maxDepth = entry.depth;
     }
-    const count = exclusiveEnd - runStart;
-    for (let index = runStart; index < exclusiveEnd; index += 1) {
-      entries[index].inheritedGroupPosition = resolveSiblingPosition(index - runStart, count);
-    }
-    runStart = -1;
-  };
+    entry.ancestorGroupPositions = entry.depth > 0 ? new Array<SubfolderSiblingPosition>(entry.depth) : [];
+    entry.inheritedGroupPosition = null;
+  }
 
-  entries.forEach((entry, index) => {
-    if (entry.depth === 0) {
-      flushRun(index);
-      return;
-    }
-    if (runStart < 0) {
-      runStart = index;
-    }
-  });
-  flushRun(entries.length);
+  for (let level = 1; level <= maxDepth; level += 1) {
+    let runStart = -1;
+    const flushRun = (exclusiveEnd: number) => {
+      if (runStart < 0) {
+        return;
+      }
+      const count = exclusiveEnd - runStart;
+      for (let index = runStart; index < exclusiveEnd; index += 1) {
+        const position = resolveSiblingPosition(index - runStart, count);
+        entries[index].ancestorGroupPositions[level - 1] = position;
+        if (level === 1) {
+          entries[index].inheritedGroupPosition = position;
+        }
+      }
+      runStart = -1;
+    };
+
+    entries.forEach((entry, index) => {
+      if (entry.depth < level) {
+        flushRun(index);
+        return;
+      }
+      if (runStart < 0) {
+        runStart = index;
+      }
+    });
+    flushRun(entries.length);
+  }
 }
 
 function resolveSiblingPosition(index: number, count: number): SubfolderSiblingPosition {

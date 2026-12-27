@@ -8,6 +8,7 @@ import type {
 export interface MediaGridLocateRequest {
   requestId: string;
   mediaId: number;
+  animated?: boolean;
 }
 
 export interface JustifiedMediaLocateTarget {

@@ -33,6 +33,21 @@ export { materialIconBounds, materialIconColor, resolveMaterialIcon } from "../f
 export * as icons from "../design/icons";
 export type { AppIcon } from "../design/icons";
 export {
+  AnimationFramesGlyph,
+  DirectionLtrGlyph,
+  DirectionRtlGlyph,
+  FitWindowGlyph,
+  ReadingDoubleGlyph,
+  ReadingMangaGlyph,
+  ReadingSingleGlyph,
+  SortAscGlyph,
+  SortDescGlyph,
+  StepFrameNextGlyph,
+  StepFramePrevGlyph,
+  VideoLoopOffGlyph,
+  VideoLoopOnGlyph
+} from "../design/layoutModeGlyphs";
+export {
   AnchoredOverlay,
   ModalSurface,
   OverlayDialogActions,
@@ -44,6 +59,8 @@ export {
   OverlayMenuList,
   OverlayMenuSearchField,
   OverlayProvider,
+  OverlaySurface,
+  useOptionalOverlayPassiveBlur,
   useOverlayStack,
   pointOverlayAnchor
 } from "../design/overlays";
@@ -60,6 +77,53 @@ export {
   decodeBlobOnMainThread,
   type DecodeTransport
 } from "../features/preview/previewBitmapSource";
+export { DampedMotionAxis, normalizeWheelDelta } from "../core/dampedMotion";
+export {
+  CHANNEL_MATRICES,
+  DEFAULT_PREVIEW_CHANNEL,
+  DEFAULT_PREVIEW_RENDER_FILTER,
+  PREVIEW_CHANNEL_COMPONENTS,
+  PREVIEW_RENDER_FILTERS,
+  channelFilterId,
+  imageRenderingForFilter,
+  isGpuResampledFilter,
+  isPreviewChannel,
+  previewChannelMask,
+  resolveGpuResampledBackingSize,
+  soloPreviewChannelComponent,
+  togglePreviewChannelComponent,
+  type PreviewChannel,
+  type PreviewChannelComponent,
+  type PreviewChannelMask,
+  type PreviewRenderFilter
+} from "../features/preview/previewRenderSettings";
+export {
+  resampleBitmapToCanvas,
+  type GpuResampleFilter
+} from "../features/preview/previewImageResampler";
+export {
+  DEFAULT_DOUBLE_PAGE_COVER_SOLO,
+  DEFAULT_DOUBLE_PAGE_DIRECTION,
+  DEFAULT_PREVIEW_READING_MODE,
+  DOUBLE_PAGE_DIRECTIONS,
+  MAX_MANGA_DOM_SCROLL_HEIGHT,
+  PREVIEW_READING_MODES,
+  WIDE_SPREAD_ASPECT_THRESHOLD,
+  computeDoublePageSpreadLayout,
+  isDoublePageDirection,
+  isPreviewReadingMode,
+  type DoublePageDirection,
+  type DoublePageLayoutInputPage,
+  type DoublePageSpreadLayout,
+  type PreviewReadingMode
+} from "../features/preview/previewReadingMode";
+export {
+  commitScrubberPreviewFrame,
+  createInitialScrubberPreviewStageState,
+  stepScrubberVisualFraction,
+  type ScrubberPreviewFrameBase,
+  type ScrubberPreviewStageState
+} from "../features/preview/previewScrubber";
 
 /**
  * The Library preview's off-main-thread decoder (`createImageBitmap` in a

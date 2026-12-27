@@ -17,19 +17,36 @@ export interface LibraryGridPreferences {
   folderEdgeShadowAlpha: number;
 }
 
+export const GRID_LABEL_DESCENDER_BUFFER_PX = 2;
+export const GRID_ROW_GAP_EXTRA_PX = 4;
+
 export const DEFAULT_LIBRARY_GRID_PREFERENCES: LibraryGridPreferences = {
-  tileGap: 7,
-  labelLineHeight: 15,
-  labelGap: 4,
+  tileGap: 10,
+  labelLineHeight: 16,
+  labelGap: 5,
   folderEdgeShadowAlpha: 25
 };
 
 export const LIBRARY_GRID_PREFERENCE_LIMITS = {
-  tileGap: { min: 4, max: 20, step: 1 },
-  labelLineHeight: { min: 12, max: 26, step: 1 },
-  labelGap: { min: 0, max: 16, step: 1 },
+  tileGap: { min: 6, max: 24, step: 1 },
+  labelLineHeight: { min: 16, max: 26, step: 1 },
+  labelGap: { min: 3, max: 16, step: 1 },
   folderEdgeShadowAlpha: { min: 0, max: 75, step: 1 }
 } as const;
+
+export function resolveGridRowGap(tileGap: number): number {
+  return Math.max(0, tileGap) + GRID_ROW_GAP_EXTRA_PX;
+}
+
+export function computeGridLabelBlockHeight(
+  preferences: Pick<LibraryGridPreferences, "labelGap" | "labelLineHeight">
+): number {
+  return (
+    preferences.labelGap +
+    preferences.labelLineHeight * 2 +
+    GRID_LABEL_DESCENDER_BUFFER_PX
+  );
+}
 
 export function readStoredLibraryGridPreferences(): LibraryGridPreferences {
   try {

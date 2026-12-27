@@ -3,6 +3,11 @@ export interface PreviewTitlePosition {
   total: number;
 }
 
+export interface DoublePageTitleEntry {
+  name: string;
+  pageNumber: number;
+}
+
 interface MediaPositionItem {
   id: number;
 }
@@ -15,6 +20,29 @@ export function formatPreviewTitle(
     return selectedName;
   }
   return `${selectedName} [${position.current}/${Math.max(position.current, position.total)}]`;
+}
+
+export function formatDoublePagePreviewTitle(
+  visualPages: readonly DoublePageTitleEntry[],
+  total: number
+): string {
+  if (visualPages.length === 0) {
+    return "";
+  }
+  if (visualPages.length === 1) {
+    return formatPreviewTitle(visualPages[0].name, {
+      current: visualPages[0].pageNumber,
+      total
+    });
+  }
+  const names = visualPages.map((entry) => entry.name).join(" | ");
+  const minPage = Math.min(...visualPages.map((entry) => entry.pageNumber));
+  const maxPage = Math.max(...visualPages.map((entry) => entry.pageNumber));
+  const safeTotal = Math.max(maxPage, normalizeCount(total));
+  if (!isValidPosition(minPage) || !isValidPosition(safeTotal)) {
+    return names;
+  }
+  return `${names} [${minPage}–${maxPage}/${safeTotal}]`;
 }
 
 export function resolvePreviewTitlePosition<T extends MediaPositionItem>({
@@ -32,14 +60,21 @@ export function resolvePreviewTitlePosition<T extends MediaPositionItem>({
     return null;
   }
 
+  let matchedSlotIndex: number | null = null;
   for (const [slotIndex, item] of mediaSlots) {
     if (item.id === selectedMediaId && Number.isFinite(slotIndex) && slotIndex >= 0) {
-      const current = Math.trunc(slotIndex) + 1;
-      return {
-        current,
-        total: resolvePreviewTotal(mediaTotalCount, mediaSlots.size, media.length, current)
-      };
+      const normalized = Math.trunc(slotIndex);
+      if (matchedSlotIndex === null || normalized < matchedSlotIndex) {
+        matchedSlotIndex = normalized;
+      }
     }
+  }
+  if (matchedSlotIndex !== null) {
+    const current = matchedSlotIndex + 1;
+    return {
+      current,
+      total: resolvePreviewTotal(mediaTotalCount, mediaSlots.size, media.length, current)
+    };
   }
 
   const loadedIndex = media.findIndex((item) => item.id === selectedMediaId);

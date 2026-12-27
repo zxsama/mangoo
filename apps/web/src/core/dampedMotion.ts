@@ -1,78 +1,107 @@
 export interface DampedMotionAxisOptions {
+  /**
+   * Time one wheel impulse takes to settle. Finite on purpose: an exponential
+   * decay keeps a sub-pixel crawl alive for half a second and reads as a stall.
+   */
+  durationMs?: number;
   acceleration?: number;
   accelerationDelta?: number;
-  friction?: number;
-  maxStep?: number;
-  stopThreshold?: number;
+  maxVelocity?: number;
 }
 
-const DEFAULT_FRICTION = 0.84;
+const DEFAULT_DURATION_MS = 220;
 const DEFAULT_ACCELERATION = 0;
 const DEFAULT_ACCELERATION_DELTA = 480;
-const DEFAULT_MAX_STEP = 900;
-const DEFAULT_STOP_THRESHOLD = 0.1;
+const DEFAULT_MAX_VELOCITY = 12_000;
 const REFERENCE_FRAME_MS = 1000 / 60;
-const MAX_FRAME_UNITS = 4;
+const MAX_FRAME_MS = 100;
 
+interface MotionImpulse {
+  distance: number;
+  startMs: number;
+}
+
+/**
+ * Finite-time, frame-rate independent motion axis.
+ *
+ * Every wheel delta becomes one impulse that travels its full distance along
+ * an ease-out curve and then stops. Impulses superpose, so a new wheel tick
+ * arriving mid-flight accelerates the motion instead of restarting it, while
+ * the tail still ends crisply at `start + durationMs` instead of crawling.
+ */
 export class DampedMotionAxis {
   private acceleration: number;
   private accelerationDelta: number;
-  private friction: number;
-  private inputGain: number;
-  private maxStep: number;
-  private stopThreshold: number;
-  private velocity = 0;
+  private durationMs: number;
+  private maxVelocity: number;
+  private clockMs = 0;
+  private impulses: MotionImpulse[] = [];
 
   constructor(options: DampedMotionAxisOptions = {}) {
     this.acceleration = Math.max(0, options.acceleration ?? DEFAULT_ACCELERATION);
     this.accelerationDelta = Math.max(1, options.accelerationDelta ?? DEFAULT_ACCELERATION_DELTA);
-    this.friction = clamp(options.friction ?? DEFAULT_FRICTION, 0.01, 0.98);
-    this.inputGain = 1 - this.friction;
-    this.maxStep = Math.max(1, options.maxStep ?? DEFAULT_MAX_STEP);
-    this.stopThreshold = Math.max(0.001, options.stopThreshold ?? DEFAULT_STOP_THRESHOLD);
+    this.durationMs = Math.max(1, options.durationMs ?? DEFAULT_DURATION_MS);
+    this.maxVelocity = Math.max(1, options.maxVelocity ?? DEFAULT_MAX_VELOCITY);
   }
 
   get active(): boolean {
-    return Math.abs(this.velocity) >= this.stopThreshold;
+    return this.impulses.length > 0;
   }
 
   push(delta: number): void {
     if (!Number.isFinite(delta) || delta === 0) {
       return;
     }
-    const inputGain = this.acceleratedInputGain(delta);
-    this.velocity = clamp(
-      this.velocity + delta * inputGain,
-      -this.maxStep,
-      this.maxStep
+    const distance = clamp(
+      delta * this.acceleratedGain(delta),
+      -this.maxDistance(),
+      this.maxDistance()
     );
+    this.impulses.push({ distance, startMs: this.clockMs });
   }
 
   step(elapsedMs = REFERENCE_FRAME_MS): number {
-    if (!this.active) {
-      this.velocity = 0;
+    if (this.impulses.length === 0) {
       return 0;
     }
-    const frameUnits = normalizeFrameUnits(elapsedMs);
-    const decay = Math.pow(this.friction, frameUnits);
-    const output = this.velocity * ((1 - decay) / (1 - this.friction));
-    this.velocity *= decay;
-    if (Math.abs(this.velocity) < this.stopThreshold) {
-      this.velocity = 0;
+    const deltaMs = normalizeStepMs(elapsedMs);
+    const before = this.clockMs;
+    const after = this.clockMs + deltaMs;
+    this.clockMs = after;
+    let output = 0;
+    const remaining: MotionImpulse[] = [];
+    for (const impulse of this.impulses) {
+      const beforePosition = easeOutCubic(progress(impulse.startMs, before, this.durationMs));
+      const endMs = impulse.startMs + this.durationMs;
+      if (after >= endMs) {
+        // Finish the remainder up to the exact end of the curve so the whole
+        // impulse distance is delivered, then drop it.
+        output += impulse.distance * (1 - beforePosition);
+      } else {
+        const afterPosition = easeOutCubic(progress(impulse.startMs, after, this.durationMs));
+        output += impulse.distance * (afterPosition - beforePosition);
+        remaining.push(impulse);
+      }
     }
+    this.impulses = remaining;
     return output;
   }
 
   stop(): void {
-    this.velocity = 0;
+    this.impulses = [];
   }
 
-  private acceleratedInputGain(delta: number): number {
+  private acceleratedGain(delta: number): number {
     if (this.acceleration <= 0) {
-      return this.inputGain;
+      return 1;
     }
     const intensity = clamp(Math.abs(delta) / this.accelerationDelta, 0, 1);
-    return this.inputGain * (1 + this.acceleration * intensity);
+    return 1 + this.acceleration * intensity;
+  }
+
+  private maxDistance(): number {
+    // Peak velocity of the ease-out curve is 3 * distance / duration.
+    return this.maxVelocity * this.durationMs / 3000;
   }
 }
 
@@ -94,13 +123,21 @@ export function normalizeWheelDelta(
   return delta;
 }
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
+function normalizeStepMs(elapsedMs: number): number {
+  return Number.isFinite(elapsedMs) && elapsedMs > 0
+    ? Math.min(elapsedMs, MAX_FRAME_MS)
+    : REFERENCE_FRAME_MS;
 }
 
-function normalizeFrameUnits(elapsedMs: number): number {
-  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) {
-    return 1;
-  }
-  return clamp(elapsedMs / REFERENCE_FRAME_MS, 0.25, MAX_FRAME_UNITS);
+function easeOutCubic(progressValue: number): number {
+  const inverse = 1 - progressValue;
+  return 1 - inverse * inverse * inverse;
+}
+
+function progress(startMs: number, nowMs: number, durationMs: number): number {
+  return clamp((nowMs - startMs) / durationMs, 0, 1);
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
 }

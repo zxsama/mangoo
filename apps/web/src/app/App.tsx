@@ -3,20 +3,18 @@ import {
   ArrowDownUp,
   Copy,
   ExternalLink,
-  Eye,
   FolderInput,
   FolderOpen,
-  Heart,
-  Link,
   Palette,
   Pencil,
   RotateCcw,
   RefreshCw,
-  Search,
+  Translate,
   Trash2
 } from "../design/icons";
 import { Image as ImageIcon } from "../design/icons";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { CoreApiError } from "@mangoo/core-client";
 import type { FolderRecord, MediaRecord, RootRecord } from "@mangoo/core-client";
 import type { MediaFocusCommand, NotificationWindowIntent } from "@mangoo/notification-contract";
 import { AppShell } from "../app-shell/AppShell";
@@ -56,7 +54,8 @@ import { useLibraryData, type LibraryState } from "../core/useLibraryData";
 import { LiquidGlassLayer, useInterfaceStyle } from "../design/liquid-glass";
 import { useOverlayStack, type OverlayRootId } from "../design/overlays";
 import { type ContextMenuItem } from "../features/file-ops/ContextMenu";
-import { WebLinkDialog, type WebLinkTarget } from "../features/file-ops/WebLinkDialog";
+import { type InlineRenameSession } from "../features/file-ops/InlineRenameInput";
+import { LibraryDragProvider } from "../features/file-ops/LibraryDragProvider";
 import {
   useFileOpsController,
   type FileOpsController
@@ -70,6 +69,10 @@ import {
   type LibrarySidebarLocateRequest
 } from "../features/library/LibrarySidebar";
 import { LibrarySwitcher, RootRemovalDialog } from "../features/library/LibrarySwitcher";
+import {
+  QuickSearchDialog,
+  type QuickSearchFolderCandidate
+} from "../features/library/QuickSearchDialog";
 import { usePluginContributionViews, usePluginViewLauncher } from "../features/plugins/PluginContributionsSlot";
 import { useHostCapability } from "../features/plugins/hostPlugins";
 import { HostWorkspaceStage, useHostWorkspaces } from "../features/plugins/hostWorkspaces";
@@ -77,11 +80,17 @@ import { broadcastPluginChange } from "../features/plugins/pluginQuerySync";
 import { openInImageViewer } from "../core/desktop";
 import {
   LibraryCenterPane,
-  LibraryInspectorPane
+  LibraryInspectorPane,
+  type RecursiveSubfolderCommand
 } from "../features/library/LibraryView";
+import type { MediaGridFolderEnterTransition } from "../features/media-grid/MediaGrid";
 import {
+  DEFAULT_FOLDER_COVER_STACKED,
+  DEFAULT_FOLDER_LAYOUT_MODE,
   DEFAULT_LIBRARY_LAYOUT_MODE,
+  isFolderLayoutMode,
   isLibraryLayoutMode,
+  type FolderLayoutMode,
   type LibraryLayoutMode
 } from "../features/media-grid/layoutMode";
 import {
@@ -96,14 +105,18 @@ import {
   storePreviewPreferences,
   type PreviewPreferences
 } from "../features/preview/previewPreferences";
-import { subscribePreference } from "../core/preferenceSync";
+import { broadcastPreference, subscribePreference } from "../core/preferenceSync";
 import { emitRendererStartupLog } from "../core/notificationReporting";
 import { runCoordinatedMediaFocusSwitch } from "../core/mediaFocusLocateWorkflow";
 import {
   beginFileOperationOverlay,
   useShortcuts
 } from "../features/shortcuts/useShortcuts";
-import { formatPreviewTitle, resolvePreviewTitlePosition } from "./previewTitle";
+import {
+  formatDoublePagePreviewTitle,
+  formatPreviewTitle,
+  resolvePreviewTitlePosition
+} from "./previewTitle";
 import { buildPreviewPrefetchWindow } from "./previewPrefetchWindow";
 import {
   previewLandingWindow,
@@ -112,7 +125,36 @@ import {
   resolvePreviewMediaWindow
 } from "./previewMediaWindow";
 import { canNavigatePreview, canStartPreviewNavigation } from "./previewNavigationGate";
-import { PreviewRenderMenu } from "../features/preview/PreviewRenderMenu";
+import {
+  capturePreviewEnterSnapshot,
+  startPreviewEnterExpandAnimation
+} from "../features/preview/previewEnterAnimation";
+import {
+  capturePreviewExitSnapshot,
+  startPreviewExitShrinkAnimation
+} from "../features/preview/previewExitAnimation";
+import {
+  PreviewRenderMenu,
+  type PreviewImageProcessingControls
+} from "../features/preview/PreviewRenderMenu";
+import {
+  canSaveTransformedImageFile,
+  flipPreviewImageHorizontal,
+  flipPreviewImageVertical,
+  IDENTITY_PREVIEW_IMAGE_TRANSFORM,
+  isPreviewImageTransformIdentity,
+  rotatePreviewImageLeft,
+  rotatePreviewImageRight,
+  type PreviewImageTransform
+} from "../features/preview/previewImageTransform";
+import {
+  resolveDoublePageSpread,
+  stepDoublePageIndex
+} from "../features/preview/previewReadingMode";
+import {
+  MangaTranslatorToolbarMenu,
+  useMangaTranslatorPreview
+} from "@mangoo/plugin-manga-translator/web";
 import {
   channelFilterId,
   imageRenderingForFilter
@@ -137,6 +179,9 @@ const DEFAULT_PREVIEW_VIEW_STATE: PreviewViewState = {
   scale: 1
 };
 const LIBRARY_LAYOUT_STORAGE_KEY = "mangoo.library.layout-mode";
+const LIBRARY_FOLDER_LAYOUT_STORAGE_KEY = "mangoo.library.folder-layout-mode";
+const LIBRARY_FOLDER_COVER_STACKED_STORAGE_KEY = "mangoo.library.folder-cover-stacked";
+const PREVIEW_EXIT_LOCATE_REQUEST_PREFIX = "preview-exit-locate-";
 
 const NotebookWorkspace = lazy(() => import("@mangoo/plugin-notebook/web").then((module) => ({ default: module.NotebookWorkspace })));
 
@@ -146,6 +191,7 @@ export function App() {
   // Host-engine image viewer: Library images can open in its standalone window.
   const imageViewerAvailable = useHostCapability("image-viewer.v1");
   const notebookEnabled = useHostCapability("notebook.v1");
+  const mangaTranslatorAvailable = useHostCapability("manga-translator.v1");
   const workspaces = useHostWorkspaces();
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const workspace = workspaces.find(item => item.id === workspaceId);
@@ -177,7 +223,17 @@ export function App() {
     onToggleNotifications
   } = useShellNotificationOverlay();
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [activePreviewVideoElement, setActivePreviewVideoElement] = useState<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    if (!previewOpen) {
+      setActivePreviewVideoElement(null);
+    }
+  }, [previewOpen]);
+  const [scrubberDragging, setScrubberDragging] = useState(false);
   const [previewDisplayedMediaId, setPreviewDisplayedMediaId] = useState<number | null>(null);
+  const [measuredDimensionsByMediaId, setMeasuredDimensionsByMediaId] = useState<
+    Record<number, { width: number; height: number }>
+  >({});
   // The media whose pixels are actually on screen. Written on EVERY paint —
   // including PreviewCanvas's error path, so a media that fails to decode
   // releases the navigation gate instead of trapping it forever.
@@ -193,12 +249,46 @@ export function App() {
   const [locateRequest, setLocateRequest] =
     useState<LibrarySidebarLocateRequest | undefined>(undefined);
   const locateRequestIdRef = useRef(0);
+  const [folderEnterTransition, setFolderEnterTransition] =
+    useState<MediaGridFolderEnterTransition | null>(null);
+  const folderEnterTransitionSeqRef = useRef(0);
+  const [previewImageTransform, setPreviewImageTransform] = useState<PreviewImageTransform>(
+    IDENTITY_PREVIEW_IMAGE_TRANSFORM
+  );
+  const [previewImageSaving, setPreviewImageSaving] = useState(false);
+  const [previewImageError, setPreviewImageError] = useState<string | null>(null);
+  const [suppressPreviewTransformAnimation, setSuppressPreviewTransformAnimation] = useState(false);
+  const pendingImageSaveCommitRef = useRef<{
+    mediaId: number;
+    targetContentVersion: string | null;
+    fallbackTimer: number | null;
+  } | null>(null);
+  const recursiveSubfolderSeqRef = useRef(0);
+  const [recursiveSubfolderCommand, setRecursiveSubfolderCommand] =
+    useState<RecursiveSubfolderCommand | null>(null);
+  const handleRecursiveSubfolderExpand = useCallback(
+    (folderId: number, action: "expand" | "collapse") => {
+      recursiveSubfolderSeqRef.current += 1;
+      setRecursiveSubfolderCommand({
+        folderId,
+        action,
+        requestId: recursiveSubfolderSeqRef.current
+      });
+    },
+    []
+  );
   const [previewViewState, setPreviewViewState] =
     useState<PreviewViewState>(DEFAULT_PREVIEW_VIEW_STATE);
   const [previewViewCommands, setPreviewViewCommands] =
     useState<PreviewViewCommands | null>(null);
   const [layoutMode, setLayoutMode] = useState<LibraryLayoutMode>(() =>
     readStoredLibraryLayoutMode()
+  );
+  const [folderLayoutMode, setFolderLayoutMode] = useState<FolderLayoutMode>(() =>
+    readStoredFolderLayoutMode()
+  );
+  const [folderCoverStacked, setFolderCoverStacked] = useState<boolean>(() =>
+    readStoredFolderCoverStacked()
   );
   const [gridPreferences, setGridPreferences] = useState<LibraryGridPreferences>(() =>
     readStoredLibraryGridPreferences()
@@ -219,19 +309,12 @@ export function App() {
   const [librarySwitcherAutoFocus, setLibrarySwitcherAutoFocus] = useState(false);
   const { activeContextRevision, activeLibraryKind, activeLibraryId, activeLibraryName, activeLibraryIcon, activeLibraryColor } = useActiveLibraryIdentity(libraryPhase, notebookEnabled);
   const [removalRoot, setRemovalRoot] = useState<RootRecord | null>(null);
-  const [webLinkTarget, setWebLinkTarget] = useState<WebLinkTarget | null>(null);
   const [removalBusy, setRemovalBusy] = useState(false);
   const removalPendingRef = useRef(false);
-  const [folderAppearance, setFolderAppearance] = useState<{
-    kind: "folder" | "root"; folder: Pick<FolderRecord, "id" | "name" | "icon" | "color">; x: number; y: number; apply: LibraryState["updateFolderAppearance"];
-  } | null>(null);
-  const folderAppearanceFocusRef = useRef<HTMLElement | null>(null);
-  useEffect(() => { setFolderAppearance(null); setRemovalRoot(null); setWebLinkTarget(null); }, [activeLibraryId]);
+  useEffect(() => { setRemovalRoot(null); setMeasuredDimensionsByMediaId({}); }, [activeLibraryId]);
   useEffect(() => {
     if (libraryPhase === "starting-core" || libraryPhase === "opening-library") {
-      setFolderAppearance(null);
       setRemovalRoot(null);
-      setWebLinkTarget(null);
     }
   }, [libraryPhase]);
   const [pendingMediaFocus, setPendingMediaFocus] = useState<MediaFocusCommand | null>(null);
@@ -243,6 +326,18 @@ export function App() {
   const [mediaGridLocateRequest, setMediaGridLocateRequest] =
     useState<MediaGridLocateRequest | null>(null);
   const mediaGridLocateRequestRef = useRef<MediaGridLocateRequest | null>(null);
+  const previewExitLocateSeqRef = useRef(0);
+  const previewEnterAnimationCleanupRef = useRef<(() => void) | null>(null);
+  const previewExitAnimationCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(
+    () => () => {
+      previewEnterAnimationCleanupRef.current?.();
+      previewEnterAnimationCleanupRef.current = null;
+      previewExitAnimationCleanupRef.current?.();
+      previewExitAnimationCleanupRef.current = null;
+    },
+    []
+  );
   const mediaFocusSwitchKeyRef = useRef<string | null>(null);
   const mediaFocusLocateKeyRef = useRef<string | null>(null);
   const library = useLibraryData({
@@ -294,21 +389,83 @@ export function App() {
   // "124/220". MediaGrid already bounds this way (`Math.max(items.length,
   // totalCount)`); the preview did not, and nothing asked for the next window.
   const previewItemCount = library.mediaTotalCount;
-  const canPreviewPrevious = canNavigatePreview({
-    previewOpen,
-    selectedMediaIndex,
-    itemCount: previewItemCount,
-    direction: "previous"
-  });
-  const canPreviewNext = canNavigatePreview({
-    previewOpen,
-    selectedMediaIndex,
-    itemCount: previewItemCount,
-    direction: "next"
-  });
+  const isDoublePageActive =
+    previewOpen &&
+    previewPreferences.previewReadingMode === "double-page" &&
+    (library.selectedMedia?.kind === "image" || library.selectedMedia?.kind === "video") &&
+    !documentKind(library.selectedMedia);
+  const doublePageInspectorPages = useMemo(() => {
+    if (!isDoublePageActive || selectedMediaIndex < 0) {
+      return undefined;
+    }
+    const spread = resolveDoublePageSpread({
+      slots: library.mediaSlots,
+      totalCount: previewItemCount,
+      selectedIndex: selectedMediaIndex,
+      coverSolo: previewPreferences.previewDoublePageCoverSolo,
+      direction: previewPreferences.previewDoublePageDirection
+    });
+    if (spread.visualOrderIndices.length < 2) {
+      return undefined;
+    }
+    const entries: Array<{
+      media: MediaRecord;
+      pageNumber: number;
+      side: "left" | "right";
+    }> = [];
+    for (let pos = 0; pos < spread.visualOrderIndices.length; pos += 1) {
+      const slotIndex = spread.visualOrderIndices[pos];
+      const item = library.mediaSlots.get(slotIndex);
+      if (item) {
+        entries.push({
+          media: item,
+          pageNumber: slotIndex + 1,
+          side: pos === 0 ? "left" : "right"
+        });
+      }
+    }
+    return entries.length >= 2 ? entries : undefined;
+  }, [
+    isDoublePageActive,
+    library.mediaSlots,
+    previewItemCount,
+    previewPreferences.previewDoublePageCoverSolo,
+    previewPreferences.previewDoublePageDirection,
+    selectedMediaIndex
+  ]);
+  const canPreviewPrevious = isDoublePageActive
+    ? stepDoublePageIndex({
+        slots: library.mediaSlots,
+        totalCount: previewItemCount,
+        selectedIndex: selectedMediaIndex,
+        direction: "previous",
+        coverSolo: previewPreferences.previewDoublePageCoverSolo,
+        readingDirection: previewPreferences.previewDoublePageDirection
+      }) !== null
+    : canNavigatePreview({
+        previewOpen,
+        selectedMediaIndex,
+        itemCount: previewItemCount,
+        direction: "previous"
+      });
+  const canPreviewNext = isDoublePageActive
+    ? stepDoublePageIndex({
+        slots: library.mediaSlots,
+        totalCount: previewItemCount,
+        selectedIndex: selectedMediaIndex,
+        direction: "next",
+        coverSolo: previewPreferences.previewDoublePageCoverSolo,
+        readingDirection: previewPreferences.previewDoublePageDirection
+      }) !== null
+    : canNavigatePreview({
+        previewOpen,
+        selectedMediaIndex,
+        itemCount: previewItemCount,
+        direction: "next"
+      });
 
   useEffect(() => {
-    if (!previewOpen || selectedMediaIndex < 0) return;
+    if (!previewOpen || selectedMediaIndex < 0 || scrubberDragging) return;
     const controller = new AbortController();
     const bufferBytes = previewBufferLimitMbToBytes(previewPreferences.previewBufferLimitMb);
     const viewportLongPx = previewViewportLongPx();
@@ -320,9 +477,30 @@ export function App() {
     // frame is 10-50x its file size, so sizing by the full budget picked a
     // window an order of magnitude larger than the pool could hold: most of it
     // fetched, decoded, and was evicted before it could ever be painted.
+    // Collect only the contiguous slot run around `selectedMediaIndex` so sparse
+    // gaps in `mediaSlots` never prefetch far-away unrelated slots as neighbors.
+    let contiguousStart = selectedMediaIndex;
+    while (contiguousStart > 0 && library.mediaSlots.has(contiguousStart - 1)) {
+      contiguousStart -= 1;
+    }
+    const contiguousItems: MediaRecord[] = [];
+    for (let slotIndex = contiguousStart; ; slotIndex += 1) {
+      const slotItem = library.mediaSlots.get(slotIndex);
+      if (!slotItem) break;
+      contiguousItems.push(slotItem);
+    }
+    const contiguousSelectedIndex = selectedMediaIndex - contiguousStart;
+    const prefetchSource =
+      contiguousItems.length > 0 && contiguousSelectedIndex >= 0
+        ? contiguousItems
+        : orderedPreviewMedia;
+    const prefetchSelectedIndex =
+      contiguousItems.length > 0 && contiguousSelectedIndex >= 0
+        ? contiguousSelectedIndex
+        : previewMediaWindow.selectedLoadedIndex;
     const prefetchWindow = buildPreviewPrefetchWindow(
-      orderedPreviewMedia,
-      previewMediaWindow.selectedLoadedIndex,
+      prefetchSource,
+      prefetchSelectedIndex,
       previewPrefetchBudgetBytes(bufferBytes, viewportLongPx)
     );
     for (const neighbor of prefetchWindow) {
@@ -347,15 +525,51 @@ export function App() {
     orderedPreviewMedia,
     previewOpen,
     previewPreferences.previewBufferLimitMb,
-    previewMediaWindow.selectedLoadedIndex
+    previewMediaWindow.selectedLoadedIndex,
+    scrubberDragging
   ]);
 
   const handleClosePreview = useCallback(() => {
+    const targetMediaId = library.selectedMediaId;
+    const shouldAnimateLocate =
+      previewOpen && targetMediaId !== null && pendingMediaFocusRef.current === null;
+    previewEnterAnimationCleanupRef.current?.();
+    previewEnterAnimationCleanupRef.current = null;
+    previewExitAnimationCleanupRef.current?.();
+    previewExitAnimationCleanupRef.current = null;
+    const exitSnapshot =
+      shouldAnimateLocate && targetMediaId !== null
+        ? capturePreviewExitSnapshot(
+            targetMediaId,
+            previewPreferences.previewReadingMode === "single"
+              ? previewImageTransform
+              : undefined
+          )
+        : null;
     pendingPreviewSelectionRef.current = null;
+    setScrubberDragging(false);
     setPreviewOpen(false);
     setPreviewDisplayedMediaId(null);
     setPreviewViewCommands(null);
-  }, []);
+    if (shouldAnimateLocate) {
+      previewExitLocateSeqRef.current += 1;
+      const locateRequest: MediaGridLocateRequest = {
+        requestId: `${PREVIEW_EXIT_LOCATE_REQUEST_PREFIX}${previewExitLocateSeqRef.current}`,
+        mediaId: targetMediaId,
+        animated: exitSnapshot === null
+      };
+      mediaGridLocateRequestRef.current = locateRequest;
+      setMediaGridLocateRequest(locateRequest);
+      if (exitSnapshot) {
+        previewExitAnimationCleanupRef.current = startPreviewExitShrinkAnimation(exitSnapshot);
+      }
+    }
+  }, [
+    library.selectedMediaId,
+    previewImageTransform,
+    previewOpen,
+    previewPreferences.previewReadingMode
+  ]);
 
   const clearMediaFocusState = useCallback((requestId: string) => {
     if (mediaFocusAbortRef.current?.requestId === requestId) {
@@ -491,6 +705,18 @@ export function App() {
   ]);
 
   const handleMediaLocateSettled = useCallback((requestId: string, ok: boolean) => {
+    if (
+      requestId.startsWith(PREVIEW_EXIT_LOCATE_REQUEST_PREFIX) ||
+      requestId.startsWith("quick-search-locate:")
+    ) {
+      setMediaGridLocateRequest((current) =>
+        current?.requestId === requestId ? null : current
+      );
+      if (mediaGridLocateRequestRef.current?.requestId === requestId) {
+        mediaGridLocateRequestRef.current = null;
+      }
+      return;
+    }
     completeMediaFocus(requestId, ok);
   }, [completeMediaFocus]);
 
@@ -509,6 +735,135 @@ export function App() {
       requestId: locateRequestIdRef.current
     });
   }, []);
+
+  const handleEnterFolderFromCover = useCallback(
+    (folder: FolderRecord) => {
+      folderEnterTransitionSeqRef.current += 1;
+      setFolderEnterTransition({
+        key: `${layoutMode}:${folder.rootId}:${folder.id}`,
+        token: folderEnterTransitionSeqRef.current,
+        source: "folder-cover"
+      });
+      if (!sidebarsHidden) {
+        locateRequestIdRef.current += 1;
+        setLocateRequest({
+          folderId: folder.id,
+          requestId: locateRequestIdRef.current,
+          focusRow: true,
+          source: "folder-enter"
+        });
+      }
+    },
+    [layoutMode, sidebarsHidden]
+  );
+
+  const clearPendingImageSaveCommit = useCallback(() => {
+    const pending = pendingImageSaveCommitRef.current;
+    if (!pending) return;
+    if (pending.fallbackTimer !== null) {
+      window.clearTimeout(pending.fallbackTimer);
+    }
+    pendingImageSaveCommitRef.current = null;
+  }, []);
+
+  const commitSavedImageTransformReset = useCallback(() => {
+    if (!pendingImageSaveCommitRef.current) return;
+    clearPendingImageSaveCommit();
+    setSuppressPreviewTransformAnimation(true);
+    setPreviewImageTransform(IDENTITY_PREVIEW_IMAGE_TRANSFORM);
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        setSuppressPreviewTransformAnimation(false);
+      });
+    });
+  }, [clearPendingImageSaveCommit]);
+
+  useEffect(() => {
+    clearPendingImageSaveCommit();
+    setPreviewImageTransform(IDENTITY_PREVIEW_IMAGE_TRANSFORM);
+    setPreviewImageSaving(false);
+    setPreviewImageError(null);
+    setSuppressPreviewTransformAnimation(false);
+  }, [
+    clearPendingImageSaveCommit,
+    library.selectedMedia?.id,
+    previewOpen,
+    previewPreferences.previewReadingMode
+  ]);
+
+  useEffect(() => () => clearPendingImageSaveCommit(), [clearPendingImageSaveCommit]);
+
+  const handlePreviewMediaFrameReady = useCallback(
+    (mediaId: number, contentVersion: string | null) => {
+      const pending = pendingImageSaveCommitRef.current;
+      if (!pending || pending.mediaId !== mediaId) return;
+      if (
+        pending.targetContentVersion === null ||
+        contentVersion === pending.targetContentVersion
+      ) {
+        commitSavedImageTransformReset();
+      }
+    },
+    [commitSavedImageTransformReset]
+  );
+
+  const applyPreviewImageTransform = useCallback(
+    (updater: (current: PreviewImageTransform) => PreviewImageTransform) => {
+      if (previewImageSaving) return;
+      clearPendingImageSaveCommit();
+      setSuppressPreviewTransformAnimation(false);
+      setPreviewImageError(null);
+      setPreviewImageTransform(updater);
+    },
+    [clearPendingImageSaveCommit, previewImageSaving]
+  );
+
+  const handleSavePreviewImageTransform = useCallback(async () => {
+    const target = library.selectedMedia;
+    if (!target || previewImageSaving || isPreviewImageTransformIdentity(previewImageTransform)) {
+      return;
+    }
+    const savable = canSaveTransformedImageFile(target);
+    if (!savable.savable) {
+      setPreviewImageError(savable.reason ?? "当前格式不支持保存");
+      return;
+    }
+    setPreviewImageSaving(true);
+    setPreviewImageError(null);
+    try {
+      const updated = await library.transformImage(target.id, {
+        rotation: previewImageTransform.rotation,
+        flipHorizontal: previewImageTransform.flipHorizontal,
+        flipVertical: previewImageTransform.flipVertical,
+        expectedContentVersion: target.contentVersion ?? null
+      });
+      setMeasuredDimensionsByMediaId((current) => {
+        if (!(target.id in current)) return current;
+        const next = { ...current };
+        delete next[target.id];
+        return next;
+      });
+      clearPendingImageSaveCommit();
+      const fallbackTimer = window.setTimeout(() => {
+        commitSavedImageTransformReset();
+      }, 600);
+      pendingImageSaveCommitRef.current = {
+        mediaId: target.id,
+        targetContentVersion: updated.contentVersion ?? null,
+        fallbackTimer
+      };
+    } catch (cause) {
+      setPreviewImageError(formatImageTransformSaveError(cause));
+    } finally {
+      setPreviewImageSaving(false);
+    }
+  }, [
+    clearPendingImageSaveCommit,
+    commitSavedImageTransformReset,
+    library,
+    previewImageSaving,
+    previewImageTransform
+  ]);
 
   const locateCurrentFolder = useCallback(() => {
     const selectedRoot =
@@ -560,6 +915,25 @@ export function App() {
   }, [layoutMode]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(LIBRARY_FOLDER_LAYOUT_STORAGE_KEY, folderLayoutMode);
+    } catch {
+      // Ignore storage failures in hardened/browser-restricted environments.
+    }
+  }, [folderLayoutMode]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        LIBRARY_FOLDER_COVER_STACKED_STORAGE_KEY,
+        folderCoverStacked ? "1" : "0"
+      );
+    } catch {
+      // Ignore storage failures in hardened/browser-restricted environments.
+    }
+  }, [folderCoverStacked]);
+
+  useEffect(() => {
     storeLibraryGridPreferences(gridPreferences);
   }, [gridPreferences]);
 
@@ -605,8 +979,13 @@ export function App() {
   }, [overlays]);
   const openContextMenu = useCallback(
     (nextMenu: ShellContextMenuState) => {
+      const active = document.activeElement;
       const restoreFocusTarget =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement
+          ? active
+          : null;
       overlays.openRoot("context-menu");
       contextMenuReturnFocusRef.current = restoreFocusTarget;
       setMenu(nextMenu);
@@ -625,8 +1004,37 @@ export function App() {
     [dismissContextMenuState, overlays],
   );
   const fileOperationOpen = Boolean(
-    fileOps.rename.target || fileOps.move.target || fileOps.remove.target || removalRoot || webLinkTarget,
+    (fileOps.rename.target && fileOps.rename.mode === "dialog") ||
+    fileOps.move.target ||
+    fileOps.remove.target ||
+    removalRoot,
   );
+  const inlineRenameSession = useMemo<InlineRenameSession | null>(() => {
+    const target = fileOps.rename.target;
+    if (
+      !target ||
+      fileOps.rename.mode !== "inline" ||
+      (target.kind !== "file" && target.kind !== "folder")
+    ) {
+      return null;
+    }
+    return {
+      target,
+      surface: fileOps.rename.surface,
+      busy: fileOps.rename.busy,
+      serverError: fileOps.rename.serverError,
+      onSubmit: (newName: string) => void fileOps.submitRename(newName),
+      onCancel: fileOps.cancelRename
+    };
+  }, [
+    fileOps.cancelRename,
+    fileOps.rename.busy,
+    fileOps.rename.mode,
+    fileOps.rename.serverError,
+    fileOps.rename.surface,
+    fileOps.rename.target,
+    fileOps.submitRename
+  ]);
   const previousFileOperationOpenRef = useRef(false);
 
   useEffect(() => {
@@ -651,7 +1059,11 @@ export function App() {
   const sortMenuOpen = overlays.isRootOpen("sort");
   const layoutMenuOpen = overlays.isRootOpen("layout");
   const previewRenderMenuOpen = overlays.isRootOpen("preview-render");
+  const mangaTranslatorMenuOpen = overlays.isRootOpen("manga-translator");
   const librarySwitcherOpen = overlays.isRootOpen("library");
+  const quickSearchOpen = overlays.isRootOpen("quick-search");
+  const quickSearchRestoreFocusRef = useRef<HTMLElement | null>(null);
+  const quickSearchLocateSeqRef = useRef(0);
 
   const setRootOpen = useCallback(
     (rootId: OverlayRootId, open: boolean) => {
@@ -661,11 +1073,40 @@ export function App() {
     [overlays]
   );
 
+  const closeQuickSearch = useCallback(() => {
+    setRootOpen("quick-search", false);
+  }, [setRootOpen]);
+
+  const toggleQuickSearch = useCallback(() => {
+    if (quickSearchOpen) {
+      setRootOpen("quick-search", false);
+      return;
+    }
+    const active = document.activeElement;
+    quickSearchRestoreFocusRef.current =
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement
+        ? active
+        : null;
+    dismissContextMenuState();
+    setRootOpen("quick-search", true);
+  }, [dismissContextMenuState, quickSearchOpen, setRootOpen]);
+
   const openLibrarySwitcher = useCallback((source: HTMLButtonElement, autoFocus: boolean) => {
     setLibrarySwitcherSource(source);
     setLibrarySwitcherAutoFocus(autoFocus);
     setRootOpen("library", true);
   }, [setRootOpen]);
+  const toggleLibrarySwitcher = useCallback((source: HTMLButtonElement, autoFocus: boolean) => {
+    if (librarySwitcherOpen) {
+      setRootOpen("library", false);
+      return;
+    }
+    setLibrarySwitcherSource(source);
+    setLibrarySwitcherAutoFocus(autoFocus);
+    setRootOpen("library", true);
+  }, [librarySwitcherOpen, setRootOpen]);
   const closeLibrarySwitcher = useCallback(() => {
     setRootOpen("library", false);
   }, [setRootOpen]);
@@ -707,13 +1148,45 @@ export function App() {
 
   const handleOpenPreview = useCallback(
     (mediaId: number) => {
+      fileOps.cancelRename();
+      previewEnterAnimationCleanupRef.current?.();
+      previewEnterAnimationCleanupRef.current = null;
+      previewExitAnimationCleanupRef.current?.();
+      previewExitAnimationCleanupRef.current = null;
+      let targetItem =
+        library.selectedMedia?.id === mediaId
+          ? library.selectedMedia
+          : library.media.find((item) => item.id === mediaId);
+      if (!targetItem) {
+        for (const item of library.mediaSlots.values()) {
+          if (item.id === mediaId) {
+            targetItem = item;
+            break;
+          }
+        }
+      }
+      const preferredNaturalSize =
+        targetItem?.width && targetItem?.height && targetItem.width > 0 && targetItem.height > 0
+          ? { width: targetItem.width, height: targetItem.height }
+          : null;
+      const preferredAspectRatio = preferredNaturalSize
+        ? preferredNaturalSize.width / preferredNaturalSize.height
+        : undefined;
+      const enterSnapshot = capturePreviewEnterSnapshot(
+        mediaId,
+        preferredAspectRatio,
+        preferredNaturalSize
+      );
       paintedMediaIdRef.current = null;
       setPreviewDisplayedMediaId(null);
       library.setSelectedMediaId(mediaId);
       setPreviewViewCommands(null);
       setPreviewOpen(true);
+      if (enterSnapshot) {
+        previewEnterAnimationCleanupRef.current = startPreviewEnterExpandAnimation(enterSnapshot);
+      }
     },
-    [library]
+    [fileOps, library]
   );
 
   function startPreviewNavigation(
@@ -748,6 +1221,14 @@ export function App() {
       const loaded = library.mediaSlots.get(index);
       if (loaded) {
         pendingPreviewSelectionRef.current = null;
+        const missingPrev = index > 0 && !library.mediaSlots.has(Math.max(0, index - 4));
+        const missingNext =
+          index + 1 < library.mediaTotalCount &&
+          !library.mediaSlots.has(Math.min(library.mediaTotalCount - 1, index + 4));
+        if (missingPrev || missingNext) {
+          const [start, end] = previewLandingWindow(index, library.mediaTotalCount);
+          library.requestMediaWindow(start, end);
+        }
         return loaded;
       }
       pendingPreviewSelectionRef.current = {
@@ -768,14 +1249,43 @@ export function App() {
   const stepPreview = useCallback(
     (direction: "previous" | "next") => {
       if (selectedMediaIndex < 0) return;
+      if (isDoublePageActive) {
+        const spreadTargetIndex = stepDoublePageIndex({
+          slots: library.mediaSlots,
+          totalCount: previewItemCount,
+          selectedIndex: selectedMediaIndex,
+          direction,
+          coverSolo: previewPreferences.previewDoublePageCoverSolo,
+          readingDirection: previewPreferences.previewDoublePageDirection
+        });
+        if (spreadTargetIndex === null) return;
+        const target = ensurePreviewMediaAtIndex(spreadTargetIndex);
+        if (target) {
+          library.setSelectedMediaId(target.id);
+        }
+        return;
+      }
       const targetIndex = selectedMediaIndex + (direction === "next" ? 1 : -1);
       if (targetIndex < 0 || targetIndex > previewItemCount - 1) return;
       const target = ensurePreviewMediaAtIndex(targetIndex);
       if (target) {
-        startPreviewNavigation(target, direction);
+        if (previewPreferences.previewReadingMode === "manga") {
+          library.setSelectedMediaId(target.id);
+        } else {
+          startPreviewNavigation(target, direction);
+        }
       }
     },
-    [ensurePreviewMediaAtIndex, previewItemCount, selectedMediaIndex]
+    [
+      ensurePreviewMediaAtIndex,
+      isDoublePageActive,
+      library,
+      previewItemCount,
+      previewPreferences.previewDoublePageCoverSolo,
+      previewPreferences.previewDoublePageDirection,
+      previewPreferences.previewReadingMode,
+      selectedMediaIndex
+    ]
   );
 
   // Completes the latest step or scrub that crossed the loaded edge.
@@ -816,12 +1326,31 @@ export function App() {
     [ensurePreviewMediaAtIndex, library]
   );
 
+  const updatePreviewPreferences = useCallback(
+    (updater: (current: PreviewPreferences) => PreviewPreferences) => {
+      setPreviewPreferences((current) => {
+        const next = updater(current);
+        if (next !== current) {
+          storePreviewPreferences(next);
+          broadcastPreference("preview", next);
+        }
+        return next;
+      });
+    },
+    []
+  );
+
   const handleToggleScrubberPinned = useCallback(() => {
-    setPreviewPreferences((current) => ({
-      ...current,
-      previewScrubberPinned: !current.previewScrubberPinned
-    }));
-  }, []);
+    updatePreviewPreferences((current) => {
+      if (!current.previewScrubberEnabled) {
+        return current;
+      }
+      return {
+        ...current,
+        previewScrubberPinned: !current.previewScrubberPinned
+      };
+    });
+  }, [updatePreviewPreferences]);
 
   const handlePreviewMediaSettled = useCallback(
     (mediaId: number) => {
@@ -832,6 +1361,20 @@ export function App() {
       setPreviewDisplayedMediaId(mediaId);
     },
     [library.selectedMediaId]
+  );
+
+  const handleMeasuredMediaDimensions = useCallback(
+    (mediaId: number, size: { width: number; height: number }) => {
+      if (size.width <= 0 || size.height <= 0) return;
+      setMeasuredDimensionsByMediaId((current) => {
+        const existing = current[mediaId];
+        if (existing && existing.width === size.width && existing.height === size.height) {
+          return current;
+        }
+        return { ...current, [mediaId]: size };
+      });
+    },
+    []
   );
 
   const notebookActive = activeLibraryKind === "notes";
@@ -845,9 +1388,178 @@ export function App() {
     onClosePreview: handleClosePreview,
     onPreviewNext: handlePreviewNext,
     onPreviewPrevious: handlePreviewPrevious,
+    onRecursiveSubfolderExpand: handleRecursiveSubfolderExpand,
     onDismissContextMenu: dismissContextMenuState,
+    onToggleQuickSearch: toggleQuickSearch,
     onToggleSidebars: toggleSidebars,
     previewOpen
+  });
+
+  const handleQuickSearchOpenFolder = useCallback(
+    (candidate: QuickSearchFolderCandidate) => {
+      if (previewOpen) {
+        handleClosePreview();
+      }
+      if (candidate.kind === "root") {
+        library.setSelectedRootId(candidate.rootId);
+        if (candidate.folderId !== null) {
+          locateFolder(candidate.folderId);
+        }
+        return;
+      }
+      if (candidate.folder) {
+        library.setSelectedFolder(candidate.folder);
+        locateFolder(candidate.folder.id);
+      }
+    },
+    [handleClosePreview, library, locateFolder, previewOpen]
+  );
+
+  const handleQuickSearchLocateMedia = useCallback(
+    (media: MediaRecord) => {
+      if (previewOpen) {
+        handleClosePreview();
+      }
+      void library
+        .locateMedia({
+          libraryId: activeLibraryId ?? "",
+          rootId: media.rootId,
+          folderId: media.folderId,
+          fileId: media.id
+        })
+        .then((ok) => {
+          if (!ok) return;
+          locateFolder(media.folderId);
+          quickSearchLocateSeqRef.current += 1;
+          const locateRequest: MediaGridLocateRequest = {
+            requestId: `quick-search-locate:${quickSearchLocateSeqRef.current}`,
+            mediaId: media.id,
+            animated: true
+          };
+          mediaGridLocateRequestRef.current = locateRequest;
+          setMediaGridLocateRequest(locateRequest);
+        });
+    },
+    [activeLibraryId, handleClosePreview, library, locateFolder, previewOpen]
+  );
+
+  const handleQuickSearchOpenMediaPreview = useCallback(
+    (media: MediaRecord) => {
+      let alreadyLoaded = library.media.some((item) => item.id === media.id);
+      if (!alreadyLoaded) {
+        for (const item of library.mediaSlots.values()) {
+          if (item.id === media.id) {
+            alreadyLoaded = true;
+            break;
+          }
+        }
+      }
+      if (alreadyLoaded) {
+        handleOpenPreview(media.id);
+        return;
+      }
+      void library
+        .locateMedia({
+          libraryId: activeLibraryId ?? "",
+          rootId: media.rootId,
+          folderId: media.folderId,
+          fileId: media.id
+        })
+        .then((ok) => {
+          if (ok) {
+            handleOpenPreview(media.id);
+          }
+        });
+    },
+    [activeLibraryId, handleOpenPreview, library]
+  );
+
+  const handleQuickSearchApplyToLibrary = useCallback(
+    (searchQuery: string) => {
+      if (previewOpen) {
+        handleClosePreview();
+      }
+      library.setQ(searchQuery);
+    },
+    [handleClosePreview, library, previewOpen]
+  );
+
+  const { activeIds: mangaTranslatorActiveIds, upcomingIds: mangaTranslatorUpcomingIds } = useMemo(() => {
+    if (!previewOpen || !library.selectedMedia) {
+      return { activeIds: [] as number[], upcomingIds: [] as number[] };
+    }
+    const activeIds: number[] = [];
+    if (isDoublePageActive && selectedMediaIndex >= 0) {
+      const spread = resolveDoublePageSpread({
+        slots: library.mediaSlots,
+        totalCount: previewItemCount,
+        selectedIndex: selectedMediaIndex,
+        coverSolo: previewPreferences.previewDoublePageCoverSolo,
+        direction: previewPreferences.previewDoublePageDirection
+      });
+      for (const slotIndex of spread.indices) {
+        const item = library.mediaSlots.get(slotIndex);
+        if (item && item.kind === "image" && !activeIds.includes(item.id)) {
+          activeIds.push(item.id);
+        }
+      }
+    }
+    if (activeIds.length === 0 && library.selectedMedia.kind === "image") {
+      activeIds.push(library.selectedMedia.id);
+    }
+    if (activeIds.length === 0) {
+      return { activeIds, upcomingIds: [] as number[] };
+    }
+
+    const upcomingIds: number[] = [];
+    if (selectedMediaIndex >= 0) {
+      for (let offset = 1; offset <= 8 && upcomingIds.length < 6; offset += 1) {
+        const item = library.mediaSlots.get(selectedMediaIndex + offset);
+        if (item && item.kind === "image" && !activeIds.includes(item.id)) {
+          upcomingIds.push(item.id);
+        }
+      }
+    }
+    return { activeIds, upcomingIds };
+  }, [
+    isDoublePageActive,
+    library.mediaSlots,
+    library.selectedMedia,
+    previewItemCount,
+    previewOpen,
+    previewPreferences.previewDoublePageCoverSolo,
+    previewPreferences.previewDoublePageDirection,
+    selectedMediaIndex
+  ]);
+
+  const mangaTranslatorFolderScope = useMemo(() => {
+    const selectedRoot = library.roots.find((root) => root.id === library.selectedRootId) ?? null;
+    const folderId = library.selectedFolderId ?? selectedRoot?.rootFolderId ?? null;
+    const loadedImageIds =
+      library.mediaTotalCount <= orderedPreviewMedia.length && orderedPreviewMedia.length > 0
+        ? orderedPreviewMedia.filter((item) => item.kind === "image").map((item) => item.id)
+        : undefined;
+    return {
+      folderId,
+      rootId: library.selectedRootId,
+      includeDescendants: library.showChildFolderContents,
+      fileIds: loadedImageIds
+    };
+  }, [
+    library.mediaTotalCount,
+    library.roots,
+    library.selectedFolderId,
+    library.selectedRootId,
+    library.showChildFolderContents,
+    orderedPreviewMedia
+  ]);
+
+  const mangaTranslator = useMangaTranslatorPreview({
+    enabled: mangaTranslatorAvailable,
+    previewOpen,
+    activeMediaIds: mangaTranslatorActiveIds,
+    upcomingMediaIds: mangaTranslatorUpcomingIds,
+    folderScope: mangaTranslatorFolderScope
   });
 
   const handleMediaContextMenu = useCallback(
@@ -855,12 +1567,14 @@ export function App() {
       item,
       x,
       y,
-      shiftKey
+      shiftKey,
+      fromPreview = false
     }: {
       item: MediaRecord;
       x: number;
       y: number;
       shiftKey: boolean;
+      fromPreview?: boolean;
     }) => {
       openContextMenu({
         x,
@@ -870,41 +1584,41 @@ export function App() {
           library,
           shiftKey,
           fileOps,
-          onPreview: handleOpenPreview,
+          fromPreview,
           beginFileOperation,
           closeMenu: closeContextMenu,
           imageViewerAvailable,
+          mangaTranslatorAvailable,
+          onTranslateMangaPage: (fileId) => void mangaTranslator.translatePage(fileId),
+          onPretranslateMangaFolder: () => void mangaTranslator.startFolderPretranslate(false),
         })
       });
     },
-    [beginFileOperation, closeContextMenu, fileOps, handleOpenPreview, imageViewerAvailable, library, openContextMenu]
+    [
+      beginFileOperation,
+      closeContextMenu,
+      fileOps,
+      imageViewerAvailable,
+      library,
+      mangaTranslator,
+      mangaTranslatorAvailable,
+      openContextMenu
+    ]
   );
-
-  const webLinkItems = useCallback((rootId: number, folderId: number | null, folder: string): ContextMenuItem[] => {
-    const root = library.roots.find(item => item.id === rootId);
-    if (!folderId || !root?.enabled || root.reachable === false) return [];
-    return [{
-      id: "add-web-link",
-      label: "添加网页链接…",
-      icon: <Link size={14} />,
-      onSelect: () => beginFileOperation(() => setWebLinkTarget({
-        folder,
-        save: input => library.createWebLink(folderId, input)
-      }))
-    }];
-  }, [beginFileOperation, library.createWebLink, library.roots]);
 
   const handleFolderContextMenu = useCallback(
     ({
       folder,
       x,
       y,
-      shiftKey
+      shiftKey,
+      surface = "grid"
     }: {
       folder: FolderRecord;
       x: number;
       y: number;
       shiftKey: boolean;
+      surface?: "grid" | "sidebar";
     }) => {
       openContextMenu({
         x,
@@ -913,28 +1627,43 @@ export function App() {
           folder,
           library,
           shiftKey,
+          surface,
           fileOps,
-          linkItems: webLinkItems(folder.rootId, folder.id, folder.name),
-          onEditAppearance: (target) => {
-            folderAppearanceFocusRef.current = contextMenuReturnFocusRef.current;
-            closeContextMenu();
-            setFolderAppearance({ kind: "folder", folder: target, x, y, apply: library.updateFolderAppearance });
-          },
-          sortMenu: { id: "folder-sort", label: "排序", icon: <ArrowDownUp size={14} />, renderSubmenu: (anchor, onClose) =>
-            <DirectorySortMenu anchor={anchor} onClose={onClose} library={library} target={{ kind: "folder", id: folder.id }} /> },
-          onOpenFolder: (target) => {
-            library.setSelectedFolder(target);
-          },
-          onRefreshFolder: (target) => void library.refreshFolder(target.rootId, target.id),
-          onRescanRoot: (rootId) => {
-            void library.rescanRoot(rootId);
+          renderAppearance: (anchor, onClose, autoFocus, open = true) => (
+            <FolderAppearanceEditor
+              anchor={anchor}
+              autoFocus={autoFocus}
+              dismissOnFamilyExit={false}
+              folder={folder}
+              id="folder-appearance-editor"
+              onApply={(icon, color) => library.updateFolderAppearance(folder.id, { icon, color })}
+              onClose={onClose}
+              onFailure={(cause) =>
+                reportAppearanceFailure(
+                  activeLibraryId ? { libraryId: activeLibraryId, libraryName: activeLibraryName } : null,
+                  "folder-set-icon",
+                  String(folder.id),
+                  cause,
+                )
+              }
+              open={open}
+              parentId="context-menu-root"
+              rootId="context-menu"
+              targetKey={`folder:${activeLibraryId}:${folder.id}`}
+            />
+          ),
+          sortMenu: { id: "folder-sort", label: "文件夹排序", icon: <ArrowDownUp size={14} />, renderSubmenu: (anchor, onClose, onDismissAll, options) =>
+            <DirectorySortMenu anchor={anchor} open={options?.open ?? true} onClose={onClose} onComplete={onDismissAll} library={library} target={{ kind: "folder", id: folder.id }} /> },
+          onRefreshAndRescan: (target) => {
+            void library.refreshFolder(target.rootId, target.id);
+            void library.rescanRoot(target.rootId);
           },
           beginFileOperation,
           closeMenu: closeContextMenu,
         })
       });
     },
-    [beginFileOperation, closeContextMenu, fileOps, library, openContextMenu, webLinkItems]
+    [activeLibraryId, activeLibraryName, beginFileOperation, closeContextMenu, fileOps, library, openContextMenu]
   );
 
   const handleRootContextMenu = useCallback(
@@ -953,28 +1682,42 @@ export function App() {
         y,
         items: [...buildRootItems({
           root,
-          linkItems: webLinkItems(root.id, root.rootFolderId, root.displayName),
-          onEditAppearance: (target) => {
-            folderAppearanceFocusRef.current = contextMenuReturnFocusRef.current;
-            closeContextMenu();
-            setFolderAppearance({ kind: "root", folder: { id: target.id, name: target.displayName, icon: target.icon, color: target.color }, x, y, apply: library.updateRootAppearance });
-          },
-          sortMenu: { id: "root-sort", label: "排序", icon: <ArrowDownUp size={14} />, renderSubmenu: (anchor, onClose) =>
-            <DirectorySortMenu anchor={anchor} onClose={onClose} library={library} target={{ kind: "root", id: root.id }} /> },
-          onOpenRoot: (target) => {
-            library.setSelectedRootId(target.id);
-          },
+          renderAppearance: (anchor, onClose, autoFocus, open = true) => (
+            <FolderAppearanceEditor
+              anchor={anchor}
+              autoFocus={autoFocus}
+              dismissOnFamilyExit={false}
+              folder={{ name: root.displayName, icon: root.icon, color: root.color }}
+              id="folder-appearance-editor"
+              onApply={(icon, color) => library.updateRootAppearance(root.id, { icon, color })}
+              onClose={onClose}
+              onFailure={(cause) =>
+                reportAppearanceFailure(
+                  activeLibraryId ? { libraryId: activeLibraryId, libraryName: activeLibraryName } : null,
+                  "root-set-icon",
+                  String(root.id),
+                  cause,
+                )
+              }
+              open={open}
+              parentId="context-menu-root"
+              rootId="context-menu"
+              targetKey={`root:${activeLibraryId}:${root.id}`}
+            />
+          ),
+          sortMenu: { id: "root-sort", label: "文件夹排序", icon: <ArrowDownUp size={14} />, renderSubmenu: (anchor, onClose, onDismissAll, options) =>
+            <DirectorySortMenu anchor={anchor} open={options?.open ?? true} onClose={onClose} onComplete={onDismissAll} library={library} target={{ kind: "root", id: root.id }} /> },
           library,
           onRemove: (target) => beginFileOperation(() => setRemovalRoot(target)),
-          onRefresh: () => void library.refreshFolder(root.id, root.rootFolderId),
-          onRescanRoot: (rootId) => {
-            void library.rescanRoot(rootId);
+          onRefreshAndRescan: () => {
+            void library.refreshFolder(root.id, root.rootFolderId);
+            void library.rescanRoot(root.id);
           },
           closeMenu: closeContextMenu,
         }), ...rootContributions.map(({ plugin, view }) => ({ id: `plugin:${plugin.pluginId}:${view.id}`, label: view.title, onSelect: () => { closeContextMenu(); pluginView.open({ plugin, viewId: view.id, libraryUuid: activeLibraryId, rootId: root.id, rootUuid: null }); } }))]
       });
     },
-    [beginFileOperation, closeContextMenu, library, openContextMenu, rootContributions, pluginView, activeLibraryId, webLinkItems]
+    [activeLibraryId, activeLibraryName, beginFileOperation, closeContextMenu, library, openContextMenu, rootContributions, pluginView]
   );
 
   function renderCenterTitlebar() {
@@ -985,7 +1728,46 @@ export function App() {
       />
     ) : undefined;
     if (previewOpen && library.selectedMedia) {
-      const supportsZoom = !documentKind(library.selectedMedia);
+      const supportsZoom =
+        previewPreferences.previewReadingMode === "manga" ||
+        !documentKind(library.selectedMedia);
+      const selectedPreviewTitle =
+        doublePageInspectorPages && previewTitlePosition
+          ? formatDoublePagePreviewTitle(
+              doublePageInspectorPages.map((entry) => ({
+                name: entry.media.name,
+                pageNumber: entry.pageNumber
+              })),
+              previewTitlePosition.total
+            )
+          : formatPreviewTitle(library.selectedMedia.name, previewTitlePosition);
+      const supportsImageProcessing =
+        library.selectedMedia.kind === "image" &&
+        !documentKind(library.selectedMedia) &&
+        previewPreferences.previewReadingMode === "single";
+      const imageSaveSupport = supportsImageProcessing
+        ? canSaveTransformedImageFile(library.selectedMedia)
+        : null;
+      const imageProcessingControls: PreviewImageProcessingControls | undefined =
+        supportsImageProcessing && imageSaveSupport
+          ? {
+              transform: previewImageTransform,
+              dirty: !isPreviewImageTransformIdentity(previewImageTransform),
+              saving: previewImageSaving,
+              canSave: imageSaveSupport.savable,
+              saveDisabledReason: imageSaveSupport.reason,
+              error: previewImageError,
+              onRotateLeft: () => applyPreviewImageTransform(rotatePreviewImageLeft),
+              onRotateRight: () => applyPreviewImageTransform(rotatePreviewImageRight),
+              onFlipHorizontal: () => applyPreviewImageTransform(flipPreviewImageHorizontal),
+              onFlipVertical: () => applyPreviewImageTransform(flipPreviewImageVertical),
+              onReset: () =>
+                applyPreviewImageTransform(() => IDENTITY_PREVIEW_IMAGE_TRANSFORM),
+              onSave: () => {
+                void handleSavePreviewImageTransform();
+              }
+            }
+          : undefined;
       return (
         <PreviewTitlebarToolbar
           supportsZoom={supportsZoom}
@@ -993,7 +1775,7 @@ export function App() {
           canGoPrevious={canPreviewPrevious}
           mode={previewViewState.mode}
           scale={previewViewState.scale}
-          selectedName={formatPreviewTitle(library.selectedMedia.name, previewTitlePosition)}
+          selectedName={selectedPreviewTitle}
           shellActions={sidebarsHidden && !workspaceActive ? shellRightActions : undefined}
           sidebarsHidden={sidebarsHidden}
           onBack={handleClosePreview}
@@ -1001,20 +1783,49 @@ export function App() {
           onGoPrevious={handlePreviewPrevious}
           primaryActions={primaryActions}
           onToggleActualSize={() => previewViewCommands?.toggleActualSize()}
-          renderActions={supportsZoom &&
-            <PreviewRenderMenu
-              channel={previewPreferences.previewChannel}
-              filter={previewPreferences.previewRenderFilter}
-              onChangeChannel={(previewChannel) =>
-                setPreviewPreferences((current) => ({ ...current, previewChannel }))
-              }
-              onChangeFilter={(previewRenderFilter) =>
-                setPreviewPreferences((current) => ({ ...current, previewRenderFilter }))
-              }
-              onOpenChange={(open) => setRootOpen("preview-render", open)}
-              open={previewRenderMenuOpen}
-            />
-          }
+          renderActions={(
+            <>
+              {supportsZoom && mangaTranslatorAvailable ? (
+                <MangaTranslatorToolbarMenu
+                  controller={mangaTranslator}
+                  onOpenChange={(open) => setRootOpen("manga-translator", open)}
+                  onOpenPlugins={handleOpenPlugins}
+                  open={mangaTranslatorMenuOpen}
+                  selectedMedia={library.selectedMedia}
+                />
+              ) : null}
+              <PreviewRenderMenu
+                channel={previewPreferences.previewChannel}
+                doublePageCoverSolo={previewPreferences.previewDoublePageCoverSolo}
+                doublePageDirection={previewPreferences.previewDoublePageDirection}
+                filter={previewPreferences.previewRenderFilter}
+                imageProcessing={imageProcessingControls}
+                onChangeChannel={(previewChannel) =>
+                  updatePreviewPreferences((current) => ({ ...current, previewChannel }))
+                }
+                onChangeDoublePageCoverSolo={(previewDoublePageCoverSolo) =>
+                  updatePreviewPreferences((current) => ({ ...current, previewDoublePageCoverSolo }))
+                }
+                onChangeDoublePageDirection={(previewDoublePageDirection) =>
+                  updatePreviewPreferences((current) => ({ ...current, previewDoublePageDirection }))
+                }
+                onChangeFilter={(previewRenderFilter) =>
+                  updatePreviewPreferences((current) => ({ ...current, previewRenderFilter }))
+                }
+                onChangePreservePosition={(previewPreservePosition) =>
+                  updatePreviewPreferences((current) => ({ ...current, previewPreservePosition }))
+                }
+                onChangeReadingMode={(previewReadingMode) =>
+                  updatePreviewPreferences((current) => ({ ...current, previewReadingMode }))
+                }
+                onOpenChange={(open) => setRootOpen("preview-render", open)}
+                open={previewRenderMenuOpen}
+                preservePosition={previewPreferences.previewPreservePosition}
+                readingMode={previewPreferences.previewReadingMode}
+                supportsZoom={supportsZoom}
+              />
+            </>
+          )}
         />
       );
     }
@@ -1031,10 +1842,14 @@ export function App() {
         filters={library.searchState}
         onApplyFilters={library.applyFilters}
         filterOpen={filterMenuOpen}
+        folderCoverStacked={folderCoverStacked}
+        folderLayoutMode={folderLayoutMode}
         layoutMode={layoutMode}
         layoutOpen={layoutMenuOpen}
         mediaCount={Math.max(library.mediaTotalCount, library.media.length, library.inventoryCount ?? 0)}
         onFilterOpenChange={setFilterOpen}
+        onFolderCoverStackedChange={setFolderCoverStacked}
+        onFolderLayoutModeChange={setFolderLayoutMode}
         onLayoutModeChange={setLayoutMode}
         onLayoutOpenChange={setLayoutOpen}
         onNavigateFolderBack={library.navigateFolderBack}
@@ -1065,7 +1880,7 @@ export function App() {
         showLibraryControls={!workspaceActive}
         librarySwitcherButtonRef={setLibrarySwitcherAnchor}
         librarySwitcherOpen={librarySwitcherOpen}
-        onOpenLibrarySwitcher={openLibrarySwitcher}
+        onOpenLibrarySwitcher={toggleLibrarySwitcher}
         onOpenPlugins={handleOpenPlugins}
         onOpenSettings={handleOpenSettings}
         locateLabel={notebookActive ? "在目录中定位当前笔记" : undefined}
@@ -1083,6 +1898,7 @@ export function App() {
   function renderSidebar() {
     return (
       <LibrarySidebar
+        inlineRename={inlineRenameSession}
         library={library}
         locateRequest={locateRequest}
         onFolderContextMenu={handleFolderContextMenu}
@@ -1115,10 +1931,15 @@ export function App() {
       />
     ) : (
       <LibraryCenterPane
+        folderCoverStacked={folderCoverStacked}
+        folderEnterTransition={folderEnterTransition}
+        folderLayoutMode={folderLayoutMode}
         gridPreferences={gridPreferences}
+        inlineRename={inlineRenameSession}
         library={library}
         layoutMode={layoutMode}
         onClosePreview={handleClosePreview}
+        onEnterFolderFromCover={handleEnterFolderFromCover}
         onFolderContextMenu={handleFolderContextMenu}
         onMediaContextMenu={handleMediaContextMenu}
         onOpenPreview={handleOpenPreview}
@@ -1126,38 +1947,56 @@ export function App() {
         mediaLocateRequest={mediaGridLocateRequest}
         onMediaLocateSettled={handleMediaLocateSettled}
         onPreviewCommandChange={setPreviewViewCommands}
+        onMeasuredMediaDimensions={handleMeasuredMediaDimensions}
+        onActiveVideoElementChange={setActivePreviewVideoElement}
+        onPreviewMediaFrameReady={handlePreviewMediaFrameReady}
         onPreviewMediaSettled={handlePreviewMediaSettled}
         onScrubTo={handleScrubToIndex}
         onToggleScrubberPinned={handleToggleScrubberPinned}
+        onScrubberDraggingChange={setScrubberDragging}
         scrubberCurrent={previewTitlePosition?.current ?? 0}
+        scrubberDragging={scrubberDragging}
+        scrubberEnabled={previewPreferences.previewScrubberEnabled}
         scrubberPinned={previewPreferences.previewScrubberPinned}
-        scrubberTotal={previewTitlePosition?.total ?? 0}
+        scrubberTotal={Math.max(previewTitlePosition?.total ?? 0, library.mediaTotalCount)}
         onPreviewNext={handlePreviewNext}
         onPreviewPrevious={handlePreviewPrevious}
         onPreviewViewStateChange={setPreviewViewState}
         previewViewState={previewViewState}
+        previewRenderFilter={previewPreferences.previewRenderFilter}
+        previewReadingMode={previewPreferences.previewReadingMode}
+        previewDoublePageDirection={previewPreferences.previewDoublePageDirection}
+        previewDoublePageCoverSolo={previewPreferences.previewDoublePageCoverSolo}
+        previewPreservePosition={previewPreferences.previewPreservePosition}
+        previewImageTransform={
+          previewPreferences.previewReadingMode === "single"
+            ? previewImageTransform
+            : IDENTITY_PREVIEW_IMAGE_TRANSFORM
+        }
+        suppressPreviewTransformAnimation={suppressPreviewTransformAnimation}
+        renderPreviewPageOverlay={mangaTranslatorAvailable ? mangaTranslator.renderPageOverlay : undefined}
         previewOpen={previewOpen}
+        recursiveSubfolderCommand={recursiveSubfolderCommand}
         sidebarLayoutTransitionKey={sidebarsHidden ? "hidden" : "visible"}
       />
     );
   }
 
   function renderRightPane() {
-    return <LibraryInspectorPane library={library} previewOpen={previewOpen} />;
+    return (
+      <LibraryInspectorPane
+        activeVideoElement={activePreviewVideoElement}
+        doublePageMedia={doublePageInspectorPages}
+        library={library}
+        measuredDimensionsByMediaId={measuredDimensionsByMediaId}
+        previewOpen={previewOpen}
+      />
+    );
   }
 
   function renderOverlays() {
     return (
       <>
-        {folderAppearance ? <FolderAppearanceEditor
-          anchor={{ getBoundingClientRect: () => ({ left: folderAppearance.x, top: folderAppearance.y, right: folderAppearance.x, bottom: folderAppearance.y, width: 0, height: 0 }) }}
-          folder={folderAppearance.folder} id="folder-appearance-editor" open rootId="context-menu" restoreFocusRef={folderAppearanceFocusRef}
-          targetKey={`${folderAppearance.kind}:${activeLibraryId}:${folderAppearance.folder.id}`}
-          onApply={(icon, color) => folderAppearance.apply(folderAppearance.folder.id, { icon, color })}
-          onFailure={cause => reportAppearanceFailure(activeLibraryId ? { libraryId: activeLibraryId, libraryName: activeLibraryName } : null,
-            folderAppearance.kind + "-set-icon", String(folderAppearance.folder.id), cause)}
-          onClose={() => setFolderAppearance(null)}
-        /> : null}
         <ShellOverlayHost
           contextMenu={menu}
           contextMenuReturnFocusRef={contextMenuReturnFocusRef}
@@ -1171,7 +2010,6 @@ export function App() {
           onDismissContextMenu={dismissContextMenuState}
           onOpenNotificationCenter={handleOpenNotificationCenter}
         />
-        <WebLinkDialog target={webLinkTarget} onClose={() => setWebLinkTarget(null)} restoreFocusRef={contextMenuReturnFocusRef} />
         <RootRemovalDialog
           name={removalRoot?.displayName ?? null}
           rootId="file-operation"
@@ -1211,6 +2049,16 @@ export function App() {
           open={librarySwitcherOpen}
           restoreFocusTarget={librarySwitcherSource}
         />
+        <QuickSearchDialog
+          library={library}
+          onApplyToLibrarySearch={handleQuickSearchApplyToLibrary}
+          onClose={closeQuickSearch}
+          onLocateMedia={handleQuickSearchLocateMedia}
+          onOpenFolder={handleQuickSearchOpenFolder}
+          onOpenMediaPreview={handleQuickSearchOpenMediaPreview}
+          open={quickSearchOpen}
+          restoreFocusRef={quickSearchRestoreFocusRef}
+        />
       </>
     );
   }
@@ -1225,7 +2073,15 @@ export function App() {
 
   return (
     <LiquidGlassLayer>
-      <AppShell
+      <LibraryDragProvider
+        library={library}
+        notificationContext={
+          activeLibraryId
+            ? { libraryId: activeLibraryId, libraryName: activeLibraryName }
+            : null
+        }
+      >
+        <AppShell
         layout="library"
         sidebarsHidden={workspaceActive || shellSidebarsHidden}
         inspectorHidden={workspaceActive || notebookActive}
@@ -1286,6 +2142,7 @@ export function App() {
         rightPane={workspaceActive || notebookActive ? null : renderRightPane()}
         overlays={<>{renderOverlays()}{pluginView.view}</>}
       />
+      </LibraryDragProvider>
     </LiquidGlassLayer>
   );
 }
@@ -1315,43 +2172,95 @@ function readStoredLibraryLayoutMode(): LibraryLayoutMode {
   }
 }
 
+function readStoredFolderLayoutMode(): FolderLayoutMode {
+  try {
+    const value = window.localStorage.getItem(LIBRARY_FOLDER_LAYOUT_STORAGE_KEY);
+    return isFolderLayoutMode(value) ? value : DEFAULT_FOLDER_LAYOUT_MODE;
+  } catch {
+    return DEFAULT_FOLDER_LAYOUT_MODE;
+  }
+}
+
+function formatImageTransformSaveError(cause: unknown): string {
+  if (cause instanceof CoreApiError) {
+    const body =
+      cause.body && typeof cause.body === "object"
+        ? (cause.body as Record<string, unknown>)
+        : null;
+    const code = typeof body?.code === "string" ? body.code : "";
+    if (cause.status === 415 || code === "unsupported_format" || code === "animated_image") {
+      return "当前图片为动图、多页图或不支持的格式，无法直接保存。";
+    }
+    if (cause.status === 409 || code === "file_locked" || code === "content_changed") {
+      return "文件已被占用或已发生变更，请重试。";
+    }
+    if (cause.status === 404) {
+      return "原文件不存在，无法保存。";
+    }
+    if (typeof body?.error === "string" && body.error.trim()) {
+      return body.error;
+    }
+    if (typeof body?.message === "string" && body.message.trim()) {
+      return body.message;
+    }
+  }
+  if (cause instanceof Error && cause.message.trim()) {
+    return cause.message;
+  }
+  return "保存图片处理结果失败，请检查文件权限。";
+}
+
+function readStoredFolderCoverStacked(): boolean {
+  try {
+    const value = window.localStorage.getItem(LIBRARY_FOLDER_COVER_STACKED_STORAGE_KEY);
+    if (value === "0" || value === "false") {
+      return false;
+    }
+    if (value === "1" || value === "true") {
+      return true;
+    }
+    return DEFAULT_FOLDER_COVER_STACKED;
+  } catch {
+    return DEFAULT_FOLDER_COVER_STACKED;
+  }
+}
+
 interface BuildFileItemsArgs {
   file: MediaRecord;
   library: LibraryState;
   shiftKey: boolean;
   fileOps: FileOpsController;
-  onPreview: (mediaId: number) => void;
+  fromPreview?: boolean;
   beginFileOperation: (openOperation: () => void) => void;
   closeMenu: () => void;
   /** The image viewer plugin is enabled (Host-engine capability image-viewer.v1). */
   imageViewerAvailable?: boolean;
+  /** The manga translator plugin is enabled (Host-engine capability manga-translator.v1). */
+  mangaTranslatorAvailable?: boolean;
+  onTranslateMangaPage?: (fileId: number) => void;
+  onPretranslateMangaFolder?: () => void;
 }
 
 interface BuildFolderItemsArgs {
   folder: FolderRecord;
-  linkItems: ContextMenuItem[];
   library: LibraryState;
   shiftKey: boolean;
+  surface: "grid" | "sidebar";
   fileOps: FileOpsController;
-  onEditAppearance: (folder: FolderRecord) => void;
+  renderAppearance: (anchor: HTMLElement, onClose: () => void, autoFocus: boolean, open?: boolean) => ReactNode;
   sortMenu: ContextMenuItem;
-  onOpenFolder: (folder: FolderRecord) => void;
-  onRefreshFolder: (folder: FolderRecord) => void;
-  onRescanRoot: (rootId: number) => void;
+  onRefreshAndRescan: (folder: FolderRecord) => void;
   beginFileOperation: (openOperation: () => void) => void;
   closeMenu: () => void;
 }
 
 interface BuildRootItemsArgs {
   root: RootRecord;
-  linkItems: ContextMenuItem[];
   library: LibraryState;
   onRemove: (root: RootRecord) => void;
-  onEditAppearance: (root: RootRecord) => void;
+  renderAppearance: (anchor: HTMLElement, onClose: () => void, autoFocus: boolean, open?: boolean) => ReactNode;
   sortMenu: ContextMenuItem;
-  onOpenRoot: (root: RootRecord) => void;
-  onRefresh: () => void;
-  onRescanRoot: (rootId: number) => void;
+  onRefreshAndRescan: () => void;
   closeMenu: () => void;
 }
 
@@ -1360,10 +2269,13 @@ function buildFileItems({
   library,
   shiftKey,
   fileOps,
-  onPreview,
+  fromPreview = false,
   beginFileOperation,
   closeMenu,
-  imageViewerAvailable = false
+  imageViewerAvailable = false,
+  mangaTranslatorAvailable = false,
+  onTranslateMangaPage,
+  onPretranslateMangaFolder
 }: BuildFileItemsArgs): ContextMenuItem[] {
   const run = (action: (path: string) => Promise<boolean>) =>
     void library.runPathAction({ rootId: file.rootId, folderId: file.folderId, fileName: file.name }, action);
@@ -1408,16 +2320,31 @@ function buildFileItems({
         }
       }]
     : [];
+  const mangaTranslatorItems: ContextMenuItem[] =
+    mangaTranslatorAvailable && fromPreview && file.kind === "image"
+      ? [
+          {
+            id: "manga-translate-page",
+            label: "翻译此页",
+            icon: <Translate size={14} />,
+            onSelect: () => {
+              closeMenu();
+              onTranslateMangaPage?.(file.id);
+            }
+          },
+          {
+            id: "manga-pretranslate-folder",
+            label: "预翻译当前文件夹",
+            icon: <Translate size={14} />,
+            onSelect: () => {
+              closeMenu();
+              onPretranslateMangaFolder?.();
+            }
+          }
+        ]
+      : [];
   return [
-    {
-      id: "preview",
-      label: "预览",
-      icon: <Eye size={14} />,
-      onSelect: () => {
-        closeMenu();
-        onPreview(file.id);
-      }
-    },
+    ...mangaTranslatorItems,
     {
       id: "open",
       label: "用默认应用打开",
@@ -1430,22 +2357,20 @@ function buildFileItems({
     },
     ...viewerItems,
     ...coverItems,
-    {
-      id: "favorite",
-      label: file.favorite ? "取消收藏" : "添加到收藏",
-      icon: <Heart size={14} weight={file.favorite ? "fill" : "regular"} />,
-      onSelect: () => {
-        closeMenu();
-        void library.updateMetadata(file.id, { favorite: !file.favorite });
-      }
-    },
     { id: "file-primary-separator", separator: true },
     {
       id: "rename",
       label: "重命名…",
       icon: <Pencil size={14} />,
       onSelect: () => {
-        beginFileOperation(() => fileOps.openRename({ kind: "file", file }));
+        if (fromPreview) {
+          beginFileOperation(() =>
+            fileOps.openRename({ kind: "file", file }, { mode: "dialog", surface: "grid" })
+          );
+        } else {
+          closeMenu();
+          fileOps.openRename({ kind: "file", file }, { mode: "inline", surface: "grid" });
+        }
       }
     },
     {
@@ -1457,37 +2382,27 @@ function buildFileItems({
       }
     },
     {
-      id: "delete-recycle",
-      label: "移入回收站",
-      icon: <Trash2 size={14} />,
-      onSelect: () => {
-        beginFileOperation(() => fileOps.openDelete({ kind: "file", file }, false));
-      }
-    },
-    {
-      id: "delete-permanent",
-      label: shiftKey ? "永久删除" : "永久删除…",
+      id: "delete",
+      label: "删除…",
       danger: true,
       icon: <Trash2 size={14} />,
       onSelect: () => {
-        beginFileOperation(() => fileOps.openDelete({ kind: "file", file }, true));
+        beginFileOperation(() => fileOps.openDelete({ kind: "file", file }, shiftKey));
       }
     },
-    ...pathMenuItems(run, closeMenu, false)
+    ...pathMenuItems(run, closeMenu)
   ];
 }
 
 function buildFolderItems({
   folder,
-  linkItems,
   library,
   shiftKey,
+  surface,
   fileOps,
-  onOpenFolder,
-  onEditAppearance,
+  renderAppearance,
   sortMenu,
-  onRefreshFolder,
-  onRescanRoot,
+  onRefreshAndRescan,
   beginFileOperation,
   closeMenu
 }: BuildFolderItemsArgs): ContextMenuItem[] {
@@ -1495,41 +2410,26 @@ function buildFolderItems({
     void library.runPathAction({ rootId: folder.rootId, folderId: folder.id }, action);
   return [
     {
-      id: "open-folder",
-      label: "打开文件夹",
-      icon: <FolderOpen size={14} />,
-      onSelect: () => {
-        closeMenu();
-        onOpenFolder(folder);
-      }
-    },
-    ...linkItems,
-    {
       id: "folder-appearance",
-      label: "图标与颜色…",
+      label: "图标与颜色",
       icon: <Palette size={14} />,
       disabled: folder.parentId === null,
-      onSelect: () => onEditAppearance(folder)
+      renderSubmenu:
+        folder.parentId === null
+          ? undefined
+          : (anchor, onClose, _onDismissAll, options) =>
+              renderAppearance(anchor, onClose, options?.autoFocus ?? false, options?.open ?? true)
     },
     {
       ...sortMenu
     },
     {
       id: "refresh-folder",
-      label: "刷新文件夹",
+      label: "刷新并重新扫描",
       icon: <RefreshCw size={14} />,
       onSelect: () => {
         closeMenu();
-        onRefreshFolder(folder);
-      }
-    },
-    {
-      id: "rescan-root",
-      label: "重新扫描根目录",
-      icon: <Search size={14} />,
-      onSelect: () => {
-        closeMenu();
-        onRescanRoot(folder.rootId);
+        onRefreshAndRescan(folder);
       }
     },
     { id: "folder-primary-separator", separator: true },
@@ -1538,7 +2438,8 @@ function buildFolderItems({
       label: "重命名…",
       icon: <Pencil size={14} />,
       onSelect: () => {
-        beginFileOperation(() => fileOps.openRename({ kind: "folder", folder }));
+        closeMenu();
+        fileOps.openRename({ kind: "folder", folder }, { mode: "inline", surface });
       }
     },
     {
@@ -1550,74 +2451,45 @@ function buildFolderItems({
       }
     },
     {
-      id: "delete-recycle",
-      label: "移入回收站",
-      icon: <Trash2 size={14} />,
-      onSelect: () => {
-        beginFileOperation(() => fileOps.openDelete({ kind: "folder", folder }, false));
-      }
-    },
-    {
-      id: "delete-permanent",
-      label: shiftKey ? "永久删除" : "永久删除…",
+      id: "delete",
+      label: "删除…",
       danger: true,
       icon: <Trash2 size={14} />,
       onSelect: () => {
-        beginFileOperation(() => fileOps.openDelete({ kind: "folder", folder }, true));
+        beginFileOperation(() => fileOps.openDelete({ kind: "folder", folder }, shiftKey));
       }
     },
-    ...pathMenuItems(run, closeMenu, true)
+    ...pathMenuItems(run, closeMenu)
   ];
 }
 
 function buildRootItems({
   root,
-  linkItems,
   library,
   onRemove,
-  onEditAppearance,
+  renderAppearance,
   sortMenu,
-  onOpenRoot,
-  onRefresh,
-  onRescanRoot,
+  onRefreshAndRescan,
   closeMenu
 }: BuildRootItemsArgs): ContextMenuItem[] {
   const run = (action: (path: string) => Promise<boolean>) =>
     void library.runPathAction({ rootId: root.id, folderId: null }, action);
   return [
     {
-      id: "open-root",
-      label: "打开根目录",
-      icon: <FolderOpen size={14} />,
-      onSelect: () => {
-        closeMenu();
-        onOpenRoot(root);
-      }
-    },
-    ...linkItems,
-    {
       id: "root-appearance",
-      label: "图标与颜色…",
+      label: "图标与颜色",
       icon: <Palette size={14} />,
-      onSelect: () => onEditAppearance(root)
+      renderSubmenu: (anchor, onClose, _onDismissAll, options) =>
+        renderAppearance(anchor, onClose, options?.autoFocus ?? false, options?.open ?? true)
     },
     sortMenu,
     {
       id: "refresh-root",
-      label: "刷新文件夹",
+      label: "刷新并重新扫描",
       icon: <RefreshCw size={14} />,
       onSelect: () => {
         closeMenu();
-        onRefresh();
-      }
-    },
-    {
-      id: "rescan-root",
-      label: "重新扫描根目录",
-      icon: <Search size={14} />,
-      onSelect: () => {
-        closeMenu();
-        onRescanRoot(root.id);
+        onRefreshAndRescan();
       }
     },
     { id: "root-management-separator", separator: true },
@@ -1628,14 +2500,13 @@ function buildRootItems({
       danger: true,
       onSelect: () => onRemove(root)
     },
-    ...pathMenuItems(run, closeMenu, true)
+    ...pathMenuItems(run, closeMenu)
   ];
 }
 
 function pathMenuItems(
   run: (action: (path: string) => Promise<boolean>) => void,
-  closeMenu: () => void,
-  directory: boolean
+  closeMenu: () => void
 ): ContextMenuItem[] {
   const execute = (action: (path: string) => Promise<boolean>) => () => {
     closeMenu();
@@ -1645,9 +2516,6 @@ function pathMenuItems(
   return [
     { id: "shell-separator", separator: true },
     { id: "copy-path", label: "复制路径", icon: <Copy size={14} />, onSelect: execute(copyText) },
-    ...(directory && desktop ? [{
-      id: "explore", label: "在资源管理器中打开", icon: <ExternalLink size={14} />, onSelect: execute(openPath)
-    }] : []),
     {
       id: "reveal",
       label: "在资源管理器中定位",

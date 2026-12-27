@@ -8,12 +8,29 @@ export interface VideoPlaybackLease {
 
 const opening = new Set<Promise<PlaybackSession>>();
 
+function waitForOpeningSlot(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Playback cancelled", "AbortError"));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new DOMException("Playback cancelled", "AbortError"));
+    };
+    const done = () => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    void Promise.race(opening).then(done, done);
+  });
+}
+
 async function acquireSession(fileId: number, signal: AbortSignal) {
   const client = createCoreClient();
   // Keep obsolete crossings from filling the grant pool while allowing the
   // active tile to start when both interactive request slots are occupied.
   while (opening.size >= 3) {
-    await Promise.race(opening).catch(() => undefined);
+    await waitForOpeningSlot(signal);
     signal.throwIfAborted();
   }
   const request = client.createPlaybackSession(fileId, {

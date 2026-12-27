@@ -35,3 +35,60 @@ export function listThumbnailMetrics(scale = 1) {
   const thumbWidth = Math.round(thumbHeight * 1.5);
   return { thumbHeight, thumbWidth, rowHeight: thumbHeight + 32, frameHeight: thumbHeight + 18 };
 }
+
+export interface ZoomAnchorPoint {
+  folder: boolean;
+  index: number;
+  ratio: number;
+  y: number;
+}
+
+export interface ZoomGestureAnchor extends ZoomAnchorPoint {
+  clientX: number;
+  clientY: number;
+  expiresAt: number;
+}
+
+export const ZOOM_GESTURE_LOCK_MS = 450;
+export const ZOOM_GESTURE_POINTER_DRIFT_PX = 48;
+
+export function shouldReuseZoomGestureAnchor(
+  existing: ZoomGestureAnchor | null,
+  clientX: number,
+  clientY: number,
+  now: number
+): existing is ZoomGestureAnchor {
+  if (!existing || now > existing.expiresAt) return false;
+  return Math.hypot(clientX - existing.clientX, clientY - existing.clientY) <= ZOOM_GESTURE_POINTER_DRIFT_PX;
+}
+
+export function resolveZoomFlipTransform(
+  before: { left: number; top: number; width: number; height: number },
+  after: { left: number; top: number; width: number; height: number },
+  viewport: { width: number; height: number }
+): {
+  dx: number;
+  dy: number;
+  sx: number;
+  sy: number;
+  softFade: boolean;
+} {
+  const rawDx = before.left - after.left;
+  const rawDy = before.top - after.top;
+  const sx = after.width > 1 && before.width > 1 ? Math.max(0.55, Math.min(1.85, before.width / after.width)) : 1;
+  const sy = after.height > 1 && before.height > 1 ? Math.max(0.55, Math.min(1.85, before.height / after.height)) : 1;
+  const maxTravelX = Math.max(120, viewport.width * 0.55);
+  const maxTravelY = Math.max(96, viewport.height * 0.45);
+  const crossedRowsFar = Math.abs(rawDx) > maxTravelX || Math.abs(rawDy) > maxTravelY;
+  if (!crossedRowsFar) {
+    return { dx: rawDx, dy: rawDy, sx, sy, softFade: false };
+  }
+  const clamp = (value: number, limit: number) => Math.sign(value) * Math.min(Math.abs(value), limit);
+  return {
+    dx: clamp(rawDx, 96),
+    dy: clamp(rawDy, 72),
+    sx,
+    sy,
+    softFade: true
+  };
+}

@@ -19,7 +19,9 @@ export interface LibrarySwitcherInteractionState {
 
 export type LibrarySwitcherInteractionAction =
   | { type: "close-root" }
+  | { type: "close-nested" }
   | { kind: "icon" | "remove"; type: "dismiss-nested" }
+  | { anchor: HTMLButtonElement; kind: "icon" | "remove"; libraryId: string; type: "open-nested" }
   | { anchor: HTMLButtonElement; kind: "icon" | "remove"; libraryId: string; type: "toggle-nested" }
   | ({ type: "open-remove-confirmation" } & LibraryRemoveTarget)
   | { type: "cancel-remove" }
@@ -39,6 +41,26 @@ export function librarySwitcherInteractionReducer(
   switch (action.type) {
     case "close-root":
       return INITIAL_LIBRARY_SWITCHER_INTERACTION_STATE;
+    case "close-nested":
+      if (state.remove.kind !== "closed" || state.nested.kind === "closed") return state;
+      return { ...state, nested: { kind: "closed" } };
+    case "open-nested":
+      if (state.remove.kind === "pending") return state;
+      if (
+        state.nested.kind === action.kind &&
+        state.nested.libraryId === action.libraryId &&
+        state.nested.anchor === action.anchor
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        nested: {
+          anchor: action.anchor,
+          kind: action.kind,
+          libraryId: action.libraryId,
+        },
+      };
     case "toggle-nested":
       if (state.remove.kind === "pending") return state;
       if (

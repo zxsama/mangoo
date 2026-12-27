@@ -1,7 +1,7 @@
 import type { LibraryLayoutMode } from "./layoutMode.ts";
 import { listThumbnailMetrics } from "./gridZoom.ts";
+import { resolveGridRowGap } from "./gridPreferences.ts";
 
-const ADAPTIVE_MIN_ROW_HEIGHT_PX = 112;
 const WATERFALL_MIN_BAND_PX = 120;
 const WATERFALL_BAND_SCALE = 0.9;
 const RATIO_PATTERN = [0.72, 1.08, 1.42, 0.86, 1.76, 1.18, 0.64, 1.55] as const;
@@ -16,22 +16,28 @@ export function resolveMediaGeometryStrategy({
   hasMediaSlots,
   itemCount,
   layoutMode,
-  loadedItemCount
+  loadedItemCount,
+  estimatedJustifiedHeight
 }: {
   hasMediaSlots: boolean;
   itemCount: number;
   layoutMode: LibraryLayoutMode;
   loadedItemCount: number;
+  estimatedJustifiedHeight?: number;
 }) {
   const uniform = layoutMode === "grid" || layoutMode === "list";
   const justified = layoutMode === "adaptive" || layoutMode === "waterfall";
   const large = itemCount > loadedItemCount || itemCount > WINDOWED_MEDIA_COUNT_THRESHOLD;
   const justifiedOverCap = justified && itemCount > JUSTIFIED_FULL_TOTAL_MAX_ITEMS;
+  const justifiedOverPhysicalLimit =
+    justified &&
+    estimatedJustifiedHeight !== undefined &&
+    estimatedJustifiedHeight > WINDOWED_MEDIA_PHYSICAL_SPACER_LIMIT_PX;
   return {
     justifiedFullTotal:
-      hasMediaSlots && justified && !justifiedOverCap && large,
+      hasMediaSlots && justified && !justifiedOverCap && !justifiedOverPhysicalLimit && large,
     windowedMedia:
-      hasMediaSlots && (uniform || justifiedOverCap) && large
+      hasMediaSlots && (uniform || justifiedOverCap || justifiedOverPhysicalLimit) && large
   };
 }
 
@@ -146,6 +152,7 @@ export function buildWindowedMediaVirtualizationPlan({
   overscanSegments,
   prefixVirtualRowCount,
   scrollTop,
+  scrollViewportHeight,
   viewportHeight
 }: {
   geometry: WindowedMediaGeometry;
@@ -153,13 +160,14 @@ export function buildWindowedMediaVirtualizationPlan({
   overscanSegments: number;
   prefixVirtualRowCount: number;
   scrollTop: number;
+  scrollViewportHeight?: number;
   viewportHeight: number;
 }): WindowedMediaVirtualizationPlan {
   const coordinates = resolveWindowedMediaScrollCoordinates({
     geometry,
     mediaOffset,
     scrollTop,
-    viewportHeight
+    viewportHeight: scrollViewportHeight ?? viewportHeight
   });
   const rangeStart = coordinates.logicalMediaScrollTop;
   const rangeEnd = Math.min(
@@ -182,6 +190,7 @@ export function buildWindowedMediaVirtualizationPlan({
 }
 
 export function buildWindowedMediaGeometry({
+  aspectRatios,
   count,
   gap,
   labelHeight,
@@ -190,6 +199,7 @@ export function buildWindowedMediaGeometry({
   tileMinWidth,
   viewportWidth
 }: {
+  aspectRatios?: ReadonlyMap<number, number>;
   count: number;
   gap: number;
   labelHeight: number;
@@ -207,6 +217,7 @@ export function buildWindowedMediaGeometry({
   const tileWidth = Math.max(1, Math.floor((contentWidth - gap * (columnCount - 1)) / columnCount));
   if (layoutMode === "adaptive") {
     return buildAdaptiveGeometry({
+      aspectRatios,
       columnCount,
       contentWidth,
       count: itemCount,
@@ -218,6 +229,7 @@ export function buildWindowedMediaGeometry({
   }
   if (layoutMode === "waterfall") {
     return buildWaterfallGeometry({
+      aspectRatios,
       columnCount,
       contentWidth,
       count: itemCount,
@@ -293,7 +305,8 @@ function buildGridGeometry(input: {
   layoutMode: "grid";
   tileWidth: number;
 }): WindowedMediaGeometry {
-  const rowHeight = input.tileWidth + input.labelHeight + input.gap;
+  const rowGap = resolveGridRowGap(input.gap);
+  const rowHeight = input.tileWidth + input.labelHeight + rowGap;
   const rowCount = Math.ceil(input.count / input.columnCount);
   const resolvePlacement = (itemIndex: number): WindowedMediaPlacement | undefined => {
     if (!validItemIndex(itemIndex, input.count)) return undefined;
@@ -343,7 +356,15 @@ function buildGridGeometry(input: {
   };
 }
 
+interface AdaptiveRowMetrics {
+  lefts: number[];
+  widths: number[];
+  thumbHeight: number;
+  rowHeight: number;
+}
+
 function buildAdaptiveGeometry(input: {
+  aspectRatios?: ReadonlyMap<number, number>;
   columnCount: number;
   contentWidth: number;
   count: number;
@@ -354,14 +375,69 @@ function buildAdaptiveGeometry(input: {
 }): WindowedMediaGeometry {
   const rowCount = Math.ceil(input.count / input.columnCount);
   const periodLength = RATIO_PATTERN.length;
-  const fullRowSizes = Array.from({ length: periodLength }, (_, rowIndex) =>
-    adaptiveRowMetrics(input, rowIndex, input.columnCount).rowHeight
+  const fullRowMetricsByMod = Array.from({ length: periodLength }, (_, rowIndex) =>
+    adaptiveRowMetrics(input, rowIndex, input.columnCount)
   );
+  const fullRowSizes = fullRowMetricsByMod.map((metrics) => metrics.rowHeight);
   const periodSize = sum(fullRowSizes);
-  const topForRow = (rowIndex: number) => periodicPrefix(fullRowSizes, periodSize, rowIndex);
-  const rowMetrics = (rowIndex: number) => {
+
+  // Sparse delta table for rows that contain at least one loaded real aspect ratio.
+  let dirtyRows: Int32Array | null = null;
+  let dirtyMetrics: AdaptiveRowMetrics[] | null = null;
+  let dirtyPrefixDeltas: Float64Array | null = null;
+  if (input.aspectRatios && input.aspectRatios.size > 0 && rowCount > 0) {
+    const dirtyRowSet = new Set<number>();
+    for (const [itemIndex, ratio] of input.aspectRatios) {
+      if (
+        Number.isInteger(itemIndex) &&
+        itemIndex >= 0 &&
+        itemIndex < input.count &&
+        Number.isFinite(ratio) &&
+        ratio > 0
+      ) {
+        dirtyRowSet.add(Math.floor(itemIndex / input.columnCount));
+      }
+    }
+    if (dirtyRowSet.size > 0) {
+      const sortedRows = Int32Array.from(dirtyRowSet);
+      sortedRows.sort();
+      const metricsList = new Array<AdaptiveRowMetrics>(sortedRows.length);
+      const deltas = new Float64Array(sortedRows.length + 1);
+      for (let index = 0; index < sortedRows.length; index += 1) {
+        const rowIndex = sortedRows[index]!;
+        const rowStart = rowIndex * input.columnCount;
+        const itemCount = Math.max(0, Math.min(input.columnCount, input.count - rowStart));
+        const real = adaptiveRowMetrics(input, rowIndex, itemCount, input.aspectRatios);
+        const baseHeight =
+          itemCount === input.columnCount
+            ? fullRowSizes[rowIndex % periodLength]!
+            : adaptiveRowMetrics(input, rowIndex, itemCount).rowHeight;
+        metricsList[index] = real;
+        deltas[index + 1] = deltas[index]! + (real.rowHeight - baseHeight);
+      }
+      dirtyRows = sortedRows;
+      dirtyMetrics = metricsList;
+      dirtyPrefixDeltas = deltas;
+    }
+  }
+
+  const topForRow = (rowIndex: number) => {
+    const base = periodicPrefix(fullRowSizes, periodSize, rowIndex);
+    if (!dirtyRows || !dirtyPrefixDeltas) return base;
+    return base + dirtyPrefixDeltas[lowerBoundInt32(dirtyRows, rowIndex)]!;
+  };
+  const rowMetrics = (rowIndex: number): AdaptiveRowMetrics => {
+    if (dirtyRows && dirtyMetrics) {
+      const hit = lowerBoundInt32(dirtyRows, rowIndex);
+      if (hit < dirtyRows.length && dirtyRows[hit] === rowIndex) {
+        return dirtyMetrics[hit]!;
+      }
+    }
     const rowStart = rowIndex * input.columnCount;
     const itemCount = Math.max(0, Math.min(input.columnCount, input.count - rowStart));
+    if (itemCount === input.columnCount) {
+      return fullRowMetricsByMod[rowIndex % periodLength]!;
+    }
     return adaptiveRowMetrics(input, rowIndex, itemCount);
   };
   const resolvePlacement = (itemIndex: number): WindowedMediaPlacement | undefined => {
@@ -426,39 +502,67 @@ function adaptiveRowMetrics(
     tileMinWidth: number;
   },
   rowIndex: number,
-  itemCount: number
-) {
-  const ratios = Array.from({ length: itemCount }, (_, columnIndex) =>
-    stableWindowedAspectRatio(rowIndex * input.columnCount + columnIndex)
-  );
-  const availableWidth = Math.max(1, input.contentWidth - input.gap * Math.max(0, itemCount - 1));
-  const ratioSum = Math.max(0.01, sum(ratios));
-  const naturalHeight = availableWidth / ratioSum;
-  const thumbHeight = itemCount < input.columnCount
-    ? Math.min(naturalHeight, input.tileMinWidth * 1.16)
-    : Math.max(Math.min(ADAPTIVE_MIN_ROW_HEIGHT_PX, input.tileMinWidth), naturalHeight);
-  const widths: number[] = [];
-  const lefts: number[] = [];
-  let left = 0;
+  itemCount: number,
+  aspectRatios?: ReadonlyMap<number, number>
+): AdaptiveRowMetrics {
+  const rowStart = rowIndex * input.columnCount;
+  const ratios = new Array<number>(itemCount);
+  let ratioSum = 0;
   for (let columnIndex = 0; columnIndex < itemCount; columnIndex += 1) {
-    lefts.push(left);
+    const itemIndex = rowStart + columnIndex;
+    const realRatio = aspectRatios?.get(itemIndex);
+    const ratio =
+      realRatio !== undefined && Number.isFinite(realRatio) && realRatio > 0
+        ? realRatio
+        : stableWindowedAspectRatio(itemIndex);
+    ratios[columnIndex] = ratio;
+    ratioSum += ratio;
+  }
+  const availableWidth = Math.max(1, input.contentWidth - input.gap * Math.max(0, itemCount - 1));
+  const safeRatioSum = Math.max(0.01, ratioSum);
+  const naturalHeight = availableWidth / safeRatioSum;
+  const isPartialFinalRow = itemCount < input.columnCount;
+  const thumbHeight = isPartialFinalRow
+    ? Math.max(1, Math.round(Math.min(naturalHeight, input.tileMinWidth * 1.16)))
+    : Math.max(1, Math.round(naturalHeight));
+  const widths = new Array<number>(itemCount);
+  const lefts = new Array<number>(itemCount);
+  let left = 0;
+  let cumulativeRatio = 0;
+  let allocatedWidth = 0;
+  for (let columnIndex = 0; columnIndex < itemCount; columnIndex += 1) {
+    lefts[columnIndex] = left;
     const remainingColumns = itemCount - columnIndex - 1;
     const remainingWidth = input.contentWidth - left - input.gap * remainingColumns;
-    const width = columnIndex === itemCount - 1
-      ? Math.max(1, remainingWidth)
-      : Math.max(1, Math.min(remainingWidth - remainingColumns, Math.round(thumbHeight * ratios[columnIndex]!)));
-    widths.push(width);
+    cumulativeRatio += ratios[columnIndex]!;
+    let width: number;
+    if (!isPartialFinalRow && columnIndex === itemCount - 1) {
+      width = Math.max(1, remainingWidth);
+    } else {
+      const targetCumulative = Math.round(thumbHeight * cumulativeRatio);
+      const proportional = Math.max(1, targetCumulative - allocatedWidth);
+      width = Math.max(1, Math.min(remainingWidth - remainingColumns, proportional));
+    }
+    widths[columnIndex] = width;
+    allocatedWidth += width;
     left += width + input.gap;
   }
   return {
     lefts,
     widths,
     thumbHeight,
-    rowHeight: thumbHeight + input.labelHeight + input.gap
+    rowHeight: thumbHeight + input.labelHeight + resolveGridRowGap(input.gap)
   };
 }
 
+interface WaterfallColumnDeltas {
+  rows: Int32Array;
+  heights: Float64Array;
+  prefixDeltas: Float64Array;
+}
+
 function buildWaterfallGeometry(input: {
+  aspectRatios?: ReadonlyMap<number, number>;
   columnCount: number;
   contentWidth: number;
   count: number;
@@ -474,27 +578,90 @@ function buildWaterfallGeometry(input: {
     )
   );
   const patternSums = heightPatterns.map(sum);
+
+  // Sparse per-column delta prefix sums for loaded real aspect ratios.
+  let columnDeltas: Array<WaterfallColumnDeltas | null> | null = null;
+  if (input.aspectRatios && input.aspectRatios.size > 0 && input.count > 0) {
+    const buckets: Array<Array<{ rowIndex: number; height: number }>> = Array.from(
+      { length: input.columnCount },
+      () => []
+    );
+    let hasEntries = false;
+    for (const [itemIndex, ratio] of input.aspectRatios) {
+      if (
+        !Number.isInteger(itemIndex) ||
+        itemIndex < 0 ||
+        itemIndex >= input.count ||
+        !Number.isFinite(ratio) ||
+        ratio <= 0
+      ) {
+        continue;
+      }
+      const columnIndex = itemIndex % input.columnCount;
+      const rowIndex = Math.floor(itemIndex / input.columnCount);
+      const height =
+        Math.max(1, Math.round(input.tileWidth / ratio)) +
+        input.labelHeight +
+        resolveGridRowGap(input.gap);
+      buckets[columnIndex]!.push({ rowIndex, height });
+      hasEntries = true;
+    }
+    if (hasEntries) {
+      columnDeltas = buckets.map((entries, columnIndex) => {
+        if (entries.length === 0) return null;
+        entries.sort((left, right) => left.rowIndex - right.rowIndex);
+        const rows = new Int32Array(entries.length);
+        const heights = new Float64Array(entries.length);
+        const prefixDeltas = new Float64Array(entries.length + 1);
+        const pattern = heightPatterns[columnIndex]!;
+        for (let index = 0; index < entries.length; index += 1) {
+          const entry = entries[index]!;
+          rows[index] = entry.rowIndex;
+          heights[index] = entry.height;
+          const baseHeight = pattern[entry.rowIndex % periodLength]!;
+          prefixDeltas[index + 1] = prefixDeltas[index]! + (entry.height - baseHeight);
+        }
+        return { rows, heights, prefixDeltas };
+      });
+    }
+  }
+
   const rowCountForColumn = (columnIndex: number) =>
     input.count <= columnIndex ? 0 : Math.ceil((input.count - columnIndex) / input.columnCount);
-  const topFor = (rowIndex: number, columnIndex: number) =>
-    periodicPrefix(heightPatterns[columnIndex]!, patternSums[columnIndex]!, rowIndex);
+  const topFor = (rowIndex: number, columnIndex: number) => {
+    const base = periodicPrefix(heightPatterns[columnIndex]!, patternSums[columnIndex]!, rowIndex);
+    const col = columnDeltas?.[columnIndex];
+    if (!col) return base;
+    return base + col.prefixDeltas[lowerBoundInt32(col.rows, rowIndex)]!;
+  };
+  const heightFor = (rowIndex: number, columnIndex: number) => {
+    const col = columnDeltas?.[columnIndex];
+    if (col) {
+      const hit = lowerBoundInt32(col.rows, rowIndex);
+      if (hit < col.rows.length && col.rows[hit] === rowIndex) {
+        return col.heights[hit]!;
+      }
+    }
+    return heightPatterns[columnIndex]![rowIndex % periodLength]!;
+  };
   const totalSize = Math.max(
     0,
     ...Array.from({ length: input.columnCount }, (_, columnIndex) =>
       topFor(rowCountForColumn(columnIndex), columnIndex)
     )
   );
+  const rowGap = resolveGridRowGap(input.gap);
   const bandSize = Math.max(
     WATERFALL_MIN_BAND_PX,
-    Math.round((input.tileWidth + input.labelHeight + input.gap) * WATERFALL_BAND_SCALE)
+    Math.round((input.tileWidth + input.labelHeight + rowGap) * WATERFALL_BAND_SCALE)
   );
   const segmentCount = totalSize === 0 ? 0 : Math.ceil(totalSize / bandSize);
   const resolvePlacement = (itemIndex: number): WindowedMediaPlacement | undefined => {
     if (!validItemIndex(itemIndex, input.count)) return undefined;
     const rowIndex = Math.floor(itemIndex / input.columnCount);
     const columnIndex = itemIndex % input.columnCount;
-    const height = waterfallItemHeight(input, rowIndex, columnIndex);
-    const thumbHeight = height - input.labelHeight - input.gap;
+    const height = heightFor(rowIndex, columnIndex);
+    const thumbHeight = height - input.labelHeight - rowGap;
     return {
       itemIndex,
       left: columnIndex * (input.tileWidth + input.gap),
@@ -565,7 +732,11 @@ function waterfallItemHeight(
 ) {
   const itemIndex = rowIndex * input.columnCount + columnIndex;
   const ratio = stableWindowedAspectRatio(itemIndex);
-  return Math.max(1, Math.round(input.tileWidth / ratio)) + input.labelHeight + input.gap;
+  return (
+    Math.max(1, Math.round(input.tileWidth / ratio)) +
+    input.labelHeight +
+    resolveGridRowGap(input.gap)
+  );
 }
 
 function fixedRowIndexes(
@@ -657,6 +828,17 @@ function validSegmentIndex(segmentIndex: number, count: number) {
 
 function positiveModulo(value: number, modulus: number) {
   return ((value % modulus) + modulus) % modulus;
+}
+
+function lowerBoundInt32(sorted: Int32Array, target: number) {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (sorted[middle]! < target) low = middle + 1;
+    else high = middle;
+  }
+  return low;
 }
 
 function clamp(value: number, minimum: number, maximum: number) {

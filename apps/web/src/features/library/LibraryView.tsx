@@ -1,44 +1,98 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { FolderRecord, MediaRecord } from "@mangoo/core-client";
 import type { LibraryState } from "../../core/useLibraryData";
-import { MediaGrid, MediaGridRefreshIndicator } from "../media-grid/MediaGrid";
+import {
+  collapseFolderBranchExpandedIds,
+  expandFolderBranchExpandedIds
+} from "../../core/folderTreeState";
+import { shouldRequestThumbnailState } from "../../core/mediaResources";
+import { prefersReducedMotion } from "../../core/motion";
+import {
+  MediaGrid,
+  MediaGridRefreshIndicator,
+  type MediaGridFolderEnterTransition,
+  type MediaGridFolderSection,
+  type MediaGridViewTransition,
+  type MediaGridViewTransitionPhase
+} from "../media-grid/MediaGrid";
 import type { LibraryGridPreferences } from "../media-grid/gridPreferences";
-import type { LibraryLayoutMode } from "../media-grid/layoutMode";
+import {
+  DEFAULT_FOLDER_COVER_STACKED,
+  DEFAULT_FOLDER_LAYOUT_MODE,
+  type FolderLayoutMode,
+  type LibraryLayoutMode
+} from "../media-grid/layoutMode";
 import { CentralPreviewStage } from "../preview/CentralPreviewStage";
+import type {
+  DoublePageDirection,
+  PreviewReadingMode
+} from "../preview/previewReadingMode";
+import type { PreviewRenderFilter } from "../preview/previewRenderSettings";
+import type { PreviewImageTransform } from "../preview/previewImageTransform";
 import { InspectorMetadata } from "../preview/InspectorMetadata";
-import { PreviewPanel } from "../preview/PreviewPanel";
+import { PreviewPanel, type DoublePageInspectorEntry } from "../preview/PreviewPanel";
 import { X } from "../../design/icons";
-import { summarizeFilters } from "./FilterMenu";
+import { describeActiveFilters } from "./FilterMenu";
 import { SubfolderCard, SubfolderStrip } from "./SubfolderStrip";
 import { buildVisibleSubfolderEntries } from "./subfolderHierarchy";
 import { useFolderCovers } from "./useFolderCovers";
+import type { InlineRenameSession } from "../file-ops/InlineRenameInput";
 import type { MediaGridLocateRequest } from "../../app/mediaFocusWorkflow";
 
 const AHEAD_THUMBNAIL_ROW_COUNT = 4;
+const DOUBLE_PAGE_COMPANION_THUMBNAIL_REPOLL_MS = 180;
 const SUBFOLDER_CHILD_PROBE_LIMIT = 12;
+const SUBFOLDER_RECURSIVE_EXPAND_CONCURRENCY = 6;
+const SUBFOLDER_RECURSIVE_EXPAND_MAX_FOLDERS = 300;
 const SUBFOLDER_STRIP_COLLAPSED_STORAGE_KEY = "mangoo.library.subfolder-strip-collapsed";
 
+export interface RecursiveSubfolderCommand {
+  folderId: number;
+  action: "expand" | "collapse";
+  requestId: number;
+}
+
 interface LibraryViewProps {
+  folderCoverStacked?: boolean;
+  folderEnterTransition?: MediaGridFolderEnterTransition | null;
+  folderLayoutMode?: FolderLayoutMode;
   gridPreferences: LibraryGridPreferences;
+  inlineRename?: InlineRenameSession | null;
   library: LibraryState;
   layoutMode: LibraryLayoutMode;
   previewOpen: boolean;
+  recursiveSubfolderCommand?: RecursiveSubfolderCommand | null;
   sidebarLayoutTransitionKey: string;
   mediaLocateRequest?: MediaGridLocateRequest | null;
   onMediaLocateSettled?: (requestId: string, ok: boolean) => void;
+  onEnterFolderFromCover?: (folder: FolderRecord) => void;
   onLocateFolder: (folderId: number) => void;
   onOpenPreview: (mediaId: number) => void;
   onClosePreview: () => void;
   onPreviewPrevious: () => void;
   onPreviewNext: () => void;
   onPreviewMediaSettled: (mediaId: number) => void;
+  onMeasuredMediaDimensions?: (mediaId: number, size: { width: number; height: number }) => void;
+  onActiveVideoElementChange?: (element: HTMLVideoElement | null) => void;
   onScrubTo: (index: number) => void;
   onToggleScrubberPinned: () => void;
+  onScrubberDraggingChange?: (dragging: boolean) => void;
   scrubberCurrent: number;
+  scrubberEnabled?: boolean;
   scrubberPinned: boolean;
   scrubberTotal: number;
+  scrubberDragging?: boolean;
   onPreviewViewStateChange: (state: { mode: "fit-long-edge" | "actual"; scale: number }) => void;
   previewViewState: { mode: "fit-long-edge" | "actual"; scale: number };
+  previewRenderFilter?: PreviewRenderFilter;
+  previewReadingMode?: PreviewReadingMode;
+  previewDoublePageDirection?: DoublePageDirection;
+  previewDoublePageCoverSolo?: boolean;
+  previewPreservePosition?: boolean;
+  previewImageTransform?: PreviewImageTransform;
+  suppressPreviewTransformAnimation?: boolean;
+  onPreviewMediaFrameReady?: (mediaId: number, contentVersion: string | null) => void;
+  renderPreviewPageOverlay?: (media: MediaRecord) => ReactNode;
   onPreviewCommandChange: (commands: {
     reset: () => void;
     toggleActualSize: () => void;
@@ -48,20 +102,27 @@ interface LibraryViewProps {
     x: number;
     y: number;
     shiftKey: boolean;
+    fromPreview?: boolean;
   }) => void;
   onFolderContextMenu?: (event: {
     folder: FolderRecord;
     x: number;
     y: number;
     shiftKey: boolean;
+    surface?: "grid" | "sidebar";
   }) => void;
 }
 
 export function LibraryView({
+  folderCoverStacked = DEFAULT_FOLDER_COVER_STACKED,
+  folderEnterTransition = null,
+  folderLayoutMode = DEFAULT_FOLDER_LAYOUT_MODE,
   gridPreferences,
+  inlineRename = null,
   library,
   layoutMode,
   onClosePreview,
+  onEnterFolderFromCover,
   onFolderContextMenu,
   onLocateFolder,
   mediaLocateRequest,
@@ -69,26 +130,46 @@ export function LibraryView({
   onMediaContextMenu,
   onOpenPreview,
   onPreviewCommandChange,
+  onPreviewMediaFrameReady,
   onPreviewMediaSettled,
+  onMeasuredMediaDimensions,
+  onActiveVideoElementChange,
   onScrubTo,
   onToggleScrubberPinned,
+  onScrubberDraggingChange,
   scrubberCurrent,
+  scrubberEnabled = true,
   scrubberPinned,
   scrubberTotal,
+  scrubberDragging,
   onPreviewNext,
   onPreviewPrevious,
   onPreviewViewStateChange,
   previewViewState,
+  previewRenderFilter,
+  previewReadingMode,
+  previewDoublePageDirection,
+  previewDoublePageCoverSolo,
+  previewPreservePosition,
+  previewImageTransform,
+  suppressPreviewTransformAnimation,
+  renderPreviewPageOverlay,
   previewOpen,
+  recursiveSubfolderCommand,
   sidebarLayoutTransitionKey
 }: LibraryViewProps) {
   return (
     <>
       <LibraryCenterPane
+        folderCoverStacked={folderCoverStacked}
+        folderEnterTransition={folderEnterTransition}
+        folderLayoutMode={folderLayoutMode}
         gridPreferences={gridPreferences}
+        inlineRename={inlineRename}
         library={library}
         layoutMode={layoutMode}
         onClosePreview={onClosePreview}
+        onEnterFolderFromCover={onEnterFolderFromCover}
         onFolderContextMenu={onFolderContextMenu}
         onLocateFolder={onLocateFolder}
         mediaLocateRequest={mediaLocateRequest}
@@ -96,17 +177,32 @@ export function LibraryView({
         onMediaContextMenu={onMediaContextMenu}
         onOpenPreview={onOpenPreview}
         onPreviewCommandChange={onPreviewCommandChange}
+        onPreviewMediaFrameReady={onPreviewMediaFrameReady}
         onPreviewMediaSettled={onPreviewMediaSettled}
+        onMeasuredMediaDimensions={onMeasuredMediaDimensions}
+        onActiveVideoElementChange={onActiveVideoElementChange}
         onScrubTo={onScrubTo}
         onToggleScrubberPinned={onToggleScrubberPinned}
+        onScrubberDraggingChange={onScrubberDraggingChange}
         scrubberCurrent={scrubberCurrent}
+        scrubberEnabled={scrubberEnabled}
         scrubberPinned={scrubberPinned}
         scrubberTotal={scrubberTotal}
+        scrubberDragging={scrubberDragging}
         onPreviewNext={onPreviewNext}
         onPreviewPrevious={onPreviewPrevious}
         onPreviewViewStateChange={onPreviewViewStateChange}
         previewViewState={previewViewState}
+        previewRenderFilter={previewRenderFilter}
+        previewReadingMode={previewReadingMode}
+        previewDoublePageDirection={previewDoublePageDirection}
+        previewDoublePageCoverSolo={previewDoublePageCoverSolo}
+        previewPreservePosition={previewPreservePosition}
+        previewImageTransform={previewImageTransform}
+        suppressPreviewTransformAnimation={suppressPreviewTransformAnimation}
+        renderPreviewPageOverlay={renderPreviewPageOverlay}
         previewOpen={previewOpen}
+        recursiveSubfolderCommand={recursiveSubfolderCommand}
         sidebarLayoutTransitionKey={sidebarLayoutTransitionKey}
       />
       <LibraryInspectorPane library={library} previewOpen={previewOpen} />
@@ -115,10 +211,15 @@ export function LibraryView({
 }
 
 export function LibraryCenterPane({
+  folderCoverStacked = DEFAULT_FOLDER_COVER_STACKED,
+  folderEnterTransition = null,
+  folderLayoutMode = DEFAULT_FOLDER_LAYOUT_MODE,
   gridPreferences,
+  inlineRename = null,
   library,
   layoutMode,
   onClosePreview,
+  onEnterFolderFromCover,
   onFolderContextMenu,
   onLocateFolder,
   mediaLocateRequest,
@@ -126,17 +227,32 @@ export function LibraryCenterPane({
   onMediaContextMenu,
   onOpenPreview,
   onPreviewCommandChange,
+  onPreviewMediaFrameReady,
   onPreviewMediaSettled,
+  onMeasuredMediaDimensions,
+  onActiveVideoElementChange,
   onPreviewNext,
   onPreviewPrevious,
   onPreviewViewStateChange,
   onScrubTo,
   onToggleScrubberPinned,
+  onScrubberDraggingChange,
   previewViewState,
+  previewRenderFilter,
+  previewReadingMode,
+  previewDoublePageDirection,
+  previewDoublePageCoverSolo,
+  previewPreservePosition,
+  previewImageTransform,
+  suppressPreviewTransformAnimation,
+  renderPreviewPageOverlay,
   previewOpen,
+  recursiveSubfolderCommand,
   scrubberCurrent,
+  scrubberEnabled = true,
   scrubberPinned,
   scrubberTotal,
+  scrubberDragging,
   sidebarLayoutTransitionKey
 }: LibraryViewProps) {
   const selectedRoot = library.roots.find((root) => root.id === library.selectedRootId) ?? null;
@@ -156,6 +272,24 @@ export function LibraryCenterPane({
 
   const [folderCoverPriorityIndexes, setFolderCoverPriorityIndexes] = useState<number[]>([]);
   const [expandedSubfolderIds, setExpandedSubfolderIds] = useState<Set<number>>(() => new Set());
+  const [newlyExpandedFolderIds, setNewlyExpandedFolderIds] = useState<Set<number>>(() => new Set());
+  const folderToggleAnchorTokenRef = useRef(0);
+  const [folderToggleAnchor, setFolderToggleAnchor] = useState<{
+    folderKey: number;
+    token: number;
+  } | null>(null);
+  const armFolderToggleAnchor = useCallback((folderId: number) => {
+    folderToggleAnchorTokenRef.current += 1;
+    setFolderToggleAnchor({
+      folderKey: folderId,
+      token: folderToggleAnchorTokenRef.current
+    });
+  }, []);
+  const previousVisibleSubfolderContextRef = useRef<{
+    folderId: number | null;
+    visibleIds: Set<number>;
+  }>({ folderId: null, visibleIds: new Set() });
+  const newlyExpandedClearTimerRef = useRef<number | null>(null);
   // Dedup which subfolders we've already asked to load children / paginate for.
   // The probe + load-more effects below depend on the very state their loads
   // mutate (folderChildrenByParent / loadingFolderIds / cursors), so without a
@@ -165,8 +299,11 @@ export function LibraryCenterPane({
   // requested at most once, so re-runs do no work. Cleared on folder/mode change.
   const probedChildFolderIdsRef = useRef<Set<number>>(new Set());
   const requestedLoadMorePagesRef = useRef<Set<string>>(new Set());
+  const subfolderRecursiveExpandAbortRef = useRef<AbortController | null>(null);
+  const folderChildrenByParentRef = useRef(library.folderChildrenByParent);
+  folderChildrenByParentRef.current = library.folderChildrenByParent;
   const currentFolderId = library.selectedFolderId ?? selectedRoot?.rootFolderId ?? null;
-  const visibleSubfolderEntries = useMemo(
+  const rawVisibleSubfolderEntries = useMemo(
     () =>
       buildVisibleSubfolderEntries({
         childFoldersByParentId: library.folderChildrenByParent,
@@ -181,20 +318,79 @@ export function LibraryCenterPane({
       library.showChildFolderContents
     ]
   );
+  const settledSubfolderSnapshotRef = useRef<{
+    folderId: number | null;
+    entries: typeof rawVisibleSubfolderEntries;
+  }>({ folderId: currentFolderId, entries: rawVisibleSubfolderEntries });
+  const holdOutgoingSubfolders =
+    !library.searchActive &&
+    library.loading &&
+    currentFolderId !== settledSubfolderSnapshotRef.current.folderId;
+  if (!holdOutgoingSubfolders) {
+    settledSubfolderSnapshotRef.current = {
+      folderId: currentFolderId,
+      entries: rawVisibleSubfolderEntries
+    };
+  }
+  const visibleSubfolderEntries = holdOutgoingSubfolders
+    ? settledSubfolderSnapshotRef.current.entries
+    : rawVisibleSubfolderEntries;
+  const folderWindowEntries = useMemo(
+    () =>
+      visibleSubfolderEntries.map((entry, index) => ({
+        ancestorGroupPositions: entry.ancestorGroupPositions,
+        depth: entry.depth,
+        hasExpandedChildren:
+          entry.depth === 0 &&
+          index + 1 < visibleSubfolderEntries.length &&
+          visibleSubfolderEntries[index + 1].depth > 0
+      })),
+    [visibleSubfolderEntries]
+  );
+
+  useEffect(() => {
+    const previous = previousVisibleSubfolderContextRef.current;
+    const nextIds = new Set(visibleSubfolderEntries.map((entry) => entry.folder.id));
+    if (previous.folderId !== currentFolderId) {
+      previousVisibleSubfolderContextRef.current = { folderId: currentFolderId, visibleIds: nextIds };
+      setNewlyExpandedFolderIds((current) => (current.size === 0 ? current : new Set()));
+      return;
+    }
+
+    const addedNestedIds = new Set<number>();
+    for (const entry of visibleSubfolderEntries) {
+      if (entry.depth > 0 && !previous.visibleIds.has(entry.folder.id)) {
+        addedNestedIds.add(entry.folder.id);
+      }
+    }
+    previousVisibleSubfolderContextRef.current = { folderId: currentFolderId, visibleIds: nextIds };
+    if (addedNestedIds.size === 0) {
+      return;
+    }
+
+    setNewlyExpandedFolderIds(addedNestedIds);
+    if (newlyExpandedClearTimerRef.current !== null) {
+      window.clearTimeout(newlyExpandedClearTimerRef.current);
+    }
+    newlyExpandedClearTimerRef.current = window.setTimeout(() => {
+      newlyExpandedClearTimerRef.current = null;
+      setNewlyExpandedFolderIds((current) => (current.size === 0 ? current : new Set()));
+    }, 260);
+  }, [currentFolderId, visibleSubfolderEntries]);
+
+  useEffect(() => () => {
+    if (newlyExpandedClearTimerRef.current !== null) {
+      window.clearTimeout(newlyExpandedClearTimerRef.current);
+      newlyExpandedClearTimerRef.current = null;
+    }
+  }, []);
   const childFoldersLoading = currentFolderId
     ? library.loadingFolderIds.has(currentFolderId)
     : false;
-  // "Loaded at least once" — folderChildrenByParent[id] is set (possibly to [])
-  // after the first successful load. During a scan the background refresh
-  // re-fetches children with `force`, which toggles loadingFolderIds on/off
-  // every ~800ms; showing the strip merely because a (repeating) load is in
-  // flight made an EMPTY folder's strip flicker in and out. So only let the
-  // loading flag reveal the strip on the FIRST load — once we know the folder's
-  // children, its emptiness is stable across background re-fetches.
-  const childFoldersLoadedOnce =
-    currentFolderId != null && library.folderChildrenByParent[currentFolderId] !== undefined;
-  const showSubfolderStrip =
-    visibleSubfolderEntries.length > 0 || (childFoldersLoading && !childFoldersLoadedOnce);
+  // Only render the subfolder section once child folders actually exist so
+  // opening a leaf folder never flashes an empty header that shifts content down
+  // and back up when its child query returns [].
+  const showSubfolderStrip = visibleSubfolderEntries.length > 0;
   const folderCoverPriorityFolders = useMemo(() => {
     const indexes = folderCoverPriorityIndexes;
     const seen = new Set<number>();
@@ -216,107 +412,332 @@ export function LibraryCenterPane({
   });
   const contentCount = Math.max(library.mediaTotalCount, library.media.length, library.inventoryCount ?? 0);
   const contentCountLabel = library.countingFiles ? `统计中 · ${contentCount}` : `${contentCount}`;
-  const folderSection =
-    showSubfolderStrip
-      ? {
-          collapsed: foldersCollapsed,
-          header: (
-            <SubfolderStrip
-              collapsed={foldersCollapsed}
-              folderCount={visibleSubfolderEntries.length}
-              loading={childFoldersLoading}
-              showChildContents={library.showChildFolderContents}
-              onToggleCollapsed={() => {
-                if (library.searchActive) setShowSearchFolders(current => !current);
-                else setSubfolderStripCollapsed(current => !current);
-              }}
-              onToggleShowChildContents={library.toggleShowChildFolderContents}
-            />
-          ),
-          itemCount: visibleSubfolderEntries.length,
-          loading: childFoldersLoading,
-          onVisibleFolderIndexesChange: (indexes: number[]) => {
-            setFolderCoverPriorityIndexes((current) => {
-              if (
-                current.length === indexes.length &&
-                current.every((value, index) => value === indexes[index])
-              ) {
-                return current;
-              }
-              return indexes;
-            });
-          },
-          renderFolder: (index: number) => {
-            const entry = visibleSubfolderEntries[index];
-            const folder = entry?.folder;
-            if (!folder) {
-              return null;
+  const handleVisibleFolderIndexesChange = useCallback((indexes: number[]) => {
+    setFolderCoverPriorityIndexes((current) => {
+      if (
+        current.length === indexes.length &&
+        current.every((value, index) => value === indexes[index])
+      ) {
+        return current;
+      }
+      return indexes;
+    });
+  }, []);
+  const handleToggleSubfolderStripCollapsed = useCallback(() => {
+    if (library.searchActive) setShowSearchFolders((current) => !current);
+    else setSubfolderStripCollapsed((current) => !current);
+  }, [library.searchActive]);
+  const collapseSubfolderRecursive = useCallback((folderId: number) => {
+    subfolderRecursiveExpandAbortRef.current?.abort();
+    subfolderRecursiveExpandAbortRef.current = null;
+    setExpandedSubfolderIds((current) =>
+      collapseFolderBranchExpandedIds(current, folderChildrenByParentRef.current, folderId)
+    );
+  }, []);
+
+  const expandSubfolderRecursive = useCallback(
+    async (folderId: number) => {
+      subfolderRecursiveExpandAbortRef.current?.abort();
+      const controller = new AbortController();
+      subfolderRecursiveExpandAbortRef.current = controller;
+      const { signal } = controller;
+
+      const visited = new Set<number>([folderId]);
+      const queue: number[] = [folderId];
+      let processed = 0;
+
+      setExpandedSubfolderIds((current) => expandFolderBranchExpandedIds(current, [folderId]));
+
+      try {
+        while (queue.length > 0 && processed < SUBFOLDER_RECURSIVE_EXPAND_MAX_FOLDERS) {
+          if (signal.aborted) return;
+          const batch = queue.splice(0, SUBFOLDER_RECURSIVE_EXPAND_CONCURRENCY);
+          processed += batch.length;
+          const results = await Promise.all(
+            batch.map(async (id) => {
+              const cached = folderChildrenByParentRef.current[id];
+              const children =
+                cached !== undefined
+                  ? cached
+                  : await library.requestFolderChildren(id, { signal }).catch(() => []);
+              return { id, children };
+            })
+          );
+          if (signal.aborted) return;
+          const parentsWithChildren: number[] = [];
+          for (const { id, children } of results) {
+            if (children.length > 0) {
+              parentsWithChildren.push(id);
             }
-            const folderChildrenLoaded = library.folderChildrenByParent[folder.id] !== undefined;
-            const folderChildren = library.folderChildrenByParent[folder.id] ?? [];
-            const folderChildrenLoading = library.loadingFolderIds.has(folder.id);
-            const hasLoadedChildren = folderChildren.length > 0;
-            const childStatus = folderChildrenLoading
-              ? "loading"
-              : folderChildrenLoaded
-                ? hasLoadedChildren
-                  ? "has-children"
-                  : "empty"
-                : "unknown";
-            const folderExpanded = expandedSubfolderIds.has(folder.id) && hasLoadedChildren;
-            const coverLoaded = coverMediaByFolderId.has(folder.id);
-            return (
-              <SubfolderCard
-                childStatus={childStatus}
-                coverLoaded={coverLoaded}
-                coverMedia={coverMediaByFolderId.get(folder.id) ?? []}
-                depth={entry.depth}
-                expandable={library.showChildFolderContents && hasLoadedChildren}
-                expanded={folderExpanded}
-                folder={folder}
-                hasExpandedChildren={folderExpanded}
-                inheritedGroupPosition={entry.inheritedGroupPosition}
-                loadingChildren={folderChildrenLoading}
-                nestedGroupPosition={entry.depth > 0 ? entry.siblingPosition : null}
-                onFolderContextMenu={onFolderContextMenu}
-                onOpenFolder={library.setSelectedFolder}
-                onSelectFolder={library.setSelectedFolderInfo}
-                onToggleExpanded={() => {
-                  const expanding = !folderExpanded;
-                  setExpandedSubfolderIds((current) => {
-                    const next = new Set(current);
-                    if (next.has(folder.id)) {
-                      next.delete(folder.id);
-                    } else {
-                      next.add(folder.id);
-                    }
-                    return next;
-                  });
-                  if (expanding && !folderChildrenLoaded && !folderChildrenLoading) {
-                    void library.requestFolderChildren(folder.id).catch(() => undefined);
-                  }
-                }}
-                selected={folder.id === library.selectedFolderInfo?.id}
-              />
+            for (const child of children) {
+              if (
+                child.hasChildren !== false &&
+                !visited.has(child.id) &&
+                visited.size < SUBFOLDER_RECURSIVE_EXPAND_MAX_FOLDERS
+              ) {
+                visited.add(child.id);
+                queue.push(child.id);
+              }
+            }
+          }
+          if (parentsWithChildren.length > 0) {
+            setExpandedSubfolderIds((current) =>
+              expandFolderBranchExpandedIds(current, parentsWithChildren)
             );
           }
         }
-      : undefined;
-  const filterSummary = useMemo(
-    () => library.searchActive ? summarizeFilters(library.searchState, library.tagsById).join(" · ") : "",
+      } finally {
+        if (subfolderRecursiveExpandAbortRef.current === controller) {
+          subfolderRecursiveExpandAbortRef.current = null;
+        }
+      }
+    },
+    [library.requestFolderChildren]
+  );
+
+  const handleToggleSubfolderExpanded = useCallback(
+    (folder: FolderRecord, options?: { recursive?: boolean }) => {
+      armFolderToggleAnchor(folder.id);
+      const folderChildrenLoaded = library.folderChildrenByParent[folder.id] !== undefined;
+      const folderChildrenLoading = library.loadingFolderIds.has(folder.id);
+      const hasLoadedChildren = (library.folderChildrenByParent[folder.id]?.length ?? 0) > 0;
+      const isExpanded = expandedSubfolderIds.has(folder.id) && hasLoadedChildren;
+      if (options?.recursive) {
+        if (isExpanded) {
+          collapseSubfolderRecursive(folder.id);
+        } else {
+          void expandSubfolderRecursive(folder.id);
+        }
+        return;
+      }
+      const expanding = !isExpanded;
+      setExpandedSubfolderIds((current) => {
+        const next = new Set(current);
+        if (next.has(folder.id)) {
+          next.delete(folder.id);
+        } else {
+          next.add(folder.id);
+        }
+        return next;
+      });
+      if (expanding && !folderChildrenLoaded && !folderChildrenLoading) {
+        void library.requestFolderChildren(folder.id).catch(() => undefined);
+      }
+    },
+    [
+      armFolderToggleAnchor,
+      collapseSubfolderRecursive,
+      expandSubfolderRecursive,
+      expandedSubfolderIds,
+      library.folderChildrenByParent,
+      library.loadingFolderIds,
+      library.requestFolderChildren
+    ]
+  );
+  const pendingCoverOpenFolderIdRef = useRef<number | null>(null);
+  const handleEnterSubfolderFromCover = useCallback(
+    (folder: FolderRecord) => {
+      pendingCoverOpenFolderIdRef.current = folder.id;
+      onEnterFolderFromCover?.(folder);
+    },
+    [onEnterFolderFromCover]
+  );
+
+  const folderSection = useMemo(
+    () =>
+      showSubfolderStrip
+        ? {
+            collapsed: foldersCollapsed,
+            entries: folderWindowEntries,
+            header: (
+              <SubfolderStrip
+                collapsed={foldersCollapsed}
+                folderCount={visibleSubfolderEntries.length}
+                loading={childFoldersLoading}
+                showChildContents={library.showChildFolderContents}
+                onToggleCollapsed={handleToggleSubfolderStripCollapsed}
+                onToggleShowChildContents={library.toggleShowChildFolderContents}
+              />
+            ),
+            itemCount: visibleSubfolderEntries.length,
+            loading: childFoldersLoading,
+            toggleAnchor: folderToggleAnchor,
+            getFolderKey: (index: number) => visibleSubfolderEntries[index]?.folder.id ?? index,
+            isNewlyExpanded: (index: number) => {
+              const folder = visibleSubfolderEntries[index]?.folder;
+              return folder ? newlyExpandedFolderIds.has(folder.id) : false;
+            },
+            onVisibleFolderIndexesChange: handleVisibleFolderIndexesChange,
+            renderFolder: (index: number) => {
+              const entry = visibleSubfolderEntries[index];
+              const folder = entry?.folder;
+              if (!folder) {
+                return null;
+              }
+              const folderChildrenLoaded = library.folderChildrenByParent[folder.id] !== undefined;
+              const folderChildren = library.folderChildrenByParent[folder.id] ?? [];
+              const folderChildrenLoading = library.loadingFolderIds.has(folder.id);
+              const folderChildrenFailed = library.failedFolderIds.has(folder.id);
+              const hasLoadedChildren = folderChildren.length > 0;
+              const hasMoreSubfolders = Boolean(library.folderChildNextCursorByParent[folder.id]);
+              const knownChildFolderCount =
+                typeof folder.childFolderCount === "number" &&
+                Number.isFinite(folder.childFolderCount) &&
+                folder.childFolderCount >= 0
+                  ? Math.floor(folder.childFolderCount)
+                  : null;
+              const folderFileCount = folder.fileCount ?? folder.mediaCount;
+              const fileCountPending =
+                folder.fileCount == null ||
+                Boolean(library.scanningFolderIds?.has(folder.id)) ||
+                (folderFileCount === 0 && Boolean(library.scanActive) && Boolean(library.countingFiles));
+              const subfolderCountPending =
+                knownChildFolderCount === null &&
+                folder.hasChildren === true &&
+                !folderChildrenLoaded &&
+                !folderChildrenFailed;
+              const subfolderCount =
+                folderChildrenLoaded && !hasMoreSubfolders
+                  ? folderChildren.length
+                  : knownChildFolderCount !== null
+                    ? Math.max(knownChildFolderCount, folderChildren.length)
+                    : folderChildrenLoaded
+                      ? folderChildren.length
+                      : folder.hasChildren === false || folderChildrenFailed
+                        ? 0
+                        : null;
+              const effectiveHasMoreSubfolders =
+                knownChildFolderCount === null && hasMoreSubfolders;
+              const countsLoading = fileCountPending || subfolderCountPending;
+              const folderHasChildren = folderChildrenLoaded
+                ? hasLoadedChildren
+                : knownChildFolderCount !== null
+                  ? knownChildFolderCount > 0
+                  : folder.hasChildren === true;
+              const childStatus = folderChildrenLoading
+                ? "loading"
+                : folderChildrenLoaded
+                  ? hasLoadedChildren
+                    ? "has-children"
+                    : "empty"
+                  : folderHasChildren
+                    ? "has-children"
+                    : folder.hasChildren === false || knownChildFolderCount === 0
+                      ? "empty"
+                      : "unknown";
+              const folderExpanded = expandedSubfolderIds.has(folder.id) && hasLoadedChildren;
+              const coverLoaded = coverMediaByFolderId.has(folder.id);
+              const cardInlineRename =
+                inlineRename &&
+                inlineRename.surface === "grid" &&
+                inlineRename.target.kind === "folder" &&
+                inlineRename.target.folder.id === folder.id
+                  ? inlineRename
+                  : null;
+              return (
+                <SubfolderCard
+                  ancestorGroupPositions={entry.ancestorGroupPositions}
+                  childStatus={childStatus}
+                  countsLoading={countsLoading}
+                  coverLoaded={coverLoaded}
+                  coverMedia={coverMediaByFolderId.get(folder.id) ?? []}
+                  depth={entry.depth}
+                  expandable={library.showChildFolderContents && folderHasChildren}
+                  expanded={folderExpanded}
+                  folder={folder}
+                  folderCoverStacked={folderCoverStacked}
+                  folderLayoutMode={folderLayoutMode}
+                  hasExpandedChildren={folderExpanded}
+                  hasMoreSubfolders={effectiveHasMoreSubfolders}
+                  inheritedGroupPosition={entry.inheritedGroupPosition}
+                  inlineRename={cardInlineRename}
+                  loadingChildren={folderChildrenLoading}
+                  nestedGroupPosition={entry.depth > 0 ? entry.siblingPosition : null}
+                  newlyExpanded={newlyExpandedFolderIds.has(folder.id)}
+                  onAfterOpenFolder={handleEnterSubfolderFromCover}
+                  onFolderContextMenu={onFolderContextMenu}
+                  onOpenFolder={library.setSelectedFolder}
+                  onSelectFolder={library.setSelectedFolderInfo}
+                  onToggleExpanded={handleToggleSubfolderExpanded}
+                  selected={folder.id === library.selectedFolderInfo?.id}
+                  subfolderCount={subfolderCount}
+                />
+              );
+            }
+          }
+        : undefined,
+    [
+      childFoldersLoading,
+      coverMediaByFolderId,
+      expandedSubfolderIds,
+      folderCoverStacked,
+      folderLayoutMode,
+      folderToggleAnchor,
+      folderWindowEntries,
+      foldersCollapsed,
+      handleEnterSubfolderFromCover,
+      handleToggleSubfolderExpanded,
+      handleToggleSubfolderStripCollapsed,
+      handleVisibleFolderIndexesChange,
+      inlineRename,
+      library.countingFiles,
+      library.failedFolderIds,
+      library.folderChildNextCursorByParent,
+      library.folderChildrenByParent,
+      library.loadingFolderIds,
+      library.scanActive,
+      library.scanningFolderIds,
+      library.selectedFolderInfo?.id,
+      library.setSelectedFolder,
+      library.setSelectedFolderInfo,
+      library.showChildFolderContents,
+      library.toggleShowChildFolderContents,
+      newlyExpandedFolderIds,
+      onEnterFolderFromCover,
+      onFolderContextMenu,
+      showSubfolderStrip,
+      visibleSubfolderEntries
+    ]
+  );
+  const activeFilterChips = useMemo(
+    () => (library.searchActive ? describeActiveFilters(library.searchState, library.tagsById) : []),
     [library.searchActive, library.searchState, library.tagsById]
   );
-  const contentTitle = filterSummary ? "筛选结果" : library.searchActive ? "搜索结果" : "内容";
+  const hasActiveFilters = activeFilterChips.length > 0;
+  const contentTitle = hasActiveFilters ? "筛选结果" : library.searchActive ? "搜索结果" : "内容";
   const filterActions = library.searchActive && (
     <>
-      {filterSummary && <span className="library-filter-summary" title={filterSummary}>{filterSummary}</span>}
+      {hasActiveFilters ? (
+        <div className="library-filter-summary library-filter-chips" aria-label="已应用筛选条件">
+          {activeFilterChips.map((chip) => (
+            <button
+              key={chip.key}
+              className="library-filter-chip"
+              data-pointer-glow="off"
+              onClick={() => library.applyFilters(chip.remove(library.searchState))}
+              title={`移除筛选「${chip.label}」`}
+              type="button"
+            >
+              {chip.color ? (
+                <span
+                  aria-hidden="true"
+                  className="library-filter-chip-swatch"
+                  style={{ background: chip.color }}
+                />
+              ) : null}
+              <span>{chip.label}</span>
+              <X size={11} aria-hidden="true" />
+            </button>
+          ))}
+        </div>
+      ) : null}
       <button
         className="library-filter-clear"
-        onClick={() => filterSummary ? library.applyFilters({ tagIds: [] }) : library.setQ("")}
+        onClick={() => hasActiveFilters ? library.applyFilters({ tagIds: [] }) : library.setQ("")}
         type="button"
       >
         <X size={13} aria-hidden="true" />
-        {filterSummary ? "清除筛选" : "清除搜索"}
+        {hasActiveFilters ? "清除筛选" : "清除搜索"}
       </button>
     </>
   );
@@ -354,9 +775,36 @@ export function LibraryCenterPane({
 
   useEffect(() => {
     setFolderCoverPriorityIndexes([]);
+    setFolderToggleAnchor(null);
     probedChildFolderIdsRef.current = new Set();
     requestedLoadMorePagesRef.current = new Set();
+    subfolderRecursiveExpandAbortRef.current?.abort();
+    subfolderRecursiveExpandAbortRef.current = null;
   }, [currentFolderId, library.showChildFolderContents]);
+
+  useEffect(() => () => {
+    subfolderRecursiveExpandAbortRef.current?.abort();
+    subfolderRecursiveExpandAbortRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!recursiveSubfolderCommand) return;
+    if (recursiveSubfolderCommand.action === "expand") {
+      if (library.showChildFolderContents) {
+        armFolderToggleAnchor(recursiveSubfolderCommand.folderId);
+        void expandSubfolderRecursive(recursiveSubfolderCommand.folderId);
+      }
+    } else {
+      armFolderToggleAnchor(recursiveSubfolderCommand.folderId);
+      collapseSubfolderRecursive(recursiveSubfolderCommand.folderId);
+    }
+  }, [
+    armFolderToggleAnchor,
+    collapseSubfolderRecursive,
+    expandSubfolderRecursive,
+    library.showChildFolderContents,
+    recursiveSubfolderCommand
+  ]);
 
   useEffect(() => {
     if (library.showChildFolderContents) {
@@ -366,7 +814,7 @@ export function LibraryCenterPane({
   }, [library.showChildFolderContents]);
 
   useEffect(() => {
-    if (!library.showChildFolderContents || foldersCollapsed) {
+    if (foldersCollapsed) {
       return;
     }
     const probeIndexes =
@@ -395,6 +843,9 @@ export function LibraryCenterPane({
       if (!folder) {
         continue;
       }
+      if (folder.hasChildren === false || typeof folder.childFolderCount === "number") {
+        continue;
+      }
       if (
         !probedChildFolderIdsRef.current.has(folder.id) &&
         library.folderChildrenByParent[folder.id] === undefined &&
@@ -418,7 +869,6 @@ export function LibraryCenterPane({
     library.folderChildrenByParent,
     library.loadingFolderIds,
     library.requestFolderChildren,
-    library.showChildFolderContents,
     foldersCollapsed,
     visibleSubfolderEntries
   ]);
@@ -467,6 +917,307 @@ export function LibraryCenterPane({
     onOpenPreview(mediaId);
   }
 
+  const filterTransitionKey = useMemo(
+    () =>
+      JSON.stringify({
+        active: library.searchActive,
+        fg: library.searchState.fileGroups ?? null,
+        ext: library.searchState.extensions ?? null,
+        minB: library.searchState.minBytes ?? null,
+        maxB: library.searchState.maxBytes ?? null,
+        mod: library.searchState.modifiedSince ?? null,
+        minR: library.searchState.minRating ?? null,
+        unr: Boolean(library.searchState.unrated),
+        fav: library.searchState.favorite ?? null,
+        unt: Boolean(library.searchState.untagged),
+        tags: library.searchState.tagIds,
+        sort: library.searchState.sort
+      }),
+    [library.searchActive, library.searchState]
+  );
+
+  const dataScopeKey = [
+    selectedRoot?.path ?? "",
+    library.selectedRootId ?? "root:none",
+    currentFolderId ?? "folder:none",
+    library.showChildFolderContents ? "desc" : "direct",
+    filterTransitionKey
+  ].join("|");
+  const viewTransitionKey = `${dataScopeKey}|${layoutMode}`;
+
+  interface PresentedGridSnapshot {
+    dataScopeKey: string;
+    viewKey: string;
+    scrollPositionKey: string | undefined;
+    layoutMode: LibraryLayoutMode;
+    items: MediaRecord[];
+    mediaSlots: Map<number, MediaRecord>;
+    totalCount: number;
+    folderSection: MediaGridFolderSection | undefined;
+    contentHeader: ReactNode;
+    emptyContent: ReactNode;
+  }
+
+  const liveSnapshot: PresentedGridSnapshot = {
+    dataScopeKey,
+    viewKey: viewTransitionKey,
+    scrollPositionKey: mediaScrollKey,
+    layoutMode,
+    items: library.media,
+    mediaSlots: library.mediaSlots,
+    totalCount: contentCount,
+    folderSection,
+    contentHeader,
+    emptyContent
+  };
+
+  const lastDataScopeKeyRef = useRef(dataScopeKey);
+  const scopeInitialMediaGenRef = useRef(library.mediaGeneration);
+  const scopeSawLoadingRef = useRef(false);
+  const [scopeGraceVersion, setScopeGraceVersion] = useState(0);
+  const scopeGraceExpiredRef = useRef(true);
+  const childFolderGraceExpiredRef = useRef(true);
+
+  if (lastDataScopeKeyRef.current !== dataScopeKey) {
+    lastDataScopeKeyRef.current = dataScopeKey;
+    scopeInitialMediaGenRef.current = library.mediaGeneration;
+    scopeSawLoadingRef.current = library.loading;
+    scopeGraceExpiredRef.current = false;
+    childFolderGraceExpiredRef.current = false;
+  }
+  if (library.loading) {
+    scopeSawLoadingRef.current = true;
+  }
+
+  const scopeDataSettled =
+    !library.switching &&
+    !library.loading &&
+    (scopeSawLoadingRef.current ||
+      library.mediaGeneration !== scopeInitialMediaGenRef.current ||
+      scopeGraceExpiredRef.current);
+
+  useEffect(() => {
+    if (scopeGraceExpiredRef.current && childFolderGraceExpiredRef.current) return undefined;
+    const scopeTimer = window.setTimeout(() => {
+      scopeGraceExpiredRef.current = true;
+      setScopeGraceVersion((value) => value + 1);
+    }, 40);
+    const childTimer = window.setTimeout(() => {
+      childFolderGraceExpiredRef.current = true;
+      setScopeGraceVersion((value) => value + 1);
+    }, 90);
+    return () => {
+      window.clearTimeout(scopeTimer);
+      window.clearTimeout(childTimer);
+    };
+  }, [dataScopeKey]);
+
+  const childFoldersSettled =
+    !childFoldersLoading ||
+    rawVisibleSubfolderEntries.length > 0 ||
+    childFolderGraceExpiredRef.current;
+
+  const incomingReady =
+    scopeDataSettled &&
+    childFoldersSettled &&
+    (rawVisibleSubfolderEntries.length > 0 || contentCount > 0 || !childFoldersLoading);
+
+  const [viewTransitionState, setViewTransitionState] = useState<{
+    phase: MediaGridViewTransitionPhase;
+    source: "folder-cover" | "sidebar" | "view-switch";
+    token: number;
+    enteringFolderId: number | null;
+  }>({
+    phase: "idle",
+    source: "view-switch",
+    token: 0,
+    enteringFolderId: null
+  });
+  const viewTransitionTokenRef = useRef(0);
+  const lastConsumedFolderEnterTokenRef = useRef<number | null>(
+    folderEnterTransition?.token ?? null
+  );
+  const presentedSnapshotRef = useRef<PresentedGridSnapshot>(liveSnapshot);
+  const liveSnapshotRef = useRef<PresentedGridSnapshot>(liveSnapshot);
+  liveSnapshotRef.current = liveSnapshot;
+  const incomingReadyRef = useRef(incomingReady);
+  incomingReadyRef.current = incomingReady;
+
+  const bypassViewTransition = Boolean(previewMedia) || prefersReducedMotion();
+  const viewKeyChanged = viewTransitionKey !== presentedSnapshotRef.current.viewKey;
+
+  if (bypassViewTransition) {
+    presentedSnapshotRef.current = liveSnapshot;
+  } else if (
+    !viewKeyChanged &&
+    !library.switching &&
+    (viewTransitionState.phase === "idle" || viewTransitionState.phase === "entering")
+  ) {
+    presentedSnapshotRef.current = liveSnapshot;
+  }
+
+  const snapshotHasVisibleContent = (snapshot: PresentedGridSnapshot): boolean =>
+    snapshot.items.length > 0 ||
+    snapshot.totalCount > 0 ||
+    Boolean(snapshot.folderSection && snapshot.folderSection.itemCount > 0) ||
+    Boolean(snapshot.contentHeader) ||
+    Boolean(snapshot.emptyContent);
+
+  useLayoutEffect(() => {
+    if (bypassViewTransition) {
+      pendingCoverOpenFolderIdRef.current = null;
+      if (folderEnterTransition) {
+        lastConsumedFolderEnterTokenRef.current = folderEnterTransition.token;
+      }
+      if (viewTransitionState.phase !== "idle") {
+        setViewTransitionState((current) => ({
+          phase: "idle",
+          source: current.source,
+          token: current.token,
+          enteringFolderId: null
+        }));
+      }
+      return;
+    }
+
+    if (
+      (viewKeyChanged || library.switching) &&
+      (viewTransitionState.phase === "idle" || viewTransitionState.phase === "entering")
+    ) {
+      const enteringFolderId = pendingCoverOpenFolderIdRef.current;
+      pendingCoverOpenFolderIdRef.current = null;
+      const freshFolderEnterCover =
+        folderEnterTransition !== null &&
+        folderEnterTransition.token !== lastConsumedFolderEnterTokenRef.current &&
+        folderEnterTransition.source === "folder-cover";
+      if (folderEnterTransition !== null) {
+        lastConsumedFolderEnterTokenRef.current = folderEnterTransition.token;
+      }
+      const source: "folder-cover" | "sidebar" | "view-switch" =
+        enteringFolderId !== null || freshFolderEnterCover
+          ? "folder-cover"
+          : "view-switch";
+
+      if (!snapshotHasVisibleContent(presentedSnapshotRef.current)) {
+        if (incomingReady && !library.switching) {
+          presentedSnapshotRef.current = liveSnapshotRef.current;
+          viewTransitionTokenRef.current += 1;
+          setViewTransitionState({
+            phase: "entering",
+            source,
+            token: viewTransitionTokenRef.current,
+            enteringFolderId: null
+          });
+        } else {
+          setViewTransitionState({
+            phase: "waiting",
+            source,
+            token: viewTransitionTokenRef.current,
+            enteringFolderId: null
+          });
+        }
+        return;
+      }
+
+      viewTransitionTokenRef.current += 1;
+      setViewTransitionState({
+        phase: "exiting",
+        source,
+        token: viewTransitionTokenRef.current,
+        enteringFolderId
+      });
+      return;
+    }
+
+    if (viewTransitionState.phase === "waiting" && incomingReady) {
+      presentedSnapshotRef.current = liveSnapshotRef.current;
+      viewTransitionTokenRef.current += 1;
+      setViewTransitionState((current) => ({
+        phase: "entering",
+        source: current.source,
+        token: viewTransitionTokenRef.current,
+        enteringFolderId: null
+      }));
+    }
+  }, [
+    bypassViewTransition,
+    folderEnterTransition,
+    incomingReady,
+    library.switching,
+    scopeGraceVersion,
+    viewKeyChanged,
+    viewTransitionKey,
+    viewTransitionState.phase
+  ]);
+
+  const handleViewExitComplete = useCallback((token: number) => {
+    setViewTransitionState((current) => {
+      if (current.phase !== "exiting" || current.token !== token) {
+        return current;
+      }
+      if (incomingReadyRef.current) {
+        presentedSnapshotRef.current = liveSnapshotRef.current;
+        viewTransitionTokenRef.current += 1;
+        return {
+          phase: "entering",
+          source: current.source,
+          token: viewTransitionTokenRef.current,
+          enteringFolderId: null
+        };
+      }
+      return {
+        phase: "waiting",
+        source: current.source,
+        token: current.token,
+        enteringFolderId: null
+      };
+    });
+  }, []);
+
+  const handleViewEnterComplete = useCallback((token: number) => {
+    setViewTransitionState((current) => {
+      if (current.phase !== "entering" || current.token !== token) {
+        return current;
+      }
+      return {
+        phase: "idle",
+        source: current.source,
+        token: current.token,
+        enteringFolderId: null
+      };
+    });
+  }, []);
+
+  const mediaGridViewTransition = useMemo<MediaGridViewTransition>(
+    () => ({
+      phase: bypassViewTransition ? "idle" : viewTransitionState.phase,
+      source: viewTransitionState.source,
+      token: viewTransitionState.token,
+      enteringFolderId: viewTransitionState.enteringFolderId,
+      onExitComplete: handleViewExitComplete,
+      onEnterComplete: handleViewEnterComplete
+    }),
+    [
+      bypassViewTransition,
+      handleViewEnterComplete,
+      handleViewExitComplete,
+      viewTransitionState.enteringFolderId,
+      viewTransitionState.phase,
+      viewTransitionState.source,
+      viewTransitionState.token
+    ]
+  );
+
+  const holdingOutgoingSnapshot =
+    !bypassViewTransition &&
+    (viewTransitionState.phase === "exiting" ||
+      viewTransitionState.phase === "waiting" ||
+      viewKeyChanged ||
+      library.switching);
+  const displayedSnapshot = holdingOutgoingSnapshot
+    ? presentedSnapshotRef.current
+    : liveSnapshot;
+
   return (
     <section className="workspace" aria-label="Library workbench">
       <section
@@ -484,34 +1235,41 @@ export function LibraryCenterPane({
           >
             <MediaGrid
               hoverPlaybackEnabled={!previewOpen}
+              previewCovered={Boolean(previewMedia)}
               aheadRowCount={AHEAD_THUMBNAIL_ROW_COUNT}
-              contentHeader={contentHeader}
-              emptyContent={emptyContent}
-              folderSection={folderSection}
+              contentHeader={displayedSnapshot.contentHeader}
+              emptyContent={displayedSnapshot.emptyContent}
+              folderCoverStacked={folderCoverStacked}
+              folderEnterTransition={folderEnterTransition}
+              folderLayoutMode={folderLayoutMode}
+              folderSection={displayedSnapshot.folderSection}
               gridPreferences={gridPreferences}
-              items={library.media}
-              layoutMode={layoutMode}
-              loading={library.loading}
-              loadingMore={library.loadingMoreMedia}
-              mediaSlots={library.mediaSlots}
+              inlineRename={inlineRename}
+              items={displayedSnapshot.items}
+              layoutMode={displayedSnapshot.layoutMode}
+              loading={holdingOutgoingSnapshot ? false : library.loading}
+              loadingMore={holdingOutgoingSnapshot ? false : library.loadingMoreMedia}
+              mediaSlots={displayedSnapshot.mediaSlots}
+              onBackgroundClick={() => library.setSelectedFolderInfo(null)}
               onContextMenu={onMediaContextMenu}
               onLocateFolder={onLocateFolder}
               locateRequest={mediaLocateRequest}
               onLocateRequestSettled={onMediaLocateSettled}
               onOpenPreview={handleOpenPreview}
-              onRequestMediaWindow={library.requestMediaWindow}
+              onRequestMediaWindow={holdingOutgoingSnapshot ? undefined : library.requestMediaWindow}
               onRequestThumbnailStates={library.requestThumbnailStates}
               onSelect={library.setSelectedMediaId}
-              scrollPositionKey={mediaScrollKey}
+              scrollPositionKey={displayedSnapshot.scrollPositionKey}
               selectedMediaId={library.selectedMediaId}
               sidebarLayoutTransitionKey={sidebarLayoutTransitionKey}
               thumbnailStatesByMediaId={library.thumbnailStatesByMediaId}
-              totalCount={contentCount}
+              totalCount={displayedSnapshot.totalCount}
+              viewTransition={mediaGridViewTransition}
             />
           </div>
         </div>
         <MediaGridRefreshIndicator
-          active={library.loading || library.loadingMoreMedia}
+          active={!previewMedia && (library.loading || library.loadingMoreMedia)}
           label="Refreshing media"
         />
         {previewMedia ? (
@@ -519,19 +1277,39 @@ export function LibraryCenterPane({
             <CentralPreviewStage
               selectedMedia={previewMedia}
               scrubberSource={library}
+              onSaveTextPreview={library.saveTextPreview}
               onSetCover={library.setCustomThumbnail}
               thumbnail={library.thumbnailStatesByMediaId[previewMedia.id]}
+              videoFrameRate={
+                library.selectedMediaDetails?.fileId === previewMedia.id
+                  ? library.selectedMediaDetails.videoInfo?.frameRate ?? null
+                  : null
+              }
               onClosePreview={onClosePreview}
               onCommandChange={onPreviewCommandChange}
+              onMediaContextMenu={onMediaContextMenu}
+              onMeasuredMediaDimensions={onMeasuredMediaDimensions}
+              onActiveVideoElementChange={onActiveVideoElementChange}
               onPreviewMediaSettled={onPreviewMediaSettled}
               onScrubTo={onScrubTo}
               onToggleScrubberPinned={onToggleScrubberPinned}
+              onScrubberDraggingChange={onScrubberDraggingChange}
               scrubberCurrent={scrubberCurrent}
+              scrubberDragging={scrubberDragging}
               scrubberPinned={scrubberPinned}
               scrubberTotal={scrubberTotal}
               onPreviewNext={onPreviewNext}
               onPreviewPrevious={onPreviewPrevious}
               initialViewState={previewViewState}
+              readingMode={previewReadingMode}
+              doublePageDirection={previewDoublePageDirection}
+              doublePageCoverSolo={previewDoublePageCoverSolo}
+              preservePosition={previewPreservePosition}
+              imageTransform={previewImageTransform}
+              suppressTransformAnimation={suppressPreviewTransformAnimation}
+              onMediaFrameReady={onPreviewMediaFrameReady}
+              renderFilter={previewRenderFilter}
+              renderPageOverlay={renderPreviewPageOverlay}
               onViewStateChange={onPreviewViewStateChange}
             />
           </div>
@@ -543,38 +1321,210 @@ export function LibraryCenterPane({
 
 export function LibraryInspectorPane({
   library,
-  previewOpen
-}: Pick<LibraryViewProps, "library" | "previewOpen">) {
+  previewOpen,
+  activeVideoElement,
+  doublePageMedia,
+  measuredDimensionsByMediaId
+}: Pick<LibraryViewProps, "library" | "previewOpen"> & {
+  activeVideoElement?: HTMLVideoElement | null;
+  doublePageMedia?: readonly DoublePageInspectorEntry[];
+  measuredDimensionsByMediaId?: Record<number, { width: number; height: number }>;
+}) {
   const selectedMedia = library.selectedMedia;
   const selectedFolder = library.selectedFolderInfo;
+  const selectedFolderDetails =
+    selectedFolder && library.selectedFolderDetails?.folderId === selectedFolder.id
+      ? library.selectedFolderDetails
+      : null;
+  const selectedFolderPath = useMemo(() => {
+    if (selectedFolderDetails?.fullPath) return selectedFolderDetails.fullPath;
+    if (!selectedFolder) return null;
+    return library.resolveItemPathSync({
+      rootId: selectedFolder.rootId,
+      folderId: selectedFolder.id
+    });
+  }, [library, selectedFolder, selectedFolderDetails?.fullPath]);
   const selectedFolderCoverMediaByFolderId = useFolderCovers(
     selectedFolder ? [selectedFolder] : [],
     { disabled: selectedFolder === null || library.countingFiles, activeScan: library.scanActive, revision: library.folderCoverRevision }
   );
-  const selectedFolderCoverMedia = selectedFolder
+  const queriedFolderCoverMedia = selectedFolder
     ? selectedFolderCoverMediaByFolderId.get(selectedFolder.id) ?? []
     : [];
-  const selectedFolderCover = selectedFolderCoverMedia[0] ?? null;
+  const activeFolderId =
+    library.selectedFolderId ??
+    library.roots.find((root) => root.id === library.selectedRootId)?.rootFolderId ??
+    null;
+  const liveFolderCoverResolved =
+    selectedFolder !== null &&
+    (selectedFolderCoverMediaByFolderId.has(selectedFolder.id) ||
+      (!library.loading && selectedFolder.id === activeFolderId));
+  const liveFolderCoverMedia =
+    queriedFolderCoverMedia.length > 0
+      ? queriedFolderCoverMedia
+      : selectedFolder && !library.loading && selectedFolder.id === activeFolderId && library.media.length > 0
+        ? [library.media[0]]
+        : [];
   const parentId = selectedFolder?.parentId;
   const parentFolderName = useMemo(() => parentId == null ? undefined :
     library.roots.find(root => root.rootFolderId === parentId)?.displayName ??
     library.folders.find(folder => folder.id === parentId)?.name, [parentId, library.roots, library.folders]);
 
+  const pendingFolderDetailsId =
+    !selectedMedia && selectedFolder && !selectedFolderDetails
+      ? selectedFolder.id
+      : null;
+  const [releasedPendingFolderId, setReleasedPendingFolderId] = useState<number | null>(null);
+  useEffect(() => {
+    if (pendingFolderDetailsId === null) {
+      setReleasedPendingFolderId(null);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      setReleasedPendingFolderId(pendingFolderDetailsId);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [pendingFolderDetailsId]);
+
+  const settledFolderSnapshotRef = useRef<{
+    folder: FolderRecord;
+    details: LibraryState["selectedFolderDetails"];
+    path: string | null;
+    parentFolderName: string | undefined;
+    coverMedia: MediaRecord[];
+    coverResolved: boolean;
+  } | null>(null);
+
+  if (selectedMedia || !selectedFolder) {
+    settledFolderSnapshotRef.current = null;
+  } else {
+    const previousSnapshot = settledFolderSnapshotRef.current;
+    const detailsReady =
+      selectedFolderDetails !== null || releasedPendingFolderId === selectedFolder.id;
+    const holdPreviousFolder =
+      previousSnapshot !== null &&
+      previousSnapshot.folder.id !== selectedFolder.id &&
+      !detailsReady;
+
+    if (!holdPreviousFolder) {
+      const preservedCoverMedia =
+        liveFolderCoverMedia.length > 0
+          ? liveFolderCoverMedia
+          : !liveFolderCoverResolved && previousSnapshot && previousSnapshot.coverMedia.length > 0
+            ? previousSnapshot.coverMedia
+            : liveFolderCoverMedia;
+      settledFolderSnapshotRef.current = {
+        folder: selectedFolder,
+        details: selectedFolderDetails,
+        path: selectedFolderPath,
+        parentFolderName,
+        coverMedia: preservedCoverMedia,
+        coverResolved: liveFolderCoverResolved
+      };
+    }
+  }
+
+  const displayedFolderSnapshot = selectedMedia ? null : settledFolderSnapshotRef.current;
+  const displayedFolder = displayedFolderSnapshot?.folder ?? selectedFolder;
+  const displayedFolderDetails = displayedFolderSnapshot?.details ?? selectedFolderDetails;
+  const displayedFolderPath = displayedFolderSnapshot?.path ?? selectedFolderPath;
+  const displayedParentFolderName = displayedFolderSnapshot?.parentFolderName ?? parentFolderName;
+  const selectedFolderCoverMedia = displayedFolderSnapshot?.coverMedia ?? liveFolderCoverMedia;
+  const selectedFolderCoverPending =
+    displayedFolderSnapshot !== null &&
+    !displayedFolderSnapshot.coverResolved &&
+    selectedFolderCoverMedia.length === 0;
+  const selectedFolderCover = selectedFolderCoverMedia[0] ?? null;
+
+  const doublePageCompanionEntries = useMemo(() => {
+    if (!previewOpen || !doublePageMedia || doublePageMedia.length < 2) {
+      return [];
+    }
+    return doublePageMedia.filter(
+      (entry) =>
+        entry.media.id !== selectedMedia?.id &&
+        shouldRequestThumbnailState(entry.media)
+    );
+  }, [doublePageMedia, previewOpen, selectedMedia?.id]);
+
+  const pendingDoublePageCompanionIds = useMemo(
+    () =>
+      doublePageCompanionEntries
+        .filter((entry) => {
+          const live = library.thumbnailStatesByMediaId[entry.media.id];
+          const effectiveState = live?.state ?? entry.media.thumbnailState;
+          return (
+            effectiveState === undefined ||
+            effectiveState === "pending" ||
+            effectiveState === "queued"
+          );
+        })
+        .map((entry) => entry.media.id),
+    [doublePageCompanionEntries, library.thumbnailStatesByMediaId]
+  );
+
+  const pendingDoublePageCompanionKey = pendingDoublePageCompanionIds.join(":");
+  const doublePageCompanionKey = doublePageCompanionEntries
+    .map((entry) => `${entry.media.id}:${entry.media.contentVersion ?? ""}`)
+    .join("|");
+
+  // MediaGrid pauses visible-priority polling while covered by preview, and
+  // useLibraryData only polls selectedMedia. Request and repoll companion
+  // pages in double-page spreads so their thumbnail status and dimensions settle.
+  useEffect(() => {
+    if (doublePageCompanionEntries.length === 0) {
+      return undefined;
+    }
+    const companionIds = doublePageCompanionEntries.map((entry) => entry.media.id);
+    library.requestThumbnailStates(companionIds, "visible");
+    if (pendingDoublePageCompanionIds.length === 0) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        library.requestThumbnailStates(pendingDoublePageCompanionIds, "visible");
+      }
+    }, DOUBLE_PAGE_COMPANION_THUMBNAIL_REPOLL_MS);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    doublePageCompanionKey,
+    library.requestThumbnailStates,
+    pendingDoublePageCompanionKey
+  ]);
+
   return (
     <PreviewPanel
-      selectedFolder={library.selectedFolderInfo}
-      parentFolderName={parentFolderName}
+      activeVideoElement={activeVideoElement}
+      doublePageMedia={doublePageMedia}
+      measuredDimensionsByMediaId={measuredDimensionsByMediaId}
+      onRenameFile={library.renameFile}
+      onRenameFolder={library.renameFolder}
+      onSelectMediaId={library.setSelectedMediaId}
+      onUpdateFolderAppearance={(folder, icon, color) =>
+        folder.parentId === null
+          ? library.updateRootAppearance(folder.rootId, { icon, color })
+          : library.updateFolderAppearance(folder.id, { icon, color })
+      }
+      selectedFolder={displayedFolder}
+      selectedFolderDetails={displayedFolderDetails}
+      selectedFolderPath={displayedFolderPath}
+      parentFolderName={displayedParentFolderName}
       selectedFolderCoverMedia={selectedFolderCoverMedia}
+      selectedFolderCoverPending={selectedFolderCoverPending}
       selectedMedia={selectedMedia}
+      selectedMediaDetails={library.selectedMediaDetails}
       showPreviewImage={!previewOpen}
       suppressEmptyState={library.switching}
       thumbnail={selectedMedia ? library.thumbnailStatesByMediaId[selectedMedia.id] : undefined}
+      thumbnailsByMediaId={library.thumbnailStatesByMediaId}
       selectedFolderCoverThumbnail={
         selectedFolderCover ? library.thumbnailStatesByMediaId[selectedFolderCover.id] : undefined
       }
     >
       {selectedMedia ? (
         <InspectorMetadata
+          entityKind="file"
           fileId={selectedMedia.id}
           metadata={library.selectedMetadata}
           tags={library.tags}
@@ -583,6 +1533,19 @@ export function LibraryInspectorPane({
           onUpdate={library.updateMetadata}
           onAddTag={library.addFileTag}
           onRemoveTag={library.removeFileTag}
+          onCreateTag={library.createTag}
+        />
+      ) : displayedFolder ? (
+        <InspectorMetadata
+          entityKind="folder"
+          fileId={displayedFolder.id}
+          metadata={displayedFolderDetails?.metadata ?? null}
+          tags={library.tags}
+          tagsById={library.tagsById}
+          saving={library.folderMetadataSaving}
+          onUpdate={library.updateFolderMetadata}
+          onAddTag={library.addFolderTag}
+          onRemoveTag={library.removeFolderTag}
           onCreateTag={library.createTag}
         />
       ) : null}

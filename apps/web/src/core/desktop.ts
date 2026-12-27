@@ -7,7 +7,19 @@ import type {
 } from "./libraryTypes";
 import { shellPath } from "./libraryPath.ts";
 import { createCoreClient, getCoreClientConfig } from "./client.ts";
-import type { PluginExternalLinkRequest } from "@mangoo/core-client";
+import type {
+  BackupConfigPatch,
+  BackupConfigResponse,
+  BackupListResponse,
+  CoreBackupRestoreResult,
+  CoreBackupRunResult,
+  DatabaseOptimizeAllResponse,
+  DatabaseStatusResponse,
+  DeleteBackupResponse,
+  OptimizeDatabaseRequest,
+  PluginExternalLinkRequest,
+  RunBackupRequest
+} from "@mangoo/core-client";
 import type {
   LibraryCreationPaths,
   ResolveLibraryCreationPathsRequest,
@@ -54,6 +66,7 @@ export type {
 } from "@mangoo/notification-contract";
 
 export type DesktopSecondaryWindowRole = "settings" | "plugins" | "notifications";
+export type MainWindowCloseAction = "exit" | "minimize-to-tray";
 export interface DesktopSecondaryWindowRevealResult {
   nativeWarmupStartedAt: number;
   nativeWindowRevealedAt: number;
@@ -90,9 +103,16 @@ export interface DesktopWindowControls {
   setPosition: (x: number, y: number) => Promise<boolean>;
 }
 
+export interface DesktopFileDragRequest {
+  paths: string[];
+  iconDataUrl?: string | null;
+}
+
 export interface DesktopShellActions {
   revealPath: (path: string) => Promise<boolean>;
   openPath: (path: string) => Promise<boolean>;
+  openExternalUrl?: (url: string) => Promise<boolean>;
+  startFileDrag?: (request: DesktopFileDragRequest) => Promise<boolean>;
   openPluginExternalLink: (
     request: PluginExternalLinkRequest & { pluginId: string }
   ) => Promise<
@@ -123,6 +143,8 @@ export interface MangooDesktopBridge {
   diagnostics?: () => Promise<DesktopDiagnostics>;
   openSettingsWindow?: () => Promise<boolean>;
   closeSettingsWindow?: () => Promise<boolean>;
+  getMainWindowCloseAction?: () => Promise<MainWindowCloseAction>;
+  setMainWindowCloseAction?: (action: MainWindowCloseAction) => Promise<void>;
   getKeepAcrylicWhenInactive?: () => Promise<boolean>;
   setKeepAcrylicWhenInactive?: (enabled: boolean) => Promise<void>;
   openPluginsWindow?: () => Promise<boolean>;
@@ -136,6 +158,7 @@ export interface MangooDesktopBridge {
   completeMediaFocus?: (completion: MediaFocusCompletion) => Promise<boolean>;
   updateMediaFocusStage?: (update: MediaFocusStageUpdate) => Promise<boolean>;
   notifications?: DesktopNotificationsBridge;
+  onNonClientPointerDown?: (cb: () => void) => () => void;
   windowControls?: DesktopWindowControls;
   shell?: DesktopShellActions;
   getLibraryPhase?: () => Promise<LibraryLoadPhase>;
@@ -259,6 +282,60 @@ export async function revealPath(path: string): Promise<boolean> {
 
 export async function openPath(path: string): Promise<boolean> {
   return (await getDesktopShellActions()?.openPath(shellPath(path))) ?? false;
+}
+
+const MAX_EXTERNAL_HTTP_URL_LENGTH = 8192;
+const EXTERNAL_URL_CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+
+function parseSafeExternalHttpUrl(url: string): string | null {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_EXTERNAL_HTTP_URL_LENGTH ||
+    EXTERNAL_URL_CONTROL_CHAR_PATTERN.test(trimmed)
+  ) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (parsed.hostname.length === 0) return null;
+  return parsed.toString();
+}
+
+export async function openExternalUrl(url: string): Promise<boolean> {
+  const safeUrl = parseSafeExternalHttpUrl(url);
+  if (!safeUrl) return false;
+  const desktopOpen = getDesktopShellActions()?.openExternalUrl;
+  if (desktopOpen) {
+    try {
+      return Boolean(await desktopOpen(safeUrl));
+    } catch {
+      return false;
+    }
+  }
+  try {
+    return window.open(safeUrl, "_blank", "noopener,noreferrer") !== null;
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeNonClientPointerDown(listener: () => void): () => void {
+  return getDesktopBridge()?.onNonClientPointerDown?.(listener) ?? (() => undefined);
+}
+
+export async function startFileDrag(request: DesktopFileDragRequest): Promise<boolean> {
+  const start = getDesktopShellActions()?.startFileDrag;
+  if (!start) return false;
+  const paths = request.paths.map((item) => shellPath(item)).filter((item) => item.length > 0);
+  if (paths.length === 0) return false;
+  return start({ paths, iconDataUrl: request.iconDataUrl ?? null });
 }
 
 export async function openPluginExternalLink(
@@ -505,6 +582,44 @@ async function withLibraryContextChange<T>(change: () => Promise<T>): Promise<T>
       });
     }
   }
+}
+
+export async function getDatabaseStatus(): Promise<DatabaseStatusResponse> {
+  return createCoreClient().getDatabaseStatus();
+}
+
+export async function optimizeDatabases(
+  request: OptimizeDatabaseRequest = {}
+): Promise<DatabaseOptimizeAllResponse> {
+  return createCoreClient().optimizeDatabases(request);
+}
+
+export async function getBackupConfig(): Promise<BackupConfigResponse> {
+  return createCoreClient().getBackupConfig();
+}
+
+export async function updateBackupConfig(
+  patch: BackupConfigPatch
+): Promise<BackupConfigResponse> {
+  return createCoreClient().updateBackupConfig(patch);
+}
+
+export async function listBackups(libraryUuid?: string): Promise<BackupListResponse> {
+  return createCoreClient().listBackups(libraryUuid);
+}
+
+export async function runCoreBackups(
+  request: RunBackupRequest = {}
+): Promise<CoreBackupRunResult> {
+  return createCoreClient().runBackups(request);
+}
+
+export async function deleteCoreBackup(backupId: string): Promise<DeleteBackupResponse> {
+  return createCoreClient().deleteBackup(backupId);
+}
+
+export async function restoreCoreBackup(backupId: string): Promise<CoreBackupRestoreResult> {
+  return withLibraryContextChange(() => createCoreClient().restoreBackup(backupId));
 }
 
 export function subscribeLibraryPhase(cb: (phase: LibraryLoadPhase) => void): () => void {

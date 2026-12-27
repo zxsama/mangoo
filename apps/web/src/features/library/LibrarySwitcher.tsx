@@ -55,6 +55,7 @@ const LIBRARY_SWITCHER_FALLBACK_ANCHOR = pointOverlayAnchor(
   OVERLAY_VIEWPORT_GUTTER_PX,
   OVERLAY_VIEWPORT_GUTTER_PX,
 );
+const SUBMENU_HOVER_CLOSE_DELAY_MS = 180;
 
 export interface LibrarySwitcherProps {
   workspaces?: { id: string; name: string; selected: boolean; enter: () => void }[];
@@ -143,8 +144,7 @@ export function LibrarySwitcher({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ libraryId: string; anchor: HTMLButtonElement } | null>(null);
-  const [appearanceTarget, setAppearanceTarget] = useState<LibrarySummary | null>(null);
-  const appearanceRestoreFocusRef = useRef<HTMLElement | null>(null);
+  const [nestedAutoFocus, setNestedAutoFocus] = useState(false);
   const [forgetTarget, setForgetTarget] = useState<LibrarySummary | null>(null);
   const [forgetPending, setForgetPending] = useState(false);
   const [forgetError, setForgetError] = useState<string | null>(null);
@@ -154,6 +154,12 @@ export function LibrarySwitcher({
     INITIAL_LIBRARY_SWITCHER_INTERACTION_STATE,
   );
   const removeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const nestedCloseTimerRef = useRef<number | null>(null);
+  const lastIconLibraryRef = useRef<LibrarySummary | null>(null);
+  const removeStateKindRef = useRef(interaction.remove.kind);
+  const forgetOpenRef = useRef(forgetTarget !== null);
+  removeStateKindRef.current = interaction.remove.kind;
+  forgetOpenRef.current = forgetTarget !== null;
   const searchRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(false);
   const previousOpenRef = useRef(open);
@@ -165,11 +171,79 @@ export function LibrarySwitcher({
   const forgetCancelRef = useRef<HTMLButtonElement>(null);
   const forgetTriggerRef = useRef<HTMLElement | null>(null);
 
+  const cancelNestedClose = () => {
+    if (nestedCloseTimerRef.current !== null) {
+      window.clearTimeout(nestedCloseTimerRef.current);
+      nestedCloseTimerRef.current = null;
+    }
+  };
+
+  const dismissOpenNestedSync = (actionMenuId: string) => {
+    if (removeStateKindRef.current !== "closed" || forgetOpenRef.current) return false;
+    const openChildCount = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        '[data-overlay-layer-kind="nested"]:not([aria-hidden="true"]):not([data-overlay-state="closing"])',
+      ),
+    ).filter((node) => node.id !== actionMenuId).length;
+    for (let index = 0; index < openChildCount; index += 1) {
+      if (!overlays.dismissTop()) return false;
+    }
+    return true;
+  };
+
+  const scheduleNestedClose = (actionMenuId: string) => {
+    if (
+      interaction.nested.kind === "closed" ||
+      removeStateKindRef.current !== "closed" ||
+      forgetOpenRef.current
+    ) {
+      return;
+    }
+    cancelNestedClose();
+    nestedCloseTimerRef.current = window.setTimeout(() => {
+      nestedCloseTimerRef.current = null;
+      if (dismissOpenNestedSync(actionMenuId)) {
+        dispatch({ type: "close-nested" });
+      }
+    }, SUBMENU_HOVER_CLOSE_DELAY_MS);
+  };
+
+  const openNested = (
+    kind: "icon" | "remove",
+    libraryId: string,
+    anchorEl: HTMLButtonElement,
+    autoFocusSubmenu: boolean,
+  ) => {
+    cancelNestedClose();
+    if (kind === "remove") {
+      removeTriggerRef.current = anchorEl;
+    }
+    if (
+      interaction.nested.kind === kind &&
+      interaction.nested.libraryId === libraryId
+    ) {
+      if (autoFocusSubmenu) setNestedAutoFocus(true);
+      if (interaction.nested.anchor !== anchorEl) {
+        dispatch({ anchor: anchorEl, kind, libraryId, type: "open-nested" });
+      }
+      return;
+    }
+    if (
+      interaction.nested.kind !== "closed" &&
+      !dismissOpenNestedSync(`library-actions-${libraryId}`)
+    ) {
+      return;
+    }
+    setNestedAutoFocus(autoFocusSubmenu);
+    dispatch({ anchor: anchorEl, kind, libraryId, type: "open-nested" });
+  };
+
   useEffect(() => {
     mountedRef.current = true;
     void reload(true);
     return () => {
       mountedRef.current = false;
+      cancelNestedClose();
       reloadGenerationRef.current += 1;
       sessionGenerationRef.current += 1;
     };
@@ -178,6 +252,25 @@ export function LibrarySwitcher({
   useEffect(() => subscribeLibraryRegistry(() => {
     if (mountedRef.current) void reload();
   }), []);
+
+  useEffect(() => {
+    if (interaction.nested.kind === "closed") {
+      cancelNestedClose();
+      return;
+    }
+    const activeActionMenuId = menu ? `library-actions-${menu.libraryId}` : null;
+    const handleMouseOver = (event: Event) => {
+      if (!(event.target instanceof Element)) return;
+      const layer = event.target.closest<HTMLElement>("[data-overlay-layer-kind]");
+      if (layer && layer.id !== "library-root" && layer.id !== activeActionMenuId) {
+        cancelNestedClose();
+      }
+    };
+    document.addEventListener("mouseover", handleMouseOver, true);
+    return () => {
+      document.removeEventListener("mouseover", handleMouseOver, true);
+    };
+  }, [interaction.nested.kind, menu]);
 
   useEffect(() => {
     const wasOpen = previousOpenRef.current;
@@ -190,8 +283,9 @@ export function LibrarySwitcher({
     if (wasOpen) {
       reloadGenerationRef.current += 1;
       removePendingRef.current = null;
+      cancelNestedClose();
       setMenu(null);
-      setAppearanceTarget(null);
+      setNestedAutoFocus(false);
       setForgetTarget(null);
       dispatch({ type: "close-root" });
     }
@@ -262,7 +356,8 @@ export function LibrarySwitcher({
   async function onSwitch(item: LibrarySummary) {
     if (item.availability !== "available") return;
     if (item.active) {
-      if (workspaces.some(workspace => workspace.selected)) { onClose(); onReturnToLibrary?.(); }
+      onClose();
+      if (workspaces.some(workspace => workspace.selected)) { onReturnToLibrary?.(); }
       return;
     }
     onClose();
@@ -300,8 +395,10 @@ export function LibrarySwitcher({
     try {
       await forgetLibraryEntry(forgetTarget.libraryUuid);
       if (ownsSession(session)) {
+        cancelNestedClose();
         setForgetTarget(null);
         setMenu(null);
+        setNestedAutoFocus(false);
         dispatch({ type: "close-root" });
         void reload();
       }
@@ -369,7 +466,20 @@ export function LibrarySwitcher({
   const searchField = (
     <OverlayMenuSearchField
       aria-label="搜索资源库"
-      onChange={(event) => { setQuery(event.target.value); setMenu(null); dispatch({ type: "close-root" }); }}
+      onChange={(event) => {
+        cancelNestedClose();
+        setQuery(event.target.value);
+        setMenu(null);
+        setNestedAutoFocus(false);
+        dispatch({ type: "close-root" });
+      }}
+      onClear={() => {
+        cancelNestedClose();
+        setQuery("");
+        setMenu(null);
+        setNestedAutoFocus(false);
+        dispatch({ type: "close-root" });
+      }}
       placeholder="搜索资源库"
       inputRef={searchRef}
       value={query}
@@ -393,6 +503,7 @@ export function LibrarySwitcher({
     const color = item.color ?? DEFAULT_LIBRARY_COLOR;
     const menuOpen = menu?.libraryId === item.libraryUuid;
     const nested = interaction.nested;
+    const iconMenuOpen = menuOpen && nested.kind === "icon" && nested.libraryId === item.libraryUuid;
     const removeMenuOpen = menuOpen && item.active && nested.kind === "remove" && nested.libraryId === item.libraryUuid;
     const removeMenuAnchor = nested.kind === "remove" && nested.libraryId === item.libraryUuid ? nested.anchor : null;
     const menuId = `library-actions-${item.libraryUuid}`;
@@ -426,39 +537,77 @@ export function LibrarySwitcher({
           className="library-switcher-more"
           disabled={forgetPending}
           onClick={(event) => {
+            cancelNestedClose();
             dispatch({ type: "close-root" });
+            setNestedAutoFocus(false);
             setMenu(menuOpen ? null : { libraryId: item.libraryUuid, anchor: event.currentTarget });
           }}
           type="button"
         ><MoreHorizontal aria-hidden="true" size={20} /></button>
-        <AnchoredOverlay anchor={menuOpen ? menu.anchor : null} ariaLabel={`${item.name} 的操作`} className="library-switcher-action-menu" id={menuId} onDismiss={() => { setMenu(null); dispatch({ type: "close-root" }); }} open={menuOpen} parentId="library-root" placement="right-start" preferredWidth={232} role="group" rootId="library" surfaceRole="nested">
+        <AnchoredOverlay anchor={menuOpen ? menu.anchor : null} ariaLabel={`${item.name} 的操作`} className="library-switcher-action-menu" fitToViewport id={menuId} onDismiss={() => { cancelNestedClose(); setMenu(null); setNestedAutoFocus(false); dispatch({ type: "close-root" }); }} open={menuOpen} parentId="library-root" placement="right-start" preferredWidth={232} role="group" rootId="library" surfaceRole="nested">
           <OverlayMenuList ariaLabel="资源库操作" className="overlay-titlebar-menu">
-            <OverlayMenuItem aria-haspopup="dialog" aria-label="更改图标" icon={<Palette size={16} />} onClick={() => {
-              appearanceRestoreFocusRef.current = menu?.anchor ?? restoreFocusTarget;
-              overlays.dismissTop();
-              setAppearanceTarget(item);
-              setMenu(null);
-              dispatch({ type: "close-root" });
-            }}>图标与颜色…</OverlayMenuItem>
-            {getDesktopShellActions()?.openPath ? <OverlayMenuItem icon={<FolderOpen size={16} />} onClick={() => void runMutation("library-open-location", item.libraryUuid, async () => { if (!await openPath(item.databasePath)) throw new Error("无法打开此文件夹，请检查位置是否可用。"); })}>在文件资源管理器中打开</OverlayMenuItem> : null}
+            <OverlayMenuItem
+              aria-controls="library-appearance-editor"
+              aria-expanded={iconMenuOpen}
+              aria-label="更改图标"
+              icon={<Palette size={16} />}
+              onClick={(event) => {
+                openNested("icon", item.libraryUuid, event.currentTarget, true);
+              }}
+              onMouseEnter={(event) => {
+                openNested("icon", item.libraryUuid, event.currentTarget, false);
+              }}
+              submenu
+            >
+              图标与颜色
+            </OverlayMenuItem>
+            {getDesktopShellActions()?.openPath ? <OverlayMenuItem icon={<FolderOpen size={16} />} onClick={() => { cancelNestedClose(); void runMutation("library-open-location", item.libraryUuid, async () => { if (!await openPath(item.databasePath)) throw new Error("无法打开此文件夹，请检查位置是否可用。"); }).then((ok) => { if (ok) { setMenu(null); setNestedAutoFocus(false); dispatch({ type: "close-root" }); onClose(); } }); }} onMouseEnter={() => scheduleNestedClose(menuId)}>在文件资源管理器中打开</OverlayMenuItem> : null}
             {item.active && item.kind !== "notes" ? <>
               <div className="library-switcher-menu-separator" role="separator" />
-              {getDesktopBridge()?.pickFolder ? <OverlayMenuItem aria-label="Add folder" icon={<FolderPlus size={16} />} onClick={() => void onAddFolder()}>添加文件夹…</OverlayMenuItem> : null}
-              <OverlayMenuItem aria-controls="library-remove-folders" aria-expanded={removeMenuOpen} aria-label="Remove folder" icon={<FolderMinus size={16} />} onClick={(event) => { removeTriggerRef.current = event.currentTarget; dispatch({ anchor: event.currentTarget, kind: "remove", libraryId: item.libraryUuid, type: "toggle-nested" }); }} submenu>移除文件夹…</OverlayMenuItem>
+              {getDesktopBridge()?.pickFolder ? <OverlayMenuItem aria-label="Add folder" icon={<FolderPlus size={16} />} onClick={() => { cancelNestedClose(); setMenu(null); setNestedAutoFocus(false); dispatch({ type: "close-root" }); onClose(); void onAddFolder(); }} onMouseEnter={() => scheduleNestedClose(menuId)}>添加文件夹…</OverlayMenuItem> : null}
+              <OverlayMenuItem
+                aria-controls="library-remove-folders"
+                aria-expanded={removeMenuOpen}
+                aria-label="Remove folder"
+                icon={<FolderMinus size={16} />}
+                onClick={(event) => {
+                  openNested("remove", item.libraryUuid, event.currentTarget, true);
+                }}
+                onMouseEnter={(event) => {
+                  openNested("remove", item.libraryUuid, event.currentTarget, false);
+                }}
+                submenu
+              >
+                移除文件夹…
+              </OverlayMenuItem>
             </> : null}
             <div className="library-switcher-menu-separator" role="separator" />
-            <OverlayMenuItem icon={<Minus size={16} />} onClick={(event) => { forgetTriggerRef.current = event.currentTarget; setForgetError(null); setForgetTarget(item); }}>从列表移除…</OverlayMenuItem>
+            <OverlayMenuItem icon={<Minus size={16} />} onClick={(event) => { cancelNestedClose(); if (interaction.nested.kind !== "closed") { dismissOpenNestedSync(menuId); dispatch({ type: "close-nested" }); } forgetTriggerRef.current = event.currentTarget; setForgetError(null); setForgetTarget(item); }} onMouseEnter={() => scheduleNestedClose(menuId)}>从列表移除…</OverlayMenuItem>
           </OverlayMenuList>
           {error ? <div className="library-switcher-status" role="alert">{error}</div> : null}
         </AnchoredOverlay>
-        {item.active ? <AnchoredOverlay anchor={removeMenuAnchor} ariaLabel="移除文件夹" id="library-remove-folders" onDismiss={() => dispatch({ kind: "remove", type: "dismiss-nested" })} open={removeMenuOpen} parentId={menuId} placement="right-start" preferredWidth={232} role="menu" rootId="library" surfaceRole="nested">
-          <OverlayMenuList ariaLabel="移除文件夹" className="library-switcher-remove-menu">
-            {library.roots.length === 0 ? <div className="library-switcher-remove-menu-empty">没有可移除的文件夹</div> : library.roots.map((root) => <OverlayMenuItem className="library-switcher-remove-menu-item" icon={<FolderMinus size={16} />} key={root.id} onClick={() => dispatch({ name: root.displayName, rootId: root.id, type: "open-remove-confirmation" })} title={root.displayName}>{root.displayName}</OverlayMenuItem>)}
+        {item.active ? <AnchoredOverlay anchor={removeMenuAnchor} ariaLabel="移除文件夹" id="library-remove-folders" onDismiss={() => { cancelNestedClose(); dispatch({ kind: "remove", type: "dismiss-nested" }); }} open={removeMenuOpen} parentId={menuId} placement="right-start" preferredWidth={232} role="menu" rootId="library" surfaceRole="nested">
+          <OverlayMenuList ariaLabel="移除文件夹" autoFocus={nestedAutoFocus} className="library-switcher-remove-menu">
+            {library.roots.length === 0 ? <div className="library-switcher-remove-menu-empty">没有可移除的文件夹</div> : library.roots.map((root) => <OverlayMenuItem className="library-switcher-remove-menu-item" icon={<FolderMinus size={16} />} key={root.id} onClick={() => { cancelNestedClose(); dispatch({ name: root.displayName, rootId: root.id, type: "open-remove-confirmation" }); }} title={root.displayName}>{root.displayName}</OverlayMenuItem>)}
           </OverlayMenuList>
         </AnchoredOverlay> : null}
       </li>
     );
   });
+
+  const activeIconLibrary =
+    menu &&
+    interaction.nested.kind === "icon" &&
+    interaction.nested.libraryId === menu.libraryId
+      ? libs.find((entry) => entry.libraryUuid === menu.libraryId) ?? null
+      : null;
+  if (activeIconLibrary) {
+    lastIconLibraryRef.current = activeIconLibrary;
+  }
+  const iconEditorLibrary = activeIconLibrary ?? lastIconLibraryRef.current;
+  const activeIconMenuOpen = activeIconLibrary !== null;
+  const activeIconMenuAnchor =
+    activeIconMenuOpen && interaction.nested.kind === "icon" ? interaction.nested.anchor : null;
 
   const footerActions = (
     <>
@@ -491,7 +640,7 @@ export function LibrarySwitcher({
           {closeButton}
         </div>
         <ul aria-busy={loading} aria-label="资源库列表" className="library-switcher-list">{libraryRows}</ul>
-        {workspaces.filter(w => w.name.includes(query.trim())).map(w => (
+        {workspaces.filter((w) => w.name.toLowerCase().includes(query.trim().toLowerCase())).map((w) => (
           <div className="library-switcher-footer" key={w.id} role="group" aria-label="插件工作区">
             <button type="button" className="library-switcher-footer-action" data-interactive-pointer-target="true"
               aria-current={w.selected || undefined} onClick={() => { onClose(); w.enter(); }}>
@@ -505,16 +654,42 @@ export function LibrarySwitcher({
         {error && !menu ? <div className="library-switcher-status" role="alert">{error}<button data-interactive-pointer-target="true" onClick={() => void reload()} type="button"><span data-button-content>重试</span></button></div> : null}
         <footer className="library-switcher-footer">{footerActions}</footer>
       </AnchoredOverlay>
-      {appearanceTarget ? <LibraryAppearanceEditor
-        anchor={appearanceRestoreFocusRef.current} color={appearanceTarget.color} icon={appearanceTarget.icon} id="library-appearance-editor" name={appearanceTarget.name} parentId="library-root"
-        targetKey={"library:" + appearanceTarget.libraryUuid}
-        onApply={async (icon, color) => {
-          ensureDesktopMutationSucceeded(await setLibraryIcon(appearanceTarget.libraryUuid, icon, color), "外观保存失败，请重试。");
-          if (mountedRef.current) setLibs(current => current.map(entry => entry.libraryUuid === appearanceTarget.libraryUuid ? { ...entry, icon, color } : entry));
-        }}
-        onClose={() => setAppearanceTarget(null)} onFailure={(cause) => reportFailure("library-set-icon", appearanceTarget.libraryUuid, cause)}
-        open={open} restoreFocusRef={appearanceRestoreFocusRef} rootId="library"
-      /> : null}
+      {iconEditorLibrary ? (
+        <LibraryAppearanceEditor
+          anchor={activeIconMenuAnchor}
+          autoFocus={nestedAutoFocus}
+          color={iconEditorLibrary.color}
+          dismissOnFamilyExit={false}
+          icon={iconEditorLibrary.icon}
+          id="library-appearance-editor"
+          name={iconEditorLibrary.name}
+          onApply={async (nextIcon, nextColor) => {
+            const targetUuid = iconEditorLibrary.libraryUuid;
+            ensureDesktopMutationSucceeded(
+              await setLibraryIcon(targetUuid, nextIcon, nextColor),
+              "外观保存失败，请重试。",
+            );
+            if (mountedRef.current) {
+              setLibs((current) =>
+                current.map((entry) =>
+                  entry.libraryUuid === targetUuid
+                    ? { ...entry, icon: nextIcon, color: nextColor }
+                    : entry,
+                ),
+              );
+            }
+          }}
+          onClose={() => {
+            cancelNestedClose();
+            dispatch({ kind: "icon", type: "dismiss-nested" });
+          }}
+          onFailure={(cause) => reportFailure("library-set-icon", iconEditorLibrary.libraryUuid, cause)}
+          open={activeIconMenuOpen}
+          parentId={`library-actions-${iconEditorLibrary.libraryUuid}`}
+          rootId="library"
+          targetKey={"library:" + iconEditorLibrary.libraryUuid}
+        />
+      ) : null}
       <RootRemovalDialog
         name={removeTarget?.name ?? null}
         pending={removePending}

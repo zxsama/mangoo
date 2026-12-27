@@ -1,0 +1,351 @@
+/* Quick Search dialog refinements: crisp caret alignment, unified folder/media row geometry,
+   nonlinear gliding active indicators, and smooth entrance transitions. */
+
+.quick-search-input-box {
+  min-height: 42px;
+  padding: 0 11px;
+  align-items: center;
+  gap: 9px;
+  box-sizing: border-box;
+  transition:
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.quick-search-leading-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  color: color-mix(in srgb, var(--text-muted) 84%, var(--text-primary) 16%);
+  opacity: 0.8;
+  transform-origin: center;
+  transition:
+    color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.quick-search-input-box:hover .quick-search-leading-icon {
+  color: color-mix(in srgb, var(--text-primary) 78%, var(--accent-primary) 22%);
+  opacity: 0.94;
+  transform: scale(1.04);
+}
+
+.quick-search-input-box[data-has-value="true"] .quick-search-leading-icon {
+  color: color-mix(in srgb, var(--accent-primary) 86%, var(--text-primary) 14%);
+  opacity: 0.96;
+  filter: drop-shadow(0 0 4px rgb(var(--accent-rgb) / 0.28));
+}
+
+.quick-search-input-box:focus-within .quick-search-leading-icon {
+  color: var(--accent-primary);
+  opacity: 1;
+  transform: scale(1.08) rotate(-6deg);
+  filter: drop-shadow(0 0 6px rgb(var(--accent-rgb) / 0.42));
+}
+
+.quick-search-input {
+  height: auto;
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  font-size: 14px;
+  line-height: 1.35;
+}
+
+.quick-search-busy {
+  height: 20px;
+  justify-content: center;
+}
+
+.quick-search-clear {
+  width: 22px;
+  height: 22px;
+  animation: quick-search-clear-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.quick-search-esc-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 6px;
+  line-height: 1;
+  box-sizing: border-box;
+}
+
+/* Scope pills with unified nonlinear gliding indicator */
+.quick-search-scope-pills {
+  position: relative;
+  isolation: isolate;
+}
+
+.quick-search-scope-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: var(--radius-pill);
+  background: rgb(var(--accent-rgb) / 0.24);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, width, height, opacity;
+}
+
+.quick-search-scope-indicator[data-visible="true"] {
+  opacity: 1;
+}
+
+.quick-search-scope-indicator[data-animated="true"] {
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.quick-search-scope-pill,
+.quick-search-location-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  box-sizing: border-box;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.quick-search-scope-pill > [data-button-content],
+.quick-search-location-toggle > [data-button-content],
+.quick-search-section-action > [data-button-content],
+.quick-search-empty-apply > [data-button-content] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.quick-search-section-action,
+.quick-search-empty-apply {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.quick-search-scope-pill {
+  position: relative;
+  z-index: 1;
+  transition:
+    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.quick-search-scope-pills[data-indicator-ready="true"] .quick-search-scope-pill[data-active="true"]:not(:active) {
+  background: transparent;
+}
+
+.quick-search-scope-pill:active:not(:disabled),
+.quick-search-location-toggle:active:not(:disabled) {
+  background: var(--interactive-active);
+}
+
+.quick-search-location-toggle {
+  transition:
+    background-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Results body with unified gliding active-row indicator */
+.quick-search-body {
+  position: relative;
+  isolation: isolate;
+}
+
+.quick-search-active-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  box-sizing: border-box;
+  border-radius: var(--radius-control);
+  background: rgb(var(--accent-rgb) / 0.22);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, width, height, opacity;
+}
+
+.quick-search-active-indicator[data-visible="true"] {
+  opacity: 1;
+}
+
+.quick-search-active-indicator[data-animated="true"] {
+  transition:
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.quick-search-section {
+  position: relative;
+  z-index: 1;
+  animation: quick-search-section-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.quick-search-section + .quick-search-section {
+  animation-delay: 28ms;
+}
+
+/* Identical geometry across folder rows and media rows */
+.quick-search-row,
+.quick-search-row--media {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  min-height: 46px;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-soft);
+  transition: color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.quick-search-body[data-row-indicator-ready="true"] .quick-search-row[data-active="true"] {
+  background: transparent;
+}
+
+.quick-search-row-main {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.quick-search-row-main:focus-visible {
+  outline: none;
+}
+
+.quick-search-row--media:focus-within {
+  outline: 1px solid var(--interactive-focus);
+  outline-offset: -1px;
+}
+
+.quick-search-row-copy {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 2px;
+}
+
+.quick-search-row-title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+.quick-search-row-subtitle {
+  font-size: 11.5px;
+  line-height: 15px;
+}
+
+.quick-search-row-meta {
+  align-self: center;
+  line-height: 16px;
+}
+
+.quick-search-row-chevron {
+  transition:
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.quick-search-row[data-active="true"] .quick-search-row-chevron {
+  opacity: 0.95;
+  transform: translate3d(2px, 0, 0);
+}
+
+.quick-search-row-action {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-control-inner);
+  color: var(--text-muted);
+  transition:
+    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.quick-search-row[data-active="true"] .quick-search-row-action {
+  color: var(--text-highlight);
+}
+
+.quick-search-empty {
+  position: relative;
+  z-index: 1;
+  animation: quick-search-section-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes quick-search-clear-in {
+  from {
+    opacity: 0;
+    transform: scale(0.78);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes quick-search-section-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quick-search-input-box,
+  .quick-search-clear,
+  .quick-search-scope-indicator,
+  .quick-search-scope-pill,
+  .quick-search-location-toggle,
+  .quick-search-active-indicator,
+  .quick-search-section,
+  .quick-search-row,
+  .quick-search-row--media,
+  .quick-search-row-chevron,
+  .quick-search-row-action,
+  .quick-search-empty {
+    animation: none;
+    transition: none;
+  }
+
+  .quick-search-leading-icon {
+    transition: none !important;
+    transform: none !important;
+  }
+}

@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type RefObject } from "react";
 import { canPickNativeFolder, createLibrary, getDesktopBridge, LibraryCreatedActivationError, pickNativeFolder, preflightLibrary } from "../../core/desktop";
 import { LiquidGlassButton } from "../../design/liquid-glass";
-import { ArrowRight, FolderOpen, Loader2, Pencil, FolderPlus, X } from "../../design/icons";
+import { AlertTriangle, ArrowRight, FolderOpen, Loader2, Pencil, FolderPlus, X } from "../../design/icons";
 import { DisclosureButton } from "../../design/SectionDisclosure";
 import { ModalSurface, OverlayDialogActions, OverlayDialogBody, OverlayDialogHeader, OverlayField, OverlayInlineStatus } from "../../design/overlays";
 import { DEFAULT_LIBRARY_COLOR, DEFAULT_LIBRARY_ICON, LibraryGlyph } from "./libraryGlyph";
@@ -238,11 +238,23 @@ export function ManagedLibraryWizard({ kind = "media", workspaceActions, onOpenP
         {!paths.roots.length ? <OverlayInlineStatus tone="error">请至少添加一个文件夹。</OverlayInlineStatus> : error?.field === "content" && error.rootIndex == null ? <OverlayInlineStatus tone="error">{error.message}</OverlayInlineStatus> : null}
       </section>}
       <section aria-labelledby="managed-library-location-label" className="managed-library-database-section" ref={rootRef}>
-        <DisclosureButton aria-controls="managed-library-database-editor" aria-expanded={databaseExpanded} className="managed-library-database-toggle"
-          label={resolver ? "数据库" : "数据库（Core 主机）"} labelId="managed-library-location-label"
-          disabled={busy} onClick={() => setDatabaseExpanded((expanded) => !expanded)} title={databasePath || undefined}>
-          {!databaseExpanded ? <span className="managed-library-database-summary" title={databasePath}>{databasePath}</span> : null}
-        </DisclosureButton>
+        <div className="managed-library-database-heading">
+          <DisclosureButton aria-controls="managed-library-database-editor" aria-expanded={databaseExpanded} className="managed-library-database-toggle"
+            label={resolver ? "数据库" : "数据库（Core 主机）"} labelId="managed-library-location-label"
+            disabled={busy} onClick={() => setDatabaseExpanded((expanded) => !expanded)} title={databasePath || undefined} />
+          <span
+            aria-label="重要：数据库用于储存文件数据（标签、评分、备注、目录组织与索引信息），请妥善保管并建议在设置中开启定期备份。"
+            className="managed-library-importance-badge"
+            data-pointer-glow="off"
+            data-tooltip="数据库用于储存文件数据（标签、评分、备注、目录组织与索引信息），请妥善保管并建议在设置中开启定期备份。"
+            data-tooltip-placement="top"
+            tabIndex={0}
+          >
+            <AlertTriangle aria-hidden="true" size={12} />
+            <span>重要</span>
+          </span>
+          {!databaseExpanded && databasePath ? <span className="managed-library-database-summary" title={databasePath}>{databasePath}</span> : null}
+        </div>
         <div className="managed-library-database-editor" hidden={!databaseExpanded} id="managed-library-database-editor">
           <div className="managed-library-path-row managed-library-database-row" data-interactive-pointer-owner="true" data-pointer-glow={busy ? "off" : undefined}>
             <OverlayField aria-invalid={error?.field === "root" || Boolean(pathError)} aria-describedby={error?.field === "root" || pathError ? "managed-library-database-error" : undefined} aria-labelledby="managed-library-location-label" autoComplete="off" disabled={busy} inputRef={databaseRef} onChange={(event) => changeDatabase(event.target.value)} placeholder={resolver ? "填写名称后自动生成" : "输入 Core 主机上的完整路径"} title={databasePath} value={databasePath} />
@@ -261,7 +273,7 @@ export function ManagedLibraryWizard({ kind = "media", workspaceActions, onOpenP
         {firstRun && onOpenExisting && <LiquidGlassButton disabled={busy} onClick={onOpenExisting}><FolderOpen aria-hidden="true" size={16} />打开已有资源库…</LiquidGlassButton>}
         {!firstRun && <LiquidGlassButton disabled={busy} onClick={onClose}>取消</LiquidGlassButton>}
         <LiquidGlassButton aria-describedby="managed-library-submit-status" className="managed-library-create" tone="primary" disabled={busy || !ready} type="submit">
-          {operation === "creating" ? <><Loader2 aria-hidden="true" className="managed-library-spinner" size={16} />正在创建…</> : <>创建并打开<ArrowRight aria-hidden="true" size={16} /></>}
+          {operation === "creating" ? <><Loader2 aria-hidden="true" className="managed-library-spinner" size={16} /><span>正在创建…</span></> : <><span>创建并打开</span><ArrowRight aria-hidden="true" size={16} /></>}
         </LiquidGlassButton>
       </div>
     </OverlayDialogActions>

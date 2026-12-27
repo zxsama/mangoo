@@ -1,4 +1,4 @@
-import { Check, Plus } from "../../design/icons";
+import { Check, Plus, Search, X } from "../../design/icons";
 import { ColorPicker } from "../../design/ColorPicker";
 import { relativeLuminance } from "../../design/themeColors";
 import { OverlaySelect } from "../../design/overlays";
@@ -157,7 +157,30 @@ export function LibraryIconPicker({ icon, color, disabled = false, onPick, searc
 
   return <div className="library-icon-picker">
     <div className="library-icon-picker-tools">
-      <input aria-label="搜索图标" className="library-icon-search" disabled={disabled} onChange={(event) => setQuery(event.target.value)} placeholder="搜索图标" ref={searchRef} type="search" value={query} />
+      <div
+        className="library-icon-search-field"
+        data-has-value={query.length > 0 ? "true" : undefined}
+      >
+        <span aria-hidden="true" className="library-icon-search-icon">
+          <Search aria-hidden="true" size={14} />
+        </span>
+        <input aria-label="搜索图标" className="library-icon-search" disabled={disabled} onChange={(event) => setQuery(event.target.value)} placeholder="搜索图标" ref={searchRef} type="search" value={query} />
+        {query ? (
+          <button
+            aria-label="清空搜索"
+            className="library-icon-search-clear"
+            disabled={disabled}
+            onClick={() => {
+              setQuery("");
+              searchRef?.current?.focus();
+            }}
+            onMouseDown={(event) => event.preventDefault()}
+            type="button"
+          >
+            <X aria-hidden="true" size={13} />
+          </button>
+        ) : null}
+      </div>
       <OverlaySelect aria-label="图标分类" className="library-icon-category" disabled={disabled} label="图标分类" onChange={(event) => setCategory(event.target.value)} value={category}>
         <option value="all">全部图标</option>
         {IDENTITY_CATEGORIES.map((entry) => <option key={entry.key} value={entry.key}>{entry.label}</option>)}
@@ -183,7 +206,7 @@ export function LibraryIconPicker({ icon, color, disabled = false, onPick, searc
         data-color={value} data-interactive-pointer-target="true" disabled={disabled} key={value}
         onClick={() => selectColor(value)} role="radio" tabIndex={value === presetColor && !customFocused ? 0 : -1} title={`${COLOR_LABELS[index]} ${value}`} type="button"
       ><span className="library-icon-picker-color" ref={value === presetColor ? selectedColorRef : undefined} style={{ backgroundColor: value }} />{color !== null && value === presetColor ? colorCheck : null}</button>)}
-      <ColorPicker label="自定义颜色" disabled={disabled} value={currentColor} onChange={selectColor} live renderTrigger={props =>
+      <ColorPicker label="自定义颜色" disabled={disabled} value={currentColor} resetValue={DEFAULT_LIBRARY_COLOR} onChange={selectColor} live renderTrigger={props =>
         <button {...props} role="radio" aria-checked={customSelected} tabIndex={customSelected || customFocused ? 0 : -1}
           onFocus={() => setCustomFocused(true)} onBlur={() => setCustomFocused(false)}
           className="color-picker-trigger library-icon-picker-swatch" data-interactive-pointer-target="true" data-color={customSelected ? currentColor : undefined}>

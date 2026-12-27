@@ -18,6 +18,10 @@ export function usePluginContributionViews(slot: PluginUiSlot, pluginId?: string
 export function usePluginViewLauncher() {
   const overlays = useOverlayStack();
   const [selection, setSelection] = useState<PluginViewSelection | null>(null);
+  const lastSelectionRef = useRef<PluginViewSelection | null>(null);
+  if (selection) {
+    lastSelectionRef.current = selection;
+  }
   const [updated, setUpdated] = useState(false);
   const noticeCloseRef = useRef<HTMLButtonElement | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
@@ -36,7 +40,8 @@ export function usePluginViewLauncher() {
     const plugin = state?.items.find((p) => p.pluginId === selection.plugin.pluginId);
     if (state && (!plugin || !pluginUiAvailable(plugin) || plugin.selectedVersion !== selection.plugin.selectedVersion || plugin.lifecycleEpoch !== selection.plugin.lifecycleEpoch || plugin.contributions?.ui?.sha256 !== selection.plugin.contributions?.ui?.sha256)) close();
   }), [selection, queryClient, close]);
-  return { open, view: <>{selection ? <PluginView key={`${selection.plugin.pluginId}:${selection.viewId}`} selection={selection} onClose={close} onStateChanged={stateChanged} restoreFocusRef={restoreFocusRef} /> : null}{updated ? <ModalSurface ariaLabelledBy="plugin-view-updated-title" id="plugin-view-updated" initialFocusRef={noticeCloseRef} onDismiss={close} open restoreFocusRef={restoreFocusRef} role="dialog" rootId="plugin-view"><OverlayDialogHeader title="插件状态已更新" titleId="plugin-view-updated-title" /><OverlayDialogBody><p role="status">插件状态已更新，请重新打开视图继续。</p></OverlayDialogBody><OverlayDialogActions><LiquidGlassButton onClick={close} ref={noticeCloseRef} type="button">关闭</LiquidGlassButton></OverlayDialogActions></ModalSurface> : null}</> };
+  const renderedSelection = selection ?? lastSelectionRef.current;
+  return { open, view: <>{renderedSelection ? <PluginView key={`${renderedSelection.plugin.pluginId}:${renderedSelection.viewId}`} open={Boolean(selection)} selection={renderedSelection} onClose={close} onStateChanged={stateChanged} restoreFocusRef={restoreFocusRef} /> : null}<ModalSurface ariaLabelledBy="plugin-view-updated-title" id="plugin-view-updated" initialFocusRef={noticeCloseRef} onDismiss={close} open={updated} restoreFocusRef={restoreFocusRef} role="dialog" rootId="plugin-view"><OverlayDialogHeader title="插件状态已更新" titleId="plugin-view-updated-title" /><OverlayDialogBody><p role="status">插件状态已更新，请重新打开视图继续。</p></OverlayDialogBody><OverlayDialogActions><LiquidGlassButton onClick={close} ref={noticeCloseRef} type="button">关闭</LiquidGlassButton></OverlayDialogActions></ModalSurface></> };
 }
 
 export function PluginContributionsSlot({ slot, pluginId, libraryUuid = null, rootId = null, rootUuid = null }: { slot: PluginUiSlot; pluginId?: string; libraryUuid?: string | null; rootId?: number | null; rootUuid?: string | null }) {

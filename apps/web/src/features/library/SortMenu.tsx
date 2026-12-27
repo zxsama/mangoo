@@ -1,6 +1,16 @@
 import type { LibrarySort } from "../../core/useLibraryData";
 import { ArrowDownUp } from "../../design/icons";
-import { useRef } from "react";
+import {
+  SortAscGlyph,
+  SortDescGlyph,
+  SortRatingAscGlyph,
+  SortRatingDescGlyph,
+  SortSizeAscGlyph,
+  SortSizeDescGlyph,
+  SortTimeAscGlyph,
+  SortTimeDescGlyph
+} from "../../design/layoutModeGlyphs";
+import { useRef, type ComponentType } from "react";
 import {
   AnchoredOverlay,
   OverlayMenuItem,
@@ -19,15 +29,19 @@ interface SortMenuProps {
   onOpenChange: (open: boolean) => void;
 }
 
-const SORT_OPTIONS: Array<{ value: SortOption; label: string }> = [
-  { value: "mtime_desc", label: "最近修改优先" },
-  { value: "mtime_asc", label: "最早修改优先" },
-  { value: "name_asc", label: "名称升序" },
-  { value: "name_desc", label: "名称降序" },
-  { value: "size_desc", label: "大文件优先" },
-  { value: "size_asc", label: "小文件优先" },
-  { value: "rating_desc", label: "评分从高到低" },
-  { value: "rating_asc", label: "评分从低到高" }
+const SORT_OPTIONS: Array<{
+  value: SortOption;
+  label: string;
+  Glyph: ComponentType<{ size?: number }>;
+}> = [
+  { value: "mtime_desc", label: "最近修改优先", Glyph: SortTimeDescGlyph },
+  { value: "mtime_asc", label: "最早修改优先", Glyph: SortTimeAscGlyph },
+  { value: "name_asc", label: "名称升序", Glyph: SortAscGlyph },
+  { value: "name_desc", label: "名称降序", Glyph: SortDescGlyph },
+  { value: "size_desc", label: "大文件优先", Glyph: SortSizeDescGlyph },
+  { value: "size_asc", label: "小文件优先", Glyph: SortSizeAscGlyph },
+  { value: "rating_desc", label: "评分从高到低", Glyph: SortRatingDescGlyph },
+  { value: "rating_asc", label: "评分从低到高", Glyph: SortRatingAscGlyph }
 ];
 
 const SORT_LABEL: Record<SortOption, string> = Object.fromEntries(
@@ -91,9 +105,11 @@ export function SortMenu({
         >
           {SORT_OPTIONS.map((option) => {
             const selected = value === option.value;
+            const Glyph = option.Glyph;
             return (
               <OverlayMenuItem
                 aria-selected={selected}
+                icon={<Glyph size={15} />}
                 key={option.value}
                 onClick={() => handleSelect(option.value)}
                 role="option"

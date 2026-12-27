@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from "react";
 import { libraryItemPath, type PathTarget } from "./libraryPath";
+import { buildFolderParentMap, isFolderDescendantOf } from "../features/file-ops/libraryDragDrop";
 import type {
   ActiveLibraryResponse,
   CreateWebLinkRequest,
@@ -10,8 +11,13 @@ import type {
   UpdateRootAppearanceRequest,
   DirectorySortRule,
   DirectorySortState,
+  FolderDetailsResponse,
+  FolderMetadataRecord,
+  FolderReorderPlacement,
+  MediaDetailsResponse,
   MediaRecord,
   RootRecord,
+  SaveTextPreviewResponse,
   ScanSummary,
   SearchParams,
   TagRecord,
@@ -20,6 +26,7 @@ import type {
   ThumbnailCacheSnapshotResponse,
   ThumbnailCacheStatsResponse,
   ThumbnailResponse,
+  TransformImageRequest,
   UserMetadataRecord,
   UserMetadataUpdate
 } from "@mangoo/core-client";
@@ -30,14 +37,18 @@ import { useBrowseStatus } from "./useBrowseStatus";
 import { reconcileFolderAppearanceRead, replaceFolderAppearance, replaceFolderAppearanceInMap } from "./folderAppearanceState";
 import { readDesktopDiagnostics, subscribeLibraryPhase, type DesktopDiagnostics } from "./desktop";
 import {
+  collapseFolderBranchExpandedIds,
+  expandFolderBranchExpandedIds,
   expandFolderPath,
   mergeFolderAncestorPath,
   mergeFolderChildrenByParent,
   reconcileFolderExpansionForSelection
 } from "./folderTreeState";
 import {
+  abortPendingThumbnailBlobs,
   configureSessionOnlyThumbnails,
   invalidateFailedThumbnailState,
+  invalidateMediaResourceCaches,
   isFreshThumbnailForMediaRecord,
   isLiveThumbnailResponseForMediaRecord,
   mediaContentSignature,
@@ -52,6 +63,7 @@ import {
 import { runThumbnailCacheEnqueueBatches } from "./thumbnailCacheEnqueue";
 import { runCancellableMediaFocusLocate } from "./mediaFocusLocateWorkflow";
 import {
+  applyMediaWindowSlots,
   excludeMediaSlots,
   folderScanCovered,
   INITIAL_MEDIA_WINDOW_LIMIT,
@@ -74,9 +86,12 @@ import {
   type NotificationLibraryContext
 } from "./notificationReporting";
 import type { ThumbnailGenerationMode } from "../features/preview/previewPreferences";
+import { invalidatePreviewBitmapsForMedia } from "../features/preview/previewBitmapSource";
 import { subscribePluginChanges } from "../features/plugins/pluginQuerySync";
 
 const FOLDER_PAGE_LIMIT = 500;
+const RECURSIVE_EXPAND_CONCURRENCY = 6;
+const RECURSIVE_EXPAND_MAX_FOLDERS = 500;
 export type DirectorySortTarget = { kind: "root" | "folder"; id: number };
 const SEARCH_DEBOUNCE_MS = 250;
 const INTERACTIVE_FOLDER_SCAN_DEBOUNCE_MS = 300;
@@ -86,7 +101,7 @@ const SELECTED_THUMBNAIL_REPOLL_MS = 150;
 // changes inside the window are collapsed, and a trailing sync flushes the
 // latest viewport once the window elapses. `selected` stays off this path and
 // syncs near-immediately because it is a direct user action.
-const THUMBNAIL_SCOPE_SYNC_DEBOUNCE_MS = 120;
+const THUMBNAIL_SCOPE_SYNC_DEBOUNCE_MS = 50;
 // Grace window (ms) a file stays "retained" after it last left the viewport
 // scope. While retained, Core keeps its thumbnail task warm (demoted to
 // background, never cancelled), so scrolling back within the window does not
@@ -95,7 +110,8 @@ const THUMBNAIL_SCOPE_SYNC_DEBOUNCE_MS = 120;
 // or bulk-demote it (allPersist). This IS the "delay a few seconds before
 // cancelling" the user asked for.
 const THUMBNAIL_SCOPE_RETENTION_MS = 6000;
-const SHOW_SUBFOLDER_CONTENTS_STORAGE_KEY = "mangoo.library.subfolder-content-open";
+export const SHOW_SUBFOLDER_CONTENTS_STORAGE_KEY = "mangoo.library.subfolder-content-open";
+export const SHOW_SUBFOLDER_CONTENTS_CHANGED_EVENT = "mangoo:subfolder-content-changed";
 const SEEN_THUMBNAIL_PERSIST_BATCH_SIZE = 128;
 const SEEN_THUMBNAIL_PERSIST_DEBOUNCE_MS = 500;
 const SEEN_THUMBNAIL_PERSIST_RETRY_MS = 10_000;
@@ -157,8 +173,10 @@ export interface LibraryState {
   selectedRootId: number | null;
   selectedFolderId: number | null;
   selectedFolderInfo: FolderRecord | null;
+  selectedFolderDetails: FolderDetailsResponse | null;
   selectedMediaId: number | null;
   selectedMedia: MediaRecord | null;
+  selectedMediaDetails: MediaDetailsResponse | null;
   selectedMetadata: UserMetadataRecord | null;
   folderChildrenByParent: Record<number, FolderRecord[]>;
   folderDescendantsByParent: Record<number, FolderRecord[]>;
@@ -183,6 +201,7 @@ export interface LibraryState {
   searchState: SearchState;
   searchActive: boolean;
   metadataSaving: boolean;
+  folderMetadataSaving: boolean;
   lastScan: ScanSummary | null;
   diagnostics: DesktopDiagnostics | null;
   diagnosticsProbed: boolean;
@@ -220,10 +239,20 @@ export interface LibraryState {
   toggleShowChildFolderContents: () => void;
   setSelectedMediaId: (mediaId: number | null) => void;
   toggleFolderExpanded: (folderId: number) => void;
+  expandFolder: (folderId: number) => void;
+  expandFolderRecursive: (folderId: number) => Promise<void>;
+  collapseFolderRecursive: (folderId: number) => void;
+  toggleFolderExpandedRecursive: (folderId: number) => void;
   updateFolderAppearance: (folderId: number, input: UpdateFolderAppearanceRequest) => Promise<void>;
   updateRootAppearance: (rootId: number, input: UpdateRootAppearanceRequest) => Promise<void>;
   getDirectorySort: (target: DirectorySortTarget, signal?: AbortSignal) => Promise<DirectorySortState>;
   updateDirectorySort: (target: DirectorySortTarget, rule: DirectorySortRule | null) => Promise<DirectorySortState>;
+  reorderFolderChildren: (
+    parentFolderId: number,
+    movedFolderId: number,
+    anchorFolderId: number,
+    placement: FolderReorderPlacement
+  ) => Promise<DirectorySortState | null>;
   requestFolderChildren: (folderId: number, options?: { force?: boolean; signal?: AbortSignal }) => Promise<FolderRecord[]>;
   revealFolderPath: (folderId: number) => Promise<FolderRecord[]>;
   locateMedia: (request: MediaFocusRequest, options?: { signal?: AbortSignal }) => Promise<boolean>;
@@ -236,12 +265,23 @@ export interface LibraryState {
   refresh: () => Promise<void>;
   refreshFolder: (rootId: number, folderId: number | null) => Promise<void>;
   runPathAction: (target: PathTarget, action: (path: string) => Promise<boolean>) => Promise<void>;
+  resolveItemPathSync: (target: PathTarget) => string | null;
+  warmFolderAncestors: (rootId: number, folderId: number) => void;
   addRoot: (path: string) => Promise<void>;
   setQ: (q: string) => void;
   applyFilters: (filters: LibraryFilters) => void;
   setSort: (sort: LibrarySort) => void;
   updateMetadata: (fileId: number, patch: UserMetadataUpdate) => Promise<void>;
+  updateFolderMetadata: (folderId: number, patch: UserMetadataUpdate) => Promise<void>;
+  addFolderTag: (folderId: number, tagId: number) => Promise<void>;
+  removeFolderTag: (folderId: number, tagId: number) => Promise<void>;
+  transformImage: (fileId: number, input: TransformImageRequest) => Promise<MediaRecord>;
   setCustomThumbnail: (fileId: number, image: Blob | null) => Promise<boolean>;
+  saveTextPreview: (
+    fileId: number,
+    text: string,
+    expectedContentVersion: string
+  ) => Promise<SaveTextPreviewResponse>;
   setFileTags: (fileId: number, tagIds: number[]) => Promise<void>;
   addFileTag: (fileId: number, tagId: number) => Promise<void>;
   removeFileTag: (fileId: number, tagId: number) => Promise<void>;
@@ -315,15 +355,19 @@ export function useLibraryData(
   const loadedFolderChildPageKeys = useRef<Set<string>>(new Set());
   const inFlightFolderDescendantIds = useRef<Set<number>>(new Set());
   const mediaPageControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const searchMediaPageControllersRef = useRef<Set<AbortController>>(new Set());
   const retiredMediaPageControllersRef = useRef<Set<AbortController>>(new Set());
+  const navigationPendingCommitRef = useRef(false);
   const folderChildControllersRef = useRef<Map<string, AbortController>>(new Map());
   const folderDescendantControllersRef = useRef<Map<number, AbortController>>(new Map());
+  const recursiveFolderExpandControllersRef = useRef<Map<number, AbortController>>(new Map());
   const folderChildInitialRequestsRef = useRef<Map<number, Promise<FolderRecord[]>>>(
     new Map()
   );
   const folderAncestorRequestsRef = useRef<Map<number, Promise<FolderRecord[]>>>(new Map());
   const folderAncestorControllersRef = useRef<Map<number, AbortController>>(new Map());
   const folderAncestorPathCacheRef = useRef<Map<number, FolderRecord[]>>(new Map());
+  const warmedAncestorFolderIdsRef = useRef<Set<number>>(new Set());
   const thumbnailStateControllersRef = useRef<Map<ThumbnailRequestPriority, AbortController>>(
     new Map()
   );
@@ -359,11 +403,17 @@ export function useLibraryData(
     folderChildrenByParentRef.current = {};
     folderDescendantsByParentRef.current = {};
     folderAncestorPathCacheRef.current.clear();
+    warmedAncestorFolderIdsRef.current.clear();
+    userMetadataCacheRef.current.clear();
+    mediaDetailsCacheRef.current.clear();
+    folderDetailsCacheRef.current.clear();
     setFolderChildrenByParent({});
     setFolderDescendantsByParent({});
     setFolderChildNextCursorByParent({});
     setFailedFolderIds(new Set());
     setSelectedFolderInfoState(null);
+    setSelectedFolderDetails(null);
+    setSelectedMediaDetails(null);
   }, [libraryAdmission]);
   const prepareNavigationMediaReloadRef = useRef<(() => void) | null>(null);
   const interactiveFolderScanControllerRef = useRef<AbortController | null>(null);
@@ -504,6 +554,14 @@ export function useLibraryData(
   const [selectedMetadata, setSelectedMetadata] = useState<UserMetadataRecord | null>(null);
   const [metadataSaving, setMetadataSaving] = useState(false);
   const metadataEditGenerationRef = useRef(0);
+  const userMetadataCacheRef = useRef<Map<number, UserMetadataRecord>>(new Map());
+  const [selectedMediaDetails, setSelectedMediaDetails] = useState<MediaDetailsResponse | null>(null);
+  const mediaDetailsCacheRef = useRef<Map<number, MediaDetailsResponse>>(new Map());
+  const [selectedFolderDetails, setSelectedFolderDetails] = useState<FolderDetailsResponse | null>(null);
+  const [folderMetadataSaving, setFolderMetadataSaving] = useState(false);
+  const folderMetadataEditGenerationRef = useRef(0);
+  const folderDetailsCacheRef = useRef<Map<number, FolderDetailsResponse>>(new Map());
+  const [folderDetailsRefreshVersion, setFolderDetailsRefreshVersion] = useState(0);
   const [diagnostics, setDiagnostics] = useState<DesktopDiagnostics | null>(null);
   const [diagnosticsProbed, setDiagnosticsProbed] = useState(false);
   const [thumbnailCacheStatsSnapshot, setThumbnailCacheStatsSnapshot] = useState<{
@@ -597,6 +655,55 @@ export function useLibraryData(
     () => Object.values(folderChildrenByParent).flat(),
     [folderChildrenByParent]
   );
+  const activeFolderId = selectedFolderId ?? selectedRoot?.rootFolderId ?? null;
+  const activeFolderRecord = useMemo<FolderRecord | null>(() => {
+    if (activeFolderId === null) return null;
+    const fromTree = folders.find((item) => item.id === activeFolderId);
+    if (fromTree) return fromTree;
+    for (const path of folderAncestorPathCacheRef.current.values()) {
+      const fromPath = path.find((item) => item.id === activeFolderId);
+      if (fromPath) return fromPath;
+    }
+    if (selectedFolderDetails && selectedFolderDetails.folderId === activeFolderId) {
+      return {
+        id: selectedFolderDetails.folderId,
+        rootId: selectedFolderDetails.rootId,
+        parentId: selectedFolderDetails.parentId,
+        name: selectedFolderDetails.name,
+        status: selectedFolderDetails.status,
+        mtime: selectedFolderDetails.mtime,
+        icon: selectedFolderDetails.icon,
+        color: selectedFolderDetails.color,
+        mediaCount: selectedFolderDetails.recursiveMediaCount,
+        fileCount: selectedFolderDetails.recursiveFileCount,
+        hasChildren: selectedFolderDetails.directSubfolderCount > 0,
+        childFolderCount: selectedFolderDetails.directSubfolderCount
+      };
+    }
+    if (selectedRoot && selectedRoot.rootFolderId === activeFolderId) {
+      const rootChildren = folderChildrenByParent[activeFolderId];
+      return {
+        id: activeFolderId,
+        rootId: selectedRoot.id,
+        parentId: null,
+        name: selectedRoot.displayName,
+        status: selectedRoot.reachable ? "active" : "offline",
+        mtime: selectedRoot.lastScanAt,
+        icon: selectedRoot.icon,
+        color: selectedRoot.color,
+        mediaCount: selectedRoot.mediaCount,
+        fileCount: selectedRoot.fileCount,
+        hasChildren: rootChildren ? rootChildren.length > 0 : true
+      };
+    }
+    return null;
+  }, [activeFolderId, folderChildrenByParent, folders, selectedFolderDetails, selectedRoot]);
+  const effectiveSelectedFolderInfo = selectedMedia
+    ? null
+    : (selectedFolderInfo ?? activeFolderRecord);
+  const inspectedFolderId = effectiveSelectedFolderInfo?.id ?? null;
+  const inspectedFolderIdRef = useRef<number | null>(inspectedFolderId);
+  inspectedFolderIdRef.current = inspectedFolderId;
   const activeTasks = useMemo(() => tasks.filter(isTaskActive), [tasks]);
   const tasksActive = activeTasks.length > 0;
   const { scanningRootIds, scanningFolderIds, scanActive } = useMemo(
@@ -784,14 +891,16 @@ export function useLibraryData(
   );
 
   const retireStaleMediaPageRequests = useCallback((keepRequestKey?: string) => {
-    // Same-library churn detaches stale callers without canceling their network
-    // requests. Generation/retired fences prevent late state writes, while the
-    // retained controllers preserve hard ownership for switch and unmount.
     for (const [requestKey, controller] of mediaPageControllersRef.current) {
       if (requestKey === keepRequestKey) {
         continue;
       }
-      retiredMediaPageControllersRef.current.add(controller);
+      if (searchMediaPageControllersRef.current.has(controller)) {
+        searchMediaPageControllersRef.current.delete(controller);
+        controller.abort();
+      } else {
+        retiredMediaPageControllersRef.current.add(controller);
+      }
       mediaPageControllersRef.current.delete(requestKey);
       inFlightMediaPageKeys.current.delete(requestKey);
     }
@@ -800,6 +909,10 @@ export function useLibraryData(
 
   const abortAllMediaPageRequests = useCallback(() => {
     abortAllControllers(mediaPageControllersRef.current);
+    for (const controller of searchMediaPageControllersRef.current) {
+      controller.abort();
+    }
+    searchMediaPageControllersRef.current.clear();
     for (const controller of retiredMediaPageControllersRef.current) {
       controller.abort();
     }
@@ -812,9 +925,11 @@ export function useLibraryData(
     abortAllControllers(folderChildControllersRef.current);
     abortAllControllers(folderDescendantControllersRef.current);
     abortAllControllers(folderAncestorControllersRef.current);
+    abortAllControllers(recursiveFolderExpandControllersRef.current);
     folderChildInitialRequestsRef.current.clear();
     folderAncestorRequestsRef.current.clear();
     folderAncestorPathCacheRef.current.clear();
+    warmedAncestorFolderIdsRef.current.clear();
     inFlightFolderChildPageKeys.current.clear();
     inFlightFolderDescendantIds.current.clear();
     setLoadingFolderIds(new Set());
@@ -896,6 +1011,14 @@ export function useLibraryData(
       } finally {
         if (thumbnailPriorityScopeSyncControllerRef.current === controller) {
           thumbnailPriorityScopeSyncControllerRef.current = null;
+        }
+        if (
+          thumbnailPriorityScopeSyncTrailingPendingRef.current &&
+          thumbnailPriorityScopeSyncControllerRef.current === null &&
+          selectedRootIdRef.current !== null
+        ) {
+          thumbnailPriorityScopeSyncTrailingPendingRef.current = false;
+          void flushThumbnailPriorityScopeSync().catch(() => undefined);
         }
       }
     },
@@ -1187,6 +1310,7 @@ export function useLibraryData(
       staged.clear();
       const persist: number[] = [];
       const updates: Record<number, ThumbnailResponse> = {};
+      const dimensionBackfills = new Map<number, { width: number; height: number }>();
       for (const [mediaId, { requestedMediaSignature, thumbnail }] of batch) {
         const currentMediaRecord = mediaByIdRef.current.get(mediaId);
         const currentMediaSignature = currentMediaRecord && mediaContentSignature(currentMediaRecord);
@@ -1198,11 +1322,55 @@ export function useLibraryData(
           continue;
         }
         updates[mediaId] = thumbnail;
+        const sourceWidth = thumbnail.sourceWidth ?? null;
+        const sourceHeight = thumbnail.sourceHeight ?? null;
+        if (
+          sourceWidth &&
+          sourceWidth > 0 &&
+          sourceHeight &&
+          sourceHeight > 0 &&
+          (!(currentMediaRecord.width && currentMediaRecord.width > 0) ||
+            !(currentMediaRecord.height && currentMediaRecord.height > 0))
+        ) {
+          dimensionBackfills.set(mediaId, { width: sourceWidth, height: sourceHeight });
+        }
         if (priority !== "background" && thumbnail.state === "ready" && thumbnail.servedBy !== "db_blob") {
           persist.push(mediaId);
         }
       }
       if (persist.length > 0) scheduleSeenThumbnailPersist(persist);
+      if (dimensionBackfills.size > 0) {
+        for (const [mediaId, dims] of dimensionBackfills) {
+          const existing = mediaByIdRef.current.get(mediaId);
+          if (existing && (!(existing.width && existing.width > 0) || !(existing.height && existing.height > 0))) {
+            mediaByIdRef.current.set(mediaId, { ...existing, width: dims.width, height: dims.height });
+          }
+        }
+        setMediaSlots((current) => {
+          let changed = false;
+          const next = new Map(current);
+          for (const [slotIndex, record] of current) {
+            const dims = dimensionBackfills.get(record.id);
+            if (dims && (!(record.width && record.width > 0) || !(record.height && record.height > 0))) {
+              next.set(slotIndex, { ...record, width: dims.width, height: dims.height });
+              changed = true;
+            }
+          }
+          return changed ? next : current;
+        });
+        setMedia((current) => {
+          let changed = false;
+          const next = current.map((record) => {
+            const dims = dimensionBackfills.get(record.id);
+            if (dims && (!(record.width && record.width > 0) || !(record.height && record.height > 0))) {
+              changed = true;
+              return { ...record, width: dims.width, height: dims.height };
+            }
+            return record;
+          });
+          return changed ? next : current;
+        });
+      }
       if (!Object.keys(updates).length) return;
       setThumbnailStatesByMediaId((current) => {
         if (controller.signal.aborted) return current;
@@ -1329,6 +1497,11 @@ export function useLibraryData(
       folderAncestorPathCacheRef.current.set(id, replaceFolderAppearance(path, saved));
     }
     setSelectedFolderInfoState((current) => current?.id === saved.id ? { ...current, icon: saved.icon, color: saved.color } : current);
+    const cachedDetails = folderDetailsCacheRef.current.get(saved.id);
+    if (cachedDetails) {
+      folderDetailsCacheRef.current.set(saved.id, { ...cachedDetails, icon: saved.icon, color: saved.color });
+    }
+    setSelectedFolderDetails((current) => current?.folderId === saved.id ? { ...current, icon: saved.icon, color: saved.color } : current);
   }, [client, libraryAdmission]);
 
   const updateRootAppearance = useCallback(async (rootId: number, input: UpdateRootAppearanceRequest) => {
@@ -1341,6 +1514,13 @@ export function useLibraryData(
     rootAppearanceSavedRef.current.set(saved.id, { version: ++rootAppearanceVersionRef.current, root: saved });
     // The update response is metadata, never a source of newer reachability/counts.
     replaceRoots(rootsRef.current.map((root) => root.id === saved.id ? { ...root, icon: saved.icon, color: saved.color } : root));
+    if (saved.rootFolderId != null) {
+      const cachedDetails = folderDetailsCacheRef.current.get(saved.rootFolderId);
+      if (cachedDetails) {
+        folderDetailsCacheRef.current.set(saved.rootFolderId, { ...cachedDetails, icon: saved.icon, color: saved.color });
+      }
+      setSelectedFolderDetails((current) => current?.folderId === saved.rootFolderId ? { ...current, icon: saved.icon, color: saved.color } : current);
+    }
   }, [client, libraryAdmission, replaceRoots]);
 
   const getDirectorySort = useCallback(async (target: DirectorySortTarget, signal?: AbortSignal) => {
@@ -1762,6 +1942,10 @@ export function useLibraryData(
     for (const [id, rootId] of pendingSortReloadsRef.current) {
       if (rootId === result.state.rootId) affected.add(id);
     }
+    const selectedRootFolderId =
+      selectedFolderIdRef.current === null && selectedRootIdRef.current !== null
+        ? (rootsRef.current.find((root) => root.id === selectedRootIdRef.current)?.rootFolderId ?? null)
+        : null;
     const reload: number[] = [];
     for (const id of affected) {
       folderSortGenerationRef.current.set(id, (folderSortGenerationRef.current.get(id) ?? 0) + 1);
@@ -1771,7 +1955,10 @@ export function useLibraryData(
       for (const [key, controller] of folderChildControllersRef.current) if (key.startsWith(`${id}:`)) controller.abort();
       folderChildInitialRequestsRef.current.delete(id);
       folderDescendantControllersRef.current.get(id)?.abort();
-      const visible = expandedFolderIdsRef.current.has(id) || selectedFolderIdRef.current === id;
+      const visible =
+        expandedFolderIdsRef.current.has(id) ||
+        selectedFolderIdRef.current === id ||
+        selectedRootFolderId === id;
       // Retain visible geometry until its replacement page commits. The loaded
       // marker/cursor/generation are already retired, so it cannot mix pages.
       if (!visible) { delete nextChildren[id]; folderSortStatesRef.current.delete(id); }
@@ -1803,6 +1990,140 @@ export function useLibraryData(
     if (reloadFailed) throw new Error("排序已保存，部分目录加载失败，请重试。");
     return result.state;
   }, [client, libraryAdmission, loadFolderChildren]);
+
+  const reorderFolderChildren = useCallback(
+    async (
+      parentFolderId: number,
+      movedFolderId: number,
+      anchorFolderId: number,
+      placement: FolderReorderPlacement
+    ) => {
+      const context = libraryAdmission;
+      const lifetime = folderAppearanceLifetimeRef.current;
+      if (!context?.library || libraryAdmissionRef.current !== context) {
+        throw new Error("资源库已切换，请重试。");
+      }
+      if (movedFolderId === anchorFolderId) {
+        return folderSortStatesRef.current.get(parentFolderId) ?? null;
+      }
+      const previousChildren = folderChildrenByParentRef.current;
+      const siblings = previousChildren[parentFolderId];
+      if (siblings) {
+        const movedIndex = siblings.findIndex((item) => item.id === movedFolderId);
+        const anchorIndex = siblings.findIndex((item) => item.id === anchorFolderId);
+        if (movedIndex !== -1 && anchorIndex !== -1) {
+          const reordered = siblings.slice();
+          const [moved] = reordered.splice(movedIndex, 1);
+          const nextAnchorIndex = reordered.findIndex((item) => item.id === anchorFolderId);
+          const insertIndex = placement === "before" ? nextAnchorIndex : nextAnchorIndex + 1;
+          reordered.splice(insertIndex, 0, moved);
+          const nextChildren = { ...previousChildren, [parentFolderId]: reordered };
+          folderChildrenByParentRef.current = nextChildren;
+          setFolderChildrenByParent(nextChildren);
+        }
+      }
+      try {
+        const result = await client.reorderFolderChildren(
+          parentFolderId,
+          { movedFolderId, anchorFolderId, placement },
+          { contextRevision: context.contextRevision }
+        );
+        if (
+          libraryAdmissionRef.current !== context ||
+          lifetime !== folderAppearanceLifetimeRef.current
+        ) {
+          throw new DOMException("Library changed", "AbortError");
+        }
+        folderSortStatesRef.current.set(parentFolderId, result.state);
+        folderSortGenerationRef.current.set(
+          parentFolderId,
+          (folderSortGenerationRef.current.get(parentFolderId) ?? 0) + 1
+        );
+        if (folderChildNextCursorByParentRef.current[parentFolderId]) {
+          folderChildrenLoadedRef.current.delete(parentFolderId);
+          clearFolderChildPageKeys(loadedFolderChildPageKeys.current, parentFolderId);
+          clearFolderChildPageKeys(inFlightFolderChildPageKeys.current, parentFolderId);
+          setFolderChildNextCursorByParent((current) => {
+            const next = { ...current };
+            delete next[parentFolderId];
+            return next;
+          });
+          await loadFolderChildren(parentFolderId, {
+            force: true,
+            retainCount: folderChildrenByParentRef.current[parentFolderId]?.length
+          });
+        }
+        if (result.invalidateDescendants) {
+          const childIds = new Map<number, Set<number>>();
+          const addRows = (rows: FolderRecord[]) => {
+            for (const folder of rows) {
+              if (folder.parentId === null) continue;
+              const children = childIds.get(folder.parentId) ?? new Set<number>();
+              children.add(folder.id);
+              childIds.set(folder.parentId, children);
+            }
+          };
+          Object.values(folderChildrenByParentRef.current).forEach(addRows);
+          const descendants = new Set<number>();
+          const queue = [parentFolderId];
+          for (let index = 0; index < queue.length; index += 1) {
+            for (const id of childIds.get(queue[index]) ?? []) {
+              if (!descendants.has(id)) {
+                descendants.add(id);
+                queue.push(id);
+              }
+            }
+          }
+          if (descendants.size > 0) {
+            const nextChildren = { ...folderChildrenByParentRef.current };
+            const reload: number[] = [];
+            for (const id of descendants) {
+              folderSortGenerationRef.current.set(
+                id,
+                (folderSortGenerationRef.current.get(id) ?? 0) + 1
+              );
+              folderChildrenLoadedRef.current.delete(id);
+              clearFolderChildPageKeys(loadedFolderChildPageKeys.current, id);
+              clearFolderChildPageKeys(inFlightFolderChildPageKeys.current, id);
+              const visible =
+                expandedFolderIdsRef.current.has(id) || selectedFolderIdRef.current === id;
+              if (!visible) {
+                delete nextChildren[id];
+                folderSortStatesRef.current.delete(id);
+              } else {
+                reload.push(id);
+              }
+            }
+            folderChildrenByParentRef.current = nextChildren;
+            setFolderChildrenByParent(nextChildren);
+            setFolderChildNextCursorByParent((current) => {
+              const next = { ...current };
+              for (const id of descendants) delete next[id];
+              return next;
+            });
+            await Promise.all(
+              reload.map((id) =>
+                loadFolderChildren(id, { retainCount: nextChildren[id]?.length }).catch(
+                  () => undefined
+                )
+              )
+            );
+          }
+        }
+        return result.state;
+      } catch (error) {
+        if (
+          libraryAdmissionRef.current === context &&
+          lifetime === folderAppearanceLifetimeRef.current
+        ) {
+          folderChildrenByParentRef.current = previousChildren;
+          setFolderChildrenByParent(previousChildren);
+        }
+        throw error;
+      }
+    },
+    [client, libraryAdmission, loadFolderChildren, setFolderChildNextCursorByParent]
+  );
 
   const updateFolderNavigationHistory = useCallback(
     (updater: (current: FolderNavigationHistory) => FolderNavigationHistory) => {
@@ -2040,6 +2361,7 @@ export function useLibraryData(
       limit: number;
       requestGeneration: number;
       selectFirst?: boolean;
+      replaceExisting?: boolean;
       signal?: AbortSignal;
     }) => {
       const reportingAttempt = createReportingAttempt();
@@ -2048,10 +2370,8 @@ export function useLibraryData(
       }
       const offset = Math.max(0, scope.offset);
       const limit = Math.max(1, Math.min(MEDIA_WINDOW_MAX_LIMIT, scope.limit));
-      // Prefer a keyset cursor when this window sequentially follows one we have
-      // already loaded (the common deep-scroll case): O(1) instead of O(offset).
-      // Search results are OFFSET-only, so never use a cursor there.
-      const keysetCursor = searchActiveRef.current
+      const isSearchRequest = searchActiveRef.current;
+      const keysetCursor = isSearchRequest
         ? undefined
         : mediaCursorByStartIndexRef.current.get(offset);
       const requestKey = mediaPageRequestKey(
@@ -2074,15 +2394,15 @@ export function useLibraryData(
       const abortForScope = () => controller.abort();
       scope.signal?.addEventListener("abort", abortForScope, { once: true });
       mediaPageControllersRef.current.set(requestKey, controller);
+      if (isSearchRequest) {
+        searchMediaPageControllersRef.current.add(controller);
+      }
       setLoadingMoreMedia(true);
       try {
         const mediaPage = await loadMediaPage({
           folderId: scope.folderId,
           includeDescendants: scope.includeDescendants,
           limit,
-          // Keyset when following a loaded page; OFFSET for the first page or a
-          // random jump with no cached cursor. Passing only one keeps the Core
-          // query on its intended path.
           cursor: keysetCursor,
           offset: keysetCursor ? undefined : offset,
           rootId: scope.rootId,
@@ -2095,43 +2415,81 @@ export function useLibraryData(
         ) {
           return;
         }
+        const end = offset + mediaPage.items.length;
+        if (scope.replaceExisting) {
+          const totalCount = Math.max(mediaPage.totalCount ?? 0, end);
+          const nextSlots = applyMediaWindowSlots(
+            new Map<number, MediaRecord>(),
+            totalCount,
+            offset,
+            mediaPage.items
+          ).slots;
+          const nextRanges = mergeLoadedMediaRanges([], offset, end);
+          navigationPendingCommitRef.current = false;
+          mediaTotalCountRef.current = totalCount;
+          mediaSlotsRef.current = nextSlots;
+          loadedMediaRangesRef.current = nextRanges;
+          setMediaTotalCount(totalCount);
+          setMediaSlots(nextSlots);
+          setMedia(mediaPage.items);
+          setLoadedMediaRanges(nextRanges);
+          if (mediaPage.items.length === limit || end >= totalCount) {
+            loadedMediaPageKeys.current.add(requestKey);
+          }
+          setMediaNextCursor(mediaPage.nextCursor);
+          if (!searchActiveRef.current && mediaPage.nextCursor) {
+            mediaCursorByStartIndexRef.current.set(end, mediaPage.nextCursor);
+          }
+          if (scope.selectFirst) {
+            selectMedia(mediaPage.items[0]?.id ?? null);
+          }
+          await yieldToBrowser();
+          return;
+        }
         const totalCount = Math.max(
           mediaPage.totalCount ?? mediaTotalCountRef.current,
-          offset + mediaPage.items.length
+          end
         );
         setMediaTotalCount(totalCount);
-        const end = offset + mediaPage.items.length;
         const eviction = mediaWindowEviction(
           mediaSlotsRef.current, totalCount, requestedMediaWindowRef.current,
           { start: offset, end }, selectedMediaIdRef.current
         );
-        if (eviction) {
+        const { displacedIndexes } = applyMediaWindowSlots(
+          mediaSlotsRef.current,
+          totalCount,
+          offset,
+          mediaPage.items,
+          eviction?.indexes
+        );
+        const excludedIndexes =
+          eviction || displacedIndexes.size > 0
+            ? new Set<number>([...(eviction?.indexes ?? []), ...displacedIndexes])
+            : undefined;
+        if (excludedIndexes) {
           loadedMediaPageKeys.current.clear();
           mediaCursorByStartIndexRef.current.clear();
         }
         setMediaSlots((current) =>
-          applyMediaWindowToSlots(current, totalCount, offset, mediaPage.items, eviction?.indexes)
+          applyMediaWindowSlots(current, totalCount, offset, mediaPage.items, eviction?.indexes).slots
         );
         setMedia((current) => appendUniqueMedia(
           eviction ? current.filter((row) => !eviction.ids.has(row.id)) : current, mediaPage.items
         ));
-        setLoadedMediaRanges((current) =>
-          mergeLoadedMediaRanges(eviction ? excludeMediaSlots(current, eviction.indexes) : current, offset, end)
+        loadedMediaRangesRef.current = mergeLoadedMediaRanges(
+          excludedIndexes ? excludeMediaSlots(loadedMediaRangesRef.current, excludedIndexes) : loadedMediaRangesRef.current,
+          offset,
+          end
         );
-        // A staged window can return only its committed prefix. Keep the
-        // missing range eligible for the next scan revision.
-        if (mediaPage.items.length === limit || offset + mediaPage.items.length >= totalCount) {
+        setLoadedMediaRanges((current) =>
+          mergeLoadedMediaRanges(excludedIndexes ? excludeMediaSlots(current, excludedIndexes) : current, offset, end)
+        );
+        if (mediaPage.items.length === limit || end >= totalCount) {
           loadedMediaPageKeys.current.add(requestKey);
         }
         setMediaNextCursor(mediaPage.nextCursor);
-        // Remember the cursor that fetches the page right after this window, so
-        // the next sequential scroll step can keyset past it. Only meaningful on
-        // the non-search path (search cursors are not offset-addressable here).
         if (!searchActiveRef.current && mediaPage.nextCursor) {
-          mediaCursorByStartIndexRef.current.set(
-            offset + mediaPage.items.length,
-            mediaPage.nextCursor
-          );
+          mediaCursorByStartIndexRef.current.set(end, mediaPage.nextCursor);
         }
         if (scope.selectFirst) {
           selectMedia(current => current !== null && mediaPage.items.some(item => item.id === current)
@@ -2143,6 +2501,9 @@ export function useLibraryData(
           return;
         }
         if (scope.requestGeneration === mediaPageGeneration.current) {
+          if (scope.replaceExisting) {
+            navigationPendingCommitRef.current = false;
+          }
           reportLibraryFailure(
             cause,
             "media-load",
@@ -2153,6 +2514,7 @@ export function useLibraryData(
         }
       } finally {
         scope.signal?.removeEventListener("abort", abortForScope);
+        searchMediaPageControllersRef.current.delete(controller);
         const ownsActiveRequest = mediaPageControllersRef.current.get(requestKey) === controller;
         if (ownsActiveRequest) {
           mediaPageControllersRef.current.delete(requestKey);
@@ -2169,6 +2531,9 @@ export function useLibraryData(
 
   const requestMediaWindow = useCallback(
     (startIndex: number, endIndex: number) => {
+      if (navigationPendingCommitRef.current) {
+        return;
+      }
       const totalCount = mediaTotalCountRef.current;
       const clampedStart = Math.max(0, Math.floor(startIndex));
       const clampedEnd = Math.max(clampedStart, Math.ceil(endIndex));
@@ -2260,6 +2625,7 @@ export function useLibraryData(
       includeDescendants?: boolean;
       scanRefreshSelectionToken?: ScanRefreshSelectionToken;
       setLoadingState?: boolean;
+      selectFirst?: boolean;
       incremental?: boolean;
       changedFileId?: number;
     }) => {
@@ -2281,6 +2647,11 @@ export function useLibraryData(
         };
         // A change can insert, remove or reorder rows anywhere in the sort.
         // Replace the first and visible windows together, keeping scroll and selection.
+        const selectedIdBeforeReload = selectedMediaIdRef.current;
+        const selectedSlotIndexBeforeReload =
+          selectedIdBeforeReload === null
+            ? undefined
+            : [...mediaSlotsRef.current].find(([, item]) => item.id === selectedIdBeforeReload)?.[0];
         const first = await loadMediaPage({ ...params, offset: 0, limit: INITIAL_MEDIA_WINDOW_LIMIT });
         if (!isCurrent()) return;
         const total = first.totalCount ?? first.items.length;
@@ -2291,8 +2662,33 @@ export function useLibraryData(
           ? await loadMediaPage({ ...params, offset: start, limit: Math.min(MEDIA_WINDOW_MAX_LIMIT, end - start) })
           : undefined;
         if (!isCurrent()) return;
-        const slots = new Map(first.items.map((item, index) => [index, item]));
-        visible?.items.forEach((item, index) => slots.set(start + index, item));
+        let slots = applyMediaWindowSlots(new Map<number, MediaRecord>(), total, 0, first.items).slots;
+        const displacedIncremental = new Set<number>();
+        if (visible) {
+          const applied = applyMediaWindowSlots(slots, total, start, visible.items);
+          slots = applied.slots;
+          for (const index of applied.displacedIndexes) displacedIncremental.add(index);
+        }
+        let selectedWindowStart = -1;
+        let selectedWindowCount = 0;
+        if (
+          selectedSlotIndexBeforeReload !== undefined &&
+          selectedSlotIndexBeforeReload < total &&
+          !slots.has(selectedSlotIndexBeforeReload)
+        ) {
+          selectedWindowStart = Math.max(0, selectedSlotIndexBeforeReload - 24);
+          const selectedWindowEnd = Math.min(total, selectedSlotIndexBeforeReload + 25);
+          const selectedWindow = await loadMediaPage({
+            ...params,
+            offset: selectedWindowStart,
+            limit: Math.min(MEDIA_WINDOW_MAX_LIMIT, Math.max(1, selectedWindowEnd - selectedWindowStart))
+          });
+          if (!isCurrent()) return;
+          const applied = applyMediaWindowSlots(slots, total, selectedWindowStart, selectedWindow.items);
+          slots = applied.slots;
+          for (const index of applied.displacedIndexes) displacedIncremental.add(index);
+          selectedWindowCount = selectedWindow.items.length;
+        }
         const items = [...slots.values()];
         const selectedId = selectedMediaIdRef.current;
         const outsideWindow = selectedId !== null && !items.some(item => item.id === selectedId);
@@ -2318,14 +2714,22 @@ export function useLibraryData(
         mediaCursorByStartIndexRef.current.clear();
         let ranges = mergeLoadedMediaRanges([], 0, first.items.length);
         if (visible) ranges = mergeLoadedMediaRanges(ranges, start, start + visible.items.length);
+        if (selectedWindowStart >= 0 && selectedWindowCount > 0) {
+          ranges = mergeLoadedMediaRanges(ranges, selectedWindowStart, selectedWindowStart + selectedWindowCount);
+        }
+        if (displacedIncremental.size > 0) {
+          ranges = excludeMediaSlots(ranges, displacedIncremental);
+        }
         if (!searchActiveRef.current) {
           if (first.nextCursor) mediaCursorByStartIndexRef.current.set(first.items.length, first.nextCursor);
           if (visible?.nextCursor) mediaCursorByStartIndexRef.current.set(start + visible.items.length, visible.nextCursor);
         }
         setMediaNextCursor(visible ? visible.nextCursor : first.nextCursor);
         setMediaTotalCount(total);
+        mediaSlotsRef.current = slots;
         setMediaSlots(slots);
         setMedia(items);
+        loadedMediaRangesRef.current = ranges;
         setLoadedMediaRanges(ranges);
         if (missing) {
           const previousIndex = [...mediaSlotsRef.current].find(([, item]) => item.id === selectedId)?.[0] ?? 0;
@@ -2344,6 +2748,7 @@ export function useLibraryData(
         setLoading(true);
       }
       if (rootId === null) {
+        navigationPendingCommitRef.current = false;
         if (setLoadingState) {
           setLoading(false);
         }
@@ -2360,6 +2765,7 @@ export function useLibraryData(
 
       const root = roots.find((item) => item.id === rootId);
       if (!root) {
+        navigationPendingCommitRef.current = false;
         if (setLoadingState) {
           setLoading(false);
         }
@@ -2372,12 +2778,8 @@ export function useLibraryData(
       const folderFilter = folderId !== null && folderId !== undefined ? folderId : undefined;
       inFlightMediaPageKeys.current.clear();
       loadedMediaPageKeys.current.clear();
-      setMedia([]);
-      setMediaSlots(new Map());
-      setMediaTotalCount(0);
-      setLoadedMediaRanges([]);
       mediaCursorByStartIndexRef.current.clear();
-      setMediaNextCursor(null);
+      navigationPendingCommitRef.current = true;
 
       try {
         await loadMediaWindow({
@@ -2387,7 +2789,8 @@ export function useLibraryData(
           offset: 0,
           limit: INITIAL_MEDIA_WINDOW_LIMIT,
           requestGeneration,
-          selectFirst: true
+          selectFirst: scope?.selectFirst ?? true,
+          replaceExisting: true
         });
         if (
           requestGeneration !== mediaPageGeneration.current ||
@@ -2430,6 +2833,7 @@ export function useLibraryData(
         .find(([, items]) => items.some((item) => item.id === folderId));
       folderId = parent && !missing.has(Number(parent[0])) ? Number(parent[0]) : rootFolderId;
       folderAncestorPathCacheRef.current.clear();
+      warmedAncestorFolderIdsRef.current.clear();
       try {
         await loadFolderChildren(folderId, { force: true, retainCount: folderChildrenByParentRef.current[folderId]?.length });
         if (folderId !== rootFolderId && isCurrentScanRefreshSelection(token)) {
@@ -2452,7 +2856,7 @@ export function useLibraryData(
       if (!sameFolderNavigationEntry(entries.at(-1), target)) entries.push(target);
       return { entries, index: entries.length - 1 };
     });
-    await reloadCurrentMedia({ rootId: token.rootId, folderId, setLoadingState: true });
+    await reloadCurrentMedia({ rootId: token.rootId, folderId, setLoadingState: true, selectFirst: false });
   }, [isCurrentScanRefreshSelection, loadFolderChildren, reloadCurrentMedia, revealFolderPath, updateFolderNavigationHistory]);
 
   const refreshCurrentScanView = useCallback(async () => {
@@ -2509,6 +2913,7 @@ export function useLibraryData(
           scanRefreshSelectionToken: selectionToken,
           incremental: true
         });
+        setFolderDetailsRefreshVersion((value) => value + 1);
         return;
       }
 
@@ -2518,6 +2923,7 @@ export function useLibraryData(
         scanRefreshSelectionToken: selectionToken,
         incremental: true
       });
+      setFolderDetailsRefreshVersion((value) => value + 1);
     } catch (cause) {
       return reportLibraryErrorAndRethrow(
         reportingAttempt,
@@ -2584,8 +2990,12 @@ export function useLibraryData(
 
       if (root) {
         const folderFilter = folderId !== null && folderId !== undefined ? folderId : undefined;
+        const emptySlots = new Map<number, MediaRecord>();
+        mediaSlotsRef.current = emptySlots;
+        loadedMediaRangesRef.current = [];
+        mediaTotalCountRef.current = 0;
         setMedia([]);
-        setMediaSlots(new Map());
+        setMediaSlots(emptySlots);
         setMediaTotalCount(0);
         setLoadedMediaRanges([]);
         mediaCursorByStartIndexRef.current.clear();
@@ -2597,7 +3007,7 @@ export function useLibraryData(
           offset: 0,
           limit: INITIAL_MEDIA_WINDOW_LIMIT,
           requestGeneration,
-          selectFirst: scope?.selectFirst ?? true,
+          selectFirst: scope?.selectFirst ?? (folderId === null),
           signal: scope?.signal
         });
       } else {
@@ -2778,10 +3188,17 @@ export function useLibraryData(
         setThumbnailStatesByMediaId({});
         abortAllMediaPageRequests();
         prepareNavigationMediaReloadRef.current?.();
+        navigationPendingCommitRef.current = false;
+        setMedia([]);
+        selectMedia(null);
         // A forgotten active Library can settle with no replacement. No media
         // load then runs, so its totals and virtual slots must retire here too.
+        const emptySlots = new Map<number, MediaRecord>();
+        mediaSlotsRef.current = emptySlots;
+        loadedMediaRangesRef.current = [];
+        mediaTotalCountRef.current = 0;
         setMediaTotalCount(0);
-        setMediaSlots(new Map());
+        setMediaSlots(emptySlots);
         setLoadedMediaRanges([]);
         mediaCursorByStartIndexRef.current.clear();
         loadedMediaPageKeys.current.clear();
@@ -2790,6 +3207,11 @@ export function useLibraryData(
         selectRoot(null);
         selectFolder(null);
         replaceRoots([]);
+        userMetadataCacheRef.current.clear();
+        mediaDetailsCacheRef.current.clear();
+        folderDetailsCacheRef.current.clear();
+        setSelectedFolderDetails(null);
+        setSelectedMediaDetails(null);
         return;
       }
       if (phase === "opening-library") {
@@ -2835,6 +3257,10 @@ export function useLibraryData(
       seenThumbnailPersistControllerRef.current?.abort();
       seenThumbnailPersistControllerRef.current = null;
       abortAllControllers(mediaPageControllersRef.current);
+      for (const controller of searchMediaPageControllersRef.current) {
+        controller.abort();
+      }
+      searchMediaPageControllersRef.current.clear();
       for (const controller of retiredMediaPageControllersRef.current) {
         controller.abort();
       }
@@ -2842,6 +3268,7 @@ export function useLibraryData(
       abortAllControllers(folderChildControllersRef.current);
       abortAllControllers(folderDescendantControllersRef.current);
       abortAllControllers(folderAncestorControllersRef.current);
+      abortAllControllers(recursiveFolderExpandControllersRef.current);
       abortAllControllers(thumbnailStateControllersRef.current);
       interactiveFolderScanControllerRef.current?.abort();
       thumbnailPriorityScopeSyncControllerRef.current?.abort();
@@ -2866,15 +3293,37 @@ export function useLibraryData(
   }, [searchState.q, debouncedQ]);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(
-        SHOW_SUBFOLDER_CONTENTS_STORAGE_KEY,
-        showChildFolderContents ? "1" : "0"
-      );
-    } catch {
-      // Ignore storage failures.
-    }
+    storeShowChildFolderContents(showChildFolderContents);
   }, [showChildFolderContents]);
+
+  useEffect(() => {
+    const syncShowChildFolderContents = () => {
+      const next = readStoredShowChildFolderContents();
+      if (next === showChildFolderContentsRef.current) return;
+      showChildFolderContentsRef.current = next;
+      setShowChildFolderContents(next);
+      if (selectedRootIdRef.current !== null) {
+        prepareNavigationMediaReloadRef.current?.();
+        void reloadCurrentMedia({
+          rootId: selectedRootIdRef.current,
+          folderId: selectedFolderIdRef.current,
+          includeDescendants: next,
+          setLoadingState: true,
+          selectFirst: false
+        }).catch(() => undefined);
+      }
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== SHOW_SUBFOLDER_CONTENTS_STORAGE_KEY) return;
+      syncShowChildFolderContents();
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(SHOW_SUBFOLDER_CONTENTS_CHANGED_EVENT, syncShowChildFolderContents);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(SHOW_SUBFOLDER_CONTENTS_CHANGED_EVENT, syncShowChildFolderContents);
+    };
+  }, [reloadCurrentMedia]);
 
   // Reload media when filters/sort/debounced-q change
   useEffect(() => {
@@ -2941,6 +3390,10 @@ export function useLibraryData(
       setSelectedMetadata(null);
       return;
     }
+    const cached = userMetadataCacheRef.current.get(selectedMediaId);
+    if (cached) {
+      setSelectedMetadata(cached);
+    }
     let cancelled = false;
     const reportingAttempt = createReportingAttempt();
     const requestGeneration = metadataEditGenerationRef.current;
@@ -2953,6 +3406,7 @@ export function useLibraryData(
           selectedMediaIdRef.current === requestMediaId &&
           metadataEditGenerationRef.current === requestGeneration
         ) {
+          userMetadataCacheRef.current.set(requestMediaId, record);
           setSelectedMetadata(record);
         }
       })
@@ -2971,6 +3425,178 @@ export function useLibraryData(
       cancelled = true;
     };
   }, [client, createReportingAttempt, reportLibraryFailure, selectedMediaId]);
+
+  // Load details and editable metadata for the currently inspected folder.
+  useEffect(() => {
+    if (inspectedFolderId === null || !libraryAdmissionRef.current?.library) {
+      setSelectedFolderDetails(null);
+      return;
+    }
+    const cached = folderDetailsCacheRef.current.get(inspectedFolderId) ?? null;
+    if (cached) {
+      setSelectedFolderDetails(cached);
+    }
+    let cancelled = false;
+    const controller = new AbortController();
+    const requestFolderId = inspectedFolderId;
+    const requestEditGen = folderMetadataEditGenerationRef.current;
+    const requestLibGen = libraryRequestGenerationRef.current;
+    void client
+      .getFolderDetails(requestFolderId, controller.signal)
+      .then((details) => {
+        if (
+          cancelled ||
+          requestLibGen !== libraryRequestGenerationRef.current ||
+          !details ||
+          typeof details.folderId !== "number" ||
+          details.folderId !== requestFolderId ||
+          !details.metadata ||
+          typeof details.metadata !== "object"
+        ) {
+          return;
+        }
+        const currentCached = folderDetailsCacheRef.current.get(requestFolderId);
+        const merged: FolderDetailsResponse =
+          requestEditGen !== folderMetadataEditGenerationRef.current && currentCached
+            ? { ...details, metadata: currentCached.metadata }
+            : details;
+        folderDetailsCacheRef.current.set(requestFolderId, merged);
+        if (inspectedFolderIdRef.current === requestFolderId) {
+          setSelectedFolderDetails(merged);
+        }
+      })
+      .catch((cause) => {
+        if (cancelled || isAbortError(cause)) return;
+        if (cause instanceof CoreApiError && cause.status === 404) {
+          folderDetailsCacheRef.current.delete(requestFolderId);
+          if (inspectedFolderIdRef.current === requestFolderId) {
+            setSelectedFolderDetails(null);
+          }
+        }
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [client, folderDetailsRefreshVersion, inspectedFolderId, libraryAdmission]);
+
+  const mediaListRef = useRef(media);
+  mediaListRef.current = media;
+  const mediaSlotsMapRef = useRef(mediaSlots);
+  mediaSlotsMapRef.current = mediaSlots;
+
+  // Load extended creation timestamp and image EXIF summary for the inspected file.
+  useEffect(() => {
+    if (selectedMediaId === null || !libraryAdmissionRef.current?.library) {
+      setSelectedMediaDetails(null);
+      return;
+    }
+    const cached = mediaDetailsCacheRef.current.get(selectedMediaId) ?? null;
+    if (cached) {
+      setSelectedMediaDetails(cached);
+    }
+    let cancelled = false;
+    const controller = new AbortController();
+    const requestMediaId = selectedMediaId;
+    const requestLibGen = libraryRequestGenerationRef.current;
+    void client
+      .getMediaDetails(requestMediaId, controller.signal)
+      .then((details) => {
+        if (
+          cancelled ||
+          requestLibGen !== libraryRequestGenerationRef.current ||
+          !details ||
+          typeof details.fileId !== "number" ||
+          details.fileId !== requestMediaId
+        ) {
+          return;
+        }
+        mediaDetailsCacheRef.current.delete(requestMediaId);
+        mediaDetailsCacheRef.current.set(requestMediaId, details);
+        while (mediaDetailsCacheRef.current.size > 64) {
+          const oldestKey = mediaDetailsCacheRef.current.keys().next().value;
+          if (oldestKey === undefined) break;
+          mediaDetailsCacheRef.current.delete(oldestKey);
+        }
+        if (selectedMediaIdRef.current === requestMediaId) {
+          setSelectedMediaDetails(details);
+        }
+      })
+      .catch((cause) => {
+        if (cancelled || isAbortError(cause)) return;
+        if (cause instanceof CoreApiError && cause.status === 404) {
+          mediaDetailsCacheRef.current.delete(requestMediaId);
+          if (selectedMediaIdRef.current === requestMediaId) {
+            setSelectedMediaDetails(null);
+          }
+        }
+      });
+
+    // Prefetch adjacent items so keyboard navigation resolves details & metadata on frame 0.
+    const neighborIds: number[] = [];
+    const currentMediaList = mediaListRef.current;
+    const linearIndex = currentMediaList.findIndex((item) => item.id === requestMediaId);
+    if (linearIndex >= 0) {
+      if (linearIndex > 0) neighborIds.push(currentMediaList[linearIndex - 1].id);
+      if (linearIndex + 1 < currentMediaList.length) {
+        neighborIds.push(currentMediaList[linearIndex + 1].id);
+      }
+    } else if (mediaSlotsMapRef.current.size > 0) {
+      for (const [slotIndex, slotItem] of mediaSlotsMapRef.current) {
+        if (slotItem.id === requestMediaId) {
+          const prev = mediaSlotsMapRef.current.get(slotIndex - 1);
+          const next = mediaSlotsMapRef.current.get(slotIndex + 1);
+          if (prev) neighborIds.push(prev.id);
+          if (next) neighborIds.push(next.id);
+          break;
+        }
+      }
+    }
+    for (const neighborId of neighborIds) {
+      if (!mediaDetailsCacheRef.current.has(neighborId)) {
+        void client
+          .getMediaDetails(neighborId, controller.signal)
+          .then((details) => {
+            if (
+              cancelled ||
+              requestLibGen !== libraryRequestGenerationRef.current ||
+              !details ||
+              typeof details.fileId !== "number" ||
+              details.fileId !== neighborId
+            ) {
+              return;
+            }
+            mediaDetailsCacheRef.current.delete(neighborId);
+            mediaDetailsCacheRef.current.set(neighborId, details);
+            while (mediaDetailsCacheRef.current.size > 64) {
+              const oldestKey = mediaDetailsCacheRef.current.keys().next().value;
+              if (oldestKey === undefined) break;
+              mediaDetailsCacheRef.current.delete(oldestKey);
+            }
+          })
+          .catch(() => undefined);
+      }
+      if (!userMetadataCacheRef.current.has(neighborId)) {
+        void client
+          .getUserMetadata(neighborId)
+          .then((record) => {
+            if (
+              cancelled ||
+              requestLibGen !== libraryRequestGenerationRef.current ||
+              userMetadataCacheRef.current.has(neighborId)
+            ) {
+              return;
+            }
+            userMetadataCacheRef.current.set(neighborId, record);
+          })
+          .catch(() => undefined);
+      }
+    }
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [client, libraryAdmission, selectedMediaId]);
 
   useEffect(() => {
     if (!selectedMedia) {
@@ -3426,6 +4052,175 @@ export function useLibraryData(
     await loadLibrary();
   }, [loadLibrary]);
 
+  const resolveItemPathSync = useCallback((target: PathTarget): string | null => {
+    const root = rootsRef.current.find((row) => row.id === target.rootId);
+    if (!root) return null;
+    const loadedFolders = Object.values(folderChildrenByParentRef.current).flat();
+    const direct = libraryItemPath(root, loadedFolders, target);
+    if (direct) return direct;
+    if (target.folderId !== null) {
+      const cachedPath = folderAncestorPathCacheRef.current.get(target.folderId);
+      if (cachedPath) {
+        const fromCached = libraryItemPath(root, cachedPath, target);
+        if (fromCached) return fromCached;
+      }
+      if (folderAncestorPathCacheRef.current.size > 0) {
+        const combined = [...loadedFolders];
+        for (const path of folderAncestorPathCacheRef.current.values()) {
+          combined.push(...path);
+        }
+        return libraryItemPath(root, combined, target);
+      }
+    }
+    return null;
+  }, []);
+
+  const warmFolderAncestors = useCallback(
+    (rootId: number, folderId: number) => {
+      const root = rootsRef.current.find((row) => row.id === rootId);
+      if (!root || folderId === root.rootFolderId) return;
+      if (warmedAncestorFolderIdsRef.current.has(folderId)) return;
+      if (resolveItemPathSync({ rootId, folderId }) !== null) {
+        warmedAncestorFolderIdsRef.current.add(folderId);
+        return;
+      }
+      warmedAncestorFolderIdsRef.current.add(folderId);
+      const generation = libraryRequestGenerationRef.current;
+      void client
+        .listFolderAncestors(folderId, { requestPriority: "navigation" })
+        .then(({ items }) => {
+          if (generation !== libraryRequestGenerationRef.current) return;
+          if (items.length > 0 && items[items.length - 1]?.id === folderId) {
+            folderAncestorPathCacheRef.current.set(folderId, items);
+          }
+        })
+        .catch(() => {
+          warmedAncestorFolderIdsRef.current.delete(folderId);
+        });
+    },
+    [client, resolveItemPathSync]
+  );
+
+  const expandFolder = useCallback(
+    (folderId: number) => {
+      if (expandedFolderIdsRef.current.has(folderId)) return;
+      const reportingAttempt = createReportingAttempt();
+      setExpandedFolderIds((current) => {
+        if (current.has(folderId)) return current;
+        const next = new Set(current);
+        next.add(folderId);
+        return next;
+      });
+      void loadFolderChildren(folderId).catch((cause) => {
+        reportLibraryFailure(
+          cause,
+          "folder-load",
+          `folder:${folderId}`,
+          "expand-load-failed",
+          reportingAttempt
+        );
+      });
+    },
+    [createReportingAttempt, loadFolderChildren, reportLibraryFailure]
+  );
+
+  const collapseFolderRecursive = useCallback((folderId: number) => {
+    const controllers = recursiveFolderExpandControllersRef.current;
+    const direct = controllers.get(folderId);
+    if (direct) {
+      direct.abort();
+      controllers.delete(folderId);
+    }
+    // Cancel any broader ancestor recursive expansion that could re-expand this branch.
+    for (const [rootId, controller] of Array.from(controllers.entries())) {
+      const branch = folderChildrenByParentRef.current[rootId];
+      if (rootId === folderId || branch !== undefined) {
+        controller.abort();
+        controllers.delete(rootId);
+      }
+    }
+    setExpandedFolderIds((current) =>
+      collapseFolderBranchExpandedIds(current, folderChildrenByParentRef.current, folderId)
+    );
+  }, []);
+
+  const expandFolderRecursive = useCallback(
+    async (folderId: number) => {
+      const controllers = recursiveFolderExpandControllersRef.current;
+      controllers.get(folderId)?.abort();
+      const controller = new AbortController();
+      controllers.set(folderId, controller);
+      const generation = libraryRequestGenerationRef.current;
+      const { signal } = controller;
+
+      const visited = new Set<number>([folderId]);
+      const queue: number[] = [folderId];
+      let processed = 0;
+
+      setExpandedFolderIds((current) => expandFolderBranchExpandedIds(current, [folderId]));
+
+      try {
+        while (queue.length > 0 && processed < RECURSIVE_EXPAND_MAX_FOLDERS) {
+          if (signal.aborted || generation !== libraryRequestGenerationRef.current) {
+            return;
+          }
+          const batch = queue.splice(0, RECURSIVE_EXPAND_CONCURRENCY);
+          processed += batch.length;
+          const results = await Promise.all(
+            batch.map(async (id) => {
+              const cached = folderChildrenByParentRef.current[id];
+              const children =
+                cached !== undefined && folderChildrenLoadedRef.current.has(id)
+                  ? cached
+                  : await loadFolderChildren(id, { signal }).catch(() => []);
+              return { id, children };
+            })
+          );
+          if (signal.aborted || generation !== libraryRequestGenerationRef.current) {
+            return;
+          }
+          const parentsWithChildren: number[] = [];
+          for (const { id, children } of results) {
+            if (children.length > 0) {
+              parentsWithChildren.push(id);
+            }
+            for (const child of children) {
+              if (
+                child.hasChildren !== false &&
+                !visited.has(child.id) &&
+                visited.size < RECURSIVE_EXPAND_MAX_FOLDERS
+              ) {
+                visited.add(child.id);
+                queue.push(child.id);
+              }
+            }
+          }
+          if (parentsWithChildren.length > 0) {
+            setExpandedFolderIds((current) =>
+              expandFolderBranchExpandedIds(current, parentsWithChildren)
+            );
+          }
+        }
+      } finally {
+        if (controllers.get(folderId) === controller) {
+          controllers.delete(folderId);
+        }
+      }
+    },
+    [loadFolderChildren]
+  );
+
+  const toggleFolderExpandedRecursive = useCallback(
+    (folderId: number) => {
+      if (expandedFolderIdsRef.current.has(folderId)) {
+        collapseFolderRecursive(folderId);
+      } else {
+        void expandFolderRecursive(folderId);
+      }
+    },
+    [collapseFolderRecursive, expandFolderRecursive]
+  );
+
   const runPathAction = useCallback(async (target: PathTarget, action: (path: string) => Promise<boolean>) => {
     const attempt = createReportingAttempt();
     const generation = libraryRequestGenerationRef.current;
@@ -3458,10 +4253,24 @@ export function useLibraryData(
       if (selectedRootIdRef.current === rootId && selectedFolderIdRef.current === folderId) {
         await reloadCurrentMedia({ rootId, folderId, incremental: true });
       }
+      setFolderDetailsRefreshVersion((value) => value + 1);
     } catch (cause) {
       if (!isAbortError(cause)) await reportLibraryFailure(cause, "folder-load", "folder", "refresh-failed", attempt);
     }
   }, [loadFolderChildren, refreshRootsList, reloadCurrentMedia, createReportingAttempt, reportLibraryFailure]);
+
+  const clearDisplayedMediaState = useCallback(() => {
+    navigationPendingCommitRef.current = false;
+    mediaSlotsRef.current = new Map();
+    loadedMediaRangesRef.current = [];
+    mediaTotalCountRef.current = 0;
+    setMedia([]);
+    setMediaSlots(new Map());
+    setMediaTotalCount(0);
+    setLoadedMediaRanges([]);
+    setMediaNextCursor(null);
+    selectMedia(null);
+  }, []);
 
   const prepareNavigationMediaReload = useCallback(() => {
     mediaPageGeneration.current += 1;
@@ -3470,6 +4279,7 @@ export function useLibraryData(
     retireStaleMediaPageRequests();
     abortStaleFolderRequests();
     abortAllControllers(thumbnailStateControllersRef.current);
+    abortPendingThumbnailBlobs();
     thumbnailPriorityScopeSyncControllerRef.current?.abort();
     thumbnailPriorityScopeSyncControllerRef.current = null;
     if (thumbnailPriorityScopeSyncTimerRef.current !== null) {
@@ -3477,23 +4287,50 @@ export function useLibraryData(
       thumbnailPriorityScopeSyncTimerRef.current = null;
     }
     thumbnailPriorityScopeSyncTrailingPendingRef.current = false;
+    thumbnailScopeRecencyRef.current.clear();
     setScanRefreshFailures(0);
     setLoading(true);
     setLoadingMoreMedia(false);
-    setMedia([]);
-    setMediaNextCursor(null);
+    inFlightMediaPageKeys.current.clear();
+    loadedMediaPageKeys.current.clear();
+    mediaCursorByStartIndexRef.current.clear();
     setSelectedFolderInfoState(null);
-    selectMedia(null);
     thumbnailPriorityScopeRef.current = emptyThumbnailPriorityScope();
     thumbnailPriorityScopeSyncKeyRef.current = null;
+    navigationPendingCommitRef.current = true;
   }, [abortStaleFolderRequests, retireStaleMediaPageRequests]);
-  // Latest-value ref so the library-phase subscriber effect (declared earlier)
-  // can invoke the current prepareNavigationMediaReload without a use-before-
-  // assignment cycle.
   prepareNavigationMediaReloadRef.current = prepareNavigationMediaReload;
 
   const selectLibraryFolder = useCallback(
     (entry: FolderNavigationEntry, options?: { recordHistory?: boolean }) => {
+      const hadActiveSearch =
+        searchActiveRef.current || searchStateRef.current.q.trim() !== "";
+      if (
+        entry.rootId === selectedRootIdRef.current &&
+        entry.folderId === selectedFolderIdRef.current &&
+        !hadActiveSearch
+      ) {
+        setSelectedFolderInfoState(null);
+        selectMedia(null);
+        return;
+      }
+      if (hadActiveSearch) {
+        if (searchActiveRef.current) {
+          skipNextFilterReloadRef.current = true;
+        }
+        const nextSearchState: SearchState = {
+          q: "",
+          minRating: undefined,
+          favorite: undefined,
+          tagIds: [],
+          sort: searchStateRef.current.sort
+        };
+        searchStateRef.current = nextSearchState;
+        debouncedQRef.current = "";
+        searchActiveRef.current = false;
+        setSearchState(nextSearchState);
+        setDebouncedQ("");
+      }
       const reportingAttempt = createReportingAttempt();
       const recordHistory = options?.recordHistory ?? true;
       prepareNavigationMediaReload();
@@ -3501,6 +4338,7 @@ export function useLibraryData(
       selectedFolderIdRef.current = entry.folderId;
       selectRoot(entry.rootId);
       selectFolder(entry.folderId);
+      selectMedia(null);
       if (recordHistory) {
         pushFolderNavigationEntry(entry);
       }
@@ -3524,7 +4362,8 @@ export function useLibraryData(
         rootId: entry.rootId,
         folderId: entry.folderId,
         includeDescendants: showChildFolderContentsRef.current,
-        setLoadingState: true
+        setLoadingState: true,
+        selectFirst: false
       }).catch(() => undefined);
     },
     [
@@ -3654,8 +4493,8 @@ export function useLibraryData(
           { recordHistory: false }
         );
       } else if (redirect.kind === "blank") {
-        // Nothing left to show: clear selection + media so the center goes blank.
         prepareNavigationMediaReload();
+        clearDisplayedMediaState();
         selectedRootIdRef.current = null;
         selectedFolderIdRef.current = null;
         selectRoot(null);
@@ -3760,17 +4599,54 @@ export function useLibraryData(
     }
   }, [client, createReportingAttempt, libraryAdmission, patchLoadedMedia, reportLibraryFailure]);
 
+  const saveTextPreview = useCallback(
+    async (fileId: number, text: string, expectedContentVersion: string) => {
+      const context = libraryAdmissionRef.current ?? libraryAdmission;
+      if (!context?.library) {
+        throw new Error("当前没有可用的媒体库。");
+      }
+      const generation = libraryRequestGenerationRef.current;
+      const saved = await client.saveTextPreview(
+        fileId,
+        { text, expectedContentVersion },
+        { contextRevision: context.contextRevision }
+      );
+      if (
+        generation === libraryRequestGenerationRef.current &&
+        libraryAdmissionRef.current === context
+      ) {
+        patchLoadedMedia(fileId, {
+          size: saved.media.size,
+          mtime: saved.media.mtime,
+          contentVersion: saved.media.contentVersion
+        });
+      }
+      return saved;
+    },
+    [client, libraryAdmission, patchLoadedMedia]
+  );
+
   const reflectMetadataLocally = useCallback(
     (fileId: number, patch: UserMetadataUpdate) => {
+      const cachedBase = userMetadataCacheRef.current.get(fileId) ?? emptyUserMetadataRecord(fileId);
+      const nextCached: UserMetadataRecord = { ...cachedBase };
+      if ("rating" in patch) nextCached.rating = patch.rating ?? null;
+      if ("favorite" in patch && patch.favorite !== undefined) nextCached.favorite = patch.favorite;
+      if ("note" in patch) nextCached.note = patch.note ?? null;
+      if ("links" in patch) nextCached.links = patch.links ?? [];
+      nextCached.updatedAt = Date.now();
+      userMetadataCacheRef.current.set(fileId, nextCached);
       setSelectedMetadata((current) => {
         if (current && current.fileId !== fileId) return current;
         if (!current && selectedMediaIdRef.current !== fileId) return current;
-        const base = current ?? emptyUserMetadataRecord(fileId);
+        const base = current ?? cachedBase;
         const next: UserMetadataRecord = { ...base };
         if ("rating" in patch) next.rating = patch.rating ?? null;
         if ("favorite" in patch && patch.favorite !== undefined) next.favorite = patch.favorite;
         if ("note" in patch) next.note = patch.note ?? null;
+        if ("links" in patch) next.links = patch.links ?? [];
         next.updatedAt = Date.now();
+        userMetadataCacheRef.current.set(fileId, next);
         return next;
       });
       if (patch.favorite !== undefined || "rating" in patch) patchLoadedMedia(fileId, {
@@ -3847,11 +4723,15 @@ export function useLibraryData(
   );
 
   const reflectFileTagsLocally = useCallback((fileId: number, tagIds: number[]) => {
+    const cachedBase = userMetadataCacheRef.current.get(fileId) ?? emptyUserMetadataRecord(fileId);
+    userMetadataCacheRef.current.set(fileId, { ...cachedBase, tagIds, updatedAt: Date.now() });
     setSelectedMetadata((current) => {
       if (current && current.fileId !== fileId) return current;
       if (!current && selectedMediaIdRef.current !== fileId) return current;
-      const base = current ?? emptyUserMetadataRecord(fileId);
-      return { ...base, tagIds, updatedAt: Date.now() };
+      const base = current ?? cachedBase;
+      const next = { ...base, tagIds, updatedAt: Date.now() };
+      userMetadataCacheRef.current.set(fileId, next);
+      return next;
     });
     patchLoadedMedia(fileId, { tagIds });
   }, [patchLoadedMedia]);
@@ -3998,6 +4878,200 @@ export function useLibraryData(
     [client, createReportingAttempt, reportLibraryFailure]
   );
 
+  const reflectFolderMetadataLocally = useCallback(
+    (folderId: number, updater: (current: FolderMetadataRecord) => FolderMetadataRecord) => {
+      const cached = folderDetailsCacheRef.current.get(folderId);
+      if (cached) {
+        const nextDetails: FolderDetailsResponse = {
+          ...cached,
+          metadata: updater(cached.metadata)
+        };
+        folderDetailsCacheRef.current.set(folderId, nextDetails);
+      }
+      setSelectedFolderDetails((current) => {
+        if (!current || current.folderId !== folderId) return current;
+        const nextDetails: FolderDetailsResponse = {
+          ...current,
+          metadata: updater(current.metadata)
+        };
+        folderDetailsCacheRef.current.set(folderId, nextDetails);
+        return nextDetails;
+      });
+    },
+    []
+  );
+
+  const updateFolderMetadata = useCallback(
+    async (folderId: number, patch: UserMetadataUpdate) => {
+      const reportingAttempt = createReportingAttempt();
+      const generation = libraryRequestGenerationRef.current;
+      const previous =
+        (selectedFolderDetails?.folderId === folderId
+          ? selectedFolderDetails.metadata
+          : folderDetailsCacheRef.current.get(folderId)?.metadata) ?? null;
+      folderMetadataEditGenerationRef.current += 1;
+      reflectFolderMetadataLocally(folderId, (current) => {
+        const next: FolderMetadataRecord = { ...current };
+        if ("rating" in patch) next.rating = patch.rating ?? null;
+        if ("favorite" in patch && patch.favorite !== undefined) next.favorite = patch.favorite;
+        if ("note" in patch) next.note = patch.note ?? null;
+        if ("links" in patch) next.links = patch.links ?? [];
+        next.updatedAt = Date.now();
+        return next;
+      });
+      setFolderMetadataSaving(true);
+      try {
+        const saved = await client.updateFolderMetadata(folderId, patch, {
+          contextRevision: libraryAdmissionRef.current?.contextRevision
+        });
+        if (generation !== libraryRequestGenerationRef.current) return;
+        reflectFolderMetadataLocally(folderId, () => saved);
+        if (!folderDetailsCacheRef.current.has(folderId)) {
+          setFolderDetailsRefreshVersion((value) => value + 1);
+        }
+      } catch (cause) {
+        if (generation !== libraryRequestGenerationRef.current) return;
+        if (previous) {
+          reflectFolderMetadataLocally(folderId, () => previous);
+        }
+        reportLibraryFailure(
+          cause,
+          "folder-metadata-save",
+          `folder:${folderId}`,
+          "update-failed",
+          reportingAttempt
+        );
+      } finally {
+        setFolderMetadataSaving(false);
+      }
+    },
+    [
+      client,
+      createReportingAttempt,
+      reflectFolderMetadataLocally,
+      reportLibraryFailure,
+      selectedFolderDetails
+    ]
+  );
+
+  const setFolderTagsInternal = useCallback(
+    async (folderId: number, nextTagIds: number[], fallbackCode: string) => {
+      const reportingAttempt = createReportingAttempt();
+      const generation = libraryRequestGenerationRef.current;
+      const previous =
+        (selectedFolderDetails?.folderId === folderId
+          ? selectedFolderDetails.metadata.tagIds
+          : folderDetailsCacheRef.current.get(folderId)?.metadata.tagIds) ?? [];
+      folderMetadataEditGenerationRef.current += 1;
+      reflectFolderMetadataLocally(folderId, (current) => ({
+        ...current,
+        tagIds: nextTagIds,
+        updatedAt: Date.now()
+      }));
+      try {
+        const response = await client.setFolderTags(folderId, nextTagIds, {
+          contextRevision: libraryAdmissionRef.current?.contextRevision
+        });
+        if (generation !== libraryRequestGenerationRef.current) return;
+        reflectFolderMetadataLocally(folderId, (current) => ({
+          ...current,
+          tagIds: response.tagIds,
+          updatedAt: Date.now()
+        }));
+        if (!folderDetailsCacheRef.current.has(folderId)) {
+          setFolderDetailsRefreshVersion((value) => value + 1);
+        }
+      } catch (cause) {
+        if (generation !== libraryRequestGenerationRef.current) return;
+        reflectFolderMetadataLocally(folderId, (current) => ({
+          ...current,
+          tagIds: previous
+        }));
+        reportLibraryFailure(
+          cause,
+          "folder-tag-save",
+          `folder:${folderId}`,
+          fallbackCode,
+          reportingAttempt
+        );
+      }
+    },
+    [
+      client,
+      createReportingAttempt,
+      reflectFolderMetadataLocally,
+      reportLibraryFailure,
+      selectedFolderDetails
+    ]
+  );
+
+  const addFolderTag = useCallback(
+    async (folderId: number, tagId: number) => {
+      const current =
+        (selectedFolderDetails?.folderId === folderId
+          ? selectedFolderDetails.metadata.tagIds
+          : folderDetailsCacheRef.current.get(folderId)?.metadata.tagIds) ?? [];
+      if (current.includes(tagId)) return;
+      await setFolderTagsInternal(folderId, [...current, tagId], "add-failed");
+    },
+    [selectedFolderDetails, setFolderTagsInternal]
+  );
+
+  const removeFolderTag = useCallback(
+    async (folderId: number, tagId: number) => {
+      const current =
+        (selectedFolderDetails?.folderId === folderId
+          ? selectedFolderDetails.metadata.tagIds
+          : folderDetailsCacheRef.current.get(folderId)?.metadata.tagIds) ?? [];
+      if (!current.includes(tagId)) return;
+      await setFolderTagsInternal(
+        folderId,
+        current.filter((id) => id !== tagId),
+        "remove-failed"
+      );
+    },
+    [selectedFolderDetails, setFolderTagsInternal]
+  );
+
+  const transformImage = useCallback(
+    async (fileId: number, input: TransformImageRequest): Promise<MediaRecord> => {
+      const context = libraryAdmissionRef.current ?? libraryAdmission;
+      if (!context?.library) {
+        throw new Error("当前没有可用的媒体库。");
+      }
+      const generation = libraryRequestGenerationRef.current;
+      const updated = await client.transformImage(fileId, input, {
+        contextRevision: context.contextRevision
+      });
+      if (
+        generation === libraryRequestGenerationRef.current &&
+        libraryAdmissionRef.current === context
+      ) {
+        invalidateMediaResourceCaches(fileId);
+        invalidatePreviewBitmapsForMedia(fileId);
+        patchLoadedMedia(fileId, {
+          width: updated.width,
+          height: updated.height,
+          size: updated.size,
+          mtime: updated.mtime,
+          contentVersion: updated.contentVersion,
+          thumbnailState: updated.thumbnailState,
+          presentation: updated.presentation
+        });
+        delete thumbnailStateSignaturesByMediaIdRef.current[fileId];
+        setThumbnailStatesByMediaId((current) => {
+          if (!current[fileId]) return current;
+          const next = { ...current };
+          delete next[fileId];
+          return next;
+        });
+        setPresentationRevision((revision) => revision + 1);
+      }
+      return updated;
+    },
+    [client, libraryAdmission, patchLoadedMedia]
+  );
+
   const deleteTag = useCallback(
     async (tagId: number) => {
       const reportingAttempt = createReportingAttempt();
@@ -4008,6 +5082,41 @@ export function useLibraryData(
           ...current,
           tagIds: current.tagIds.filter((id) => id !== tagId)
         }));
+        for (const [fileId, record] of userMetadataCacheRef.current) {
+          if (record.tagIds.includes(tagId)) {
+            userMetadataCacheRef.current.set(fileId, {
+              ...record,
+              tagIds: record.tagIds.filter((id) => id !== tagId)
+            });
+          }
+        }
+        setSelectedMetadata((current) =>
+          current && current.tagIds.includes(tagId)
+            ? { ...current, tagIds: current.tagIds.filter((id) => id !== tagId) }
+            : current
+        );
+        for (const [folderId, details] of folderDetailsCacheRef.current) {
+          if (details.metadata.tagIds.includes(tagId)) {
+            folderDetailsCacheRef.current.set(folderId, {
+              ...details,
+              metadata: {
+                ...details.metadata,
+                tagIds: details.metadata.tagIds.filter((id) => id !== tagId)
+              }
+            });
+          }
+        }
+        setSelectedFolderDetails((current) =>
+          current && current.metadata.tagIds.includes(tagId)
+            ? {
+                ...current,
+                metadata: {
+                  ...current.metadata,
+                  tagIds: current.metadata.tagIds.filter((id) => id !== tagId)
+                }
+              }
+            : current
+        );
       } catch (cause) {
         reportLibraryFailure(
           cause,
@@ -4068,17 +5177,30 @@ export function useLibraryData(
   const renameFile = useCallback(
     async (fileId: number, newName: string): Promise<FileOpResult> => {
       const previousMedia = media;
+      const previousMediaSlots = mediaSlotsRef.current;
       const previousSelectedMediaId = selectedMediaId;
       // Optimistic: update name in grid
       setMedia((current) =>
         current.map((item) => (item.id === fileId ? { ...item, name: newName } : item))
       );
+      setMediaSlots((current) => {
+        let changed = false;
+        const next = new Map(current);
+        for (const [slotIndex, item] of current) {
+          if (item.id === fileId) {
+            next.set(slotIndex, { ...item, name: newName });
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
       try {
         await client.renameFileOp({ fileId, newName });
         await loadLibrary();
         return { ok: true };
       } catch (cause) {
         setMedia(previousMedia);
+        setMediaSlots(previousMediaSlots);
         selectMedia(previousSelectedMediaId);
         const result = fileOpFailure(cause);
         return result;
@@ -4091,6 +5213,7 @@ export function useLibraryData(
     async (folderId: number, newName: string): Promise<FileOpResult> => {
       const previousChildren = folderChildrenByParent;
       const previousDescendants = folderDescendantsByParent;
+      const previousSelectedFolderInfo = selectedFolderInfo;
       // Optimistic: update folder name everywhere it appears
       setFolderChildrenByParent((current) => {
         let changed = false;
@@ -4107,18 +5230,24 @@ export function useLibraryData(
         return changed ? next : current;
       });
       setFolderDescendantsByParent((current) => renameFolderInMap(current, folderId, newName));
+      setSelectedFolderInfoState((current) =>
+        current && current.id === folderId ? { ...current, name: newName } : current
+      );
       try {
         await client.renameFileOp({ folderId, newName });
+        folderDetailsCacheRef.current.delete(folderId);
+        setFolderDetailsRefreshVersion((value) => value + 1);
         await loadLibrary();
         return { ok: true };
       } catch (cause) {
         setFolderChildrenByParent(previousChildren);
         setFolderDescendantsByParent(previousDescendants);
+        setSelectedFolderInfoState(previousSelectedFolderInfo);
         const result = fileOpFailure(cause);
         return result;
       }
     },
-    [client, folderChildrenByParent, folderDescendantsByParent, loadLibrary]
+    [client, folderChildrenByParent, folderDescendantsByParent, loadLibrary, selectedFolderInfo]
   );
 
   const moveItems = useCallback(
@@ -4133,25 +5262,131 @@ export function useLibraryData(
         return { ok: true };
       }
       const previousMedia = media;
-      // Optimistic: drop moved files from current view if their target is different from current folder
-      if (fileIds.length > 0 && input.targetFolderId !== selectedFolderId) {
-        setMedia((current) => current.filter((item) => !fileIds.includes(item.id)));
+      const previousMediaSlots = mediaSlotsRef.current;
+      const previousChildren = folderChildrenByParentRef.current;
+      const previousDescendants = folderDescendantsByParentRef.current;
+      const currentSelectedFolderId = selectedFolderIdRef.current;
+
+      const extraFolders: FolderRecord[] = [];
+      for (const items of Object.values(previousDescendants)) extraFolders.push(...items);
+      for (const path of folderAncestorPathCacheRef.current.values()) extraFolders.push(...path);
+      const parentsById = buildFolderParentMap(previousChildren, extraFolders);
+
+      const affectedParentIds = new Set<number>([input.targetFolderId]);
+      if (currentSelectedFolderId !== null) affectedParentIds.add(currentSelectedFolderId);
+      for (const fileId of fileIds) {
+        const record = mediaByIdRef.current.get(fileId);
+        if (record) affectedParentIds.add(record.folderId);
       }
+      for (const folderId of folderIds) {
+        const parentId = parentsById.get(folderId);
+        if (parentId != null) affectedParentIds.add(parentId);
+      }
+      if (folderIds.length > 0) {
+        const targetParentId = parentsById.get(input.targetFolderId);
+        if (targetParentId != null) affectedParentIds.add(targetParentId);
+      }
+
+      const targetInsideSelectedSubtree =
+        currentSelectedFolderId !== null &&
+        showChildFolderContentsRef.current &&
+        isFolderDescendantOf(input.targetFolderId, currentSelectedFolderId, parentsById);
+
+      // Optimistic: remove moved files when they leave the currently displayed scope
+      if (
+        fileIds.length > 0 &&
+        input.targetFolderId !== currentSelectedFolderId &&
+        !targetInsideSelectedSubtree
+      ) {
+        const movedSet = new Set(fileIds);
+        mediaCursorByStartIndexRef.current.clear();
+        setMedia((current) => current.filter((item) => !movedSet.has(item.id)));
+        setMediaSlots((current) => {
+          const next = new Map<number, MediaRecord>();
+          for (const [slotIndex, item] of current) {
+            if (!movedSet.has(item.id)) next.set(slotIndex, item);
+          }
+          return next;
+        });
+      }
+
+      if (folderIds.length > 0) {
+        const movedFolderSet = new Set(folderIds);
+        const nextChildren: Record<number, FolderRecord[]> = {};
+        for (const [parentKey, children] of Object.entries(previousChildren)) {
+          nextChildren[Number(parentKey)] = children.filter(
+            (child) => !movedFolderSet.has(child.id)
+          );
+        }
+        folderChildrenByParentRef.current = nextChildren;
+        setFolderChildrenByParent(nextChildren);
+        const nextDescendants = removeFoldersFromMap(previousDescendants, folderIds);
+        folderDescendantsByParentRef.current = nextDescendants;
+        setFolderDescendantsByParent(nextDescendants);
+      }
+
       try {
         const response = await client.moveFileOps({
           fileIds: fileIds.length > 0 ? fileIds : undefined,
           folderIds: folderIds.length > 0 ? folderIds : undefined,
           targetFolderId: input.targetFolderId
         });
+        if (folderIds.length > 0) {
+          folderAncestorPathCacheRef.current.clear();
+          warmedAncestorFolderIdsRef.current.clear();
+          folderDetailsCacheRef.current.clear();
+          setFolderDetailsRefreshVersion((value) => value + 1);
+          setFolderDescendantsByParent((current) => {
+            const next = { ...current };
+            for (const id of affectedParentIds) delete next[id];
+            folderDescendantsByParentRef.current = next;
+            return next;
+          });
+        }
         await loadLibrary();
+
+        const parentsToReload = [...affectedParentIds].filter(
+          (parentId) =>
+            parentId === input.targetFolderId ||
+            parentId in folderChildrenByParentRef.current ||
+            expandedFolderIdsRef.current.has(parentId) ||
+            selectedFolderIdRef.current === parentId
+        );
+        await Promise.all(
+          parentsToReload.map((parentId) =>
+            loadFolderChildren(parentId, {
+              force: true,
+              retainCount: folderChildrenByParentRef.current[parentId]?.length
+            }).catch(() => undefined)
+          )
+        );
+        if (
+          folderIds.length > 0 &&
+          currentSelectedFolderId !== null &&
+          (folderIds.includes(currentSelectedFolderId) ||
+            folderIds.some((id) => isFolderDescendantOf(currentSelectedFolderId, id, parentsById)))
+        ) {
+          await revealFolderPath(currentSelectedFolderId, { force: true }).catch(() => undefined);
+        }
         return { ok: true, operations: response.operations };
       } catch (cause) {
         setMedia(previousMedia);
+        setMediaSlots(previousMediaSlots);
+        folderChildrenByParentRef.current = previousChildren;
+        setFolderChildrenByParent(previousChildren);
+        folderDescendantsByParentRef.current = previousDescendants;
+        setFolderDescendantsByParent(previousDescendants);
         const result = fileOpFailure(cause);
         return result;
       }
     },
-    [client, loadLibrary, media, selectedFolderId]
+    [
+      client,
+      loadFolderChildren,
+      loadLibrary,
+      media,
+      revealFolderPath
+    ]
   );
 
   const deleteItems = useCallback(
@@ -4166,14 +5401,24 @@ export function useLibraryData(
         return { ok: true };
       }
       const previousMedia = media;
+      const previousMediaSlots = mediaSlotsRef.current;
       const previousSelectedMediaId = selectedMediaId;
       const previousChildren = folderChildrenByParent;
       const previousDescendants = folderDescendantsByParent;
 
       // Optimistic: remove deleted items locally
       if (fileIds.length > 0) {
-        setMedia((current) => current.filter((item) => !fileIds.includes(item.id)));
-        if (selectedMediaId !== null && fileIds.includes(selectedMediaId)) {
+        const deletedSet = new Set(fileIds);
+        mediaCursorByStartIndexRef.current.clear();
+        setMedia((current) => current.filter((item) => !deletedSet.has(item.id)));
+        setMediaSlots((current) => {
+          const next = new Map<number, MediaRecord>();
+          for (const [slotIndex, item] of current) {
+            if (!deletedSet.has(item.id)) next.set(slotIndex, item);
+          }
+          return next;
+        });
+        if (selectedMediaId !== null && deletedSet.has(selectedMediaId)) {
           selectMedia(null);
         }
       }
@@ -4194,11 +5439,14 @@ export function useLibraryData(
           folderIds: folderIds.length > 0 ? folderIds : undefined,
           permanent: input.permanent
         });
+        folderDetailsCacheRef.current.clear();
+        setFolderDetailsRefreshVersion((value) => value + 1);
         await loadLibrary();
         return { ok: true, operations: response.operations };
       } catch (cause) {
         // Rollback
         setMedia(previousMedia);
+        setMediaSlots(previousMediaSlots);
         selectMedia(previousSelectedMediaId);
         setFolderChildrenByParent(previousChildren);
         setFolderDescendantsByParent(previousDescendants);
@@ -4410,16 +5658,34 @@ export function useLibraryData(
       folderNavigationHistory.index < folderNavigationHistory.entries.length - 1,
     selectedRootId,
     selectedFolderId,
-    selectedFolderInfo,
+    selectedFolderInfo: effectiveSelectedFolderInfo,
+    selectedFolderDetails:
+      inspectedFolderId === null
+        ? null
+        : selectedFolderDetails?.folderId === inspectedFolderId
+          ? selectedFolderDetails
+          : folderDetailsCacheRef.current.get(inspectedFolderId) ?? null,
     selectedMediaId,
     selectedMedia,
-    selectedMetadata: selectedMetadata?.fileId === selectedMediaId ? selectedMetadata : null,
+    selectedMediaDetails:
+      selectedMediaId === null
+        ? null
+        : selectedMediaDetails?.fileId === selectedMediaId
+          ? selectedMediaDetails
+          : mediaDetailsCacheRef.current.get(selectedMediaId) ?? null,
+    selectedMetadata:
+      selectedMediaId === null
+        ? null
+        : selectedMetadata?.fileId === selectedMediaId
+          ? selectedMetadata
+          : userMetadataCacheRef.current.get(selectedMediaId) ?? null,
     folderChildrenByParent,
     folderDescendantsByParent,
     updateFolderAppearance,
     updateRootAppearance,
     getDirectorySort,
     updateDirectorySort,
+    reorderFolderChildren,
     folderChildNextCursorByParent,
     expandedFolderIds,
     loadingFolderIds,
@@ -4441,6 +5707,7 @@ export function useLibraryData(
     searchState,
     searchActive,
     metadataSaving,
+    folderMetadataSaving,
     lastScan,
     diagnostics,
     diagnosticsProbed,
@@ -4487,7 +5754,8 @@ export function useLibraryData(
         rootId: selectedRootIdRef.current ?? undefined,
         folderId: selectedFolderIdRef.current,
         includeDescendants: nextShowChildFolderContents,
-        setLoadingState: true
+        setLoadingState: true,
+        selectFirst: false
       }).catch(() => undefined);
     },
     setSelectedMediaId: (mediaId: number | null) => {
@@ -4500,9 +5768,15 @@ export function useLibraryData(
     requestMediaWindow,
     requestFolderChildren: loadFolderChildren,
     runPathAction,
+    resolveItemPathSync,
+    warmFolderAncestors,
     refreshFolder,
     revealFolderPath,
     locateMedia,
+    expandFolder,
+    expandFolderRecursive,
+    collapseFolderRecursive,
+    toggleFolderExpandedRecursive,
     toggleFolderExpanded: (folderId: number) => {
       const reportingAttempt = createReportingAttempt();
       setExpandedFolderIds((current) => {
@@ -4534,7 +5808,12 @@ export function useLibraryData(
     applyFilters,
     setSort,
     updateMetadata,
+    updateFolderMetadata,
+    addFolderTag,
+    removeFolderTag,
+    transformImage,
     setCustomThumbnail,
+    saveTextPreview,
     setFileTags,
     addFileTag,
     removeFileTag,
@@ -4570,25 +5849,6 @@ function sameFolderNavigationEntry(
   right: FolderNavigationEntry
 ): boolean {
   return Boolean(left && left.rootId === right.rootId && left.folderId === right.folderId);
-}
-
-function applyMediaWindowToSlots(
-  current: Map<number, MediaRecord>,
-  totalCount: number,
-  offset: number,
-  items: MediaRecord[],
-  evicted?: ReadonlySet<number>
-): Map<number, MediaRecord> {
-  if (!items.length) return current;
-  const next = new Map(current);
-  if (evicted) for (const index of evicted) next.delete(index);
-  items.forEach((item, index) => {
-    const targetIndex = offset + index;
-    if (targetIndex >= 0 && targetIndex < totalCount) {
-      next.set(targetIndex, item);
-    }
-  });
-  return next;
 }
 
 function yieldToBrowser(): Promise<void> {
@@ -4641,6 +5901,7 @@ function emptyUserMetadataRecord(fileId: number): UserMetadataRecord {
   return {
     favorite: false,
     fileId,
+    links: [],
     note: null,
     rating: null,
     tagIds: [],
@@ -4656,6 +5917,7 @@ function confirmedMetadataPatch(
   if ("rating" in requestedPatch) confirmed.rating = record.rating;
   if ("favorite" in requestedPatch) confirmed.favorite = record.favorite;
   if ("note" in requestedPatch) confirmed.note = record.note;
+  if ("links" in requestedPatch) confirmed.links = record.links ?? [];
   return confirmed;
 }
 
@@ -4928,10 +6190,19 @@ function fileOpFailure(cause: unknown): FileOpResult {
   };
 }
 
-function readStoredShowChildFolderContents(): boolean {
+export function readStoredShowChildFolderContents(): boolean {
   try {
     return window.localStorage.getItem(SHOW_SUBFOLDER_CONTENTS_STORAGE_KEY) !== "0";
   } catch {
     return true;
+  }
+}
+
+export function storeShowChildFolderContents(value: boolean): void {
+  try {
+    window.localStorage.setItem(SHOW_SUBFOLDER_CONTENTS_STORAGE_KEY, value ? "1" : "0");
+    window.dispatchEvent(new CustomEvent(SHOW_SUBFOLDER_CONTENTS_CHANGED_EVENT));
+  } catch {
+    // Ignore storage failures.
   }
 }

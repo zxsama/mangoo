@@ -21,6 +21,7 @@ export const DEFAULT_THUMBNAIL_CACHE_LIMIT_BYTES = 5120 * 1024 * 1024;
 // the byte budget (a user setting) is smaller, so scrolling out of and back
 // into view never re-fetches a thumbnail. ~40-120 MB at typical sizes.
 export const THUMBNAIL_OBJECT_URL_CACHE_MIN_ENTRIES = 4000;
+export const THUMBNAIL_OBJECT_URL_CACHE_MAX_ENTRIES = 12_000;
 
 let thumbnailObjectUrlCacheBytes = 0;
 let thumbnailObjectUrlCacheLimitBytes = DEFAULT_THUMBNAIL_CACHE_LIMIT_BYTES;
@@ -104,6 +105,11 @@ function pruneThumbnailObjectUrlCache(): void {
     thumbnailObjectUrlCacheBytes > thumbnailObjectUrlCacheLimitBytes &&
     thumbnailObjectUrlCache.size > THUMBNAIL_OBJECT_URL_CACHE_MIN_ENTRIES
   ) {
+    const firstKey = thumbnailObjectUrlCache.keys().next().value;
+    if (firstKey === undefined) break;
+    deleteThumbnailObjectUrlCacheEntry(firstKey);
+  }
+  while (thumbnailObjectUrlCache.size > THUMBNAIL_OBJECT_URL_CACHE_MAX_ENTRIES) {
     const firstKey = thumbnailObjectUrlCache.keys().next().value;
     if (firstKey === undefined) break;
     deleteThumbnailObjectUrlCacheEntry(firstKey);

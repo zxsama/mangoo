@@ -21,7 +21,7 @@ function currentPluginTheme(): PluginUiTheme {
 
 export interface PluginViewSelection extends PluginUiContext { plugin: HostPluginProjection; viewId: string; expectedContextRevision?: number; }
 
-export function PluginView({ selection, onClose, onStateChanged, restoreFocusRef }: { selection: PluginViewSelection; onClose: () => void; onStateChanged: () => void; restoreFocusRef?: RefObject<HTMLElement | null> }) {
+export function PluginView({ open = true, selection, onClose, onStateChanged, restoreFocusRef }: { open?: boolean; selection: PluginViewSelection; onClose: () => void; onStateChanged: () => void; restoreFocusRef?: RefObject<HTMLElement | null> }) {
   const queryClient = useQueryClient();
   const iframe = useRef<HTMLIFrameElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -85,7 +85,7 @@ export function PluginView({ selection, onClose, onStateChanged, restoreFocusRef
     };
   }, [selection.plugin.pluginId, selection.plugin.selectedVersion, selection.plugin.lifecycleEpoch, selection.plugin.contributions?.ui?.sha256, selection.viewId, selection.libraryUuid, selection.rootId, selection.rootUuid, selection.expectedContextRevision, queryClient]);
 
-  return <ModalSurface ariaLabelledBy="plugin-view-title" className="plugin-view-modal" id="plugin-view" initialFocusRef={closeRef} onDismiss={onClose} open restoreFocusRef={restoreFocusRef} role="dialog" rootId="plugin-view">
+  return <ModalSurface ariaLabelledBy="plugin-view-title" className="plugin-view-modal" id="plugin-view" initialFocusRef={closeRef} onDismiss={onClose} open={open} restoreFocusRef={restoreFocusRef} role="dialog" rootId="plugin-view">
     <OverlayDialogHeader title={title} titleId="plugin-view-title" />
     <OverlayDialogBody className="plugin-view-body">
       {error ? <OverlayInlineStatus tone="error">{error}</OverlayInlineStatus> : document ? <iframe className="plugin-view-frame" ref={iframe} title={title} tabIndex={0} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={pluginUiDocument(document.document)} onLoad={() => { if (++loadCount.current > 1) { bridgeRef.current?.revoke(); onCloseRef.current(); } }} /> : <p role="status">正在加载插件视图…</p>}

@@ -6,9 +6,17 @@ import { formatMediaTime, playbackProgress } from "../preview/videoPlayback";
 import { acquireVideoHover, horizontalHoverRatio, hoverSeekTime, VIDEO_HOVER_RESUME_MS } from "./videoHoverModel";
 
 /** Passive overlay: selection, preview, keyboard and locate stay on MediaTile. */
-export function VideoThumbnailHover({ item }: { item: MediaRecord }) {
+export function VideoThumbnailHover({
+  item,
+  onMeasureDimensions
+}: {
+  item: MediaRecord;
+  onMeasureDimensions?: (width: number, height: number) => void;
+}) {
   const host = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement | null>(null);
+  const onMeasureRef = useRef(onMeasureDimensions);
+  onMeasureRef.current = onMeasureDimensions;
   const attachVideo = useCallback((player: HTMLVideoElement | null) => {
     const previous = video.current;
     if (previous && previous !== player) { previous.pause(); previous.removeAttribute("src"); previous.load(); }
@@ -115,6 +123,9 @@ export function VideoThumbnailHover({ item }: { item: MediaRecord }) {
       metadata: () => {
         const player = video.current;
         if (!alive() || !player || !playback?.metadata()) return;
+        if (player.videoWidth > 0 && player.videoHeight > 0) {
+          onMeasureRef.current?.(player.videoWidth, player.videoHeight);
+        }
         player.muted = true; player.volume = 0; player.playbackRate = 1;
         if (ratio !== null) seek(); else play();
         time();

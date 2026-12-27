@@ -1,5 +1,5 @@
 import type { HostPluginProjection } from "@mangoo/core-client";
-import { CheckSquare, Cloud, Database, FileCode2, Images, LayoutGrid, Notepad, Plug, RefreshCw } from "../../design/icons";
+import { CheckSquare, Cloud, Database, FileCode2, Images, LayoutGrid, Notepad, Plug, RefreshCw, Translate } from "../../design/icons";
 import type { KeyboardEvent } from "react";
 import { presentationCapability } from "./pluginPresentation";
 import { StatusPill } from "./StatusPill";
@@ -49,6 +49,7 @@ export function PluginCard({
     "todo-notes.v1": CheckSquare,
     "notebook.v1": Notepad,
     "infinite-desktop.v1": LayoutGrid,
+    "manga-translator.v1": Translate,
     "file-decoder.v1": FileCode2,
     "sync-provider.v1": plugin.requestedPermissions.some(p => p.kind === "sync-folder") ? RefreshCw : Cloud
   }[capability] : (icon === "storage" ? Database : icon === "cloud" ? Cloud : Plug);

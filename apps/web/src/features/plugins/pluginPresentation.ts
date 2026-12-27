@@ -5,6 +5,7 @@ const bundledCapabilities = new Map<string, PluginCapability>([
   ["com.mangoo.todo-notes", "todo-notes.v1"],
   ["com.mangoo.notebook", "notebook.v1"],
   ["com.mangoo.infinite-desktop", "infinite-desktop.v1"],
+  ["com.mangoo.manga-translator", "manga-translator.v1"],
   ["com.mangoo.ppm-decoder", "file-decoder.v1"]
 ]);
 
@@ -19,7 +20,5 @@ export function presentationCapability(plugin: HostPluginProjection): PluginCapa
 }
 
 export function orderPlugins(plugins: HostPluginProjection[]) {
-  return plugins
-    .slice()
-    .sort((a, b) => Number(a.pluginId === "com.mangoo.fake-sync") - Number(b.pluginId === "com.mangoo.fake-sync"));
+  return plugins.slice();
 }

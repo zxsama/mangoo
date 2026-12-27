@@ -85,6 +85,53 @@ export function mediaWindowEviction(
   return { indexes, ids };
 }
 
+export function applyMediaWindowSlots<T extends Pick<MediaRecord, "id">>(
+  current: ReadonlyMap<number, T>,
+  totalCount: number,
+  offset: number,
+  items: readonly T[],
+  evicted?: ReadonlySet<number>
+): { slots: Map<number, T>; displacedIndexes: Set<number> } {
+  const displacedIndexes = new Set<number>();
+  if (!items.length && !evicted?.size) {
+    return {
+      slots: current instanceof Map ? current : new Map(current),
+      displacedIndexes
+    };
+  }
+  const next = new Map(current);
+  if (evicted) {
+    for (const index of evicted) next.delete(index);
+  }
+  const writeStart = Math.max(0, offset);
+  const writeEnd = Math.min(totalCount, offset + items.length);
+  const incomingIds = new Set<number>();
+  for (let index = 0; index < items.length; index += 1) {
+    const targetIndex = offset + index;
+    if (targetIndex >= 0 && targetIndex < totalCount) {
+      incomingIds.add(items[index].id);
+    }
+  }
+  for (const [slotIndex, existing] of next) {
+    if (slotIndex >= totalCount) {
+      next.delete(slotIndex);
+      displacedIndexes.add(slotIndex);
+      continue;
+    }
+    if ((slotIndex < writeStart || slotIndex >= writeEnd) && incomingIds.has(existing.id)) {
+      next.delete(slotIndex);
+      displacedIndexes.add(slotIndex);
+    }
+  }
+  for (let index = 0; index < items.length; index += 1) {
+    const targetIndex = offset + index;
+    if (targetIndex >= 0 && targetIndex < totalCount) {
+      next.set(targetIndex, items[index]);
+    }
+  }
+  return { slots: next, displacedIndexes };
+}
+
 export function excludeMediaSlots(ranges: readonly MediaRange[], indexes: ReadonlySet<number>): MediaRange[] {
   const kept: MediaRange[] = [];
   for (const { start, end } of ranges) {

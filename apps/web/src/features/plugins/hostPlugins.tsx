@@ -29,6 +29,9 @@ const HOST_PLUGIN_PANELS: Record<string, ComponentType<HostPluginPanelProps>> = 
   ),
   "com.mangoo.todo-notes": lazy(() =>
     import("@mangoo/plugin-todo-notes/web").then((module) => ({ default: module.TodoNotesPluginPanel }))
+  ),
+  "com.mangoo.manga-translator": lazy(() =>
+    import("@mangoo/plugin-manga-translator/web").then((module) => ({ default: module.MangaTranslatorPluginPanel }))
   )
 };
 

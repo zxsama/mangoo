@@ -1,5 +1,5 @@
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp } from "../../design/icons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronRight } from "../../design/icons";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { FolderGlyph } from "./FolderGlyph";
 import type { FolderRecord, MediaRecord } from "@mangoo/core-client";
@@ -16,8 +16,21 @@ import {
   thumbnailObjectUrlCacheKey
 } from "../../core/mediaResources";
 import type { SubfolderSiblingPosition } from "./subfolderHierarchy";
+import {
+  formatSubfolderMagazineMeta,
+  resolveMagazineTitleLengthTier
+} from "./subfolderCountSummary.ts";
 import { FileFormatArtwork, FileFormatBadge } from "../media-grid/FileFormatArtwork";
+import { ThumbnailFadeUnderlay, useThumbnailFade } from "../media-grid/ThumbnailFadeUnderlay";
 import { MediaLoadingRing } from "../loading/MediaLoadingRing";
+import { InlineRenameInput, type InlineRenameSession } from "../file-ops/InlineRenameInput";
+import { useLibraryDrag } from "../file-ops/LibraryDragProvider";
+import {
+  DEFAULT_FOLDER_COVER_STACKED,
+  DEFAULT_FOLDER_LAYOUT_MODE,
+  type FolderLayoutMode
+} from "../media-grid/layoutMode";
+import "./subfolderDrawer.css";
 
 interface SubfolderStripProps {
   collapsed: boolean;
@@ -29,6 +42,8 @@ interface SubfolderStripProps {
 }
 
 interface SubfolderCardProps {
+  ancestorGroupPositions?: readonly SubfolderSiblingPosition[];
+  countsLoading?: boolean;
   coverLoaded: boolean;
   coverMedia: MediaRecord[];
   depth?: number;
@@ -36,20 +51,28 @@ interface SubfolderCardProps {
   expanded?: boolean;
   childStatus?: "empty" | "has-children" | "loading" | "unknown";
   hasExpandedChildren?: boolean;
+  hasMoreSubfolders?: boolean;
   folder: FolderRecord;
+  folderCoverStacked?: boolean;
+  folderLayoutMode?: FolderLayoutMode;
   inheritedGroupPosition?: SubfolderSiblingPosition | null;
+  inlineRename?: InlineRenameSession | null;
   loadingChildren?: boolean;
   nestedGroupPosition?: SubfolderSiblingPosition | null;
+  newlyExpanded?: boolean;
   selected: boolean;
+  subfolderCount?: number | null;
   onFolderContextMenu?: (event: {
     folder: FolderRecord;
     x: number;
     y: number;
     shiftKey: boolean;
+    surface?: "grid" | "sidebar";
   }) => void;
   onOpenFolder: (folder: FolderRecord) => void;
+  onAfterOpenFolder?: (folder: FolderRecord) => void;
   onSelectFolder: (folder: FolderRecord) => void;
-  onToggleExpanded?: (folder: FolderRecord) => void;
+  onToggleExpanded?: (folder: FolderRecord, options?: { recursive?: boolean }) => void;
 }
 
 export function SubfolderStrip({
@@ -83,18 +106,23 @@ export function SubfolderStrip({
         >
           <span data-button-content className="subfolder-strip-title">{title}</span>
           <span data-button-content className="subfolder-strip-heading-icon" aria-hidden="true">
-            {collapsed ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
+            <ChevronDown size={15} className="subfolder-strip-heading-chevron" />
           </span>
         </button>
 
-        <label className="subfolder-strip-header-button library-browser-content-toggle" data-button-feedback>
+        <label
+          className="subfolder-strip-header-button library-browser-content-toggle"
+          data-button-feedback
+          data-shortcut-action="toggleSubfolderContents"
+          data-tooltip="切换显示子文件夹内容"
+        >
           <input
             checked={showChildContents}
             onChange={() => onToggleShowChildContents()}
             type="checkbox"
           />
-          <span className="library-browser-content-toggle-indicator" aria-hidden="true">
-            <Check data-button-content size={12} />
+          <span className="library-browser-content-toggle-indicator" data-button-content aria-hidden="true">
+            <Check size={12} className="library-browser-content-toggle-check" />
           </span>
           <span className="library-browser-content-toggle-label" data-button-content>显示子文件夹内容</span>
         </label>
@@ -103,7 +131,9 @@ export function SubfolderStrip({
   );
 }
 
-export function SubfolderCard({
+export const SubfolderCard = memo(function SubfolderCard({
+  ancestorGroupPositions,
+  countsLoading = false,
   coverLoaded,
   coverMedia,
   depth = 0,
@@ -111,25 +141,141 @@ export function SubfolderCard({
   expanded = false,
   childStatus = "unknown",
   hasExpandedChildren = false,
+  hasMoreSubfolders = false,
   folder,
+  folderCoverStacked = DEFAULT_FOLDER_COVER_STACKED,
+  folderLayoutMode = DEFAULT_FOLDER_LAYOUT_MODE,
   inheritedGroupPosition = null,
+  inlineRename = null,
   loadingChildren = false,
   nestedGroupPosition = null,
+  newlyExpanded = false,
   onFolderContextMenu,
   onOpenFolder,
+  onAfterOpenFolder,
   onSelectFolder,
   onToggleExpanded,
-  selected
+  selected,
+  subfolderCount = folder.hasChildren === false ? 0 : null
 }: SubfolderCardProps) {
   const isNested = depth > 0;
   const nestedCoverScale = isNested ? Math.max(0.6, Math.pow(0.9, depth)) : 1;
   const parentCoverScale = isNested ? Math.max(0.6, Math.pow(0.9, Math.max(0, depth - 1))) : 1;
+  const drawerLayers = useMemo(() => {
+    if (!isNested) {
+      return [];
+    }
+    const positions =
+      ancestorGroupPositions && ancestorGroupPositions.length === depth
+        ? ancestorGroupPositions
+        : Array.from({ length: depth }, (_, idx) =>
+            idx === 0
+              ? (inheritedGroupPosition ?? "single")
+              : idx === depth - 1
+                ? (nestedGroupPosition ?? "single")
+                : "middle"
+          );
+    return positions.map((position, idx) => {
+      const level = idx + 1;
+      const insetScale = Math.max(0.6, Math.pow(0.9, level - 1));
+      return { insetScale, level, position };
+    });
+  }, [ancestorGroupPositions, depth, inheritedGroupPosition, isNested, nestedGroupPosition]);
+  const isRenaming = Boolean(
+    inlineRename &&
+      inlineRename.surface === "grid" &&
+      inlineRename.target.kind === "folder" &&
+      inlineRename.target.folder.id === folder.id
+  );
+  const libraryDrag = useLibraryDrag();
+  const handleDoubleClickOpen = () => {
+    onAfterOpenFolder?.(folder);
+    onOpenFolder(folder);
+  };
+  const draggable = Boolean(libraryDrag) && folder.parentId !== null && !isRenaming;
+  const dropHandlers = libraryDrag
+    ? libraryDrag.getDropHandlers(
+        { rootId: folder.rootId, folderId: folder.id, parentId: folder.parentId },
+        { reorderAxis: "horizontal" }
+      )
+    : undefined;
+  const reorderPlacement = libraryDrag?.getDropReorderPlacement(folder.id) ?? null;
+  const folderTint =
+    folder.color &&
+    /^#[0-9a-fA-F]{3,8}$/.test(folder.color) &&
+    folder.color.toLowerCase() !== "#ffffff" &&
+    folder.color.toLowerCase() !== "#fff"
+      ? folder.color
+      : undefined;
+  const magazineMeta = formatSubfolderMagazineMeta({
+    fileCount: folder.fileCount ?? folder.mediaCount,
+    subfolderCount,
+    hasMoreSubfolders,
+    pending: countsLoading
+  });
+  const magazineTitleTier = resolveMagazineTitleLengthTier(folder.name);
+  const countSummaryLabel = magazineMeta.label;
   const style = {
     "--subfolder-depth": String(depth),
     "--subfolder-depth-indent": "0px",
     "--subfolder-nested-cover-scale": nestedCoverScale.toFixed(4),
-    "--subfolder-parent-cover-scale": parentCoverScale.toFixed(4)
+    "--subfolder-parent-cover-scale": parentCoverScale.toFixed(4),
+    ...(folderTint ? { "--subfolder-folder-tint": folderTint } : {})
   } as CSSProperties;
+
+  const coverMagazineOverlay = (
+    <span className="subfolder-card-magazine-overlay">
+      {!isRenaming ? (
+        <span
+          className="subfolder-card-magazine-head"
+          data-has-expand={expandable ? "true" : undefined}
+          aria-hidden="true"
+        >
+          <span
+            className="subfolder-card-magazine-masthead"
+            data-title-length={magazineTitleTier}
+          >
+            {folder.name}
+          </span>
+          <span className="subfolder-card-magazine-rule" />
+        </span>
+      ) : (
+        <span className="subfolder-card-magazine-head-spacer" aria-hidden="true" />
+      )}
+      <span className="subfolder-card-magazine-footer">
+        <span
+          className="subfolder-card-magazine-stats"
+          aria-label={countSummaryLabel}
+          title={countSummaryLabel}
+        >
+          <span aria-hidden="true" className="subfolder-card-magazine-colophon-rule" />
+          {magazineMeta.loading ? (
+            <span className="subfolder-card-magazine-loading-row">
+              <MediaLoadingRing
+                className="media-loading-ring subfolder-card-magazine-spinner"
+                size={11}
+              />
+              <span className="subfolder-card-magazine-loading-tag">INDEX</span>
+            </span>
+          ) : (
+            <span className="subfolder-card-magazine-colophon">
+              <span className="subfolder-card-magazine-colophon-primary">
+                <span className="subfolder-card-magazine-numeral">{magazineMeta.primaryCount}</span>
+                <span className="subfolder-card-magazine-unit">{magazineMeta.primaryUnit}</span>
+              </span>
+              {magazineMeta.secondaryCount && magazineMeta.secondaryUnit ? (
+                <span className="subfolder-card-magazine-colophon-secondary">
+                  <span aria-hidden="true" className="subfolder-card-magazine-sep">/</span>
+                  <span className="subfolder-card-magazine-subnum">{magazineMeta.secondaryCount}</span>
+                  <span className="subfolder-card-magazine-subunit">{magazineMeta.secondaryUnit}</span>
+                </span>
+              ) : null}
+            </span>
+          )}
+        </span>
+      </span>
+    </span>
+  );
 
   return (
     <div
@@ -137,68 +283,168 @@ export function SubfolderCard({
       data-cover-count={coverMedia.length}
       data-child-status={childStatus}
       data-depth={depth}
+      data-folder-id={folder.id}
+      data-folder-layout={folderLayoutMode}
+      data-folder-stacked={folderCoverStacked ? "true" : undefined}
+      data-folder-tinted={folderTint ? "true" : undefined}
+      data-dragging={libraryDrag?.isDraggingFolder(folder.id) ? "true" : undefined}
+      data-drop-target={libraryDrag?.isDropTarget(folder.id) ? "active" : undefined}
+      data-drop-reorder={reorderPlacement ?? undefined}
       data-expanded-children={hasExpandedChildren ? "true" : undefined}
       data-inherited-position={isNested ? inheritedGroupPosition ?? "single" : undefined}
       data-nested={isNested ? "true" : undefined}
       data-nested-layer={depth > 1 ? "true" : undefined}
       data-nested-position={isNested ? nestedGroupPosition ?? "single" : undefined}
+      data-newly-expanded={newlyExpanded ? "true" : undefined}
+      draggable={draggable || undefined}
+      onDragStart={
+        draggable && libraryDrag
+          ? (event) => {
+              if (
+                event.target instanceof Element &&
+                event.target.closest("[data-card-overlay-button='true']")
+              ) {
+                event.preventDefault();
+                return;
+              }
+              libraryDrag.beginFolderDrag(folder, event);
+            }
+          : undefined
+      }
+      onDragEnd={draggable && libraryDrag ? () => libraryDrag.endDrag() : undefined}
       style={style}
+      {...dropHandlers}
     >
-      <button
-        aria-label={`Select ${folder.name}; double-click to open folder`}
-        aria-pressed={selected}
-        className="subfolder-card-main"
-        data-interactive-pointer-target-selector=".subfolder-card-pointer-surface"
-        onClick={() => onSelectFolder(folder)}
-        onDoubleClick={() => onOpenFolder(folder)}
-        onContextMenu={(event) => {
-          if (!onFolderContextMenu) return;
-          event.preventDefault();
-          onFolderContextMenu({
-            folder,
-            x: event.clientX,
-            y: event.clientY,
-            shiftKey: event.shiftKey
-          });
-        }}
-        type="button"
-      >
-        <span className="subfolder-card-cover" aria-hidden="true">
-          <FolderCoverPreview folder={folder} coverLoaded={coverLoaded} coverMedia={coverMedia} />
-          <span className="subfolder-card-pointer-surface" />
-          <span className="library-thumbnail-interaction-ring" />
-        </span>
-        <span data-button-content className="subfolder-card-copy">
-          <span className="subfolder-card-name" title={folder.name}>
-            {folder.name}
-          </span>
-        </span>
-      </button>
-      {expandable ? (
-        <button
-          aria-label={expanded ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
-          aria-pressed={expanded}
-          className="subfolder-card-expand"
-          disabled={loadingChildren}
-          onClick={(event) => {
-            event.stopPropagation();
-            onToggleExpanded?.(folder);
-          }}
-          title={expanded ? "Collapse folder" : "Expand folder"}
-          type="button"
-        >
-          {loadingChildren ? (
-            <MediaLoadingRing className="media-loading-ring subfolder-card-expand-spinner" size={13} />
-          ) : expanded ? (
-            <ChevronLeft size={14} />
-          ) : (
-            <ChevronRight size={14} />
-          )}
-        </button>
+      {reorderPlacement ? (
+        <span
+          aria-hidden="true"
+          className="subfolder-card-reorder-indicator"
+          data-placement={reorderPlacement}
+        />
       ) : null}
+      {drawerLayers.map(({ insetScale, level, position }) => (
+        <span
+          aria-hidden="true"
+          className="subfolder-card-drawer-tray"
+          data-drawer-depth={level}
+          data-drawer-position={position}
+          key={level}
+          style={
+            {
+              "--drawer-depth": String(level),
+              "--drawer-inset-scale": insetScale.toFixed(4)
+            } as CSSProperties
+          }
+        />
+      ))}
+      <div className="subfolder-card-motion-body">
+        <div className="subfolder-card-cover-stage">
+          {isRenaming && inlineRename ? (
+            <div className="subfolder-card-main subfolder-card-main--renaming">
+              <span className="subfolder-card-cover">
+                <FolderCoverPreview folder={folder} coverLoaded={coverLoaded} coverMedia={coverMedia} />
+                {coverMagazineOverlay}
+                <span aria-hidden="true" className="thumbnail-card-sheen" />
+                <span className="subfolder-card-pointer-surface" />
+                <span className="library-thumbnail-interaction-ring" />
+                <div
+                  className="subfolder-card-rename-overlay"
+                  data-has-expand={expandable ? "true" : undefined}
+                >
+                  <InlineRenameInput
+                    busy={inlineRename.busy}
+                    currentName={folder.name}
+                    kind="folder"
+                    onCancel={inlineRename.onCancel}
+                    onSubmit={inlineRename.onSubmit}
+                    serverError={inlineRename.serverError}
+                    variant="cover"
+                  />
+                </div>
+              </span>
+            </div>
+          ) : (
+            <button
+              aria-label={`Select ${folder.name} (${countSummaryLabel}); double-click to open folder`}
+              aria-pressed={selected}
+              className="subfolder-card-main"
+              data-interactive-pointer-target-selector=".subfolder-card-pointer-surface"
+              onClick={() => onSelectFolder(folder)}
+              onDoubleClick={handleDoubleClickOpen}
+              onContextMenu={(event) => {
+                if (!onFolderContextMenu) return;
+                event.preventDefault();
+                onFolderContextMenu({
+                  folder,
+                  x: event.clientX,
+                  y: event.clientY,
+                  shiftKey: event.shiftKey,
+                  surface: "grid"
+                });
+              }}
+              title={folder.name}
+              type="button"
+            >
+              <span className="subfolder-card-cover">
+                <FolderCoverPreview folder={folder} coverLoaded={coverLoaded} coverMedia={coverMedia} />
+                {coverMagazineOverlay}
+                <span aria-hidden="true" className="thumbnail-card-sheen" />
+                <span className="subfolder-card-pointer-surface" />
+                <span className="library-thumbnail-interaction-ring" />
+              </span>
+            </button>
+          )}
+          {expandable ? (
+            <button
+              aria-busy={loadingChildren || undefined}
+              aria-disabled={loadingChildren || undefined}
+              aria-label={expanded ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
+              aria-pressed={expanded}
+              className="subfolder-card-expand"
+              data-card-overlay-button="true"
+              data-glass-surface="center"
+              draggable={false}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (loadingChildren) return;
+                onToggleExpanded?.(folder, { recursive: event.altKey });
+              }}
+              onDoubleClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+              onDragStart={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+              onMouseDown={(event) => {
+                event.stopPropagation();
+              }}
+              onMouseUp={(event) => {
+                event.stopPropagation();
+              }}
+              onPointerDown={(event) => {
+                event.stopPropagation();
+              }}
+              onPointerUp={(event) => {
+                event.stopPropagation();
+              }}
+              title={expanded ? "Collapse folder (Alt+click for all levels)" : "Expand folder (Alt+click for all levels)"}
+              type="button"
+            >
+              {loadingChildren ? (
+                <MediaLoadingRing className="media-loading-ring subfolder-card-expand-spinner" size={13} />
+              ) : (
+                <ChevronRight size={13} className="subfolder-card-expand-chevron" />
+              )}
+            </button>
+          ) : null}
+        </div>
+      </div>
     </div>
   );
-}
+});
 
 function FolderCoverPreview({
   folder,
@@ -217,30 +463,42 @@ function FolderCoverPreview({
         coverMediaItem.customThumbnailVersion ?? null
       )
     : null;
+  const sharedCacheKey = coverMediaItem
+    ? thumbnailObjectUrlCacheKey(
+        coverMediaItem.id,
+        mediaThumbnailContentSignature(coverMediaItem),
+        null
+      )
+    : null;
   const [src, setSrc] = useState<string | null>(() =>
-    cacheKey ? readCachedThumbnailObjectUrl(cacheKey) : null
+    (cacheKey ? readCachedThumbnailObjectUrl(cacheKey) : null) ??
+    (sharedCacheKey ? readCachedThumbnailObjectUrl(sharedCacheKey) : null)
   );
   const [failed, setFailed] = useState(false);
   const presentationGeneration = coverMediaItem?.presentation?.generation;
   const [retryTick, setRetryTick] = useState(0);
+  const loadedCacheKeyRef = useRef<string | null>(src ? cacheKey : null);
   const objectUrlRef = useRef<string | null>(src);
   const cacheOwnsObjectUrlRef = useRef(src !== null);
-  // Fade the cover in only when it was NOT already cached at mount, matching the
-  // media-grid tiles: a fresh cover fades in (0.33s), a cover scrolled back into
-  // view with its object URL still cached renders instantly with no re-flash.
   const shouldFadeInRef = useRef(src === null);
+  const fade = useThumbnailFade(Boolean(src) && !failed, shouldFadeInRef.current);
 
   useEffect(() => {
     if (!coverMediaItem || !cacheKey) {
       setSrc(null);
       setFailed(false);
+      loadedCacheKeyRef.current = null;
       objectUrlRef.current = null;
       cacheOwnsObjectUrlRef.current = false;
       return undefined;
     }
 
-    const cachedObjectUrl = readCachedThumbnailObjectUrl(cacheKey);
+    const cachedObjectUrl =
+      readCachedThumbnailObjectUrl(cacheKey) ??
+      (sharedCacheKey ? readCachedThumbnailObjectUrl(sharedCacheKey) : null);
     if (cachedObjectUrl) {
+      shouldFadeInRef.current = false;
+      loadedCacheKeyRef.current = cacheKey;
       objectUrlRef.current = cachedObjectUrl;
       cacheOwnsObjectUrlRef.current = true;
       setSrc(cachedObjectUrl);
@@ -253,16 +511,19 @@ function FolderCoverPreview({
     let retryTimer: number | undefined;
     const controller = new AbortController();
     setFailed(false);
-    setSrc(null);
+    if (loadedCacheKeyRef.current !== cacheKey) {
+      loadedCacheKeyRef.current = null;
+      setSrc(null);
+    }
 
     requestThumbnailState(coverMediaItem, "visible", { signal: controller.signal })
       .then((thumbnail) => {
         if (thumbnail.state === "ready" && thumbnail.updatedAt !== null) {
           if (revoked) return null;
-          const shared = readCachedThumbnailObjectUrl(
-            thumbnailObjectUrlCacheKey(coverMediaItem.id, mediaThumbnailContentSignature(coverMediaItem), null)
-          );
+          const shared = sharedCacheKey ? readCachedThumbnailObjectUrl(sharedCacheKey) : null;
           if (shared) {
+            shouldFadeInRef.current = false;
+            loadedCacheKeyRef.current = cacheKey;
             objectUrlRef.current = shared;
             cacheOwnsObjectUrlRef.current = true;
             setSrc(shared);
@@ -304,6 +565,7 @@ function FolderCoverPreview({
           URL.revokeObjectURL(objectUrl);
           return;
         }
+        loadedCacheKeyRef.current = cacheKey;
         objectUrlRef.current = objectUrl;
         cacheOwnsObjectUrlRef.current = rememberThumbnailObjectUrl(
           cacheKey,
@@ -335,18 +597,15 @@ function FolderCoverPreview({
         objectUrlRef.current = null;
       }
     };
-    // Keyed on `cacheKey` (folder-cover content identity), NOT the `coverMediaItem`
-    // object: useFolderCovers hands back a fresh array/object on each viewport
-    // re-prioritization, so depending on the object identity re-ran this effect
-    // and re-fetched the cover on every scroll — the cover flashed its background
-    // and reloaded. cacheKey stays constant while the cover's content is the same.
+    // Keyed on cover content identity (`cacheKey` / `sharedCacheKey`) so viewport
+    // re-prioritization does not re-fetch unchanged folder covers.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cacheKey, presentationGeneration, retryTick]);
+  }, [cacheKey, sharedCacheKey, presentationGeneration, retryTick]);
 
   if ((!src || failed) && coverMediaItem) {
     const placeholder = previewPlaceholderDataUrl(coverMediaItem);
     return <span className="subfolder-card-cover-image-frame" data-cover-status="file">
-      {placeholder ? <img alt="" className="subfolder-card-cover-image" src={placeholder} /> : <FileFormatArtwork file={coverMediaItem} />}
+      {placeholder ? <img alt="" className="subfolder-card-cover-image" draggable={false} src={placeholder} /> : <FileFormatArtwork file={coverMediaItem} />}
       <FileFormatBadge file={coverMediaItem} />
     </span>;
   }
@@ -363,8 +622,10 @@ function FolderCoverPreview({
     );
   }
 
+  const underlayPlaceholder = coverMediaItem ? previewPlaceholderDataUrl(coverMediaItem) : null;
   return (
     <span className="subfolder-card-cover-image-frame" data-cover-status="ready">
+      <ThumbnailFadeUnderlay active={fade.fadeActive} fallbackUrl={underlayPlaceholder} file={coverMediaItem} />
       <img
         alt=""
         className={
@@ -372,7 +633,12 @@ function FolderCoverPreview({
             ? "subfolder-card-cover-image subfolder-card-cover-image--fade"
             : "subfolder-card-cover-image"
         }
-        loading="lazy"
+        decoding="async"
+        draggable={false}
+        loading="eager"
+        onAnimationEnd={fade.onAnimationEnd}
+        onLoad={fade.onLoad}
+        ref={fade.imgRef}
         src={src}
         onError={() => setFailed(true)}
       />

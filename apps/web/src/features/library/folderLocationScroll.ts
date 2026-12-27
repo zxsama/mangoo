@@ -1,3 +1,24 @@
+export type FolderLocationScrollSource = "locate" | "folder-enter";
+
+export function resolveFolderLocationScrollDuration({
+  distance,
+  reducedMotion = false,
+  source = "locate"
+}: {
+  distance: number;
+  reducedMotion?: boolean;
+  source?: FolderLocationScrollSource;
+}): number {
+  const absDistance = Math.abs(distance);
+  if (reducedMotion || absDistance < 0.5) {
+    return 0;
+  }
+  if (source === "folder-enter") {
+    return Math.min(360, Math.max(190, absDistance * 0.42));
+  }
+  return Math.min(420, Math.max(180, absDistance * 0.45));
+}
+
 export function resolveFolderLocationScrollFrame({
   from,
   to,

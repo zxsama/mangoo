@@ -26,7 +26,8 @@ const CAPABILITY_LABEL: Record<PluginCapability, string> = {
   "file-decoder.v1": "文件解析",
   "image-viewer.v1": "看图",
   "todo-notes.v1": "便笺",
-  "notebook.v1": "笔记库"
+  "notebook.v1": "笔记库",
+  "manga-translator.v1": "漫画翻译"
 };
 
 function Permissions({ plugin }: Pick<PluginDetailProps, "plugin">) {
@@ -110,9 +111,6 @@ export function PluginDetail({
         )}
         {presentationCapability(plugin) === "file-decoder.v1" && !plugin.contributions?.ui && (
           <p className="plugin-detail-description">为支持的文件生成缩略图和预览，浏览资源库时自动使用。</p>
-        )}
-        {plugin.pluginId === "com.mangoo.fake-sync" && (
-          <p className="plugin-detail-description">供本机开发测试使用。要在设备间同步，请选择 Syncthing 文件夹同步。</p>
         )}
         {plugin.compatibilityReason && (
           <p className="plugin-detail-warning" role="status">

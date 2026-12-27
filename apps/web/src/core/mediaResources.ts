@@ -8,7 +8,8 @@ import {
 import {
   clearThumbnailObjectUrlCache as clearThumbnailObjectUrlCacheInternal,
   readCachedThumbnailObjectUrl as readCachedThumbnailObjectUrlInternal,
-  rememberThumbnailObjectUrl as rememberThumbnailObjectUrlInternal
+  rememberThumbnailObjectUrl as rememberThumbnailObjectUrlInternal,
+  thumbnailObjectUrlCache as thumbnailObjectUrlCacheInternal
 } from "./thumbnailObjectUrlCache";
 
 // The durable thumbnail object-URL cache is an isolated, unit-tested unit;
@@ -53,10 +54,12 @@ type SharedRequest<T> = {
   controller: AbortController;
   activeConsumers: number;
   hasUnabortableConsumer: boolean;
+  abortWhenUnused?: boolean;
 };
 type OriginalPreviewRequestOptions = {
   requestPriority?: CoreRequestPriority;
   resourcePriority?: ForegroundResourcePriority;
+  abortWhenUnused?: boolean;
   signal?: AbortSignal;
 };
 
@@ -68,6 +71,8 @@ type ThumbnailBlobRequestOptions = {
   contentVersion?: string;
   requestPriority?: CoreRequestPriority;
   resourcePriority?: ForegroundResourcePriority;
+  batch?: boolean;
+  abortWhenUnused?: boolean;
   signal?: AbortSignal;
 };
 
@@ -86,6 +91,8 @@ export const inFlightOriginalPreviewRequests = new Map<string, SharedRequest<Blo
 export const DEFAULT_ORIGINAL_PREVIEW_BUFFER_LIMIT_BYTES = 1200 * 1024 * 1024;
 const ORIGINAL_FALLBACK_OBJECT_URL_CACHE_LIMIT = 128;
 const originalFallbackObjectUrlCache = new Map<string, string>();
+const DECODED_IMAGE_DIMENSION_CACHE_LIMIT = 1024;
+const decodedImageDimensionsCache = new Map<string, { width: number; height: number }>();
 const MAX_FOREGROUND_RESOURCE_REQUESTS = 12;
 const MAX_INTERACTIVE_FOREGROUND_RESOURCE_REQUESTS = 2;
 // Off-screen prefetch (one screen above/below the viewport) is "ahead" priority.
@@ -131,12 +138,95 @@ export function mediaCacheEpochToken(): number {
 // to release resources on a library switch. A listener registry keeps the
 // dependency pointing the right way — core never imports a feature.
 const mediaCacheResetListeners = new Set<() => void>();
+const mediaFileInvalidationListeners = new Set<(fileId: number) => void>();
 
 export function registerMediaCacheResetListener(listener: () => void): () => void {
   mediaCacheResetListeners.add(listener);
   return () => {
     mediaCacheResetListeners.delete(listener);
   };
+}
+
+export function registerMediaFileInvalidationListener(
+  listener: (fileId: number) => void
+): () => void {
+  mediaFileInvalidationListeners.add(listener);
+  return () => {
+    mediaFileInvalidationListeners.delete(listener);
+  };
+}
+
+function cacheKeyHasSegmentAt(key: string, segmentIndex: number, expected: string): boolean {
+  let start = 0;
+  for (let index = 0; index < segmentIndex; index += 1) {
+    const colon = key.indexOf(":", start);
+    if (colon < 0) return false;
+    start = colon + 1;
+  }
+  const end = key.indexOf(":", start);
+  const segment = end < 0 ? key.slice(start) : key.slice(start, end);
+  return segment === expected;
+}
+
+export function invalidateMediaResourceCaches(fileId: number): void {
+  const targetId = String(fileId);
+  thumbnailResourceCache.delete(fileId);
+  deleteOriginalPreviewCacheEntry(fileId);
+
+  for (const [key, entry] of [...inFlightThumbnailRequests.entries()]) {
+    if (cacheKeyHasSegmentAt(key, 1, targetId)) {
+      entry.controller.abort();
+      inFlightThumbnailRequests.delete(key);
+    }
+  }
+  for (const [priority, batch] of [...pendingThumbnailBatches.entries()]) {
+    if (batch.ids.delete(fileId) && batch.ids.size === 0) {
+      batch.controller.abort();
+      pendingThumbnailBatches.delete(priority);
+    }
+  }
+  for (const [key, entry] of [...inFlightThumbnailBlobRequests.entries()]) {
+    if (cacheKeyHasSegmentAt(key, 1, targetId)) {
+      entry.controller.abort();
+      inFlightThumbnailBlobRequests.delete(key);
+    }
+  }
+  if (pendingThumbnailBlobBatch) {
+    pendingThumbnailBlobBatch.versions.delete(fileId);
+  }
+  for (const key of [...pendingThumbnailPrefetches]) {
+    if (cacheKeyHasSegmentAt(key, 1, targetId)) {
+      pendingThumbnailPrefetches.delete(key);
+    }
+  }
+  for (const [key, entry] of [...inFlightOriginalPreviewRequests.entries()]) {
+    if (cacheKeyHasSegmentAt(key, 1, targetId)) {
+      entry.controller.abort();
+      inFlightOriginalPreviewRequests.delete(key);
+    }
+  }
+  for (const [key, entry] of [...thumbnailObjectUrlCacheInternal.entries()]) {
+    if (cacheKeyHasSegmentAt(key, 1, targetId)) {
+      thumbnailObjectUrlCacheInternal.delete(key);
+      decodedImageDimensionsCache.delete(entry.objectUrl);
+      URL.revokeObjectURL(entry.objectUrl);
+    }
+  }
+  for (const [key, objectUrl] of [...originalFallbackObjectUrlCache.entries()]) {
+    if (cacheKeyHasSegmentAt(key, 2, targetId)) {
+      originalFallbackObjectUrlCache.delete(key);
+      decodedImageDimensionsCache.delete(objectUrl);
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  for (const listener of [...mediaFileInvalidationListeners]) {
+    try {
+      listener(fileId);
+    } catch {
+      // Keep running remaining invalidation listeners.
+    }
+  }
 }
 
 // Invalidate ALL media/thumbnail/preview caches for a library switch: bump the
@@ -156,6 +246,7 @@ export function resetMediaCachesForLibrarySwitch(): void {
   originalPreviewBlobCacheBytes = 0;
   clearThumbnailObjectUrlCacheInternal();
   clearOriginalFallbackObjectUrlCache();
+  decodedImageDimensionsCache.clear();
 
   for (const listener of [...mediaCacheResetListeners]) {
     try {
@@ -165,6 +256,12 @@ export function resetMediaCachesForLibrarySwitch(): void {
       // a half-cleared cache is exactly the cross-library "串图" bug.
     }
   }
+}
+
+export function abortPendingThumbnailBlobs(): void {
+  pendingThumbnailBlobBatch = undefined;
+  pendingThumbnailPrefetches.clear();
+  abortSharedRequests(inFlightThumbnailBlobRequests);
 }
 const foregroundResourceRequestQueue: QueuedForegroundResourceRequest[] = [];
 let foregroundPumpScheduled = false;
@@ -256,16 +353,29 @@ export async function requestThumbnailBlob(
   const versionKey = options.contentVersion ?? updatedAt;
   const epoch = mediaCacheEpoch;
   const sessionOnly = sessionOnlyThumbnails;
+  const allowBatch = options.batch !== false;
+  const callerAbortWhenUnused = Boolean(sessionOnly || options.abortWhenUnused);
   const requestKey = [epoch, fileId, GRID_THUMBNAIL_TARGET, versionKey, sessionOnly].join(":");
   const inFlight = inFlightThumbnailBlobRequests.get(requestKey);
   if (inFlight && !inFlight.controller.signal.aborted) {
-    return withSharedAbortSignal(inFlight, options.signal, sessionOnly ? () => inFlight.controller.abort() : undefined);
+    if (!callerAbortWhenUnused) {
+      inFlight.abortWhenUnused = false;
+    }
+    return withSharedAbortSignal(
+      inFlight,
+      options.signal,
+      () => {
+        if (inFlight.abortWhenUnused) {
+          inFlight.controller.abort();
+        }
+      }
+    );
   }
 
   const controller = new AbortController();
   const request = scheduleForegroundResourceRequest(
     resourcePriority,
-    (signal) => fetchThumbnailBlob(fileId, versionKey, signal, coreRequestPriority, sessionOnly),
+    (signal) => fetchThumbnailBlob(fileId, versionKey, signal, coreRequestPriority, sessionOnly, allowBatch),
     controller
   ).finally(() => {
     if (inFlightThumbnailBlobRequests.get(requestKey)?.request === request) {
@@ -281,10 +391,19 @@ export async function requestThumbnailBlob(
     request,
     controller,
     activeConsumers: 0,
-    hasUnabortableConsumer: false
+    hasUnabortableConsumer: false,
+    abortWhenUnused: callerAbortWhenUnused
   };
   inFlightThumbnailBlobRequests.set(requestKey, entry);
-  return withSharedAbortSignal(entry, options.signal, sessionOnly ? () => controller.abort() : undefined);
+  return withSharedAbortSignal(
+    entry,
+    options.signal,
+    () => {
+      if (entry.abortWhenUnused) {
+        controller.abort();
+      }
+    }
+  );
 }
 
 export function thumbnailObjectUrlCacheKey(
@@ -467,6 +586,32 @@ export function prefetchThumbnailBlob(
     .finally(() => pendingThumbnailPrefetches.delete(cacheKey));
 }
 
+export function readDecodedImageDimensions(
+  url: string
+): { width: number; height: number } | null {
+  const hit = decodedImageDimensionsCache.get(url);
+  if (!hit) return null;
+  decodedImageDimensionsCache.delete(url);
+  decodedImageDimensionsCache.set(url, hit);
+  return hit;
+}
+
+export function recordDecodedImageDimensions(
+  url: string,
+  width: number,
+  height: number
+): void {
+  if (!url || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return;
+  }
+  decodedImageDimensionsCache.delete(url);
+  decodedImageDimensionsCache.set(url, { width, height });
+  if (decodedImageDimensionsCache.size > DECODED_IMAGE_DIMENSION_CACHE_LIMIT) {
+    const oldest = decodedImageDimensionsCache.keys().next().value;
+    if (oldest !== undefined) decodedImageDimensionsCache.delete(oldest);
+  }
+}
+
 export function preloadImageObjectUrl(
   objectUrl: string
 ): Promise<{ naturalHeight: number; naturalWidth: number }> {
@@ -485,6 +630,9 @@ export function preloadImageObjectUrl(
         .catch(() => undefined)
         .then(() => {
           cleanup();
+          if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+            recordDecodedImageDimensions(objectUrl, image.naturalWidth, image.naturalHeight);
+          }
           resolve({
             naturalHeight: image.naturalHeight,
             naturalWidth: image.naturalWidth
@@ -497,6 +645,16 @@ export function preloadImageObjectUrl(
     };
     image.src = objectUrl;
   });
+}
+
+export function readCachedOriginalPreviewBlob(mediaRecord: MediaRecord): Blob | null {
+  const cached = originalPreviewBlobCache.get(mediaRecord.id);
+  if (!cached || cached.mediaSignature !== mediaPreviewContentSignature(mediaRecord)) {
+    return null;
+  }
+  originalPreviewBlobCache.delete(mediaRecord.id);
+  originalPreviewBlobCache.set(mediaRecord.id, cached);
+  return cached.blob;
 }
 
 export function configureOriginalPreviewBuffer(maxBytes: number): void {
@@ -513,6 +671,9 @@ export function gridOriginalLoad(
   priority: "interactive" | "resource",
   skippedSmall: boolean
 ): "immediate" | "delayed" | "none" {
+  if (media.size === 0) {
+    return "none";
+  }
   if (priority === "interactive" || skippedSmall ||
       originalPreviewBlobCache.get(media.id)?.mediaSignature === mediaPreviewContentSignature(media)) {
     return "immediate";
@@ -524,6 +685,9 @@ export function requestOriginalPreviewBlob(
   mediaRecord: MediaRecord,
   options: OriginalPreviewRequestOptions = {}
 ): Promise<Blob> {
+  if (mediaRecord.size === 0) {
+    return Promise.reject(new Error("Original preview unavailable: empty file"));
+  }
   if (mediaPreviewKind(mediaRecord) === "static-thumbnail" && isThumbnailUnavailable(mediaRecord)) {
     return Promise.reject(new Error("Original preview unavailable for this file"));
   }
@@ -548,9 +712,21 @@ export function requestOriginalPreviewBlob(
   const requestKey = [
     originalPreviewRequestKey(mediaRecord)
   ].join(":");
+  const callerAbortWhenUnused = Boolean(options.abortWhenUnused);
   const inFlight = inFlightOriginalPreviewRequests.get(requestKey);
   if (inFlight && !inFlight.controller.signal.aborted) {
-    return withSharedAbortSignal(inFlight, options.signal);
+    if (!callerAbortWhenUnused) {
+      inFlight.abortWhenUnused = false;
+    }
+    return withSharedAbortSignal(
+      inFlight,
+      options.signal,
+      () => {
+        if (inFlight.abortWhenUnused) {
+          inFlight.controller.abort();
+        }
+      }
+    );
   }
 
   const controller = new AbortController();
@@ -574,17 +750,26 @@ export function requestOriginalPreviewBlob(
     request,
     controller,
     activeConsumers: 0,
-    hasUnabortableConsumer: false
+    hasUnabortableConsumer: false,
+    abortWhenUnused: callerAbortWhenUnused
   };
   inFlightOriginalPreviewRequests.set(requestKey, entry);
-  return withSharedAbortSignal(entry, options.signal);
+  return withSharedAbortSignal(
+    entry,
+    options.signal,
+    () => {
+      if (entry.abortWhenUnused) {
+        controller.abort();
+      }
+    }
+  );
 }
 
 export function prefetchOriginalPreview(
   mediaRecord: MediaRecord,
   options: OriginalPreviewRequestOptions = {}
 ): void {
-  if (mediaPreviewKind(mediaRecord) !== "original-image") return;
+  if (mediaRecord.size === 0 || mediaPreviewKind(mediaRecord) !== "original-image") return;
   void requestOriginalPreviewBlob(mediaRecord, {
     ...options,
     requestPriority: options.requestPriority ?? "resource",
@@ -1010,14 +1195,20 @@ async function fetchThumbnailBlob(
   versionKey: string | number | null,
   signal: AbortSignal,
   coreRequestPriority: CoreRequestPriority,
-  sessionOnly: boolean
+  sessionOnly: boolean,
+  allowBatch = true
 ): Promise<Blob> {
   if (sessionOnly && typeof versionKey === "string" && /^[a-f0-9]{64}$/.test(versionKey)) {
     return thumbnailClient.getThumbnailBlob(fileId, GRID_THUMBNAIL_TARGET, {
       requestPriority: coreRequestPriority, signal, version: versionKey, sessionOnly: true
     });
   }
-  if (coreRequestPriority === "resource" && typeof versionKey === "string" && /^[a-f0-9]{64}$/.test(versionKey)) {
+  if (
+    allowBatch &&
+    coreRequestPriority === "resource" &&
+    typeof versionKey === "string" &&
+    /^[a-f0-9]{64}$/.test(versionKey)
+  ) {
     let batch = pendingThumbnailBlobBatch;
     if (!batch || batch.versions.size >= THUMBNAIL_BLOB_BATCH_LIMIT || batch.versions.has(fileId)) {
       pendingThumbnailBlobBatch = batch = createThumbnailBlobBatch();
@@ -1177,6 +1368,9 @@ function fetchOriginalPreviewBlob(
       version: mediaSignature
     })
     .then((blob) => {
+      if (blob.size === 0) {
+        throw new Error("Original preview unavailable: empty file");
+      }
       if (requestEpoch === mediaCacheEpoch) {
         rememberOriginalPreviewBlob(mediaRecord, mediaSignature, blob);
       }
