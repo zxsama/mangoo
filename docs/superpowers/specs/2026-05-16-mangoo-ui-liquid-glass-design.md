@@ -1,6 +1,6 @@
 # Mangoo UI Layered Acrylic Frosted Glass Design
 
-Updated: 2026-11-21
+Updated: 2026-12-28
 
 ## 1. 背景
 
@@ -33,7 +33,7 @@ Mangoo 的 UI 必须同时满足 5 个目标：
 - 不把 Apple 的系统界面逐像素搬到 Windows 上。
 - 不将整个内容区做成高强度毛玻璃界面。
 - 不为了玻璃效果降低媒体网格密度、预览清晰度和键盘操作效率。
-- 不让设置页、插件页、任务页退化为另一套“普通后台 UI”。
+- 不让设置页、插件页、通知中心退化为另一套“普通后台 UI”。
 
 ## 4. 最终设计方向
 
@@ -54,7 +54,7 @@ Mangoo 的 UI 必须同时满足 5 个目标：
 
 Mangoo 统一的是语言，不是把所有区域变成同一种材质。
 
-- 控制层：窗口 chrome、工具栏、侧栏、检视器、菜单、右键菜单、弹层、命令面板、设置页、插件页、任务页。
+- 控制层：窗口 chrome、工具栏、侧栏、检视器、菜单、右键菜单、弹层、全局悬停/聚焦提示、通知中心、设置页、插件页。
 - 内容层：媒体网格、缩略图墙、预览画布、列表主体、日志主体。
 
 控制层使用亚克力毛玻璃材质。内容层使用高对比、低噪声、深色工作台材质。
@@ -76,11 +76,11 @@ Mangoo 统一的是语言，不是把所有区域变成同一种材质。
 - 同一套交互反馈、焦点态、危险态和加载态。
 - 同一套桌面壳层与导航层级。
 
-主工作区、设置页、插件页、任务页、导入流程和确认对话框都必须属于同一套系统。
+主工作区、设置页、插件页、通知中心、新建/打开库向导、内置插件浮层与确认对话框都必须属于同一套系统。
 
-用户可以在「偏好设置 → 外观 → 主题色」统一调整强调色。主界面、独立窗口与插件的选中、焦点、开关和指针高光均从同一颜色派生。「状态与标记颜色」默认收起，可分别设置成功、警告、错误、信息、收藏和评分的颜色。颜色选择器保留所选色值，深色界面上的文字和图标使用可读的前景色。「恢复默认外观」同时重置主题色与六种状态和标记颜色。资源库标识及用户文档保留自选颜色。
+用户可以在「偏好设置 → 外观 → 主题色」统一调整强调色。主界面、独立窗口与插件的选中、焦点、开关和指针高光均从同一颜色派生。「状态与标记颜色」默认收起，可分别设置成功、警告、错误、信息、收藏和评分的颜色。颜色选择器保留所选色值，深色界面上的文字和图标使用可读的前景色。「恢复默认外观」同时重置主题色、六种状态和标记颜色与四套玻璃材质参数。资源库标识及用户文档保留自选颜色。
 
-主工作区的相邻两栏共用一条低对比度的 1 px 竖线。拖动命中区域保持 10 px，键盘聚焦和拖动时加深同一条分隔线。
+主工作区的相邻两栏共用一条低对比度的 1 px 竖线。拖动命中区域保持 10 px，键盘聚焦和拖动时加深同一条分隔线，双击分隔线可将对应栏宽恢复默认值。
 
 每个参数的名称、滑条和数值输入框从左到右排在同一行，垂直居中。同组同列的参数共用名称与数值列，名称列约占四分之一，遇到长名称时按文字宽度扩展。滑条占用余下空间，与右侧输入框间隔 4px。常规数值框宽 46px，含 MB 单位的输入框宽 72px。拖动滑条时同步更新数字，直接输入后按 Enter 或离开输入框提交，按 Esc 取消。提交值遵循参数的范围和步长。参数说明放在下一行。宽面板可并排展示两项参数，窄面板每行展示一项。宿主设置沿用原有胶囊滑条、轨道、圆形滑块及统一指针高光。在滑条上双击或聚焦后按 Enter 恢复该参数的产品默认值。悬停和无障碍说明应给出这个值。时间轴或帧序号沿用各自的导航交互。
 
@@ -113,17 +113,17 @@ Mangoo 统一的是语言，不是把所有区域变成同一种材质。
 2. `Primary Navigation / Library Sidebar`
 3. `Content Stage`
 4. `Context Inspector`
-5. `Task / Activity Drawer`
-6. `Global Overlay Layer`
+5. `Unified Notification Center`（标题栏紧凑浮层 + 独立通知窗口）
+6. `Global Overlay & Tooltip Layer`
 
 其中：
 
-- `Window Chrome + Global Toolbar` 负责窗口操作、全局搜索、主命令、视图切换和当前上下文。
-- `Primary Navigation / Library Sidebar` 负责一级区域入口和当前区域的层级结构。
-- `Content Stage` 负责主要工作对象，例如媒体网格、插件列表、设置面板、任务时间线。
-- `Context Inspector` 负责当前对象的属性、说明和相关操作。
-- `Task / Activity Drawer` 负责扫描、缩略图、文件操作和插件任务。
-- `Global Overlay Layer` 统一承载 command palette、menus、dialogs、context menus、toasts。
+- `Window Chrome + Global Toolbar` 负责窗口操作、全局搜索、筛选/排序/布局切换、通知入口和当前上下文。
+- `Primary Navigation / Library Sidebar` 负责资源库切换与真实目录树层级结构（支持拖拽手动排序与就地重命名）。
+- `Content Stage` 负责主要工作对象，例如媒体网格（含子文件夹条与默认自动播放动图缩略图）、预览主舞台（单页 / 漫画 / 双页）、设置面板、插件列表。
+- `Context Inspector` 负责当前对象的库信息（收藏图标与评分同行以细线分隔、标签弹层、备注与链接）、基本信息（含文件夹重命名）、实时画面分析（直方图 / 波形 / 矢量示波器）与 EXIF / 视频及音频信息。
+- `Unified Notification Center` 统一呈现跨库后台任务进度、文件操作历史与本地进程日志（旧的独立任务中心、任务抽屉与最近操作面板已退役）。
+- `Global Overlay & Tooltip Layer` 统一承载 menus、context menus、popovers、dialogs、quick search、frame stepper 与全局悬停/聚焦提示。
 
 ## 7. 页面布局规则
 
@@ -131,231 +131,162 @@ Mangoo 统一的是语言，不是把所有区域变成同一种材质。
 
 Library 使用 Eagle 式三栏骨架：
 
-- 左栏：真实目录树、收藏、筛选入口、根目录切换。
-- 中栏：媒体网格、列表、预览主舞台。
-- 右栏：Metadata、Tags、Rating、File Ops、Plugin actions。
-- 顶栏：搜索、排序、视图模式、缩放、批量操作、导入入口。
-- 任务抽屉：扫描、预取、文件操作与失败恢复。
+- 左栏：资源库切换器、真实目录树、根目录管理与文件夹手动排序。
+- 中栏：子文件夹条、媒体网格 / 瀑布流 / 自适应 / 列表与预览主舞台。
+- 右栏：库信息、基本信息、实时画面分析（直方图 / 波形 / 矢量）、EXIF / 视频音频信息。
+- 顶栏：搜索框、快速搜索入口、筛选、排序、布局切换、缩放、通知浮层入口与自绘窗口控制。
 
 布局规则：
 
-- 左栏和右栏是玻璃控制层。
-- 中栏是深色内容工作台。
+- 左栏和右栏使用侧栏玻璃材质（`--glass-side-*`）。
+- 中栏是深色内容工作台（`--glass-center-*`），媒体网格与预览画布保持清晰稳定。
 - 媒体内容不能被厚玻璃包裹。
-- 任意窗口宽度下，中栏优先保面积。
+- 任意窗口宽度下，中栏优先保面积；双击左中或中右分隔线恢复默认列宽。
 
 ### 7.2 Preview 模式
 
-Preview 模式保留同一套顶栏语言，但弱化左右栏视觉存在感。
+Preview 模式保留同一套顶栏语言，并以内容为中心：
 
-- 主舞台以内容为中心。
-- 顶部和底部控件轻量悬浮。
-- Inspector 可折叠为右侧抽屉。
-- 切图、缩放、播放控制仍然使用统一组件语法。
+- 单页、漫画、双页三种浏览模式合并在同一设置框内切换，不拆分额外子框，且模式与布局变化均采用非线性缓动动画与退出快照平滑过渡。
+- 顶部和底部控件（包括底部光学磨砂快速浏览条与视频/动图逐帧调整小窗口）轻量悬浮并沿用统一玻璃材质与非遮挡交互。
+- 所有浏览模式下的视频播放统一通过隐藏 `<video>` 解码并绘制至不透明 2D `<canvas>`（`alpha: false`、`object-fit: cover`），避免 Windows DirectComposition 视频层在 1:1 或缩放比例下出现黑边闪烁；当前启动会话内自动记录视频播放位置。
+- Inspector 可折叠，并在图片与视频/音频之间切换对应技术信息与实时示波器视图。
 
 ### 7.3 Settings
 
-Settings 使用相同壳层，但中间区域以设置内容为主：
+Settings 使用独立无边框亚克力窗口（`SecondaryWindowFrame`）：
 
-- 左侧为设置分组导航。
-- 中间为设置内容。
-- 右侧可选说明面板、风险说明或结果摘要。
+- 左侧为固定目录导航，使用侧栏玻璃材质。
+- 右侧为连续滚动的单页设置正文，包含外观材质（侧栏 / 中央工作区 / 弹窗 / 菜单四套独立材质与 5 项语义圆角）、滚动备份等配置。
 
-Settings 不是单独的一套后台风格，而是 Mangoo 桌面工作台的一个区域。
+Settings 不是单独的一套后台风格，而是 Mangoo 桌面工作台的一等组成部分。
 
 ### 7.4 Plugin Manager
 
-Plugin Manager 使用：
+Plugin Manager 使用统一二级无边框亚克力窗口：
 
-- 左侧插件分类。
-- 中间插件列表或卡片。
-- 右侧插件详情、权限、日志和启停状态。
+- 左侧插件列表与状态筛选。
+- 右侧插件详情、权限、设置面板、诊断和启停状态。
+- 内置插件（看图、便笺、笔记、无限桌面、漫画翻译）的浮层与工具面板同样遵循主界面的玻璃材质、语义圆角与图标校准规范，空白背景上的浮层必须保持磨砂通透效果。
 
-插件页仍然使用玻璃侧栏、玻璃工具栏和统一 Inspector 语言。
+### 7.5 Unified Notification Center
 
-### 7.5 Task Center
+通知中心取代原有的任务页与最近操作面板，由两部分构成：
 
-Task Center 使用：
+- **标题栏紧凑浮层（`NotificationPopover`）**：沿用菜单玻璃材质与区域 SVG 模糊，展示当前有效进度与最近关键操作，避免低价值通知噪音。
+- **独立通知窗口（`NotificationWindow`）**：沿用主界面双栏玻璃骨架，提供跨库持久化状态、分页历史与本地进程日志。
 
-- 中央任务队列或时间线。
-- 右侧任务详情、错误原因和恢复操作。
-- 顶栏提供过滤、状态分组和清理入口。
+### 7.6 Library Creation / Root Management
 
-任务页的目标是把系统状态可视化，而不是把状态散落在零碎 banner 里。
+新建资源库、打开已有库、删除确认等流程统一使用共享模态弹窗与折叠展开栏：
 
-### 7.6 Import / Root Management
-
-添加索引根、导入源、危险确认等流程统一用向导式内容区：
-
-- 主内容区解释当前步骤。
-- 右侧提供路径摘要、风险提示和结果确认。
-- 所有 destructive 流程都用高对比 Dialog 或 Sheet，而不是低强调提示条。
+- 新建资源库面板在「数据库」区域标注重要性标记并在悬停提示中说明数据库用于存储文件元数据，确认按钮复用标准主按钮图标对齐与单细描边规范。
+- 所有高风险或不可逆操作均使用高对比度 `OverlayDialog`，明确区分回收站与永久删除边界。
 
 ## 8. 导航与交互层级
 
 导航只保留 3 层：
 
-1. 一级区域：Library / Favorites / Tags / Tasks / Plugins / Settings
-2. 当前区域结构：目录树、筛选组、插件类别、设置分组
-3. 当前对象上下文：Inspector、详情面板、右键菜单、二级弹层
+1. 一级入口：主工作区（Library / Preview）+ 独立辅助窗口（Settings / Plugins / Notification Center / 内置插件窗口）
+2. 当前区域结构：目录树、子文件夹条、插件列表、设置分组
+3. 当前对象上下文：Inspector、右键菜单、二级子菜单、紧凑弹层与模态弹窗
 
-不引入第四层持久导航。更深路径只通过 drill-in、popover、dialog 或 command palette 进入。
-
-搜索和命令入口严格分离：
-
-- `Search`：查找内容，作用于当前库或当前视图。
-- `Command Palette`：查找动作，作用于整个应用。
+不引入第四层持久导航。二级子菜单紧贴一级菜单边缘，间距紧凑一致；更深路径只通过 popover、dialog 或快速搜索面板进入。
 
 ## 9. 视觉系统
 
 ### 9.1 字体
 
-Mangoo 使用专业工具导向而不是营销页面导向的排版：
+Mangoo 使用专业工具导向的排版体系：
 
-- UI 主字体：`Geist Sans`
-- 技术信息字体：`JetBrains Mono`
-- 主要字号层级：`12 / 13 / 14 / 16 / 20`
+- UI 主字体：系统无衬线与 `Geist Sans` 回退栈
+- 技术信息与快捷键字体：等宽字体（`JetBrains Mono` / 等宽回退栈）
+- 主要字号层级：`11 / 12 / 13 / 14 / 16 / 20`
 
-文件名、标签、元数据和筛选信息优先保证扫描效率与对比度。
+文件名、标签、元数据、示波器刻度与快捷键标签优先保证扫描效率、基线对齐与对比度。
 
-### 9.2 色彩与材质 tokens
+### 9.2 色彩与四层玻璃材质 tokens
 
-建议建立以下 token 分组：
+所有主题色、状态色与玻璃材质参数由 `apps/web/src/features/settings/interfaceStyle.ts` 统一计算并下发为 CSS 变量，跨主窗口与独立窗口通过 `BroadcastChannel` 实时同步：
 
-- `bg.canvas`
-- `bg.surface`
-- `glass.low`
-- `glass.mid`
-- `glass.high`
-- `accent.primary`
-- `accent.warn`
-- `accent.danger`
-- `stroke.soft`
-- `shadow.glass`
+- **侧栏材质（`--glass-side-*`）**：侧栏与辅助窗口左侧导航（默认 `sideOpacity: 0.3`、`sideStrokeOpacity: 1`、`sideOverlayColor: #080c10`）。
+- **中央工作区材质（`--glass-center-*`）**：主内容面板与可读卡片底色（默认 `centerOpacity: 0.8`、`centerStrokeOpacity: 1`、`centerOverlayColor: #080c10`）。
+- **弹窗材质（`--glass-dialog-*`）**：模态对话框与重型弹层（默认 `dialogBlur: 1` 对应 `34px`、`dialogSaturation: 1.55`、`dialogOpacity: 1`、`dialogBackdropDim: 0.52`）。
+- **菜单材质（`--glass-menu-*`）**：标题栏下拉菜单、右键菜单、二级子菜单、紧凑浮层与全局悬停/聚焦提示（默认 `menuOpacity: 0.6`、`menuStrokeOpacity: 0.6`、`menuOverlayColor: #080c10`），可在「偏好设置 → 外观 → 菜单材质」中独立调节。
 
-建议色彩方向：
+色彩方向：
 
-- 深墨灰内容工作台
-- 偏冷中性玻璃层
-- 冰青/湖蓝主强调色
-- 琥珀警告色
-- 珊瑚红危险色
+- 深墨灰内容工作台，偏冷中性玻璃层
+- 冰青主强调色（默认 `#97dbe2`），所有可读文字、图标与次级强调色由此派生
+- 语义色：成功 `#8fd3a2`、警告 `#e7b66b`、错误 `#ef8d7f`、收藏 `#ff6384`、评分 `#ffc857`
 
-不使用紫色主视觉路线，不使用纯黑或过度发亮的霓虹表达。
+### 9.3 五项语义圆角与单细描边
 
-### 9.3 圆角与边线
+所有容器与控件的圆角由 5 项可配置语义 token 驱动（禁止在业务样式中写死不统一的圆角值）：
 
-- 顶栏、侧栏、检视器面板：`18px - 24px`
-- 卡片、菜单、输入框：`12px - 16px`
-- 小按钮和 segmented item：`10px - 12px`
-- 玻璃表面统一使用 `1px` 软边线和轻微内拾光
+- `--radius-window`（默认 `8px`，与 Windows 11 DWM 无边框窗口原生圆角严格一致）
+- `--radius-panel` / `--radius-overlay` / `--radius-surface`（面板与弹层圆角，默认 `8px`）
+- `--radius-control` / `--radius-control-inner`（按钮、输入框与右侧信息栏图标按钮圆角，默认 `8px`）
+- `--radius-content`（媒体缩略图卡片圆角，默认 `8px`）
+- `--radius-tight` / `--radius-micro`（菜单项、小标签、徽章与快捷键胶囊圆角，默认 `4px` / `3px`）
 
-媒体缩略图本身不套厚玻璃外壳；选中态依靠边框、阴影和状态环表达。
+同一表面或控件形状仅允许 **1 条细描边**；选中态使用柔和底色填充而非额外描边环。
 
-### 9.4 图标
+### 9.4 区域 SVG 模糊与全局悬停/聚焦提示
 
-图标系统使用简洁线性图标，统一描边粗细和角圆角策略。
+Chromium 的 CSS `backdrop-filter: blur()` 在复杂媒体网格上无法将独立 `<img>` 与文字层正确展平，且在 Windows 亚克力窗口上叠加固定定位弹层时容易诱发整屏竖条合成伪影。因此所有门户浮层（`OverlaySurface`）与全局提示（`GlobalTooltipHost`）必须遵循以下材质契约：
 
-图标语义优先服务于：
+- 门户表面本身保持 `backdrop-filter: none`，由 `OverlayProvider` + `overlayRegionalBlur.ts` 对 `#root` 及下层浮层应用同步源裁剪 SVG 区域高斯模糊，并确保模糊范围与圆角外框 0 像素误差对齐。
+- **全局统一悬停/聚焦提示（`GlobalTooltipHost` + `tooltipModel.ts`）**：统一接管全应用 `data-tooltip`、`data-shortcut-action`、`data-shortcut` 及被拦截的原生 `title` 属性；复用 `--glass-menu-*` 材质与 `placement: "above-layers"` 的被动区域 SVG 模糊，内置文字与 `<kbd>` 快捷键胶囊垂直对齐，并配有非线性淡入/位移过渡动画。禁止引入第二套提示组件或暴露未样式化的原生浏览器 tooltip。
 
-- 文件/文件夹
-- 视图切换
-- 标签/评分/收藏
-- 扫描/任务/警告/恢复
-- 插件/权限/日志
+### 9.5 图标
 
-### 9.5 动效
+图标系统使用 `apps/web/src/design/icons.ts` 管理的 Phosphor 粗体语义字形并经由统一轮廓校准样式对齐；收藏、评分、置顶等状态图标保留语义填充字形。
 
-亚克力毛玻璃材质的动态感主要通过控制层运动表达：
+### 9.6 非线性动效与无闪烁过渡
 
-- 菜单、Popover、Dialog 使用短距离漂浮进入
-- Inspector 展开与收起使用轻微黏性动画
-- 选中切换使用轻微提亮和缩放反馈
-- 右键菜单打开快速、低位移、无夸张弹跳
-- 网格内容层滚动不做玻璃形变
+所有瞬时 UI、布局、几何与视觉状态切换（缩略图尺寸刷新重排、网格布局与缩放切换、浏览模式切换、示波器切换、快速浏览条拖拽与悬停预览、预览进入/退出缩放、逐帧面板显隐、全局提示与菜单开关）均必须使用非线性缓动曲线（`cubic-bezier(0.22, 1, 0.36, 1)`、`cubic-bezier(0.32, 0.72, 0, 1)`）或指数阻尼（`1 - exp(-dt / tau)`），并响应 `prefers-reduced-motion: reduce`。
+
+所有媒体与视图切换遵循“新帧就绪再撤旧帧”原则：保留旧帧快照或缩略图底垫直到新图片、双页跨页或视频首帧解码可绘，禁止闪烁空白背景或 `#000` 黑帧。
 
 ## 10. 组件系统
 
-组件系统分为三层：
+组件系统分为三层，直接落地在 `apps/web/src/design/`、`apps/web/src/app-shell/` 与 `packages/plugin-sdk/`：
 
-### 10.1 Headless primitives
+### 10.1 共享基础层（`apps/web/src/design/`）
 
-提供可访问性和交互骨架：
+- `tokens.ts`、`themeColors.ts`、`icons.ts`、`buttonIconArtwork.css`
+- `liquid-glass/LiquidGlassSurface.tsx`（唯一全局指针高光驱动 + 玻璃容器原语）
+- `overlays/`：`OverlayProvider`、`overlayRegionalBlur.ts`、`AnchoredOverlay`、`OverlaySurface`、`OverlayMenu`、`OverlayDialog`、`OverlayField`、`GlobalTooltipHost`、`tooltipModel.ts`
+- `SettingsControls.tsx`、`SearchField.tsx`、`ColorPicker.tsx`、`layoutModeGlyphs.tsx`
 
-- menu
-- context menu
-- popover
-- dialog
-- tooltip
-- tabs
-- slider
-- select
-- checkbox
-- radio group
+### 10.2 壳层与窗口原语（`apps/web/src/app-shell/`）
 
-### 10.2 Mangoo primitives
+- `AppShell`、`ShellTopBar`、`ShellOverlayHost`、`SecondaryWindowFrame`
+- `useOverlayScrollbars`（全局无占位自绘覆盖滚动条）、`useDampedWheelScroll`
 
-将视觉语言封装为产品级基础组件：
+### 10.3 业务组合组件（`apps/web/src/features/`）
 
-- `GlassButton`
-- `GlassIconButton`
-- `GlassInput`
-- `GlassSearchField`
-- `GlassSegmentedControl`
-- `GlassMenu`
-- `GlassContextMenu`
-- `GlassPopover`
-- `GlassDialog`
-- `GlassSheet`
-- `GlassSidebar`
-- `GlassToolbar`
-- `InspectorPanel`
-- `TaskDrawer`
-- `Toast`
-
-### 10.3 Product composites
-
-将 Mangoo 业务界面建立在统一 primitives 上：
-
-- `LibraryToolbar`
-- `FolderTree`
-- `MediaTile`
-- `MediaGrid`
-- `PreviewStage`
-- `MetadataInspector`
-- `TaskTimeline`
-- `PluginCard`
-- `PluginDetailPanel`
-- `SettingsSection`
-- `RootWizard`
+- `LibraryView`、`LibrarySidebar`、`SubfolderStrip`、`LibrarySwitcher`、`QuickSearchDialog`
+- `MediaGrid`、`AnimatedThumbnailPlayback`、`VideoThumbnailHover`
+- `CentralPreviewStage`、`PreviewCanvas`、`MangaScrollStage`、`DoublePageSpreadStage`、`StageVideoSurface`、`PreviewScrubberBar`、`PreviewRenderMenu`、`FrameStepperPanel`
+- `InspectorMetadata`、`InspectorHistogram`、`InspectorSection`
+- `NotificationPopover`、`NotificationWindow`、`NotificationStatusView`、`NotificationHistoryView`、`ProcessLogView`
+- `SettingsWindow`、`DatabaseBackupSection`、`PluginsView`、`PluginDetail`、`ManagedLibraryWizard`
 
 ## 11. UI 数据流
 
-Mangoo 的 UI 数据流必须严格服从现有三层架构：
+Mangoo 的 UI 数据流必须严格服从三层架构：
 
-1. Electron Desktop Shell
-2. React UI
-3. Rust Core API
+1. Electron Desktop Shell（窗口生命周期、原生亚克力、拖放、系统对话框、通知跨库镜像与 session token）
+2. React UI（呈现与交互，所有业务数据通过 `@mangoo/core-client` 或类型化 preload 契约）
+3. Rust Host Core API（单常驻进程管理多库切换、扫描、缩略图、解码、文件操作、同步、滚动备份与插件运行时）
 
-规则：
+关键约束：
 
-- UI 不直接访问文件系统。
-- UI 不直接生成缩略图或读取数据库。
-- 桌面壳只负责窗口、菜单、系统对话框、拖放、快捷键和本地 session token。
-- 所有业务数据都通过 Core API 进入 React UI。
-
-推荐状态分工：
-
-- `TanStack Query`：roots、folders、media pages、preview state、tasks、plugins、settings data
-- `Zustand`：selected item、grid zoom、panel widths、view mode、transient filter draft、overlay state
-- `App Shell overlay host`：menus、dialogs、command palette、toasts、context menus 的统一挂载层
-
-关键交互流：
-
-- Library 浏览：Toolbar/Sidebar 触发查询条件变更，Query 请求 Core API，Content Stage 只消费分页结果
-- 选中切换：UI 先更新本地 selected state，再异步请求 preview / metadata
-- 文件操作：UI 发起命令，Core 执行真实文件操作，Task Center 回收状态和错误
-- 插件状态：Plugin Manager 展示启停、权限、日志，但插件执行结果仍经由 Core API 回流
+- UI 不直接访问文件系统，不调用裸 `fetch`，不重复声明 Core DTO。
+- 业务数据经由 `@mangoo/core-client` + `TanStack Query` / 专用 hooks；通知数据经由 `@mangoo/notification-contract` preload 桥接；网格虚拟化由 `TanStack Virtual` 负责。
+- 文件操作由 Core 原子执行并写入 `file_operations` 与 `notification_outbox`，通过统一通知中心汇总进度与历史。
 
 ## 12. 关键交互规则
 
@@ -394,10 +325,10 @@ Electron 使用自绘无边框窗口：
 
 重命名、移动、删除、批量覆盖等操作必须使用统一危险语义：
 
-- 高对比 Dialog 或 Sheet
+- 高对比 `OverlayDialog`
 - 明确结果说明
 - 明确可恢复与不可恢复边界
-- 操作完成后进入 Task / Activity 语义，而不是只弹一次 toast
+- 操作完成后进入统一通知中心历史与状态体系，而不是只弹一次一次性 toast
 
 ### 12.5 表单与面板的展开栏
 
@@ -412,8 +343,8 @@ Mangoo 的错误处理不应打断主工作流，也不能只靠一次性 toast�
 规则：
 
 - 浏览错误：显示在当前内容区的空状态或轻量错误区，并提供重试
-- 扫描与后台任务错误：进入 Task Center，保留错误详情与恢复动作
-- 文件操作失败：必须记录在任务与操作日志里，并在相关对象上下文中可追踪
+- 扫描与后台任务错误：进入统一通知中心，保留错误详情与恢复动作
+- 文件操作失败：必须记录在操作日志与通知历史里，并在相关对象上下文中可追踪
 - 插件错误：局部隔离在插件详情和日志区，不能污染主工作区
 - 危险确认失败：明确告诉用户哪些文件已成功、哪些失败、是否可恢复
 
@@ -423,7 +354,7 @@ Mangoo 的错误处理不应打断主工作流，也不能只靠一次性 toast�
 - 空文件夹状态
 - 无搜索结果状态
 - 无插件状态
-- 无任务状态
+- 无通知状态
 
 这些状态仍属于统一壳层，不能退化成另一套占位页风格。
 
@@ -457,162 +388,46 @@ UI 设计必须服从现有性能基线：
 - 预览舞台不允许因玻璃动画触发高成本重绘链
 - 所有 blur、阴影、动画参数必须有降级配置
 
-## 16. 工程实现路线
+## 16. 工程落地架构
 
-### 16.1 基础设施优先
+### 16.1 当前代码组织
 
-在进入大规模页面实现前，先完成 4 组基础设施：
-
-1. design tokens
-2. UI primitives
-3. frameless desktop chrome
-4. theme runtime
-
-### 16.2 推荐代码结构
-
-建议新增以下结构：
+设计系统与壳层基础设施已直接落地在以下位置，禁止在业务页面重复造轮子：
 
 ```text
-packages/
-  design-tokens/
-  ui/
 apps/
   desktop/
-    src/window-chrome/
+    src/                Electron 原生亚克力无边框窗口、通知镜像、IPC 桥接与 Core 生命周期
   web/
-    src/app-shell/
-    src/features/
+    src/
+      design/           tokens、themeColors、icons、SettingsControls、SearchField、liquid-glass/、overlays/
+      app-shell/        AppShell、ShellTopBar、SecondaryWindowFrame、overlay scrollbars、damped scroll
+      features/         library、media-grid、preview、notifications、file-ops、plugins、settings、shortcuts
+packages/
+  plugin-sdk/           面向插件导出的受控桥接与规范化设计原语包
 ```
-
-职责：
-
-- `packages/design-tokens`：颜色、半径、阴影、模糊、间距、动画、z-index、字体
-- `packages/ui`：Mangoo primitives
-- `apps/desktop/src/window-chrome`：Electron 自绘窗口与菜单桥接
-- `apps/web/src/app-shell`：顶栏、侧栏、Inspector、Task Drawer、overlay host
 
 技术基线：
 
-- 组件交互骨架：Radix UI primitives
-- 样式体系：Tailwind CSS + CSS variables tokens
-- 图标：Phosphor，通过 `apps/web/src/design/icons.ts` 统一语义映射与尺寸/权重；创建资源库及迁移约束见 [2026-10-31 改版规范](2026-10-31-onboarding-and-icons.md)。
-- 远程数据：TanStack Query
-- 本地 UI 状态：Zustand
+- 样式与材质：原生 CSS 变量 tokens（由 `interfaceStyle.ts` 运行时同步）+ `LiquidGlassSurface` + `OverlayProvider` 区域 SVG 模糊
+- 图标：Phosphor，通过 `apps/web/src/design/icons.ts` 统一语义映射与轮廓校准；创建资源库及图标规范见 [2026-10-31 改版规范](2026-10-31-onboarding-and-icons.md)
+- 远程数据与虚拟化：`@mangoo/core-client` + `TanStack Query` + `TanStack Virtual` + `Zustand`
 
-### 16.3 分阶段落地
+## 17. 验证与守护策略
 
-按当前 roadmap 建议这样接入：
+设计系统的持续一致性由四层自动化和实机检查共同守护：
 
-#### Phase 1
+1. **静态设计守护（`npm run check:ui-design`）**：校验原生亚克力窗口选项、零背景遮板、单细描边、唯一指针高光系统、共享 overlay 表面与滚动条契约。
+2. **结构与隐私守护（`npm run check:structure`、`npm run check:privacy`）**：确保退役界面不回潮、目录边界清晰且无敏感路径泄露。
+3. **单元与集成测试（`npm run check:web`、`npm run check:desktop`）**：覆盖 `interfaceStyle`、`tooltipModel`、`overlayPosition`、区域模糊生命周期、预览模式与主进程窗口材质。
+4. **Windows OS 实窗视觉回归（`npm run test:visual`）**：在真实 Windows 亚克力合成器下核验 100%/125%/150% DPI 区域模糊边界与交互状态；涉及圆角抗锯齿的改动须由用户在实窗确认。
 
-- 建 frameless Electron shell
-- 建 `App Shell`
-- 建主导航、顶栏、Inspector、Task Drawer 模板
-- 接入 design tokens、字体和玻璃 primitives
+## 18. 参考文档
 
-#### Phase 2
-
-- 建 Library 主工作区
-- 接真实目录树、媒体网格、Metadata Inspector
-- 接搜索、排序、视图切换和缩放控件
-
-#### Phase 3
-
-- 让 thumbnail / preview 状态进入统一视觉系统
-- 建 tile loading、selected、prefetch 和 preview transition 语义
-
-#### Phase 4
-
-- 建 Task Center
-- 接扫描、索引、watcher、失败恢复、后台任务状态
-
-#### Phase 5
-
-- 建过滤和搜索系统
-- 完成 search field、scope、chips、saved filters、sort menu
-
-#### Phase 6
-
-- 建文件操作交互层
-- 完成 rename / move / delete 的菜单、确认、进度和恢复路径
-
-#### Phase 8
-
-- 建 Plugin Manager 全套 UI
-- 完成插件列表、详情、权限、日志、启停状态
-
-#### Phase 9
-
-- 在不重做设计系统的前提下适配 Web/Docker
-
-## 17. 验证与测试策略
-
-在实现该设计时，验证分为 4 层：
-
-### 17.1 Tokens 与 primitives
-
-- 校验颜色、圆角、边线、阴影、层级是否只来自统一 tokens
-- 校验按钮、输入框、菜单、Dialog、Popover、Sidebar、Inspector 是否复用统一 primitives
-
-### 17.2 组件与交互
-
-- 组件测试覆盖菜单、右键菜单、Dialog、Inspector、Toolbar、Task Drawer
-- 键盘导航测试覆盖搜索、菜单、选择、关闭、危险确认
-- 空状态、错误态和加载态必须有组件级测试
-
-### 17.3 页面与回归
-
-- Library、Settings、Plugins、Tasks、Import 流程必须有页面级截图或视觉回归基线
-- 自绘窗口 chrome 与页面壳层必须在桌面环境下做手动回归
-
-### 17.4 性能验证
-
-- 验证玻璃层不会影响媒体网格滚动
-- 验证 Inspector、menus、dialogs 的动画不会影响选中切换
-- 验证 Performance Mode 与 Reduced Transparency 可明显降低视觉成本
-
-## 18. 验收标准
-
-设计与实现完成后，Mangoo 应达到以下状态：
-
-1. 主工作区、设置页、插件页、任务页、导入流程和弹层使用同一套视觉 tokens 与材质层级。
-2. Library 维持高密度资产管理效率，不因玻璃风格降低信息密度。
-3. 自绘窗口、菜单、右键菜单、Popover、Dialog 和 Inspector 的视觉与交互语法一致。
-4. 玻璃效果不会影响现有性能目标和内容层稳定性。
-5. 存在可切换的 Performance Mode、Reduced Transparency 和 Reduced Motion。
-6. Web/Docker 未来复用 React UI 时，只需替换桌面壳能力，不需重做页面设计。
-
-## 19. 对当前仓库的直接影响
-
-当前仓库已经具备早期骨架，但尚未形成完整设计系统：
-
-- `apps/web/src/styles.css` 目前仍是单文件原型样式。
-- `apps/web` 尚未接入正式的 tokens/primitives 层。
-- `apps/desktop` 目前仍是普通 Electron 窗口，未进入自绘桌面壳阶段。
-- 现有文档已经认可“玻璃主要用于 chrome 与控制层，不覆盖网格”，本设计将其升级为正式系统规则。
-
-因此下一步不应直接“美化当前页面”，而应先建设设计系统基础设施，再让页面挂载到统一壳层。
-
-## 20. 参考资料
-
-- Apple: Adopting Liquid Glass
-  - https://developer.apple.com/documentation/TechnologyOverviews/adopting-liquid-glass
-- Apple Human Interface Guidelines
-  - https://developer.apple.com/design/human-interface-guidelines
-- Apple Human Interface Guidelines: Materials
-  - https://developer.apple.com/design/human-interface-guidelines/materials
-- Apple Human Interface Guidelines: Toolbars
-  - https://developer.apple.com/design/human-interface-guidelines/toolbars
-- Apple Human Interface Guidelines: Search fields
-  - https://developer.apple.com/design/human-interface-guidelines/search-fields
-- Apple Human Interface Guidelines: Sidebars
-  - https://developer.apple.com/design/human-interface-guidelines/sidebars
-- rdev/liquid-glass-react
-  - https://github.com/rdev/liquid-glass-react
-- Mangoo project docs
-  - `docs/product-brief.md`
-  - `docs/implementation-roadmap.md`
-  - `docs/architecture.md`
-  - `docs/final-solution.md`
-  - `docs/component-library-review.md`
-  - `docs/performance-plan.md`
+- [Unified Overlay UI Design](2026-07-27-unified-overlay-ui-design.md)
+- [Overlay Frosted Material and Radius Unification](2026-08-09-overlay-frosted-material-and-radius-unification-design.md)
+- [Overlay Regional Mask Edge Alignment](2026-08-10-overlay-regional-mask-edge-alignment-design.md)
+- [Onboarding and Icons Spec](2026-10-31-onboarding-and-icons.md)
+- [Architecture](../../architecture.md)
+- [Project Structure](../../project-structure.md)
+- [Testing Strategy](../../testing-strategy.md)

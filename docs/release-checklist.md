@@ -52,13 +52,13 @@ Run `npm run dev` and walk through every item in this list. Capture broken behav
 as a follow-up issue rather than patching during release prep.
 
 - [ ] Add a 1k+ file root via the sidebar input or the folder picker.
-- [ ] Scan completes; the Task Center shows succeeded scan and thumbnail tasks.
+- [ ] Scan completes; the Unified Notification Center shows succeeded scan and thumbnail tasks.
 - [ ] Browse the folder tree and the media grid; switching folders re-scopes the grid.
 - [ ] During an active scan, the current folder keeps disclosing usable rows; the clicked tile's first clear happens before the visible scope's first clear, and the visible scope's first clear happens before the ahead scope's first clear. Unopened background folders stay deferred until the explicit background request happens later.
 - [ ] Preview switching is responsive — left/right neighbors prefetch.
-- [ ] Rename / Move / Recycle work from the context menu; recent ops drawer updates.
+- [ ] Rename / Move / Recycle work from the context menu; Unified Notification Center history updates.
 - [ ] Tag / rate / favorite a file; search composes filters; chips clear filters.
-- [ ] Cancel a running scan from Task Center; retry it; final state is succeeded.
+- [ ] Cancel a running scan from the Unified Notification Center; retry it; final state is succeeded.
 - [ ] Disable / re-enable a registered plugin; the badge reflects state.
 - [ ] For each explicitly included provider, verify its declared shared setup
       fields, help links, authentication modes, waiting/cancel states, account

@@ -80,6 +80,7 @@ The current plan is component-based. We are not forking an existing image-manage
 
 19. [Unified Overlay UI Design](superpowers/specs/2026-07-27-unified-overlay-ui-design.md)
    - Shared overlay, dialog, context-menu, notification, and appearance rules.
+   - Follow-up material & regional-blur containment specs: [Overlay Frosted Material & Radius Unification](superpowers/specs/2026-08-09-overlay-frosted-material-and-radius-unification-design.md) and [Overlay Regional Mask Edge Alignment](superpowers/specs/2026-08-10-overlay-regional-mask-edge-alignment-design.md).
 
 - [All-file Library Presentation](superpowers/specs/2026-09-24-all-file-library-presentation.md)
   - Ordinary-file browsing, static format fallback, decoder plugins and bounded video hover playback.
@@ -133,22 +134,15 @@ new repository split or close outstanding restore/performance verification.
 Phase 10 (Release Hardening) is complete: the master plan in
 [`superpowers/plans/2026-05-16-mangoo-complete-product-plan.md`](superpowers/plans/2026-05-16-mangoo-complete-product-plan.md)
 has all ten tasks ticked, and the manual smoke-test list lives in
-[`release-checklist.md`](release-checklist.md). Phases 1–10 ship the full product loop —
-add a root, browse, preview, organize, file-ops, watcher, plugins, Web/Docker reuse, and a
-demoable frameless desktop build.
+[`release-checklist.md`](release-checklist.md). Subsequent iterations shipped the
+single Host Core multi-library architecture, Unified Notification Center,
+regional SVG blur overlays, menu glass material & global tooltip system,
+reading-mode & canvas-backed video preview pipeline, bundled Host plugins
+(`image-viewer`, `todo-notes`, `notebook`, `infinite-desktop`, `manga-translator`),
+and scheduled rolling database backups.
 
-A real-GUI test against a 31-image photo directory on 2026-05-17 surfaced and fixed three
-integration bugs that the unit tests missed: the preload script needed to be CommonJS, the
-thumbnail freshness check assumed metadata that `/api/media` does not include, and the
-grid only rendered placeholder text instead of `<img>` elements. The Core API now exposes
-`/media/{fileId}/thumbnail/blob` and the React grid + preview render real WebP bytes.
-See [`release-checklist.md` §2.1](release-checklist.md) for the automated CDP-driven
-smoke test that catches these issues end-to-end.
-
-The approved UI direction is layered acrylic frosted glass with a shared desktop app shell. The
-foundation track lives in `docs/superpowers/plans/2026-05-16-mangoo-ui-foundation.md`. The
-full-product execution order lives in
-`docs/superpowers/plans/2026-05-16-mangoo-complete-product-plan.md`.
+The approved UI direction is layered acrylic frosted glass with a shared desktop app shell,
+documented in [UI Layered Acrylic Frosted Glass Design](superpowers/specs/2026-05-16-mangoo-ui-liquid-glass-design.md).
 
 Completed Phase 0 gates:
 

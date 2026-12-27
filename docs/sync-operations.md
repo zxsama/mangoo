@@ -65,12 +65,10 @@ Promote one stage at a time:
 
 1. Deploy schema with synchronization dormant.
 2. Enable local shadow capture and compare event/frontier counts after reopen.
-3. Enable the bundled fake Provider and perform a fresh-root restore.
-4. Explicitly include and enable the selected production Provider for one device,
-   then compare vector, projection and content hashes.
-5. Restore a fresh second device and wait for catalog-ready plus complete media.
-6. Enable writes on both devices and verify deterministic conflict convergence.
-7. Enable multiple Libraries only after fairness and browse/search/thumbnail gates pass.
+3. Enable the bundled Syncthing Provider (or selected production Provider) for one device and perform a fresh-root restore, then compare vector, projection and content hashes.
+4. Restore a fresh second device and wait for catalog-ready plus complete media.
+5. Enable writes on both devices and verify deterministic conflict convergence.
+6. Enable multiple Libraries only after fairness and browse/search/thumbnail gates pass.
 
 Every stage requires a fresh-root restore. Stop promotion on a digest mismatch,
 repeating retry loop, unexplained conflict, performance regression or missing

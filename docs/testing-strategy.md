@@ -64,4 +64,4 @@ Before sharing results, review screenshots and reports for private media or file
 
 `npm run check:sync-release` verifies an archived clean commit and runs `npm test` inside it. It also runs the Host fault matrix, renderer, native Windows evidence where applicable, large transfers and Docker/Linux checks. See the [release checklist](release-checklist.md) and [sync runbook](sync-operations.md).
 
-Mangoo owns the generic runtime and 16 Host fault cases using the fake Provider. Vendor-specific process tests, four vendor fault groups, artifact, benchmark and live release evidence belong to [Mangoo_OneDriveSync](../../Mangoo_OneDriveSync/README.md). See the [extraction note](onedrive-extraction.md) for the live-account requirements.
+Mangoo owns the generic runtime and 16 Host fault cases (using the bundled Syncthing Provider and test harnesses). Vendor-specific process tests, four vendor fault groups, artifact, benchmark and live release evidence belong to [Mangoo_OneDriveSync](../../Mangoo_OneDriveSync/README.md). See the [extraction note](onedrive-extraction.md) for the live-account requirements.

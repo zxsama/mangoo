@@ -4,7 +4,7 @@
 
 Windows-first local media browser and manager for existing folders.
 
-Current phase: Phase 1 skeleton. The repository is contract-first so the Electron desktop shell, reusable React UI, Rust Core, SQLite schema, plugin protocol, and tests stay aligned.
+The repository is contract-first so the Electron desktop shell, reusable React UI, Rust Core, SQLite schema, plugin protocol, and tests stay aligned.
 
 Mangoo uses the `@mangoo/*` packages, `MANGOO_*` configuration and its own storage identity. Desktop launchers keep Host state in `.data/mangoo/host`; new Libraries default to `Documents/Mangoo/Libraries/<name>/`, with separate `Database` and `Files` directories. Existing profiles and Libraries from the previous product identity are not migrated.
 
@@ -34,9 +34,8 @@ Both Windows launchers require Node.js, npm, and the Rust MSVC toolchain with Vi
 
 ## Optional process plugins
 
-Mangoo ships a [shared-folder Provider for Syncthing](docs/sync-operations.md#syncthing-文件夹同步)
-and a fake Provider for development and conformance. Syncthing runs separately
-on each device. OneDrive Sync is maintained in the independent
+Mangoo ships a [shared-folder Provider for Syncthing](docs/sync-operations.md#syncthing-文件夹同步).
+Syncthing runs separately on each device. OneDrive Sync is maintained in the independent
 [`Mangoo_OneDriveSync` repository](../Mangoo_OneDriveSync/README.md).
 
 To include an independently built plugin in a packaged Windows launch, select

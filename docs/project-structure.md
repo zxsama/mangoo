@@ -2,8 +2,7 @@
 
 ## External Provider ownership
 
-The bundled Providers include the local Syncthing folder adapter and the fake
-conformance process. The shared [plugin panel](plugin-panels.md) supports the
+The bundled Providers include the local Syncthing folder adapter. The shared [plugin panel](plugin-panels.md) supports the
 declared folder permission and leaves device pairing to Syncthing. OneDrive source,
 manifest template, emulator and release checks live in the independent
 [`Mangoo_OneDriveSync` repository](../../Mangoo_OneDriveSync/README.md).
@@ -22,7 +21,7 @@ apps/
   desktop/          Electron shell and Windows desktop adapter.
     tests/          Shell, process and bridge tests.
   web/              React UI reused by desktop and future Web/Docker.
-    src/design/overlays/ Shared overlay geometry, stack, focus, material, menu, dialog, and field primitives.
+    src/design/overlays/ Shared overlay geometry, stack, focus, regional blur, global tooltip, material, menu, dialog, and field primitives.
     tests/
       unit/         Fast logic and source-boundary tests.
       integration/  Serial renderer, server and process tests.
@@ -36,7 +35,6 @@ crates/
     tests/           Cross-process Core integration and fault tests.
   provider-wire/    Framing, stream credit and digest checks shared by process providers.
   syncthing-provider/    Local immutable store and private arrival index for Syncthing.
-  fake-provider/    Scriptable framed-process sync Provider used by conformance and benchmarks.
 packages/
   core-client/      Generated-package boundary for the TypeScript Core API client.
   notification-contract/ Shared type-only Desktop/Web notification IPC contract.
@@ -63,11 +61,11 @@ tools/
 - `apps/desktop` owns only desktop concerns: window lifecycle, native dialogs, session token handoff, starting/stopping Core, and desktop-only adapters.
 - `apps/web` owns presentation and interaction only. It does not read or mutate the filesystem directly.
 - `contracts` owns cross-process boundaries. API paths, DTO names, plugin manifest fields, and permissions start here before implementation.
-- `crates/core` composes API, database, queues, tasks, and service lifecycle. During Phase 1, `api`, `db`, `roots`, `scan`, `thumbnails`, `fsops`, and `plugins` live as modules inside this crate.
+- `crates/core` composes API, database, queues, tasks, and service lifecycle. `api`, `db` (including `backup.rs` rolling backups and `sort_key.rs` natural/manual sorting), `decode` (including `image_transform.rs`), `roots`, `scan`, `thumbnails`, `fsops`, `plugins`, `sync`, `manga_translator`, and `watch` live as modules inside this crate.
 - `crates/core/src/plugins/runtime` owns verified plugin process launch, framed RPC/binary streams, provider adaptation, and supervision. `crates/core/tests` exercises real child-process and process-tree faults rather than replacing those boundaries with mocks.
 - `bundled-plugins/com.mangoo.syncthing` declares the folder permission and setup fields. The process in `crates/syncthing-provider` stores transfer objects under the chosen folder and keeps its disposable index and uploads in local plugin state.
-- `crates/fake-provider` implements the portable child-process conformance target. `bundled-plugins` supplies its manifest template; `tools/build/build-bundled-plugins.mjs` produces the executable bundle and exact build-time trust hash under Cargo's target directory.
 - `bundled-plugins/com.mangoo.notebook/` includes the notebook Host plugin manifest and editor.
+- `bundled-plugins/com.mangoo.manga-translator/` includes the browsing-only Manga Translator Host plugin manifest, settings panel, manual model download manager, and non-destructive page overlay.
 - `bundled-plugins/com.mangoo.infinite-desktop/` owns the Windows workspace, canvas layout, launcher targets, desktop session bridge and native window helper. Its Windows fixture and isolated Electron acceptance harness exercise real external windows.
 - A notebook Library uses a v3 disk marker, a v2 cloud descriptor, `kind: "notes"`, and an empty content-root list. Media libraries retain the v2 marker and v1 cloud descriptor. Its catalog carries documents and collected attachments through the Library sync protocol. Notebook checkpoints larger than 4 MiB travel as immutable SHA-256-addressed parts and a verified index. When the list of parts fills a page, the checkpoint uses independently fetched index pages. Reassembly validates each part and the complete file on temporary storage. The logical catalog and history still require memory for verification.
 - `tools/build/plugin-artifacts.mjs` validates explicitly selected external artifacts for the current platform. `build-bundled-plugins.mjs --external-plugin <artifact-root>` stages them and updates compiled trust; Core must be rebuilt after this selection. `tools/dev/run-prod.mjs --external-plugin <artifact-root>` carries the selection through the packaged launch in the required build order.
