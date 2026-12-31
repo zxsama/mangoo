@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type RefObject } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { createCoreClient as createTransportClient, type HostPluginProjection, type HostPluginViewDocument } from "@mangoo/core-client";
 import { createCoreClient, getCoreClientConfig } from "../../core/client";
@@ -33,11 +33,14 @@ export function PluginView({ open = true, selection, onClose, onStateChanged, re
   const [error, setError] = useState<string | null>(null);
   const bridgeRef = useRef<ReturnType<typeof createPluginUiBridge> | null>(null);
   const loadCount = useRef(0);
+  const exitId = useId();
+  const dialogId = open ? "plugin-view" : `plugin-view-exit-${exitId}`;
   const title = selection.plugin.contributions?.ui?.views.find((view) => view.id === selection.viewId)?.title ?? selection.plugin.name;
 
   useEffect(() => {
-    const controller = new AbortController();
     setDocument(null); setError(null); loadCount.current = 0;
+    if (!open) return;
+    const controller = new AbortController();
     const client = createTransportClient({ ...getCoreClientConfig(), signal: controller.signal });
     let sessionClient: ReturnType<typeof createTransportClient> | null = null;
     let disposed = false;
@@ -83,12 +86,12 @@ export function PluginView({ open = true, selection, onClose, onStateChanged, re
       window.removeEventListener("message", receive);
       window.document.removeEventListener("mangoo-accent-changed", themeChanged);
     };
-  }, [selection.plugin.pluginId, selection.plugin.selectedVersion, selection.plugin.lifecycleEpoch, selection.plugin.contributions?.ui?.sha256, selection.viewId, selection.libraryUuid, selection.rootId, selection.rootUuid, selection.expectedContextRevision, queryClient]);
+  }, [open, selection.plugin.pluginId, selection.plugin.selectedVersion, selection.plugin.lifecycleEpoch, selection.plugin.contributions?.ui?.sha256, selection.viewId, selection.libraryUuid, selection.rootId, selection.rootUuid, selection.expectedContextRevision, queryClient]);
 
-  return <ModalSurface ariaLabelledBy="plugin-view-title" className="plugin-view-modal" id="plugin-view" initialFocusRef={closeRef} onDismiss={onClose} open={open} restoreFocusRef={restoreFocusRef} role="dialog" rootId="plugin-view">
-    <OverlayDialogHeader title={title} titleId="plugin-view-title" />
+  return <ModalSurface ariaLabelledBy={`${dialogId}-title`} className="plugin-view-modal" id={dialogId} initialFocusRef={closeRef} onDismiss={onClose} open={open} restoreFocusRef={restoreFocusRef} role="dialog" rootId="plugin-view">
+    <OverlayDialogHeader title={title} titleId={`${dialogId}-title`} />
     <OverlayDialogBody className="plugin-view-body">
-      {error ? <OverlayInlineStatus tone="error">{error}</OverlayInlineStatus> : document ? <iframe className="plugin-view-frame" ref={iframe} title={title} tabIndex={0} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={pluginUiDocument(document.document)} onLoad={() => { if (++loadCount.current > 1) { bridgeRef.current?.revoke(); onCloseRef.current(); } }} /> : <p role="status">正在加载插件视图…</p>}
+      {!open ? null : error ? <OverlayInlineStatus tone="error">{error}</OverlayInlineStatus> : document ? <iframe className="plugin-view-frame" ref={iframe} title={title} tabIndex={0} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={pluginUiDocument(document.document)} onLoad={() => { if (++loadCount.current > 1) { bridgeRef.current?.revoke(); onCloseRef.current(); } }} /> : <p role="status">正在加载插件视图…</p>}
     </OverlayDialogBody>
     <OverlayDialogActions><LiquidGlassButton onClick={onClose} ref={closeRef} type="button">关闭</LiquidGlassButton></OverlayDialogActions>
   </ModalSurface>;

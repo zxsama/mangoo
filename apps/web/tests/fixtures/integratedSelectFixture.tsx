@@ -38,6 +38,13 @@ function check(value: unknown, message: string): void { if (!value) throw new Er
 async function pointer(node: HTMLElement, type: "click" | "move" = "click") {
   const rect = node.getBoundingClientRect();
   await input({ type, x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) });
+  if (node instanceof HTMLSelectElement && node.getAttribute("aria-expanded") === "true") {
+    const surface = document.getElementById(node.getAttribute("aria-controls")!);
+    for (let frame = 0; frame < 30 && surface?.dataset.overlayState === "opening"; frame++) {
+      await settle(16);
+    }
+    check(surface?.dataset.overlayState === "open", `Popup for ${node.id} did not finish opening`);
+  }
 }
 function options() { return Array.from(document.querySelectorAll<HTMLElement>('[role="option"]')); }
 function option(text: string) { const node = options().find((node) => node.textContent?.includes(text)); if (!node) throw new Error(`Missing option ${text}`); return node; }

@@ -1259,9 +1259,16 @@ async function runNotificationRootLifecycleScenario() {
     await waitForSelector("#notifications-root");
     await settle(30);
   };
+  const waitForNotificationExit = async () => {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      await settle(10);
+      if (!document.querySelector("#notifications-root")) return;
+    }
+    throw new Error("Notification overlay did not finish its exit transition");
+  };
   const resetNotification = async () => {
     await act(async () => control.api?.closeRoot("notifications"));
-    await settle(20);
+    await waitForNotificationExit();
   };
 
   await openNotificationByMouse();
@@ -1285,7 +1292,7 @@ async function runNotificationRootLifecycleScenario() {
     document.activeElement?.classList.contains("notification-open-center") ?? false;
   if (keyboardOpened) {
     await requestNativeKey("Escape");
-    await settle(20);
+    await waitForNotificationExit();
   }
   const escapeClosed = document.querySelector("#notifications-root") === null;
   const escapeFocus = (document.activeElement as HTMLElement | null)?.dataset
@@ -1294,20 +1301,20 @@ async function runNotificationRootLifecycleScenario() {
 
   await openNotificationByMouse();
   await requestNativePointer("mouse-click", before);
-  await settle(20);
+  await waitForNotificationExit();
   const outsidePointerClosed =
     document.querySelector("#notifications-root") === null;
   await resetNotification();
 
   await openNotificationByMouse();
   await act(async () => window.dispatchEvent(new Event("blur")));
-  await settle(20);
+  await waitForNotificationExit();
   const blurClosed = document.querySelector("#notifications-root") === null;
   await resetNotification();
 
   await openNotificationByMouse();
   await act(async () => control.api?.openRoot("filter"));
-  await settle(20);
+  await waitForNotificationExit();
   const switchClosed = document.querySelector("#notifications-root") === null;
   const activeRootAfterSwitch = control.api?.activeRootId ?? null;
 

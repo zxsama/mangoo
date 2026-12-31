@@ -85,6 +85,7 @@ interface FileOperationOverlayResult {
     typedConfirmationRequired: boolean;
   };
   shortcuts: {
+    inlineRenameKeepsGridFocus: boolean;
     deleteOwnerReplaced: boolean;
     deleteRootOwnedBeforeOpen: boolean;
     renameOwnerReplaced: boolean;
@@ -119,6 +120,7 @@ import {
 import { createRoot, type Root } from "react-dom/client";
 import { OverlayProvider, useOverlayStack } from "/src/design/overlays/index.ts";
 import { ShellOverlayHost } from "/src/app-shell/ShellOverlayHost.tsx";
+import { buildCompactNotificationModel } from "/src/features/notifications/notificationModel.ts";
 import { ContextMenu } from "/src/features/file-ops/ContextMenu.tsx";
 import { MoveDialog } from "/src/features/file-ops/MoveDialog.tsx";
 import { useFileOpsController } from "/src/features/file-ops/useFileOps.ts";
@@ -209,6 +211,7 @@ interface FixtureResult {
     typedConfirmationRequired: boolean;
   };
   shortcuts?: {
+    inlineRenameKeepsGridFocus: boolean;
     deleteOwnerReplaced: boolean;
     deleteRootOwnedBeforeOpen: boolean;
     renameOwnerReplaced: boolean;
@@ -242,6 +245,7 @@ interface OperationControl {
 }
 
 interface ShortcutControl {
+  renameMode: string | null;
   ownerAtOpen: string | null;
   rootAtOpen: string | null;
   staleContextOwnerCleared: boolean;
@@ -533,7 +537,7 @@ function ShortcutScenario({
   action,
   control,
 }: {
-  action: "delete" | "rename";
+  action: "delete" | "rename" | "inline";
   control: ShortcutControl;
 }) {
   const overlays = useOverlayStack();
@@ -556,7 +560,10 @@ function ShortcutScenario({
     move: { busy: false, serverError: null, serverErrorCode: null, target: null },
     openDelete: recordOpen,
     openMove: () => undefined,
-    openRename: recordOpen,
+    openRename: (_target: unknown, options: { mode: string }) => {
+      control.renameMode = options.mode;
+      recordOpen();
+    },
     remove: { busy: false, permanent: false, serverError: null, target: null },
     rename: { busy: false, serverError: null, target: null },
     setDeletePermanent: () => undefined,
@@ -565,6 +572,7 @@ function ShortcutScenario({
     submitRename: async () => undefined,
   };
   const library = {
+    selectedFolderId: null,
     selectedMedia: media,
     selectedMediaId: media.id,
     setSelectedMediaId: () => undefined,
@@ -579,7 +587,7 @@ function ShortcutScenario({
     onPreviewNext: () => undefined,
     onPreviewPrevious: () => undefined,
     onToggleSidebars: () => undefined,
-    previewOpen: false,
+    previewOpen: action === "rename",
   });
 
   control.staleContextOwnerCleared = !contextOpen && fileOperationRestoreFocusRef.current === null;
@@ -613,8 +621,9 @@ function ShortcutScenario({
   );
 }
 
-async function runShortcutAction(action: "delete" | "rename") {
+async function runShortcutAction(action: "delete" | "rename" | "inline") {
   const control: ShortcutControl = {
+    renameMode: null,
     ownerAtOpen: null,
     rootAtOpen: null,
     staleContextOwnerCleared: false,
@@ -633,9 +642,11 @@ async function runShortcutAction(action: "delete" | "rename") {
     throw new Error("Shortcut source is unavailable");
   }
   shortcutSource.focus();
-  await requestNativeKey(action === "rename" ? "F2" : "Delete");
+  await requestNativeKey(action === "delete" ? "Delete" : "F2");
   await settle(30);
   const result = {
+    inlineRenameKeepsGridFocus: control.renameMode === "inline" && control.ownerAtOpen === null &&
+      control.rootAtOpen === null && document.activeElement === shortcutSource,
     ownerReplaced: control.ownerAtOpen === shortcutSource.id,
     rootOwnedBeforeOpen: control.rootAtOpen === "file-operation",
     staleContextOwnerCleared,
@@ -646,14 +657,16 @@ async function runShortcutAction(action: "delete" | "rename") {
 
 async function runShortcutScenario() {
   const rename = await runShortcutAction("rename");
+  const inline = await runShortcutAction("inline");
   const remove = await runShortcutAction("delete");
   return {
+    inlineRenameKeepsGridFocus: inline.inlineRenameKeepsGridFocus,
     deleteOwnerReplaced: remove.ownerReplaced,
     deleteRootOwnedBeforeOpen: remove.rootOwnedBeforeOpen,
     renameOwnerReplaced: rename.ownerReplaced,
     renameRootOwnedBeforeOpen: rename.rootOwnedBeforeOpen,
     staleContextOwnerCleared:
-      rename.staleContextOwnerCleared && remove.staleContextOwnerCleared,
+      rename.staleContextOwnerCleared && inline.staleContextOwnerCleared && remove.staleContextOwnerCleared,
   };
 }
 
@@ -743,7 +756,10 @@ function OperationScenario({ control }: { control: OperationControl }) {
         library={library}
         notificationAnchor={null}
         notificationAutoFocus={false}
-        notificationModel={{}}
+        notificationModel={buildCompactNotificationModel({
+          active: [], thumbnailSummaries: [], latestImportantResults: [], hasRetryableFailure: false,
+          syncHealth: { state: "healthy", libraryId: null, updatedAt: 0, detail: null }
+        })}
         notificationsOpen={false}
         onCloseContextMenu={() => undefined}
         onDismissContextMenu={() => undefined}
@@ -1701,8 +1717,9 @@ describe("mounted file-operation overlays", () => {
     });
   });
 
-  it("opens F2 and Delete through the production shortcut root with fresh focus ownership", () => {
+  it("opens preview F2 and grid Delete through the production shortcut root with fresh focus ownership", () => {
     assert.deepEqual(mountedResult.shortcuts, {
+      inlineRenameKeepsGridFocus: true,
       deleteOwnerReplaced: true,
       deleteRootOwnedBeforeOpen: true,
       renameOwnerReplaced: true,

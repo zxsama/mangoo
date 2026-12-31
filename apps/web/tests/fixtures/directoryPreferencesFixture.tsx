@@ -140,7 +140,10 @@ const delay = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms));
 function check(value: unknown, message: string): asserts value { if (!value) throw new Error(message); }
 async function waitFor(predicate: () => boolean, message: string) { const end = Date.now() + 5000; while (!predicate() && Date.now() < end) await delay(20); check(predicate(), message); }
 async function button(text: string, selector = 'button') {
-  const find = () => [...document.querySelectorAll<HTMLButtonElement>(selector)].find((node) => (node.querySelector('.overlay-menu-item-label')?.textContent ?? node.textContent) === text && !node.disabled && getComputedStyle(node).visibility !== 'hidden');
+  const find = () => [...document.querySelectorAll<HTMLButtonElement>(selector)].find((node) =>
+    (node.querySelector('.filter-menu-category-title')?.textContent ?? node.querySelector('.overlay-menu-item-label')?.textContent ?? node.textContent) === text &&
+    !node.disabled && !node.closest('[data-overlay-state="closing"]') && getComputedStyle(node).visibility !== 'hidden'
+  );
   await waitFor(() => Boolean(find()), `visible enabled button: ${text}`);
   const match = find()!; match.focus(); match.click(); await delay(); return match;
 }
@@ -286,6 +289,7 @@ async function run() {
     const filterStart = requests.length;
     const openFilters = () => document.querySelector<HTMLButtonElement>('.filter-menu-trigger')!.click();
     openFilters();
+    await waitFor(() => !!document.querySelector('.filter-menu-content'), 'filter popup mounted');
     const filters = document.querySelector<HTMLElement>('.filter-menu-content')!;
     check(filters.scrollWidth <= filters.clientWidth + 1, 'filters fit the compact popup');
     await button('文件类型'); await button('视频');
@@ -359,7 +363,7 @@ async function run() {
     check(!rules.has('root:1'), 'ordinary rule leaves root default');
     scenarios.push('actual-ordinary-folder-menu');
     await closeMenus();
-    const tile = '[data-media-id="77"]';
+    const tile = '.media-tile[data-media-id="77"]';
     await waitFor(() => !!document.querySelector(tile), 'book appears');
     await context(tile);
     const click = HTMLInputElement.prototype.click;
