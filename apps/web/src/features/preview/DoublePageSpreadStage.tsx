@@ -18,6 +18,17 @@ import { prefersReducedMotion } from "../../core/motion";
 import { matchCloseOrReturnShortcut, matchShortcut, useShortcutBindings } from "../shortcuts/shortcutBindings";
 import { MediaPreview } from "./MediaPreview";
 import { StageVideoSurface } from "./StageVideoSurface";
+import { cancelActivePreviewEnterAnimation } from "./previewEnterAnimation";
+import {
+  resolveDoubleClickZoomTarget,
+  resolvePostMeasureDoubleClickUpgrade
+} from "./previewDoubleClickZoom";
+import {
+  mediaThumbnailContentSignature,
+  previewPlaceholderDataUrl,
+  readCachedThumbnailObjectUrl,
+  thumbnailObjectUrlCacheKey
+} from "../../core/mediaResources";
 import { prefetchPreviewBitmap } from "./previewBitmapSource";
 import {
   computeDoublePageSpreadLayout,
@@ -41,6 +52,7 @@ import {
 
 type PreviewViewMode = "fit-long-edge" | "actual";
 type FlipExitStyle = "exit-fade" | "exit-fade-fast" | "exit-jump";
+type SpreadSlideDirection = "next" | "prev";
 
 interface SpreadLayerSnapshot {
   key: string;
@@ -55,6 +67,7 @@ interface DualSlotState {
   layers: [SpreadLayerSnapshot | null, SpreadLayerSnapshot | null];
   outgoingPhase: "idle" | "waiting" | "exiting";
   exitStyle: FlipExitStyle | null;
+  slideDirection: SpreadSlideDirection | null;
   transitionId: number;
 }
 
@@ -69,6 +82,8 @@ interface DoublePageSpreadStageProps {
   coverSolo: boolean;
   preservePosition?: boolean;
   renderFilter?: PreviewRenderFilter;
+  videoFullscreen?: boolean;
+  onToggleVideoFullscreen?: (targetMedia?: MediaRecord | null) => void;
   onClosePreview: () => void;
   onFirstFrameReady?: () => void;
   onScrubTo: (index: number) => void;
@@ -163,6 +178,8 @@ export function DoublePageSpreadStage({
   coverSolo,
   preservePosition = true,
   renderFilter = DEFAULT_PREVIEW_RENDER_FILTER,
+  videoFullscreen = false,
+  onToggleVideoFullscreen,
   onClosePreview,
   onFirstFrameReady,
   onScrubTo,
@@ -204,8 +221,15 @@ export function DoublePageSpreadStage({
     layers: [buildSpreadSnapshot(spread, scrubberSource.mediaSlots, readingDirection), null],
     outgoingPhase: "idle",
     exitStyle: null,
+    slideDirection: null,
     transitionId: 0
   }));
+  const pendingDoubleClickZoomRef = useRef<{
+    mediaId: number;
+    clientX: number;
+    clientY: number;
+    needsNaturalUpgrade: boolean;
+  } | null>(null);
 
   const dualSlotsRef = useRef(dualSlots);
   dualSlotsRef.current = dualSlots;
@@ -281,7 +305,8 @@ export function DoublePageSpreadStage({
         ...current,
         layers: nextLayers,
         outgoingPhase: "idle",
-        exitStyle: null
+        exitStyle: null,
+        slideDirection: null
       };
     });
   }, []);
@@ -320,7 +345,8 @@ export function DoublePageSpreadStage({
         ...current,
         layers: nextLayers,
         outgoingPhase: "idle",
-        exitStyle: null
+        exitStyle: null,
+        slideDirection: null
       });
       return;
     }
@@ -351,6 +377,7 @@ export function DoublePageSpreadStage({
         layers: nextLayers,
         outgoingPhase: "idle",
         exitStyle: null,
+        slideDirection: null,
         transitionId: current.transitionId + 1
       });
       return;
@@ -367,6 +394,17 @@ export function DoublePageSpreadStage({
       : scrubberDragging
         ? "exit-fade-fast"
         : "exit-fade";
+    const forward = nextSnapshot.anchorIndex > currentLayer.anchorIndex;
+    const slideDirection: SpreadSlideDirection | null =
+      isClickJump || nextSnapshot.anchorIndex === currentLayer.anchorIndex
+        ? null
+        : readingDirection === "rtl"
+          ? forward
+            ? "prev"
+            : "next"
+          : forward
+            ? "next"
+            : "prev";
 
     if (current.outgoingPhase === "waiting") {
       // Previous flip had not finished loading; keep the solid outgoing sheet
@@ -380,6 +418,7 @@ export function DoublePageSpreadStage({
         layers: nextLayers,
         outgoingPhase: "waiting",
         exitStyle,
+        slideDirection,
         transitionId: nextTransitionId
       });
       return;
@@ -395,6 +434,7 @@ export function DoublePageSpreadStage({
       layers: nextLayers,
       outgoingPhase: "waiting",
       exitStyle,
+      slideDirection,
       transitionId: nextTransitionId
     });
   }, [clearTransitionTimers, readingDirection, scrubberDragging, scrubberSource.mediaSlots, spread]);
@@ -648,6 +688,11 @@ export function DoublePageSpreadStage({
     previousSpreadAnchorIndexRef.current = spread.anchorIndex;
 
     if (spreadChanged && !preservePositionRef.current) {
+      if (transformAnimFrameRef.current) {
+        window.cancelAnimationFrame(transformAnimFrameRef.current);
+        transformAnimFrameRef.current = 0;
+      }
+      pendingDoubleClickZoomRef.current = null;
       preservedAnchorRef.current = null;
       viewModeRef.current = "fit-long-edge";
       applyTransformDom({ x: 0, y: 0 }, 1);
@@ -854,14 +899,46 @@ export function DoublePageSpreadStage({
 
   const toggleActualSizeAt = useCallback(
     (clientX: number, clientY: number) => {
-      if (viewModeRef.current === "actual") {
+      cancelActivePreviewEnterAnimation();
+      stopTransformAnimation();
+      if (dualSlotsRef.current.outgoingPhase === "waiting") {
+        beginOutgoingExit(dualSlotsRef.current.transitionId);
+      }
+      const fitScale = Math.max(0.05, effectiveFitScaleRef.current);
+      const measured = measuredSizes.get(selectedMedia.id);
+      const naturalWidth = measured?.naturalWidth ?? selectedMedia.width ?? null;
+      const naturalHeight = measured?.naturalHeight ?? selectedMedia.height ?? null;
+      const target = resolveDoubleClickZoomTarget({
+        currentMode: viewModeRef.current,
+        currentScale: fitScale * zoomRef.current,
+        fitScale,
+        naturalWidth,
+        naturalHeight
+      });
+      if (target.mode === "fit-long-edge") {
+        pendingDoubleClickZoomRef.current = null;
         animateTransformTo({ x: 0, y: 0 }, 1, "fit-long-edge");
         return;
       }
-      const targetZoom = 1 / Math.max(0.05, effectiveFitScaleRef.current);
+      pendingDoubleClickZoomRef.current = {
+        mediaId: selectedMedia.id,
+        clientX,
+        clientY,
+        needsNaturalUpgrade: target.needsNaturalUpgrade
+      };
+      const targetZoom = target.scale / fitScale;
       zoomAtPoint(clientX, clientY, targetZoom, "actual", true, true);
     },
-    [animateTransformTo, zoomAtPoint]
+    [
+      animateTransformTo,
+      beginOutgoingExit,
+      measuredSizes,
+      selectedMedia.height,
+      selectedMedia.id,
+      selectedMedia.width,
+      stopTransformAnimation,
+      zoomAtPoint
+    ]
   );
 
   const toggleActualSizeAtCenter = useCallback(() => {
@@ -1013,28 +1090,32 @@ export function DoublePageSpreadStage({
       lastY: event.clientY,
       moved: false
     };
-    setDragging(true);
   }, [stopTransformAnimation]);
 
   const handlePointerMove = useCallback(
     (event: PointerEvent<HTMLDivElement>) => {
       const drag = dragRef.current;
       if (!drag || drag.pointerId !== event.pointerId) return;
+      if (!drag.moved) {
+        if (pointerDistance(drag.startX, drag.startY, event.clientX, event.clientY) < 4) {
+          return;
+        }
+        drag.moved = true;
+        drag.lastX = event.clientX;
+        drag.lastY = event.clientY;
+        setDragging(true);
+        return;
+      }
       const dx = event.clientX - drag.lastX;
       const dy = event.clientY - drag.lastY;
       drag.lastX = event.clientX;
       drag.lastY = event.clientY;
-      if (!drag.moved && pointerDistance(drag.startX, drag.startY, event.clientX, event.clientY) > 5) {
-        drag.moved = true;
-      }
-      if (drag.moved) {
-        const nextPan = { x: panRef.current.x + dx, y: panRef.current.y + dy };
-        applyTransformDom(nextPan, zoomRef.current);
-        if (viewModeRef.current === "actual" || Math.hypot(nextPan.x, nextPan.y) > 1.5) {
-          captureCurrentSpreadAnchor(nextPan, zoomRef.current);
-        } else {
-          preservedAnchorRef.current = null;
-        }
+      const nextPan = { x: panRef.current.x + dx, y: panRef.current.y + dy };
+      applyTransformDom(nextPan, zoomRef.current);
+      if (viewModeRef.current === "actual" || Math.hypot(nextPan.x, nextPan.y) > 1.5) {
+        captureCurrentSpreadAnchor(nextPan, zoomRef.current);
+      } else {
+        preservedAnchorRef.current = null;
       }
     },
     [applyTransformDom, captureCurrentSpreadAnchor]
@@ -1124,8 +1205,19 @@ export function DoublePageSpreadStage({
         next.set(mediaId, size);
         return next;
       });
+      const pending = pendingDoubleClickZoomRef.current;
+      if (pending && pending.mediaId === mediaId && pending.needsNaturalUpgrade && viewModeRef.current === "actual") {
+        pendingDoubleClickZoomRef.current = null;
+        const fitScale = Math.max(0.05, effectiveFitScaleRef.current);
+        const upgraded = resolvePostMeasureDoubleClickUpgrade({
+          fitScale,
+          naturalWidth: size.naturalWidth,
+          naturalHeight: size.naturalHeight
+        });
+        zoomAtPoint(pending.clientX, pending.clientY, upgraded.scale / fitScale, "actual", true, true);
+      }
     },
-    [onMeasuredMediaDimensions]
+    [onMeasuredMediaDimensions, zoomAtPoint]
   );
 
   const handlePageContextMenu = useCallback(
@@ -1199,6 +1291,11 @@ export function DoublePageSpreadStage({
             isCurrent &&
             dualSlots.outgoingPhase === "exiting" &&
             dualSlots.exitStyle === "exit-jump";
+          const isEnteringSlide =
+            isCurrent &&
+            dualSlots.outgoingPhase === "exiting" &&
+            dualSlots.exitStyle !== "exit-jump" &&
+            dualSlots.slideDirection !== null;
           const isOutgoingWaiting = !isCurrent && dualSlots.outgoingPhase === "waiting";
           const isOutgoingExiting = !isCurrent && dualSlots.outgoingPhase === "exiting";
           const layerClassName = isOutgoingExiting
@@ -1209,7 +1306,9 @@ export function DoublePageSpreadStage({
                 ? "double-page-layer double-page-layer--incoming"
                 : isEnteringJump
                   ? "double-page-layer double-page-layer--enter-jump"
-                  : "double-page-layer double-page-layer--active";
+                  : isEnteringSlide
+                    ? "double-page-layer double-page-layer--enter-slide"
+                    : "double-page-layer double-page-layer--active";
 
           return (
             <div
@@ -1217,6 +1316,11 @@ export function DoublePageSpreadStage({
               className={layerClassName}
               data-double-page-role={
                 isCurrent ? (isWaitingIncoming ? "incoming" : "active") : "outgoing"
+              }
+              data-slide-dir={
+                (isOutgoingExiting || isEnteringSlide) && dualSlots.slideDirection
+                  ? dualSlots.slideDirection
+                  : undefined
               }
               key={slotId}
               onAnimationEnd={
@@ -1231,6 +1335,7 @@ export function DoublePageSpreadStage({
             >
               <DoublePageSpreadLayer
                 active={isCurrent}
+                fullscreen={videoFullscreen}
                 layer={layer}
                 liveMediaSlots={isCurrent ? scrubberSource.mediaSlots : undefined}
                 measuredSizes={measuredSizes}
@@ -1246,9 +1351,11 @@ export function DoublePageSpreadStage({
                       ? handleInitialPageReady
                       : undefined
                 }
+                onToggleVideoFullscreen={onToggleVideoFullscreen}
                 playbackActive={isCurrent && !isWaitingIncoming}
                 renderFilter={renderFilter}
                 renderPageOverlay={renderPageOverlay}
+                selectedMediaId={selectedMedia.id}
                 stageHeight={stageSize.height}
                 stageWidth={stageSize.width}
                 thumbnailsByMediaId={scrubberSource.thumbnailStatesByMediaId}
@@ -1267,7 +1374,9 @@ export function DoublePageSpreadStage({
 function DoublePageSpreadLayer({
   layer,
   active,
+  fullscreen,
   playbackActive,
+  selectedMediaId,
   viewportRef,
   liveMediaSlots,
   measuredSizes,
@@ -1280,11 +1389,14 @@ function DoublePageSpreadLayer({
   onMeasurePage,
   onPageContextMenu,
   onPageReady,
+  onToggleVideoFullscreen,
   renderPageOverlay
 }: {
   layer: SpreadLayerSnapshot;
   active: boolean;
+  fullscreen: boolean;
   playbackActive: boolean;
+  selectedMediaId: number;
   viewportRef: RefObject<HTMLDivElement | null>;
   liveMediaSlots?: ReadonlyMap<number, MediaRecord>;
   measuredSizes: ReadonlyMap<number, { naturalWidth: number; naturalHeight: number }>;
@@ -1297,6 +1409,7 @@ function DoublePageSpreadLayer({
   onMeasurePage: (mediaId: number, size: { naturalWidth: number; naturalHeight: number }) => void;
   onPageContextMenu: (media: MediaRecord, event: MouseEvent<HTMLElement>) => void;
   onPageReady?: (slotIndex: number) => void;
+  onToggleVideoFullscreen?: (targetMedia?: MediaRecord | null) => void;
   renderPageOverlay?: (media: MediaRecord) => ReactNode;
 }) {
   const resolvedPages = useMemo(() => {
@@ -1335,6 +1448,11 @@ function DoublePageSpreadLayer({
         if (!box) return null;
         const pageDisplayScale = box.fitScale * zoom;
         const pageKey = `${layer.key}:${page.slotIndex}:${page.media?.id ?? "slot"}`;
+        const videoItemsInSpread = resolvedPages.items.filter((item) => item.media?.kind === "video");
+        const isAudioFocused =
+          active &&
+          page.media?.kind === "video" &&
+          (videoItemsInSpread.length <= 1 || page.media.id === selectedMediaId);
         return (
           <div
             className="double-page-slot"
@@ -1354,17 +1472,40 @@ function DoublePageSpreadLayer({
               page.media.kind === "video" ? (
                 <StageVideoSurface
                   active={active}
+                  audioFocused={isAudioFocused}
                   classPrefix="double-page"
+                  fullscreen={fullscreen}
                   media={page.media}
                   onFailed={onPageReady ? () => onPageReady(page.slotIndex) : undefined}
                   onFirstPaint={onPageReady ? () => onPageReady(page.slotIndex) : undefined}
                   onMeasure={(size) => onMeasurePage(page.media!.id, size)}
+                  onToggleFullscreen={onToggleVideoFullscreen}
                   playbackActive={playbackActive}
                   showControls={active}
                   viewportRef={viewportRef}
                 />
               ) : (
                 <>
+                  {(() => {
+                    const slotThumb = thumbnailsByMediaId[page.media.id];
+                    const slotThumbUrl =
+                      readCachedThumbnailObjectUrl(
+                        thumbnailObjectUrlCacheKey(
+                          page.media.id,
+                          mediaThumbnailContentSignature(page.media),
+                          slotThumb?.state === "ready" ? slotThumb.updatedAt : null
+                        )
+                      ) ?? previewPlaceholderDataUrl(page.media);
+                    return slotThumbUrl ? (
+                      <img
+                        alt=""
+                        aria-hidden="true"
+                        className="double-page-slot-underlay"
+                        draggable={false}
+                        src={slotThumbUrl}
+                      />
+                    ) : null;
+                  })()}
                   <div
                     className="double-page-scale-layer"
                     style={{

@@ -51,6 +51,13 @@ const MAX_PREVIEW_FIT_SCALE = 8;
 const MAX_ENTER_SNAPSHOT_EDGE_PX = 720;
 const LIVE_TARGET_MAX_POLL_FRAMES = 4;
 const LIVE_READY_MAX_EXTRA_WAIT_MS = 1200;
+let activeEnterCleanup: (() => void) | null = null;
+
+export function cancelActivePreviewEnterAnimation(): void {
+  const cleanup = activeEnterCleanup;
+  activeEnterCleanup = null;
+  cleanup?.();
+}
 
 /**
  * Matches CentralPreviewStage's exact `fitScaleForDimensions` math (`paddingPx = 0`,
@@ -428,7 +435,13 @@ export function startPreviewEnterExpandAnimation(
       delete tileElement.dataset.previewLaunching;
     }
     ghost.remove();
+    if (activeEnterCleanup === cleanup) {
+      activeEnterCleanup = null;
+    }
   };
+
+  cancelActivePreviewEnterAnimation();
+  activeEnterCleanup = cleanup;
 
   if (typeof ghost.animate !== "function") {
     cleanup();

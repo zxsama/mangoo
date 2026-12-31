@@ -75,7 +75,7 @@ export const DEFAULT_PREVIEW_PREFERENCES: PreviewPreferences = {
   previewChannel: DEFAULT_PREVIEW_CHANNEL,
   previewScrubberEnabled: true,
   previewScrubberPinned: false,
-  previewPreservePosition: true,
+  previewPreservePosition: false,
   previewReadingMode: DEFAULT_PREVIEW_READING_MODE,
   previewDoublePageDirection: DEFAULT_DOUBLE_PAGE_DIRECTION,
   previewDoublePageCoverSolo: DEFAULT_DOUBLE_PAGE_COVER_SOLO

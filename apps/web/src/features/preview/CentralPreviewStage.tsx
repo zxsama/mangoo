@@ -41,6 +41,8 @@ import {
   EMPTY_VIDEO_PLAYBACK_SNAPSHOT,
   isAutoplayPolicyError,
   normalizeVolume,
+  readPreferredVideoAudio,
+  writePreferredVideoAudio,
   type VideoPlaybackSnapshot
 } from "./videoPlayback";
 import { writeSessionVideoPosition } from "./videoSessionPosition";
@@ -71,6 +73,17 @@ import {
   resolvePreviewViewTransform,
   type PreviewViewAnchor
 } from "./previewViewAnchor";
+import { cancelActivePreviewEnterAnimation } from "./previewEnterAnimation";
+import {
+  resolveDoubleClickZoomTarget,
+  resolvePostMeasureDoubleClickUpgrade
+} from "./previewDoubleClickZoom";
+import {
+  captureModeTransitionHero,
+  startModeTransitionFlip,
+  type ActiveModeTransitionController,
+  type ModeTransitionHeroSnapshot
+} from "./previewModeTransition";
 
 const DocumentPreview = lazy(() => import("./DocumentPreview"));
 
@@ -111,6 +124,9 @@ interface CentralPreviewStageProps {
   preservePosition?: boolean;
   imageTransform?: PreviewImageTransform;
   suppressTransformAnimation?: boolean;
+  videoFullscreen?: boolean;
+  onToggleVideoFullscreen?: (targetMedia?: MediaRecord | null) => void;
+  onExitVideoFullscreen?: () => void;
   onMediaFrameReady?: (mediaId: number, contentVersion: string | null) => void;
   onMediaContextMenu?: (event: {
     item: MediaRecord;
@@ -168,9 +184,12 @@ export function CentralPreviewStage({
   readingMode = DEFAULT_PREVIEW_READING_MODE,
   doublePageDirection = DEFAULT_DOUBLE_PAGE_DIRECTION,
   doublePageCoverSolo = DEFAULT_DOUBLE_PAGE_COVER_SOLO,
-  preservePosition = true,
+  preservePosition = false,
   imageTransform = IDENTITY_PREVIEW_IMAGE_TRANSFORM,
   suppressTransformAnimation = false,
+  videoFullscreen = false,
+  onToggleVideoFullscreen,
+  onExitVideoFullscreen,
   onMediaFrameReady,
   onMediaContextMenu,
   renderPageOverlay
@@ -179,13 +198,32 @@ export function CentralPreviewStage({
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const stageContainerRectRef = useRef<DOMRect | null>(null);
   const transformRef = useRef<HTMLDivElement | null>(null);
+  const motionWrapperRef = useRef<HTMLDivElement | null>(null);
   const outgoingCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const outgoingAnimRef = useRef<Animation | null>(null);
   const incomingAnimRef = useRef<Animation | null>(null);
   const modeTransitionCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const modeTransitionAnimRef = useRef<Animation | null>(null);
+  const activeModeTransitionRef = useRef<ActiveModeTransitionController | null>(null);
   const previousReadingModeRef = useRef<PreviewReadingMode>(readingMode);
   const pendingModeSnapshotRef = useRef<HTMLCanvasElement | null>(null);
+  const pendingModeHeroSnapshotRef = useRef<ModeTransitionHeroSnapshot | null>(null);
+  const previousScrubberIndexRef = useRef<number>(scrubberCurrent);
+  const navDirectionRef = useRef<-1 | 0 | 1>(0);
+  if (previousScrubberIndexRef.current !== scrubberCurrent) {
+    if (previousScrubberIndexRef.current > 0 && scrubberCurrent > 0) {
+      navDirectionRef.current = scrubberCurrent > previousScrubberIndexRef.current ? 1 : -1;
+    } else {
+      navDirectionRef.current = 0;
+    }
+    previousScrubberIndexRef.current = scrubberCurrent;
+  }
+  const pendingDoubleClickZoomRef = useRef<{
+    mediaId: number;
+    clientX: number;
+    clientY: number;
+    needsNaturalUpgrade: boolean;
+  } | null>(null);
   const scrubberDraggingRef = useRef(scrubberDragging);
   scrubberDraggingRef.current = scrubberDragging;
   const scrubberCurrentRef = useRef(scrubberCurrent);
@@ -226,14 +264,20 @@ export function CentralPreviewStage({
   // single/manga/double-page cross-dissolves smoothly with zero blank frames.
   if (
     previousReadingModeRef.current !== readingMode &&
-    pendingModeSnapshotRef.current === null &&
+    pendingModeHeroSnapshotRef.current === null &&
     stageContainerRef.current !== null
   ) {
     saveActiveStageVideoPositions(stageContainerRef.current);
-    pendingModeSnapshotRef.current = captureStageModeSnapshot(
+    const backdrop = captureStageModeSnapshot(
       stageContainerRef.current,
       previousReadingModeRef.current === "single" ? orientationRef.current : undefined,
       previousReadingModeRef.current === "single" ? scaleRef.current : undefined
+    );
+    pendingModeSnapshotRef.current = backdrop;
+    pendingModeHeroSnapshotRef.current = captureModeTransitionHero(
+      stageContainerRef.current,
+      selectedMedia.id,
+      backdrop
     );
   }
   const lastReportedViewStateRef = useRef<{ mode: PreviewViewMode; scaleLabel: string; time: number }>({
@@ -277,7 +321,14 @@ export function CentralPreviewStage({
       setPointerNearBottom(false);
     }, SCRUBBER_HIDE_DELAY_MS);
   }
-  const dragRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+    moved: boolean;
+  } | null>(null);
   const videoPressRef = useRef<VideoPress | null>(null);
   const autoplayAttemptRef = useRef<{ element: HTMLVideoElement; mediaId: number } | null>(null);
   const wheelZoomAxisRef = useRef(
@@ -318,6 +369,8 @@ export function CentralPreviewStage({
   const [videoPlayback, setVideoPlayback] = useState<VideoPlaybackSnapshot>({
     ...EMPTY_VIDEO_PLAYBACK_SNAPSHOT
   });
+  const [fullscreenControlsHidden, setFullscreenControlsHidden] = useState(false);
+  const fullscreenIdleTimerRef = useRef<number | null>(null);
   const [measuredNaturalSize, setMeasuredNaturalSize] = useState<{
     mediaId: number;
     naturalHeight: number;
@@ -1035,16 +1088,43 @@ export function CentralPreviewStage({
     }
     autoplayAttemptRef.current = { element: videoElement, mediaId: selectedMedia.id };
     let cancelled = false;
-    void attemptVideoAutoplay(videoElement).then((result) => {
+    let detachUnlock: (() => void) | null = null;
+    const preferredAudio = readPreferredVideoAudio();
+    void attemptVideoAutoplay(videoElement, {
+      preferredMuted: preferredAudio.muted,
+      preferredVolume: preferredAudio.volume
+    }).then((result) => {
       if (cancelled || autoplayAttemptRef.current?.element !== videoElement) return;
       syncVideoPlayback(videoElement);
       setVideoPlayback((current) => ({
         ...current,
         autoplayBlocked: result === "blocked"
       }));
+      if (result === "playing-muted" && !preferredAudio.muted) {
+        const unlockOnGesture = () => {
+          detachUnlock?.();
+          detachUnlock = null;
+          if (cancelled || !videoElement.isConnected) return;
+          const latestPreferred = readPreferredVideoAudio();
+          if (latestPreferred.muted) return;
+          videoElement.volume = latestPreferred.volume;
+          videoElement.muted = false;
+          if (videoElement.paused && !videoElement.ended) {
+            void videoElement.play().catch(() => undefined);
+          }
+          syncVideoPlayback(videoElement);
+        };
+        window.addEventListener("pointerdown", unlockOnGesture, { capture: true, once: true });
+        window.addEventListener("keydown", unlockOnGesture, { capture: true, once: true });
+        detachUnlock = () => {
+          window.removeEventListener("pointerdown", unlockOnGesture, true);
+          window.removeEventListener("keydown", unlockOnGesture, true);
+        };
+      }
     });
     return () => {
       cancelled = true;
+      detachUnlock?.();
     };
   }, [selectedMedia.id, selectedMedia.kind, syncVideoPlayback, videoElement]);
 
@@ -1054,16 +1134,37 @@ export function CentralPreviewStage({
       videoElement.pause();
       return;
     }
+    const preferredAudio = readPreferredVideoAudio();
+    if (!preferredAudio.muted && videoElement.muted) {
+      videoElement.volume = preferredAudio.volume;
+      videoElement.muted = false;
+    }
     try {
       await videoElement.play();
+      syncVideoPlayback(videoElement);
       setVideoPlayback((current) => ({ ...current, autoplayBlocked: false }));
     } catch (error) {
+      if (isAutoplayPolicyError(error) && !videoElement.muted) {
+        try {
+          videoElement.muted = true;
+          await videoElement.play();
+          syncVideoPlayback(videoElement);
+          setVideoPlayback((current) => ({ ...current, autoplayBlocked: false }));
+          return;
+        } catch (mutedError) {
+          setVideoPlayback((current) => ({
+            ...current,
+            autoplayBlocked: isAutoplayPolicyError(mutedError)
+          }));
+          return;
+        }
+      }
       setVideoPlayback((current) => ({
         ...current,
         autoplayBlocked: isAutoplayPolicyError(error)
       }));
     }
-  }, [videoElement]);
+  }, [syncVideoPlayback, videoElement]);
 
   const handleVideoSeekStart = useCallback(() => {
     isScrubbingVideoRef.current = true;
@@ -1102,7 +1203,13 @@ export function CentralPreviewStage({
 
   const toggleVideoMuted = useCallback(() => {
     if (!videoElement) return;
-    videoElement.muted = !videoElement.muted;
+    const nextMuted = !videoElement.muted;
+    videoElement.muted = nextMuted;
+    if (!nextMuted && videoElement.volume === 0) {
+      const preferred = readPreferredVideoAudio();
+      videoElement.volume = preferred.volume > 0 ? preferred.volume : 1;
+    }
+    writePreferredVideoAudio({ muted: nextMuted, volume: normalizeVolume(videoElement.volume) });
     syncVideoPlayback(videoElement);
   }, [syncVideoPlayback, videoElement]);
 
@@ -1111,6 +1218,7 @@ export function CentralPreviewStage({
     const nextVolume = normalizeVolume(volume);
     videoElement.volume = nextVolume;
     videoElement.muted = nextVolume === 0;
+    writePreferredVideoAudio({ muted: nextVolume === 0, volume: nextVolume > 0 ? nextVolume : readPreferredVideoAudio().volume });
     syncVideoPlayback(videoElement);
   }, [syncVideoPlayback, videoElement]);
 
@@ -1330,6 +1438,11 @@ export function CentralPreviewStage({
     outgoingAnimRef.current = null;
     incomingAnimRef.current?.cancel();
     incomingAnimRef.current = null;
+    const motionNode = motionWrapperRef.current;
+    if (motionNode) {
+      motionNode.style.opacity = "";
+      motionNode.style.transform = "";
+    }
     const transformNode = transformRef.current;
     if (transformNode) {
       transformNode.style.opacity = "";
@@ -1477,14 +1590,24 @@ export function CentralPreviewStage({
         return;
       }
 
-      // Overlay the outgoing snapshot directly over the already-painted next frame
-      // and run a fast stationary non-linear fade-out (no translation, no flicker).
+      // Directional non-linear positional motion on prev/next switches,
+      // falling back to a stationary non-linear fade when direction is neutral.
       delete outgoing.dataset.transitionLayer;
-      const duration = scrubberDraggingRef.current ? 85 : 115;
+      const dir = navDirectionRef.current;
+      const duration = scrubberDraggingRef.current ? 95 : dir !== 0 ? 200 : 120;
       const easing = "cubic-bezier(0.22, 1, 0.36, 1)";
+      const exitOffsetPx = dir !== 0 ? -dir * 28 : 0;
       outgoing.style.opacity = "1";
       const outAnim = outgoing.animate(
-        [{ opacity: 1 }, { opacity: 0 }],
+        dir !== 0
+          ? [
+              { opacity: 1, transform: "translate3d(0px, 0px, 0) scale(1)" },
+              {
+                opacity: 0,
+                transform: `translate3d(${exitOffsetPx}px, 0px, 0) scale(0.985)`
+              }
+            ]
+          : [{ opacity: 1 }, { opacity: 0 }],
         { duration, easing, fill: "forwards" }
       );
       outgoingAnimRef.current = outAnim;
@@ -1499,13 +1622,62 @@ export function CentralPreviewStage({
           outgoing.getContext("2d")?.clearRect(0, 0, outgoing.width, outgoing.height);
         }
       };
+
+      const motionNode = motionWrapperRef.current;
+      if (dir !== 0 && motionNode && typeof motionNode.animate === "function") {
+        const enterOffsetPx = dir * 24;
+        const inDuration = scrubberDraggingRef.current ? 95 : 220;
+        const inAnim = motionNode.animate(
+          [
+            {
+              opacity: 0.72,
+              transform: `translate3d(${enterOffsetPx}px, 0px, 0)`
+            },
+            {
+              opacity: 1,
+              transform: "translate3d(0px, 0px, 0)"
+            }
+          ],
+          { duration: inDuration, easing, fill: "forwards" }
+        );
+        incomingAnimRef.current = inAnim;
+        inAnim.onfinish = () => {
+          if (incomingAnimRef.current !== inAnim) return;
+          incomingAnimRef.current = null;
+          inAnim.cancel();
+          motionNode.style.opacity = "";
+          motionNode.style.transform = "";
+        };
+      }
     },
     []
   );
 
   useEffect(() => () => clearFrameTransition(), [clearFrameTransition]);
 
+  const cancelActiveModeTransition = useCallback(() => {
+    activeModeTransitionRef.current?.cancel();
+    activeModeTransitionRef.current = null;
+    modeTransitionWaitingRef.current = false;
+    if (modeTransitionFallbackTimerRef.current !== null) {
+      window.clearTimeout(modeTransitionFallbackTimerRef.current);
+      modeTransitionFallbackTimerRef.current = null;
+    }
+    modeTransitionAnimRef.current?.cancel();
+    modeTransitionAnimRef.current = null;
+    const overlay = modeTransitionCanvasRef.current;
+    if (overlay) {
+      overlay.style.opacity = "0";
+      if (overlay.width > 0 && overlay.height > 0) {
+        overlay.getContext("2d")?.clearRect(0, 0, overlay.width, overlay.height);
+      }
+    }
+  }, []);
+
   const triggerModeTransitionFadeOut = useCallback(() => {
+    if (activeModeTransitionRef.current) {
+      activeModeTransitionRef.current.notifyReady();
+    }
     if (!modeTransitionWaitingRef.current) return;
     modeTransitionWaitingRef.current = false;
     if (modeTransitionFallbackTimerRef.current !== null) {
@@ -1554,9 +1726,15 @@ export function CentralPreviewStage({
     previewFailedRef.current = failed;
     if (failed) {
       clearFrameTransition();
+      pendingDoubleClickZoomRef.current = null;
     }
+    const hasPendingZoom =
+      !failed && pendingDoubleClickZoomRef.current?.mediaId === selectedMedia.id;
     const mediaCommittedChanged = committedMediaIdRef.current !== selectedMedia.id;
-    if (failed || fittedMediaIdRef.current !== selectedMedia.id || mediaCommittedChanged) {
+    if (
+      !hasPendingZoom &&
+      (failed || fittedMediaIdRef.current !== selectedMedia.id || mediaCommittedChanged)
+    ) {
       fittedMediaIdRef.current = selectedMedia.id;
       committedMediaIdRef.current = selectedMedia.id;
       const targetOrientation = failed
@@ -1565,8 +1743,9 @@ export function CentralPreviewStage({
       appliedTransformRef.current = failed
         ? IDENTITY_PREVIEW_IMAGE_TRANSFORM
         : imageTransformRef.current;
-      applyTransformDom({ x: 0, y: 0 }, 1, targetOrientation);
-      setScale(1);
+      const initialFitScale = failed ? 1 : (fitLongEdgeScaleForMedia() ?? 1);
+      applyTransformDom({ x: 0, y: 0 }, initialFitScale, targetOrientation);
+      setScale(initialFitScale);
       setPan({ x: 0, y: 0 });
       setRenderedOrientation(targetOrientation);
       if (!preservePositionRef.current) {
@@ -1586,6 +1765,7 @@ export function CentralPreviewStage({
   }, [
     applyTransformDom,
     clearFrameTransition,
+    fitLongEdgeScaleForMedia,
     onMediaFrameReady,
     onPreviewMediaSettled,
     selectedMedia,
@@ -1623,7 +1803,54 @@ export function CentralPreviewStage({
         size.naturalHeight,
         activeTransform.rotation
       );
+      const pendingZoom =
+        pendingDoubleClickZoomRef.current?.mediaId === selectedMedia.id
+          ? pendingDoubleClickZoomRef.current
+          : null;
+      if (pendingZoom) {
+        cancelTransformAnimation();
+        pendingDoubleClickZoomRef.current = null;
+        fittedMediaIdRef.current = selectedMedia.id;
+        const targetOrientation = orientationFromTransform(activeTransform);
+        appliedTransformRef.current = activeTransform;
+        const fitScale =
+          fitScaleForDimensions(stageRef.current, effective.width, effective.height) ?? 1;
+        const upgraded = resolvePostMeasureDoubleClickUpgrade({
+          fitScale,
+          naturalWidth: effective.width,
+          naturalHeight: effective.height
+        });
+        const nextScale = clampScale(
+          upgraded.scale,
+          minInteractiveScaleFor(fitScale, effective.width, effective.height)
+        );
+        const stage = stageRef.current;
+        let nextPan = { x: 0, y: 0 };
+        if (stage) {
+          const rect = stage.getBoundingClientRect();
+          const localX = pendingZoom.clientX - rect.left - rect.width / 2;
+          const localY = pendingZoom.clientY - rect.top - rect.height / 2;
+          const ratio = nextScale / Math.max(0.0001, fitScale);
+          nextPan = clampPanForStage(
+            { x: localX * (1 - ratio), y: localY * (1 - ratio) },
+            effective.width * nextScale,
+            effective.height * nextScale,
+            rect.width,
+            rect.height
+          );
+        }
+        viewModeRef.current = "actual";
+        applyTransformDom(nextPan, nextScale, targetOrientation);
+        setViewMode("actual");
+        setScale(nextScale);
+        setPan(nextPan);
+        setRenderedOrientation(targetOrientation);
+        reportViewState("actual", nextScale, true);
+        setFitSyncTick((value) => value + 1);
+        return;
+      }
       if (shouldResetTransform) {
+        cancelTransformAnimation();
         fittedMediaIdRef.current = selectedMedia.id;
         const targetOrientation = orientationFromTransform(activeTransform);
         appliedTransformRef.current = activeTransform;
@@ -1763,6 +1990,7 @@ export function CentralPreviewStage({
     },
     [
       applyTransformDom,
+      cancelTransformAnimation,
       onMeasuredMediaDimensions,
       reportViewState,
       resolveTransformFromAnchor,
@@ -1833,14 +2061,38 @@ export function CentralPreviewStage({
     (clientX: number, clientY: number) => {
       const stage = stageRef.current;
       if (!stage) return;
-      if (viewMode === "actual") {
-        animateTransformTo({ x: 0, y: 0 }, fitLongEdgeScaleForMedia() ?? 1, "fit-long-edge");
+      cancelActivePreviewEnterAnimation();
+      cancelActiveModeTransition();
+      cancelTransformAnimation();
+      const fitScale = fitLongEdgeScaleForMedia();
+      const measuredForCurrent =
+        measuredNaturalSizeRef.current?.mediaId === selectedMedia.id
+          ? measuredNaturalSizeRef.current
+          : null;
+      const naturalWidth = measuredForCurrent?.naturalWidth ?? selectedMedia.width ?? null;
+      const naturalHeight = measuredForCurrent?.naturalHeight ?? selectedMedia.height ?? null;
+      const target = resolveDoubleClickZoomTarget({
+        currentMode: viewModeRef.current,
+        currentScale: scaleRef.current,
+        fitScale,
+        naturalWidth,
+        naturalHeight
+      });
+      if (target.mode === "fit-long-edge") {
+        pendingDoubleClickZoomRef.current = null;
+        animateTransformTo({ x: 0, y: 0 }, target.scale, "fit-long-edge");
         return;
       }
+      pendingDoubleClickZoomRef.current = {
+        mediaId: selectedMedia.id,
+        clientX,
+        clientY,
+        needsNaturalUpgrade: target.needsNaturalUpgrade
+      };
       const rect = stage.getBoundingClientRect();
-      const currentScale = scaleRef.current;
+      const currentScale = Math.max(0.0001, scaleRef.current);
       const currentPan = panRef.current;
-      const targetScale = clampScale(actualSizeScale(), minScaleForCurrentMedia());
+      const targetScale = clampScale(target.scale, minScaleForCurrentMedia());
       const local = {
         x: clientX - rect.left - rect.width / 2,
         y: clientY - rect.top - rect.height / 2
@@ -1858,7 +2110,16 @@ export function CentralPreviewStage({
         "actual"
       );
     },
-    [animateTransformTo, fitLongEdgeScaleForMedia, minScaleForCurrentMedia, viewMode]
+    [
+      animateTransformTo,
+      cancelActiveModeTransition,
+      cancelTransformAnimation,
+      fitLongEdgeScaleForMedia,
+      minScaleForCurrentMedia,
+      selectedMedia.height,
+      selectedMedia.id,
+      selectedMedia.width
+    ]
   );
 
   const toggleActualSizeAtCenter = useCallback(() => {
@@ -1918,6 +2179,7 @@ export function CentralPreviewStage({
 
       if (event.ctrlKey) {
         if (previewFailedRef.current) return;
+        cancelActiveModeTransition();
         cancelTransformAnimation();
         wheelZoomAnchorRef.current = { x: event.clientX, y: event.clientY };
         wheelZoomAxisRef.current.push(
@@ -1938,7 +2200,13 @@ export function CentralPreviewStage({
         onPreviewPrevious();
       }
     },
-    [cancelTransformAnimation, onPreviewNext, onPreviewPrevious, stepDampedWheelZoom]
+    [
+      cancelActiveModeTransition,
+      cancelTransformAnimation,
+      onPreviewNext,
+      onPreviewPrevious,
+      stepDampedWheelZoom
+    ]
   );
 
   useEffect(() => {
@@ -2001,6 +2269,8 @@ export function CentralPreviewStage({
         }
       } else if (detail.action === "toggle-mute") {
         toggleVideoMuted();
+      } else if (detail.action === "toggle-fullscreen") {
+        onToggleVideoFullscreen?.(selectedMedia);
       } else if (detail.action === "toggle-loop") {
         if (videoElement && selectedMediaKindRef.current === "video") {
           toggleVideoLoop();
@@ -2035,7 +2305,9 @@ export function CentralPreviewStage({
     animateTransformTo,
     minScaleForCurrentMedia,
     onToggleScrubberPinned,
+    onToggleVideoFullscreen,
     resetTransform,
+    selectedMedia,
     stepActiveFrame,
     toggleActualSizeAtCenter,
     toggleVideoLoop,
@@ -2066,6 +2338,7 @@ export function CentralPreviewStage({
 
   function handlePointerDown(event: PointerEvent<HTMLDivElement>) {
     if (event.button !== 0 || !event.isPrimary) return;
+    cancelActiveModeTransition();
     if (isVideoSurface(event.target, event.currentTarget)) {
       event.preventDefault();
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -2084,8 +2357,14 @@ export function CentralPreviewStage({
     cancelTransformAnimation();
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    dragRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
-    setPreviewDragging(true);
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      x: event.clientX,
+      y: event.clientY,
+      moved: false
+    };
   }
 
   function syncAnchorAfterPan(nextPan: { x: number; y: number }) {
@@ -2119,9 +2398,20 @@ export function CentralPreviewStage({
     }
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
+    if (!drag.moved) {
+      if (pointerDistance(drag.startX, drag.startY, event.clientX, event.clientY) < 4) {
+        return;
+      }
+      drag.moved = true;
+      drag.x = event.clientX;
+      drag.y = event.clientY;
+      setPreviewDragging(true);
+      return;
+    }
     const dx = event.clientX - drag.x;
     const dy = event.clientY - drag.y;
-    dragRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+    drag.x = event.clientX;
+    drag.y = event.clientY;
     const nextPan = { x: panRef.current.x + dx, y: panRef.current.y + dy };
     applyTransformDom(nextPan, scaleRef.current);
     syncAnchorAfterPan(nextPan);
@@ -2166,8 +2456,10 @@ export function CentralPreviewStage({
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     dragRef.current = null;
-    setPan(panRef.current);
-    syncAnchorAfterPan(panRef.current);
+    if (drag.moved) {
+      setPan(panRef.current);
+      syncAnchorAfterPan(panRef.current);
+    }
     setPreviewDragging(false);
     releasePointerCapture(event.currentTarget, event.pointerId);
   }
@@ -2213,7 +2505,11 @@ export function CentralPreviewStage({
       (!editableTarget && matchShortcut(event, bindings, "closeOrReturnSecondary"))
     ) {
       event.preventDefault();
-      onClosePreview();
+      if (videoFullscreen && onExitVideoFullscreen) {
+        onExitVideoFullscreen();
+      } else {
+        onClosePreview();
+      }
     } else if (matchShortcut(event, bindings, "previewPrevious")) {
       event.preventDefault();
       pendingScrubJumpRef.current = null;
@@ -2244,6 +2540,31 @@ export function CentralPreviewStage({
     (selectedMedia.kind === "image" || selectedMedia.kind === "video") &&
     readingMode === "double-page";
   const showSingleVideoControls = !useMangaStage && !useDoublePageStage && displayedIsVideo;
+
+  const scheduleFullscreenControlsHide = useCallback(() => {
+    if (fullscreenIdleTimerRef.current !== null) {
+      window.clearTimeout(fullscreenIdleTimerRef.current);
+      fullscreenIdleTimerRef.current = null;
+    }
+    setFullscreenControlsHidden(false);
+    if (!videoFullscreen || !showSingleVideoControls || !videoPlayback.playing || frameStepperOpen) {
+      return;
+    }
+    fullscreenIdleTimerRef.current = window.setTimeout(() => {
+      fullscreenIdleTimerRef.current = null;
+      setFullscreenControlsHidden(true);
+    }, 2500);
+  }, [frameStepperOpen, showSingleVideoControls, videoFullscreen, videoPlayback.playing]);
+
+  useEffect(() => {
+    scheduleFullscreenControlsHide();
+    return () => {
+      if (fullscreenIdleTimerRef.current !== null) {
+        window.clearTimeout(fullscreenIdleTimerRef.current);
+        fullscreenIdleTimerRef.current = null;
+      }
+    };
+  }, [scheduleFullscreenControlsHide]);
   const activeAnimatedController =
     !useMangaStage &&
     !useDoublePageStage &&
@@ -2322,64 +2643,39 @@ export function CentralPreviewStage({
   useLayoutEffect(() => {
     const previousMode = previousReadingModeRef.current;
     previousReadingModeRef.current = readingMode;
-    const snapshot = pendingModeSnapshotRef.current;
+    const heroSnapshot = pendingModeHeroSnapshotRef.current;
+    pendingModeHeroSnapshotRef.current = null;
     pendingModeSnapshotRef.current = null;
     if (previousMode === readingMode) return;
+    cancelActiveModeTransition();
     if (readingMode === "single") {
+      viewModeRef.current = "fit-long-edge";
+      setViewMode("fit-long-edge");
+      preservedViewAnchorRef.current = null;
+      pendingDoubleClickZoomRef.current = null;
       fittedMediaIdRef.current = null;
+      setHasCommittedPreviewFrame(false);
       setFitSyncTick((value) => value + 1);
     }
-    const overlay = modeTransitionCanvasRef.current;
-    if (!overlay) return;
-    const reuseExistingOverlay =
-      !snapshot &&
-      modeTransitionWaitingRef.current &&
-      overlay.width > 0 &&
-      overlay.height > 0;
-    if (!snapshot && !reuseExistingOverlay) return;
-    modeTransitionAnimRef.current?.cancel();
-    modeTransitionAnimRef.current = null;
-    if (modeTransitionFallbackTimerRef.current !== null) {
-      window.clearTimeout(modeTransitionFallbackTimerRef.current);
-      modeTransitionFallbackTimerRef.current = null;
-    }
-    const reducedMotion =
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (reducedMotion || typeof overlay.animate !== "function") {
-      modeTransitionWaitingRef.current = false;
-      overlay.style.opacity = "0";
-      return;
-    }
-    if (snapshot) {
-      if (overlay.width !== snapshot.width || overlay.height !== snapshot.height) {
-        overlay.width = snapshot.width;
-        overlay.height = snapshot.height;
+    const stageContainer = stageContainerRef.current;
+    if (!heroSnapshot || !stageContainer) return;
+    const fallbackTimeoutMs = selectedMediaKindRef.current === "video" ? 1100 : 360;
+    activeModeTransitionRef.current = startModeTransitionFlip(
+      stageContainer,
+      heroSnapshot,
+      selectedMedia.id,
+      {
+        fallbackTimeoutMs,
+        onComplete: () => {
+          activeModeTransitionRef.current = null;
+        }
       }
-      const ctx = overlay.getContext("2d");
-      if (!ctx) return;
-      ctx.clearRect(0, 0, overlay.width, overlay.height);
-      ctx.drawImage(snapshot, 0, 0);
-    }
-    overlay.style.opacity = "1";
-    modeTransitionWaitingRef.current = true;
-    const fallbackMs = selectedMediaKindRef.current === "video" ? 1100 : 650;
-    modeTransitionFallbackTimerRef.current = window.setTimeout(() => {
-      modeTransitionFallbackTimerRef.current = null;
-      triggerModeTransitionFadeOut();
-    }, fallbackMs);
-  }, [readingMode, triggerModeTransitionFadeOut]);
+    );
+  }, [cancelActiveModeTransition, readingMode, selectedMedia.id]);
 
   useEffect(() => () => {
-    modeTransitionWaitingRef.current = false;
-    if (modeTransitionFallbackTimerRef.current !== null) {
-      window.clearTimeout(modeTransitionFallbackTimerRef.current);
-      modeTransitionFallbackTimerRef.current = null;
-    }
-    modeTransitionAnimRef.current?.cancel();
-    modeTransitionAnimRef.current = null;
-  }, []);
+    cancelActiveModeTransition();
+  }, [cancelActiveModeTransition]);
 
   function handleSingleContextMenu(event: MouseEvent<HTMLDivElement>) {
     if (!onMediaContextMenu) return;
@@ -2412,9 +2708,14 @@ export function CentralPreviewStage({
         className="central-preview-stage"
         data-preview-ready-tick={previewReadyTick}
         data-preview-video={showSingleVideoControls ? "true" : undefined}
+        data-video-fullscreen={videoFullscreen ? "true" : undefined}
+        data-video-fullscreen-idle={videoFullscreen && fullscreenControlsHidden ? "true" : undefined}
         ref={stageContainerRef}
         onPointerLeave={() => updatePointerNearBottom(false)}
         onPointerMove={event => {
+          if (videoFullscreen) {
+            scheduleFullscreenControlsHide();
+          }
           if (previewDragging || videoPressRef.current !== null || dragRef.current !== null) {
             updatePointerNearBottom(false, true);
             return;
@@ -2447,7 +2748,9 @@ export function CentralPreviewStage({
               onMediaContextMenu={onMediaContextMenu}
               onPreviewMediaSettled={onPreviewMediaSettled}
               onScrubTo={onScrubTo}
+              onToggleVideoFullscreen={onToggleVideoFullscreen}
               onViewStateChange={onViewStateChange}
+              preservePosition={preservePosition}
               renderFilter={renderFilter}
               renderPageOverlay={renderPageOverlay}
               scrubberDragging={scrubberDragging}
@@ -2455,6 +2758,7 @@ export function CentralPreviewStage({
               selectedIndex={selectedIndex}
               selectedMedia={selectedMedia}
               totalCount={scrubberTotal}
+              videoFullscreen={videoFullscreen}
             />
           </div>
         ) : documentType ? (
@@ -2486,6 +2790,7 @@ export function CentralPreviewStage({
               onMediaContextMenu={onMediaContextMenu}
               onPreviewMediaSettled={onPreviewMediaSettled}
               onScrubTo={onScrubTo}
+              onToggleVideoFullscreen={onToggleVideoFullscreen}
               onViewStateChange={onViewStateChange}
               readingDirection={doublePageDirection}
               renderFilter={renderFilter}
@@ -2495,6 +2800,7 @@ export function CentralPreviewStage({
               selectedIndex={Math.max(0, selectedIndex)}
               selectedMedia={selectedMedia}
               totalCount={scrubberTotal}
+              videoFullscreen={videoFullscreen}
             />
           </div>
         ) : (
@@ -2530,25 +2836,27 @@ export function CentralPreviewStage({
             ref={transformRef}
             style={{ transform: formatPreviewStageTransform(renderedTransformPan, scale, renderedOrientation) }}
           >
-            <MediaPreview
-              displayScale={scale}
-              loop={videoLoop}
-              media={selectedMedia}
-              source="original"
-              thumbnail={thumbnail}
-              onAnimatedControllerChange={setAnimatedController}
-              onBeforeFrameReplace={handleBeforeFrameReplace}
-              onLoadingChange={handleMediaLoadingChange}
-              onMediaReady={handleMediaReady}
-              onNaturalSize={handleNaturalSize}
-              onVideoElementChange={handleVideoElementChange}
-              renderFilter={renderFilter}
-              zoomedBeyondFit={zoomedBeyondFit}
-              stableFrame
-            />
-            {renderPageOverlay && selectedMedia.kind === "image" ? (
-              <div className="preview-page-overlay-layer">{renderPageOverlay(selectedMedia)}</div>
-            ) : null}
+            <div className="central-preview-motion-wrapper" ref={motionWrapperRef}>
+              <MediaPreview
+                displayScale={scale}
+                loop={videoLoop}
+                media={selectedMedia}
+                source="original"
+                thumbnail={thumbnail}
+                onAnimatedControllerChange={setAnimatedController}
+                onBeforeFrameReplace={handleBeforeFrameReplace}
+                onLoadingChange={handleMediaLoadingChange}
+                onMediaReady={handleMediaReady}
+                onNaturalSize={handleNaturalSize}
+                onVideoElementChange={handleVideoElementChange}
+                renderFilter={renderFilter}
+                zoomedBeyondFit={zoomedBeyondFit}
+                stableFrame
+              />
+              {renderPageOverlay && selectedMedia.kind === "image" ? (
+                <div className="preview-page-overlay-layer">{renderPageOverlay(selectedMedia)}</div>
+              ) : null}
+            </div>
           </div>
           <MediaLoadingIndicator
             active={previewLoading}
@@ -2568,11 +2876,17 @@ export function CentralPreviewStage({
           <VideoPlaybackControls
             disabled={!videoElement}
             frameStepperOpen={frameStepperOpen}
+            fullscreen={videoFullscreen}
             media={displayedMedia}
             onSeek={seekVideo}
             onSeekEnd={handleVideoSeekEnd}
             onSeekStart={handleVideoSeekStart}
             onToggleFrameStepper={() => setFrameStepperOpen((prev) => !prev)}
+            onToggleFullscreen={
+              onToggleVideoFullscreen
+                ? () => onToggleVideoFullscreen(displayedMedia)
+                : undefined
+            }
             onToggleLoop={toggleVideoLoop}
             onToggleMuted={toggleVideoMuted}
             onTogglePlayback={() => void toggleVideoPlayback()}
@@ -2604,7 +2918,7 @@ export function CentralPreviewStage({
           source={frameStepperSource}
           stageRef={stageContainerRef}
         />
-        {scrubberEnabled ? (
+        {scrubberEnabled && !videoFullscreen ? (
           <PreviewScrubberBar
             current={scrubberCurrent}
             isVideo={displayedIsVideo}

@@ -240,7 +240,10 @@ async function verifyPresentationInvalidation() {
   await waitFor(() => isCurrent(6), "delayed decoder readiness refreshes after plugin window closes");
   ensure(pluginReads <= 3, "multiple cache subscribers share one bounded status monitor");
   stopStatusResponse = true;
-  await waitFor(() => pendingStatus !== null, "next bounded status read started");
+  const readsBeforeResume = pluginReads;
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  await waitFor(() => pendingStatus !== null, "returning to the window refreshes decoder status");
+  ensure(pluginReads === readsBeforeResume + 1, "subscribers share one status read on resume");
   await act(async () => root.render(null));
   window.mangooDesktop = originalBridge;
   const readPendingStatus = () => pendingStatus;
@@ -421,7 +424,9 @@ async function verifyCorruptAndEmptyPreview() {
     ensure(corruptCanvas.width === 0 && corruptCanvas.height === 0 && getComputedStyle(corruptCanvas).display === "none", "corrupt image clears and hides canvas");
     ensure(document.querySelector('.preview-placeholder.failed[data-preview-failure-reason="corrupt"]'), "corrupt image shows corrupt-file notice");
     const transform = document.querySelector<HTMLElement>(".central-preview-transform")!;
-    ensure(transform.style.transform.includes("scale(1)"), "failed preview ignores stale source dimensions when scaling");
+    const matrix = new DOMMatrix(getComputedStyle(transform).transform);
+    ensure(matrix.a === 1 && matrix.d === 1 && matrix.b === 0 && matrix.c === 0,
+      "failed preview ignores stale source dimensions when scaling");
 
     await show(3);
     const nextCanvas = readCanvas();

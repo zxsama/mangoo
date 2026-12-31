@@ -217,22 +217,26 @@ describe("previewViewAnchor relative position preservation", () => {
 });
 
 describe("previewPreservePosition preference", () => {
-  it("defaults to enabled and survives older stored blobs without the key", () => {
-    assert.equal(DEFAULT_PREVIEW_PREFERENCES.previewPreservePosition, true);
+  it("defaults to disabled (fit-to-screen) and survives older stored blobs without the key", () => {
+    assert.equal(DEFAULT_PREVIEW_PREFERENCES.previewPreservePosition, false);
     assert.equal(
       normalizePreviewPreferences({ previewBufferLimitMb: 900 }).previewPreservePosition,
-      true
+      false
     );
   });
 
-  it("round-trips explicit false and falls back on non-boolean values", () => {
+  it("round-trips explicit true/false and falls back on non-boolean values", () => {
+    assert.equal(
+      normalizePreviewPreferences({ previewPreservePosition: true }).previewPreservePosition,
+      true
+    );
     assert.equal(
       normalizePreviewPreferences({ previewPreservePosition: false }).previewPreservePosition,
       false
     );
     assert.equal(
       normalizePreviewPreferences({ previewPreservePosition: "no" as never }).previewPreservePosition,
-      true
+      false
     );
   });
 });

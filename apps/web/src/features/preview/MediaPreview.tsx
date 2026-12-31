@@ -1456,10 +1456,23 @@ function PreviewVideo({
                 const restore = resumeRef.current;
                 if (restore) {
                   resumeRef.current = null;
-                  element.currentTime = restore.time;
+                  if (Number.isFinite(restore.time) && restore.time > 0) {
+                    try {
+                      element.currentTime = restore.time;
+                    } catch {
+                      // Ignore seek error before duration is seekable.
+                    }
+                  }
                   element.volume = restore.volume;
                   element.muted = restore.muted;
-                  if (restore.paused) element.pause();
+                  if (restore.paused) {
+                    element.pause();
+                  } else {
+                    void element.play().catch(() => {
+                      element.muted = true;
+                      void element.play().catch(() => undefined);
+                    });
+                  }
                 }
                 return;
               }
@@ -2417,82 +2430,83 @@ function ReadyPreviewMedia({
   }
 
   const src = srcInvalidated ? null : (!preserveNaturalFrame ? inspectorFrame?.src ?? loadedSrc : loadedSrc);
-
-  if (!src) {
-    if (fallbackUrl) {
-      return (
-        <>
-          <PreviewFallbackImage alt={alt} frameStyle={effectiveFrameStyle} src={fallbackUrl} state="pending" />
-          {pendingImage}
-        </>
-      );
-    }
-    return (
-      <>
-        <div className="preview-placeholder file-fallback" style={effectiveFrameStyle}><FileFormatArtwork file={media} /></div>
-        {pendingImage}
-      </>
-    );
-  }
-
   const activeImageIncoming = !preserveNaturalFrame && Boolean(inspectorFrame?.animateIn);
   const activeImageKey = !preserveNaturalFrame && inspectorFrame ? inspectorFrame.key : undefined;
 
   return (
     <>
       <div
-        className="preview-placeholder ready"
+        className={
+          src
+            ? "preview-placeholder ready"
+            : fallbackUrl
+              ? "preview-placeholder pending preview-placeholder-image"
+              : "preview-placeholder file-fallback"
+        }
+        data-preview-placeholder={!src && fallbackUrl ? "preview" : undefined}
         data-preview-source={source}
+        data-preview-underlay-ready={!src && fallbackUrl ? "true" : undefined}
         style={effectiveFrameStyle}
       >
-        {!preserveNaturalFrame && outgoingSwitchFrame && outgoingSwitchFrame.src !== src ? (
-          <img
-            alt=""
-            aria-hidden="true"
-            className="preview-image-outgoing"
-            decoding="async"
-            draggable={false}
-            key={outgoingSwitchFrame.key}
-            src={outgoingSwitchFrame.src}
-            style={outgoingSwitchFrame.style}
-          />
-        ) : null}
-        <img
-          alt={alt}
-          className="preview-image"
-          data-preview-incoming={activeImageIncoming ? "true" : undefined}
-          decoding={preserveNaturalFrame ? "async" : "sync"}
-          key={activeImageKey}
-          onLoad={(event) => {
-            const image = event.currentTarget;
-            if (image.naturalWidth <= 0 || image.naturalHeight <= 0) {
-              enterFailure("corrupt");
-              return;
-            }
-            const naturalSize = {
-              naturalHeight: image.naturalHeight,
-              naturalWidth: image.naturalWidth
-            };
-            if (source === "original" && preserveNaturalFrame) {
-              onNaturalSize?.(naturalSize);
-              setContainedMediaStyle(undefined);
-              setNaturalFrameStyle({
-                height: `${naturalSize.naturalHeight}px`,
-                width: `${naturalSize.naturalWidth}px`
-              });
-            } else if (!preserveNaturalFrame) {
-              setNaturalFrameStyle(undefined);
-              setContainedMediaStyle(containedPreviewMediaStyle(naturalSize));
-            }
-            onMediaReady?.(false);
-          }}
-          onError={() => {
-            enterFailure("corrupt");
-          }}
-          ref={activeImgRef}
-          src={src}
-          style={containedMediaStyle}
-        />
+        {!src ? (
+          fallbackUrl ? (
+            <img alt={alt} className="preview-image preview-fallback-image" src={fallbackUrl} />
+          ) : (
+            <FileFormatArtwork file={media} />
+          )
+        ) : (
+          <>
+            {!preserveNaturalFrame && outgoingSwitchFrame && outgoingSwitchFrame.src !== src ? (
+              <img
+                alt=""
+                aria-hidden="true"
+                className="preview-image-outgoing"
+                decoding="async"
+                draggable={false}
+                key={outgoingSwitchFrame.key}
+                src={outgoingSwitchFrame.src}
+                style={outgoingSwitchFrame.style}
+              />
+            ) : null}
+            <img
+              alt={alt}
+              className="preview-image"
+              data-preview-incoming={activeImageIncoming ? "true" : undefined}
+              data-preview-media-id={media.id}
+              decoding={preserveNaturalFrame ? "async" : "sync"}
+              key={activeImageKey}
+              onLoad={(event) => {
+                const image = event.currentTarget;
+                if (image.naturalWidth <= 0 || image.naturalHeight <= 0) {
+                  enterFailure("corrupt");
+                  return;
+                }
+                const naturalSize = {
+                  naturalHeight: image.naturalHeight,
+                  naturalWidth: image.naturalWidth
+                };
+                if (source === "original" && preserveNaturalFrame) {
+                  onNaturalSize?.(naturalSize);
+                  setContainedMediaStyle(undefined);
+                  setNaturalFrameStyle({
+                    height: `${naturalSize.naturalHeight}px`,
+                    width: `${naturalSize.naturalWidth}px`
+                  });
+                } else if (!preserveNaturalFrame) {
+                  setNaturalFrameStyle(undefined);
+                  setContainedMediaStyle(containedPreviewMediaStyle(naturalSize));
+                }
+                onMediaReady?.(false);
+              }}
+              onError={() => {
+                enterFailure("corrupt");
+              }}
+              ref={activeImgRef}
+              src={src}
+              style={containedMediaStyle}
+            />
+          </>
+        )}
       </div>
       {pendingImage}
     </>

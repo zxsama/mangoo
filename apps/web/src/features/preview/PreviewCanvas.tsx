@@ -632,6 +632,7 @@ export function PreviewCanvas({
       className={failed ? "preview-placeholder failed" : "preview-placeholder ready"}
       data-preview-failure-reason={failureReason ?? undefined}
       data-preview-source="original"
+      data-preview-underlay-ready={underlayUrl ? "true" : undefined}
       role={failed ? "status" : undefined}
       style={failed ? undefined : boxStyle ?? frameStyle}
     >
