@@ -8,7 +8,9 @@
     "outDir": "dist",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "types": ["node"]
+    "types": ["node"],
+    "incremental": true,
+    "tsBuildInfoFile": "../../node_modules/.cache/tsc/plugin-infinite-desktop-desktop.tsbuildinfo"
   },
   "include": ["src/desktop/**/*.ts"]
 }

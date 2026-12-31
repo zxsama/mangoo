@@ -36,6 +36,14 @@ function createIco(images) {
 }
 
 fs.mkdirSync(outputDir, { recursive: true });
+const scriptPath = fileURLToPath(import.meta.url);
+if (fs.existsSync(pngPath) && fs.existsSync(icoPath)) {
+  const inputMtime = Math.max(fs.statSync(source).mtimeMs, fs.statSync(scriptPath).mtimeMs);
+  const outputMtime = Math.min(fs.statSync(pngPath).mtimeMs, fs.statSync(icoPath).mtimeMs);
+  if (outputMtime >= inputMtime) {
+    process.exit(0);
+  }
+}
 const images = [];
 for (const size of sizes) {
   const data = await sharp(source)

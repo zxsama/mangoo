@@ -4,8 +4,10 @@ import path from "node:path";
 import process from "node:process";
 import { createRequire } from "node:module";
 import { isMangooWebServerReady, resolveWebDevUrl, waitForMangooWebServer } from "./web-dev-url.mjs";
+import { buildRustEnv } from "../build/rust-build-env.mjs";
 
-const root = process.cwd();
+const root = path.resolve(import.meta.dirname, "..", "..");
+const rustEnv = buildRustEnv(process.env);
 if (process.platform === "win32") run(process.execPath, ["tools/dev/ensure-desktop-deps.mjs"]);
 const webUrl = await resolveWebDevUrl({ defaultUrl: "http://127.0.0.1:5173" });
 console.log(`[mangoo] Starting Desktop with Web at ${webUrl}`);
@@ -111,26 +113,71 @@ process.on("SIGTERM", () => {
 });
 process.on("exit", shutdown);
 
+function runAsync(command, args, { env = process.env } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: root,
+      stdio: "inherit",
+      shell: shouldUseShell(command),
+      windowsHide: true,
+      env
+    });
+    children.add(child);
+    child.on("error", (error) => {
+      children.delete(child);
+      reject(error);
+    });
+    child.on("exit", (code) => {
+      children.delete(child);
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`${command} ${args.join(" ")} exited with code ${code ?? 1}`));
+      }
+    });
+  });
+}
+
+const startupTasks = [];
+
 if (process.env.MANGOO_CORE_EXTERNAL !== "1") {
-  run("node", ["tools/build/build-bundled-plugins.mjs", ...(releaseCore ? ["--release-profile"] : [])]);
-  run(findCargoCommand(), ["build", "-p", "mangoo-core", ...(releaseCore ? ["--release"] : [])]);
+  startupTasks.push(
+    (async () => {
+      await runAsync(process.execPath, ["tools/build/build-bundled-plugins.mjs", ...(releaseCore ? ["--release-profile"] : [])], { env: rustEnv });
+      await runAsync(findCargoCommand(), ["build", "-p", "mangoo-core", ...(releaseCore ? ["--release"] : [])], { env: rustEnv });
+    })()
+  );
 }
 
-if (await isMangooWebServerReady(webUrl)) {
-  console.log(`[mangoo] Reusing existing Mangoo web dev server at ${webUrl}`);
-} else {
-  const web = spawnChild(process.execPath, [
-    path.join(root, "node_modules", "vite", "bin", "vite.js"),
-    "--host",
-    webHost,
-    "--port",
-    webPort,
-    "--strictPort"
-  ], { cwd: path.join(root, "apps", "web") });
-  await waitForMangooWebServer(webUrl, web);
-}
+startupTasks.push(
+  (async () => {
+    if (await isMangooWebServerReady(webUrl)) {
+      console.log(`[mangoo] Reusing existing Mangoo web dev server at ${webUrl}`);
+      return;
+    }
+    const web = spawnChild(process.execPath, [
+      path.join(root, "node_modules", "vite", "bin", "vite.js"),
+      "--host",
+      webHost,
+      "--port",
+      webPort,
+      "--strictPort"
+    ], { cwd: path.join(root, "apps", "web") });
+    await waitForMangooWebServer(webUrl, web);
+  })()
+);
 
-run("npm", ["--workspace", "@mangoo/desktop", "run", "build"]);
+startupTasks.push(
+  runAsync("npm", ["--workspace", "@mangoo/desktop", "run", "build"])
+);
+
+try {
+  await Promise.all(startupTasks);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  shutdown();
+  process.exit(1);
+}
 
 const electronArgs = ["apps/desktop/dist/main.js"];
 if (process.env.MANGOO_ELECTRON_USER_DATA_DIR) {

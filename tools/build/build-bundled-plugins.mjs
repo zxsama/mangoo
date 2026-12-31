@@ -7,6 +7,9 @@ import { assertNoLinks, currentPlatform, DEFAULT_PLUGIN_IDS, HOST_ENGINE_PLUGIN_
 
 import { buildStaticWindowsComponents, staticWindowsDirectory } from "./windows-release.mjs";
 import { buildDesktopHelper } from "./infinite-desktop-helper.mjs";
+import { buildRustEnv } from "./rust-build-env.mjs";
+
+const rustEnv = buildRustEnv(process.env);
 
 const root = process.cwd();
 const options = parsePluginArgs(process.argv.slice(2));
@@ -23,7 +26,7 @@ if (staticWindowsRelease) {
   buildStaticWindowsComponents(root);
 } else {
   execFileSync("cargo", ["build", ...(options.releaseProfile ? ["--release"] : []), "-p", "mangoo-ppm-decoder", "-p", "mangoo-syncthing-provider"], {
-    cwd: root, stdio: "inherit", shell: false, windowsHide: true,
+    cwd: root, stdio: "inherit", shell: false, windowsHide: true, env: rustEnv,
   });
 }
 if (platform === "windowsX64") buildDesktopHelper(root, path.join(targetRoot, profile), { reuseBuild: profile === "debug" });
@@ -58,5 +61,5 @@ try {
 }
 for (const plugin of inventory.plugins) console.log(`[bundled-plugin] ${plugin.id} ${plugin.version} ${plugin.platform} ${plugin.engine === "host" ? "host-engine" : plugin.sha256}`);
 if (options.release) {
-  execFileSync("cargo", ["build", "--release", "-p", "mangoo-core"], { cwd: root, stdio: "inherit", shell: false, windowsHide: true });
+  execFileSync("cargo", ["build", "--release", "-p", "mangoo-core"], { cwd: root, stdio: "inherit", shell: false, windowsHide: true, env: rustEnv });
 }

@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { buildRustEnv } from "../build/rust-build-env.mjs";
 
 const root = process.cwd();
 const cargoHome = process.env.CARGO_HOME ?? path.join(homedir(), ".cargo");
@@ -47,7 +48,8 @@ function run(command, args) {
   const result = spawnSync(command, args, {
     cwd: root,
     stdio: "inherit",
-    windowsHide: true
+    windowsHide: true,
+    env: buildRustEnv(process.env)
   });
 
   if (result.error) {

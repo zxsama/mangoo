@@ -28,6 +28,15 @@ uuid = { version = "1", features = ["v7", "serde"] }
 unicode-normalization = "0.1"
 walkdir = "2"
 
+# Keep file+line backtraces for workspace crates while omitting heavy variable/
+# type debug records in dev and test builds, cutting Windows PDB size and link
+# time dramatically. Third-party dependencies omit debuginfo entirely.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Optimize the image codec + hashing dependencies even in the DEV (debug) build.
 # `npm run dev` runs the debug Core (`cargo build -p mangoo-core`), and an
 # unoptimized `image`/`zune-jpeg`/`webp`/`sha2` decode+resize+encode is 3-5x
@@ -44,6 +53,26 @@ opt-level = 3
 [profile.dev.package.zune-core]
 opt-level = 3
 [profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.simd-adler32]
+opt-level = 3
+[profile.dev.package.libwebp-sys]
+opt-level = 3
+[profile.dev.package.tiff]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
+[profile.dev.package.qoi]
+opt-level = 3
+[profile.dev.package.exr]
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3

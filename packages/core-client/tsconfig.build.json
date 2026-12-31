@@ -7,6 +7,8 @@
     "rootDir": "src",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "rewriteRelativeImportExtensions": true
+    "rewriteRelativeImportExtensions": true,
+    "incremental": true,
+    "tsBuildInfoFile": "../../node_modules/.cache/tsc/core-client.tsbuildinfo"
   }
 }

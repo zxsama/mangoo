@@ -10,7 +10,9 @@
     "allowImportingTsExtensions": true,
     "rewriteRelativeImportExtensions": true,
     "lib": ["ES2023"],
-    "types": ["node"]
+    "types": ["node"],
+    "incremental": true,
+    "tsBuildInfoFile": "../../node_modules/.cache/tsc/plugin-todo-notes-desktop.tsbuildinfo"
   },
   "include": ["src/desktop/**/*.ts", "src/shared/**/*.ts"]
 }
