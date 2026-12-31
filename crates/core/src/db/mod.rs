@@ -18735,6 +18735,7 @@ fn media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
         presentation.thumbnail = "unavailable";
     }
     let (width, height) = if kind.is_none()
+        && presentation.thumbnail == "available"
         && width.is_none()
         && height.is_none()
         && thumbnail_state.as_deref() == Some("ready")
@@ -33577,19 +33578,8 @@ mod tests {
         );
     }
 
-    /// Seeds a root+folder+2 files, each with a `failed` thumbnail row whose
-    /// `error` text is set as given. When `null_out_failure_kind` is true, the
-    /// row's `failure_kind` is explicitly nulled out afterward — simulating
-    /// rows written after migration 0018 added the column but before this
-    /// backfill classified them. When false, the seed skips that step
-    /// entirely, for use against a pre-0018 schema where the `failure_kind`
-    /// column does not exist yet. Returns (net_file_id, fmt_file_id).
-    fn seed_two_failed_thumbs(
-        database: &Database,
-        net_error: &str,
-        fmt_error: &str,
-        null_out_failure_kind: bool,
-    ) -> (i64, i64) {
+    /// Seed unclassified failures using only columns present before migration 0018.
+    fn seed_two_failed_thumbs(database: &Database, net_error: &str, fmt_error: &str) -> (i64, i64) {
         let root_id = database
             .add_root(NewRoot {
                 path: "D:/Pictures/failkind-backfill".to_string(),
@@ -33622,30 +33612,13 @@ mod tests {
 
         for (file_id, error) in [(net_file_id, net_error), (fmt_file_id, fmt_error)] {
             database
-                .upsert_thumbnail_state(ThumbnailStateUpsert {
-                    file_id,
-                    profile: crate::thumbnails::GRID_320_PROFILE.to_string(),
-                    state: "failed".to_string(),
-                    cache_key: None,
-                    width: None,
-                    height: None,
-                    byte_size: None,
-                    error: Some(error.to_string()),
-                    source_fingerprint: None,
-                })
+                .connection
+                .execute(
+                    "INSERT INTO thumbs(file_id, profile, state, error, updated_at)
+                     VALUES (?1, ?2, 'failed', ?3, 100)",
+                    (file_id, crate::thumbnails::GRID_320_PROFILE, error),
+                )
                 .expect("seed failed thumbnail");
-            if null_out_failure_kind {
-                // Simulate rows written after 0018 added the column but
-                // before this row was classified.
-                database
-                    .connection
-                    .execute(
-                        "UPDATE thumbs SET state = 'failed', error = ?1, failure_kind = NULL \
-                         WHERE file_id = ?2 AND profile = ?3",
-                        (error, file_id, crate::thumbnails::GRID_320_PROFILE),
-                    )
-                    .expect("null out failure_kind");
-            }
         }
 
         (net_file_id, fmt_file_id)
@@ -33666,19 +33639,15 @@ mod tests {
     fn migration_0018_backfills_failure_kind_from_error_text() {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("bf.sqlite");
-        // Open + migrate through 0017 by applying migrations, then manually insert
-        // failed rows WITHOUT failure_kind (simulating pre-0018 data) is hard once
-        // 0018 is auto-applied; instead: open, apply_migrations (adds column), then
-        // NULL out failure_kind on inserted failed rows, then call the backfill fn.
         let db = Database::open(&db_path).unwrap();
         db.apply_migrations().unwrap();
-        // seed a root+folder+2 files+2 failed thumbs with known errors, failure_kind NULL
         let (net_fid, fmt_fid) = seed_two_failed_thumbs(
             &db,
             "thumbnail decode failed: 找不到网络路径。 (os error 53)",
             "thumbnail decode failed: The image format Avif is not supported",
-            true,
         );
+        assert_eq!(read_failure_kind(&db, net_fid), None);
+        assert_eq!(read_failure_kind(&db, fmt_fid), None);
         {
             let transaction = db.connection.unchecked_transaction().unwrap();
             backfill_thumbnail_failure_kind_in_transaction(&transaction).unwrap();
@@ -33878,14 +33847,10 @@ mod tests {
         assert!(!database.migration_applied(18).unwrap());
         assert!(!database.table_has_column("thumbs", "failure_kind").unwrap());
 
-        // Seed 2 failed thumbnail rows against the pre-0018 schema (no
-        // failure_kind column yet — upsert_thumbnail_state never references
-        // it, matching real pre-migration data).
         let (net_fid, fmt_fid) = seed_two_failed_thumbs(
             &database,
             "thumbnail decode failed: 找不到网络路径。 (os error 53)",
             "thumbnail decode failed: The image format Avif is not supported",
-            false,
         );
 
         // Simulate a crash: run exactly what the real 0018 gate runs (ALTER +

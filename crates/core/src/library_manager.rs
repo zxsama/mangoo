@@ -9046,25 +9046,25 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(migration, 57);
+        assert_eq!(migration, 62);
         let required_tables: i64 = database
             .connection_for_fsops()
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('file_browse_fts_progress','decoder_presentations','notebook_fts','notebook_search_parts','custom_thumbnails')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('file_browse_fts_progress','decoder_presentations','notebook_fts','notebook_search_parts','custom_thumbnails','root_excluded_directories')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(required_tables, 5);
-        let filter_index: bool = database
+        assert_eq!(required_tables, 6);
+        let required_indexes: i64 = database
             .connection_for_fsops()
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_files_root_extension_mtime')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_files_root_extension_mtime', 'idx_files_global_active_mtime_id')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(filter_index);
+        assert_eq!(required_indexes, 2);
         assert_eq!(
             Uuid::from_slice(&identity.0).unwrap().to_string(),
             created.library_uuid

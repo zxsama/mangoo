@@ -10743,12 +10743,14 @@ mod tests {
                     |row| row.get::<_, i64>(0)
                 )
                 .unwrap(),
-            26
+            27
         );
         for table in [
             "workspace_leases",
             "provider_remote_descriptor_heads",
             "provider_verified_descriptors",
+            "host_backup_config",
+            "host_backup_records",
         ] {
             assert!(connection
                 .query_row(

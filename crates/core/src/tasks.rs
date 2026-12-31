@@ -4791,30 +4791,19 @@ mod tests {
             .task_id
             .expect("foreground task id");
 
-        let background_started = Arc::new(AtomicBool::new(false));
-        let foreground_started = Arc::new(AtomicBool::new(false));
-        let release_background = Arc::new(AtomicBool::new(false));
-        let foreground_started_notify = Arc::new(Notify::new());
-        let background_task_id_copy = background_task_id;
-        let foreground_task_id_copy = foreground_task_id;
-        let hook_background_started = Arc::clone(&background_started);
-        let hook_foreground_started = Arc::clone(&foreground_started);
-        let hook_release_background = Arc::clone(&release_background);
-        let hook_foreground_started_notify = Arc::clone(&foreground_started_notify);
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let (release_background, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
         let hook_db_path = db_path.clone();
         let _hook_guard =
             set_worker_task_hook_for_test(Arc::new(move |kind, task_id, database_path| {
                 if database_path != Some(hook_db_path.as_path()) || kind != "thumbnail" {
                     return;
                 }
-                if task_id == background_task_id_copy {
-                    hook_background_started.store(true, Ordering::SeqCst);
-                    while !hook_release_background.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                } else if task_id == foreground_task_id_copy {
-                    hook_foreground_started.store(true, Ordering::SeqCst);
-                    hook_foreground_started_notify.notify_waiters();
+                let _ = started.send(task_id);
+                if task_id == background_task_id {
+                    // Dropping the sender on test failure also releases the blocking worker.
+                    let _ = released.lock().unwrap().recv();
                 }
             }));
 
@@ -4832,6 +4821,12 @@ mod tests {
             &completion_sender,
             &mut in_flight_thumbnail_task_ids,
         );
+        assert_eq!(
+            timeout(Duration::from_secs(5), starts.recv())
+                .await
+                .expect("background worker should start"),
+            Some(background_task_id)
+        );
         dispatch_task_with_thumbnail_concurrency(
             &mut database,
             &writer,
@@ -4842,19 +4837,14 @@ mod tests {
             &mut in_flight_thumbnail_task_ids,
         );
 
-        timeout(Duration::from_secs(5), async {
-            while !foreground_started.load(Ordering::SeqCst) {
-                foreground_started_notify.notified().await;
-            }
-        })
-        .await
-        .expect("foreground thumbnail worker should start while background worker is blocked");
-        assert!(
-            background_started.load(Ordering::SeqCst),
-            "background worker should have started and remained blocked"
+        assert_eq!(
+            timeout(Duration::from_secs(5), starts.recv())
+                .await
+                .expect("foreground worker should start while background worker is blocked"),
+            Some(foreground_task_id)
         );
 
-        release_background.store(true, Ordering::SeqCst);
+        release_background.send(()).unwrap();
         timeout(Duration::from_secs(5), async {
             let mut completed = HashSet::new();
             while completed.len() < 2 {
