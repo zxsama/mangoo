@@ -6,6 +6,7 @@ import { DEFAULT_FOLDER_COLOR, FolderGlyph } from "./FolderGlyph";
 import type { CSSProperties, ReactNode, RefObject } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { folderShowsOpenIcon, isFolderKnownChildless } from "../../core/folderTreeState";
+import { resolveTreeFileCountSpinnerState } from "../../core/scanRefresh";
 import {
   resolveFolderLocationScrollDuration,
   resolveFolderLocationScrollFrame,
@@ -343,6 +344,7 @@ function areLibrarySidebarPropsEqual(
     a.rescanningRootIds === b.rescanningRootIds &&
     a.scanningRootIds === b.scanningRootIds &&
     a.scanningFolderIds === b.scanningFolderIds &&
+    a.runningInteractiveFolderIds === b.runningInteractiveFolderIds &&
     a.showChildFolderContents === b.showChildFolderContents &&
     a.searchActive === b.searchActive &&
     a.inventoryCount === b.inventoryCount &&
@@ -402,9 +404,13 @@ function TreeFileCount({ library, selected, stored, pending }: {
   const count = selected && library.showChildFolderContents && library.inventoryCount != null
     ? Math.max(stored, library.inventoryCount)
     : stored;
-  const counting = useInventory && library.countingFiles;
-  const unconfirmed = count === 0 && (pending || (useInventory && library.loading));
-  if (counting || unconfirmed || !Number.isFinite(count) || count < 0) {
+  if (resolveTreeFileCountSpinnerState({
+    count,
+    useInventory,
+    countingFiles: library.countingFiles,
+    loading: library.loading,
+    pending
+  })) {
     return <span className="tree-media-count" aria-label="正在统计文件" title="正在统计文件">
       <svg aria-hidden="true" className="tree-count-progress" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
         <circle cx="8" cy="8" r="6" opacity="0.22" />
@@ -412,17 +418,18 @@ function TreeFileCount({ library, selected, stored, pending }: {
       </svg>
     </span>;
   }
-  const label = count.toLocaleString();
+  const label = treeCountNumberFormatter.format(count);
   return (
     <span data-button-content
       aria-label={`${count} files`}
       className="tree-media-count"
-      title={`共 ${label} 个文件（含子文件夹）`}
     >
       {label}
     </span>
   );
 }
+
+const treeCountNumberFormatter = new Intl.NumberFormat();
 
 function prefersReducedTreeMotion(): boolean {
   return (
@@ -694,10 +701,10 @@ function RootNode({
   const color = root.color ?? DEFAULT_FOLDER_COLOR;
   const customColor = hasCustomFolderColor(root.color);
   const hasMore = rootFolderId !== null && Boolean(library.folderChildNextCursorByParent[rootFolderId]);
-  const pending = rootFolderId === null || root.lastScanAt == null ||
-    library.rescanningRootIds.has(root.id) || Boolean(library.scanningRootIds?.has(root.id));
-  const countPending = pending || root.fileCount == null ||
-    (rootFolderId !== null && Boolean(library.scanningFolderIds?.has(rootFolderId)));
+  const initialScanPending = rootFolderId === null || root.lastScanAt == null;
+  const activeInteractiveIds = library.runningInteractiveFolderIds ?? library.scanningFolderIds;
+  const countPending = initialScanPending || root.fileCount == null ||
+    (rootFolderId !== null && Boolean(activeInteractiveIds?.has(rootFolderId)));
   const libraryDrag = useLibraryDrag();
   const canAcceptDrop = rootFolderId !== null && root.enabled && root.reachable !== false;
   const dropHandlers =
@@ -750,7 +757,6 @@ function RootNode({
         </button> : <span className="tree-disclosure tree-disclosure--leaf" aria-hidden="true" />}
         <button
           className="tree-label"
-          title={root.displayName}
           onClick={() => library.setSelectedRootId(root.id)}
           onContextMenu={(event) => {
             if (!onRootContextMenu) return;
@@ -772,7 +778,7 @@ function RootNode({
             guides={[{ color, continues: index < children.length - 1 || hasMore }]}
             folder={folder}
             inlineRename={inlineRename}
-            pending={pending}
+            pending={initialScanPending}
             key={folder.id}
             library={library}
             highlightedFolderId={highlightedFolderId}
@@ -785,7 +791,7 @@ function RootNode({
   );
 }
 
-function FolderNode({
+const FolderNode = memo(function FolderNode({
   depth,
   guides,
   folder,
@@ -794,16 +800,7 @@ function FolderNode({
   highlightedFolderId,
   library,
   onFolderContextMenu
-}: {
-  depth: number;
-  guides: TreeGuide[];
-  folder: FolderRecord;
-  inlineRename?: InlineRenameSession | null;
-  pending: boolean;
-  highlightedFolderId: number | null;
-  library: LibraryState;
-  onFolderContextMenu?: LibrarySidebarProps["onFolderContextMenu"];
-}) {
+}: FolderNodeProps) {
   const children = library.folderChildrenByParent[folder.id] ?? [];
   const selected = library.selectedFolderId === folder.id;
   const knownChildless = folderIsKnownChildless(library, folder.id, folder.hasChildren);
@@ -812,7 +809,8 @@ function FolderNode({
   const color = folder.color ?? DEFAULT_FOLDER_COLOR;
   const customColor = hasCustomFolderColor(folder.color);
   const hasMore = Boolean(library.folderChildNextCursorByParent[folder.id]);
-  const countPending = pending || folder.fileCount == null || Boolean(library.scanningFolderIds?.has(folder.id));
+  const activeInteractiveIds = library.runningInteractiveFolderIds ?? library.scanningFolderIds;
+  const countPending = pending || folder.fileCount == null || Boolean(activeInteractiveIds?.has(folder.id));
   const isRenaming = Boolean(
     inlineRename &&
       inlineRename.surface === "sidebar" &&
@@ -898,7 +896,6 @@ function FolderNode({
         ) : (
           <button
             className="tree-label"
-            title={folder.name}
             onClick={() => library.setSelectedFolder(folder)}
             onContextMenu={(event) => {
               if (!onFolderContextMenu) return;
@@ -936,6 +933,125 @@ function FolderNode({
         <LoadMoreChildren depth={depth + 1} folderId={folder.id} library={library} guides={[...guides, { color, continues: false }]} />
       </AnimatedTreeGroup>
     </div>
+  );
+}, areFolderNodePropsEqual);
+
+type FolderNodeProps = {
+  depth: number;
+  guides: TreeGuide[];
+  folder: FolderRecord;
+  inlineRename?: InlineRenameSession | null;
+  pending: boolean;
+  highlightedFolderId: number | null;
+  library: LibraryState;
+  onFolderContextMenu?: LibrarySidebarProps["onFolderContextMenu"];
+};
+
+function areTreeGuidesEqual(a: TreeGuide[], b: TreeGuide[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].color !== b[i].color || a[i].continues !== b[i].continues) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function areFolderNodePropsEqual(prev: FolderNodeProps, next: FolderNodeProps): boolean {
+  if (
+    prev.depth !== next.depth ||
+    prev.folder !== next.folder ||
+    prev.pending !== next.pending ||
+    prev.onFolderContextMenu !== next.onFolderContextMenu ||
+    !areTreeGuidesEqual(prev.guides, next.guides)
+  ) {
+    return false;
+  }
+  const id = next.folder.id;
+  const a = prev.library;
+  const b = next.library;
+  const prevExpanded = a.expandedFolderIds.has(id);
+  const nextExpanded = b.expandedFolderIds.has(id);
+  if (prevExpanded !== nextExpanded) return false;
+  if (nextExpanded) {
+    if (
+      prev.highlightedFolderId !== next.highlightedFolderId ||
+      prev.inlineRename !== next.inlineRename ||
+      a.selectedFolderId !== b.selectedFolderId ||
+      a.expandedFolderIds !== b.expandedFolderIds ||
+      a.folderChildrenByParent !== b.folderChildrenByParent ||
+      a.folderChildNextCursorByParent !== b.folderChildNextCursorByParent ||
+      a.loadingFolderIds !== b.loadingFolderIds ||
+      a.loadingMoreFolderIds !== b.loadingMoreFolderIds ||
+      a.failedFolderIds !== b.failedFolderIds ||
+      (a.runningInteractiveFolderIds ?? a.scanningFolderIds) !==
+        (b.runningInteractiveFolderIds ?? b.scanningFolderIds) ||
+      a.setSelectedFolder !== b.setSelectedFolder ||
+      a.expandFolder !== b.expandFolder ||
+      a.toggleFolderExpanded !== b.toggleFolderExpanded ||
+      a.toggleFolderExpandedRecursive !== b.toggleFolderExpandedRecursive ||
+      a.loadMoreFolderChildren !== b.loadMoreFolderChildren
+    ) {
+      return false;
+    }
+    if (
+      b.selectedFolderId !== null &&
+      (a.showChildFolderContents !== b.showChildFolderContents ||
+        a.searchActive !== b.searchActive ||
+        a.inventoryCount !== b.inventoryCount ||
+        a.countingFiles !== b.countingFiles ||
+        a.loading !== b.loading)
+    ) {
+      return false;
+    }
+    return true;
+  }
+  const prevSelected = a.selectedFolderId === id;
+  const nextSelected = b.selectedFolderId === id;
+  if (prevSelected !== nextSelected) return false;
+  // Selected rows reflect inventoryCount / countingFiles / searchActive.
+  if (
+    nextSelected &&
+    (a.showChildFolderContents !== b.showChildFolderContents ||
+      a.searchActive !== b.searchActive ||
+      a.inventoryCount !== b.inventoryCount ||
+      a.countingFiles !== b.countingFiles ||
+      a.loading !== b.loading)
+  ) {
+    return false;
+  }
+  const prevHighlighted = prev.highlightedFolderId === id;
+  const nextHighlighted = next.highlightedFolderId === id;
+  if (prevHighlighted !== nextHighlighted) return false;
+  const prevRenaming =
+    prev.inlineRename?.surface === "sidebar" &&
+    prev.inlineRename.target.kind === "folder" &&
+    prev.inlineRename.target.folder.id === id;
+  const nextRenaming =
+    next.inlineRename?.surface === "sidebar" &&
+    next.inlineRename.target.kind === "folder" &&
+    next.inlineRename.target.folder.id === id;
+  if (prevRenaming !== nextRenaming || (nextRenaming && prev.inlineRename !== next.inlineRename)) {
+    return false;
+  }
+  const prevActiveInteractive = (a.runningInteractiveFolderIds ?? a.scanningFolderIds)?.has(id) ?? false;
+  const nextActiveInteractive = (b.runningInteractiveFolderIds ?? b.scanningFolderIds)?.has(id) ?? false;
+  if (prevActiveInteractive !== nextActiveInteractive) return false;
+  if (
+    a.folderChildNextCursorByParent[id] !== b.folderChildNextCursorByParent[id] ||
+    a.folderChildrenByParent[id] !== b.folderChildrenByParent[id] ||
+    a.loadingFolderIds.has(id) !== b.loadingFolderIds.has(id) ||
+    a.loadingMoreFolderIds.has(id) !== b.loadingMoreFolderIds.has(id) ||
+    a.failedFolderIds.has(id) !== b.failedFolderIds.has(id)
+  ) {
+    return false;
+  }
+  return (
+    a.setSelectedFolder === b.setSelectedFolder &&
+    a.expandFolder === b.expandFolder &&
+    a.toggleFolderExpanded === b.toggleFolderExpanded &&
+    a.toggleFolderExpandedRecursive === b.toggleFolderExpandedRecursive
   );
 }
 
@@ -1004,7 +1120,7 @@ function useTreeStickyOcclusion(
       });
     };
 
-    sidebar.addEventListener("scroll", syncImmediate, { passive: true });
+    sidebar.addEventListener("scroll", scheduleUpdate, { passive: true });
     sidebar.addEventListener(TREE_STICKY_SYNC_EVENT, syncImmediate);
     const unsubscribeProgrammaticScroll = subscribeProgrammaticScroll(sidebar, syncImmediate);
     window.addEventListener("resize", scheduleUpdate);

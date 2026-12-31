@@ -8,6 +8,7 @@ import {
   reportLibraryError,
   type NotificationLibraryContext
 } from "./notificationReporting";
+import { sendThumbnailBulkCommand } from "./thumbnailBulkSync";
 import { runThumbnailCacheEnqueueBatches } from "./thumbnailCacheEnqueue";
 
 export interface ThumbnailCacheActionFeedback {
@@ -246,6 +247,17 @@ export function useThumbnailCacheManager(
     }
   }, [client]);
 
+  const primeContextRevision = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        await client.getActiveLibrary({ requestPriority: "metadata", signal });
+      } catch (cause) {
+        if (isAbortError(cause)) throw cause;
+      }
+    },
+    [client]
+  );
+
   const generateAllThumbnailCache = useCallback(async () => {
     enqueueControllerRef.current?.abort();
     const controller = new AbortController();
@@ -253,6 +265,17 @@ export function useThumbnailCacheManager(
     setActionBusy(true);
     showFeedback({ tone: "info", message: "正在扫描并排队生成全库缩略图…" });
     try {
+      await primeContextRevision(controller.signal);
+      const libraryId = activeLibraryContextRef.current?.libraryId ?? null;
+      if (libraryId) {
+        const delegated = await sendThumbnailBulkCommand({ type: "start", libraryId }, 150);
+        if (delegated) {
+          if (!controller.signal.aborted) {
+            showFeedback({ tone: "success", message: "已交由主窗口后台队列持续生成全库缩略图。" });
+          }
+          return;
+        }
+      }
       await runThumbnailCacheEnqueueBatches(
         client,
         {},
@@ -275,7 +298,7 @@ export function useThumbnailCacheManager(
       }
       void refreshThumbnailCacheStats();
     }
-  }, [client, refreshThumbnailCacheStats, reportFailure, showFeedback]);
+  }, [client, primeContextRevision, refreshThumbnailCacheStats, reportFailure, showFeedback]);
 
   const retryThumbnailCacheFailures = useCallback(async () => {
     enqueueControllerRef.current?.abort();
@@ -284,6 +307,17 @@ export function useThumbnailCacheManager(
     setActionBusy(true);
     showFeedback({ tone: "info", message: "正在重新排队失败与过期缩略图…" });
     try {
+      await primeContextRevision(controller.signal);
+      const libraryId = activeLibraryContextRef.current?.libraryId ?? null;
+      if (libraryId) {
+        const delegated = await sendThumbnailBulkCommand({ type: "retry", libraryId }, 150);
+        if (delegated) {
+          if (!controller.signal.aborted) {
+            showFeedback({ tone: "success", message: "已交由主窗口后台队列重试失败与过期缩略图。" });
+          }
+          return;
+        }
+      }
       await runThumbnailCacheEnqueueBatches(
         client,
         {},
@@ -306,13 +340,18 @@ export function useThumbnailCacheManager(
       }
       void refreshThumbnailCacheStats();
     }
-  }, [client, refreshThumbnailCacheStats, reportFailure, showFeedback]);
+  }, [client, primeContextRevision, refreshThumbnailCacheStats, reportFailure, showFeedback]);
 
   const cancelBulkThumbnailCache = useCallback(async () => {
     enqueueControllerRef.current?.abort();
     enqueueControllerRef.current = null;
     setActionBusy(true);
     try {
+      const libraryId = activeLibraryContextRef.current?.libraryId ?? null;
+      if (libraryId) {
+        void sendThumbnailBulkCommand({ type: "stop", libraryId }, 0);
+      }
+      await primeContextRevision();
       await client.cancelBulkThumbnailCache({ requestPriority: "interactive" });
       showFeedback({ tone: "success", message: "已停止后台缩略图生成任务。" });
     } catch (cause) {
@@ -324,14 +363,19 @@ export function useThumbnailCacheManager(
       setActionBusy(false);
       void refreshThumbnailCacheStats();
     }
-  }, [client, refreshThumbnailCacheStats, reportFailure, showFeedback]);
+  }, [client, primeContextRevision, refreshThumbnailCacheStats, reportFailure, showFeedback]);
 
   const clearThumbnailCache = useCallback(async () => {
     enqueueControllerRef.current?.abort();
     enqueueControllerRef.current = null;
     setActionBusy(true);
     try {
+      await primeContextRevision();
       await client.clearThumbnailCache({ requestPriority: "interactive" });
+      const libraryId = activeLibraryContextRef.current?.libraryId ?? null;
+      if (libraryId) {
+        void sendThumbnailBulkCommand({ type: "cleared", libraryId }, 0);
+      }
       showFeedback({ tone: "success", message: "已清空持久化缩略图库。" });
       await refreshThumbnailCacheStats();
     } catch (cause) {
@@ -342,7 +386,7 @@ export function useThumbnailCacheManager(
     } finally {
       setActionBusy(false);
     }
-  }, [client, refreshThumbnailCacheStats, reportFailure, showFeedback]);
+  }, [client, primeContextRevision, refreshThumbnailCacheStats, reportFailure, showFeedback]);
 
   useEffect(() => {
     statsControllerRef.current?.abort();

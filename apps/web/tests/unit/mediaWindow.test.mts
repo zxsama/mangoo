@@ -38,10 +38,22 @@ describe("media window loading", () => {
   it("keeps the viewport during ordered publication and resumes refresh on invalidation", () => {
     const status = { revision: 2, counting: false, fileCount: 660403, coveredByWatch: false, orderedInventory: true };
     assert.equal(scanRefreshIntervalMs(status, true, status.fileCount), null);
-    assert.equal(scanRefreshIntervalMs(status, true, 96), 800);
-    assert.equal(scanRefreshIntervalMs(status, false, status.fileCount), 800);
+    assert.equal(scanRefreshIntervalMs(status, true, 96), 1500);
+    assert.equal(scanRefreshIntervalMs(status, false, status.fileCount), 1500);
     assert.equal(scanRefreshIntervalMs({ ...status, orderedInventory: false }, true, status.fileCount), 4000);
-    assert.equal(scanRefreshIntervalMs(undefined, true, status.fileCount), 800);
+    assert.equal(scanRefreshIntervalMs(undefined, true, status.fileCount), 1500);
+    assert.equal(scanRefreshIntervalMs(status, false, status.fileCount, { searchActive: true }), null);
+    assert.equal(scanRefreshIntervalMs(undefined, false, status.fileCount, { searchActive: true }), null);
+    assert.equal(
+      scanRefreshIntervalMs({ revision: 2, counting: false, fileCount: null, coveredByWatch: false }, false, 1000, {
+        hasCompletedInitialScan: true
+      }),
+      null
+    );
+    assert.equal(
+      scanRefreshIntervalMs(undefined, false, 1000, { hasCompletedInitialScan: true }),
+      null
+    );
   });
 
   it("bounds distant rows without displacing the first screen, selection, viewport or incoming page", () => {

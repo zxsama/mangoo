@@ -131,12 +131,16 @@ const SCOPE_OPTIONS: ReadonlyArray<{ id: QuickSearchScope; label: string }> = [
   { id: "document", label: "文档" }
 ];
 
-function collectFolderCandidates(library: LibraryState): QuickSearchFolderCandidate[] {
+function collectFolderCandidates(
+  roots: LibraryState["roots"],
+  folders: LibraryState["folders"],
+  folderChildrenByParent: LibraryState["folderChildrenByParent"]
+): QuickSearchFolderCandidate[] {
   const rootNameById = new Map<number, string>();
   const seenFolderIds = new Set<number>();
   const candidates: QuickSearchFolderCandidate[] = [];
 
-  for (const root of library.roots) {
+  for (const root of roots) {
     rootNameById.set(root.id, root.displayName);
     if (root.rootFolderId !== null) {
       seenFolderIds.add(root.rootFolderId);
@@ -161,8 +165,8 @@ function collectFolderCandidates(library: LibraryState): QuickSearchFolderCandid
       folderById.set(folder.id, folder);
     }
   };
-  library.folders.forEach(registerFolder);
-  for (const children of Object.values(library.folderChildrenByParent)) {
+  folders.forEach(registerFolder);
+  for (const children of Object.values(folderChildrenByParent)) {
     children.forEach(registerFolder);
   }
 
@@ -419,12 +423,23 @@ export function QuickSearchDialog({
 
   const allFolderCandidates = useMemo(() => {
     if (!open) return [];
-    const collected = collectFolderCandidates(library);
+    const collected = collectFolderCandidates(
+      library.roots,
+      library.folders,
+      library.folderChildrenByParent
+    );
     if (!currentFolderOnly || library.selectedRootId === null) {
       return collected;
     }
     return collected.filter((candidate) => candidate.rootId === library.selectedRootId);
-  }, [currentFolderOnly, library, open]);
+  }, [
+    currentFolderOnly,
+    library.folderChildrenByParent,
+    library.folders,
+    library.roots,
+    library.selectedRootId,
+    open
+  ]);
 
   const matchedFolders = useMemo(() => {
     if (!open) return [];

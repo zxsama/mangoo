@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   decideRootScanRefresh,
+  resolveTreeFileCountSpinnerState,
   scanTargets,
   type ScanRefreshTask
 } from "../../src/core/scanRefresh.ts";
@@ -34,6 +35,72 @@ describe("scanTargets", () => {
     assert.equal(targets.scanActive, true);
     assert.deepEqual(targets.scanningRootIds, new Set([5]));
     assert.deepEqual(targets.scanningFolderIds, new Set([1, 2, 3, 4, 6]));
+    assert.deepEqual(targets.runningInteractiveFolderIds, new Set());
+  });
+
+  it("tracks only actively running interactive folder scans and their ancestors, excluding pending tasks and descendants", () => {
+    const targets = scanTargets([
+      task(1, "root_scan", 5, "running"),
+      { ...task(2, "interactive_folder_scan", 1, "pending"), folderId: 7 },
+      { ...task(3, "interactive_folder_scan", 1, "running"), folderId: 3 }
+    ], {
+      1: [{ id: 2 }, { id: 7 }],
+      2: [{ id: 3 }, { id: 8 }],
+      3: [{ id: 4 }],
+      4: [{ id: 6 }]
+    });
+    assert.deepEqual(targets.runningInteractiveFolderIds, new Set([1, 2, 3]));
+  });
+});
+
+describe("resolveTreeFileCountSpinnerState", () => {
+  it("does not spin on an empty folder in an already-scanned root even while a background rescan counts", () => {
+    assert.equal(
+      resolveTreeFileCountSpinnerState({
+        count: 0,
+        useInventory: true,
+        countingFiles: true,
+        loading: false,
+        pending: false
+      }),
+      false
+    );
+  });
+
+  it("spins on an empty folder while its initial scan or running interactive scan is pending", () => {
+    assert.equal(
+      resolveTreeFileCountSpinnerState({
+        count: 0,
+        useInventory: false,
+        countingFiles: false,
+        loading: false,
+        pending: true
+      }),
+      true
+    );
+    assert.equal(
+      resolveTreeFileCountSpinnerState({
+        count: 0,
+        useInventory: true,
+        countingFiles: true,
+        loading: false,
+        pending: true
+      }),
+      true
+    );
+  });
+
+  it("shows known non-zero counts without spinning unless actively counting a pending scope", () => {
+    assert.equal(
+      resolveTreeFileCountSpinnerState({
+        count: 42,
+        useInventory: false,
+        countingFiles: false,
+        loading: false,
+        pending: true
+      }),
+      false
+    );
   });
 });
 

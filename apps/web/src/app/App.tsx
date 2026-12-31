@@ -4,7 +4,10 @@ import {
   Copy,
   ExternalLink,
   FolderInput,
+  FolderMinus,
   FolderOpen,
+  FolderX,
+  MoreHorizontal,
   Palette,
   Pencil,
   RotateCcw,
@@ -52,7 +55,13 @@ import {
 } from "../core/mediaResources";
 import { useLibraryData, type LibraryState } from "../core/useLibraryData";
 import { LiquidGlassLayer, useInterfaceStyle } from "../design/liquid-glass";
-import { useOverlayStack, type OverlayRootId } from "../design/overlays";
+import {
+  AnchoredOverlay,
+  OverlayMenuItem,
+  OverlayMenuList,
+  useOverlayStack,
+  type OverlayRootId
+} from "../design/overlays";
 import { type ContextMenuItem } from "../features/file-ops/ContextMenu";
 import { type InlineRenameSession } from "../features/file-ops/InlineRenameInput";
 import { LibraryDragProvider } from "../features/file-ops/LibraryDragProvider";
@@ -63,6 +72,7 @@ import {
 import { FolderAppearanceEditor } from "../features/library/FolderAppearanceEditor";
 import { reportAppearanceFailure } from "../features/library/libraryOperationError";
 import { DirectorySortMenu } from "../features/library/DirectorySortMenu";
+import { RootExclusionsMenu } from "../features/library/RootExclusionsMenu";
 import { LibraryLoadingOverlay } from "../features/library/LibraryLoadingOverlay";
 import {
   LibrarySidebar,
@@ -1562,6 +1572,13 @@ export function App() {
     folderScope: mangaTranslatorFolderScope
   });
 
+  const libraryRef = useRef(library);
+  libraryRef.current = library;
+  const fileOpsRef = useRef(fileOps);
+  fileOpsRef.current = fileOps;
+  const mangaTranslatorRef = useRef(mangaTranslator);
+  mangaTranslatorRef.current = mangaTranslator;
+
   const handleMediaContextMenu = useCallback(
     ({
       item,
@@ -1581,26 +1598,23 @@ export function App() {
         y,
         items: buildFileItems({
           file: item,
-          library,
+          library: libraryRef.current,
           shiftKey,
-          fileOps,
+          fileOps: fileOpsRef.current,
           fromPreview,
           beginFileOperation,
           closeMenu: closeContextMenu,
           imageViewerAvailable,
           mangaTranslatorAvailable,
-          onTranslateMangaPage: (fileId) => void mangaTranslator.translatePage(fileId),
-          onPretranslateMangaFolder: () => void mangaTranslator.startFolderPretranslate(false),
+          onTranslateMangaPage: (fileId) => void mangaTranslatorRef.current.translatePage(fileId),
+          onPretranslateMangaFolder: () => void mangaTranslatorRef.current.startFolderPretranslate(false),
         })
       });
     },
     [
       beginFileOperation,
       closeContextMenu,
-      fileOps,
       imageViewerAvailable,
-      library,
-      mangaTranslator,
       mangaTranslatorAvailable,
       openContextMenu
     ]
@@ -1625,10 +1639,10 @@ export function App() {
         y,
         items: buildFolderItems({
           folder,
-          library,
+          library: libraryRef.current,
           shiftKey,
           surface,
-          fileOps,
+          fileOps: fileOpsRef.current,
           renderAppearance: (anchor, onClose, autoFocus, open = true) => (
             <FolderAppearanceEditor
               anchor={anchor}
@@ -1636,7 +1650,7 @@ export function App() {
               dismissOnFamilyExit={false}
               folder={folder}
               id="folder-appearance-editor"
-              onApply={(icon, color) => library.updateFolderAppearance(folder.id, { icon, color })}
+              onApply={(icon, color) => libraryRef.current.updateFolderAppearance(folder.id, { icon, color })}
               onClose={onClose}
               onFailure={(cause) =>
                 reportAppearanceFailure(
@@ -1653,17 +1667,75 @@ export function App() {
             />
           ),
           sortMenu: { id: "folder-sort", label: "文件夹排序", icon: <ArrowDownUp size={14} />, renderSubmenu: (anchor, onClose, onDismissAll, options) =>
-            <DirectorySortMenu anchor={anchor} open={options?.open ?? true} onClose={onClose} onComplete={onDismissAll} library={library} target={{ kind: "folder", id: folder.id }} /> },
+            <DirectorySortMenu anchor={anchor} open={options?.open ?? true} onClose={onClose} onComplete={onDismissAll} library={libraryRef.current} target={{ kind: "folder", id: folder.id }} /> },
+          moreMenu: {
+            id: "folder-more",
+            label: "更多",
+            icon: <MoreHorizontal size={14} />,
+            disabled: folder.parentId === null,
+            renderSubmenu:
+              folder.parentId === null
+                ? undefined
+                : (anchor, onClose, onDismissAll, options) => (
+                    <AnchoredOverlay
+                      anchor={anchor}
+                      ariaLabel="更多目录操作"
+                      className="context-menu"
+                      id="folder-more-menu"
+                      onDismiss={onClose}
+                      open={options?.open ?? true}
+                      parentId="context-menu-root"
+                      placement="right-start"
+                      preferredWidth={204}
+                      restoreFocusTarget={anchor}
+                      role="group"
+                      rootId="context-menu"
+                      surfaceRole="nested"
+                    >
+                      <OverlayMenuList
+                        ariaLabel="更多目录操作"
+                        onKeyDown={(event) => {
+                          if (event.key === "ArrowLeft") {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            onClose();
+                          }
+                        }}
+                      >
+                        <OverlayMenuItem
+                          icon={<FolderMinus size={14} />}
+                          onClick={() => {
+                            onDismissAll();
+                            void libraryRef.current
+                              .addRootExclusion(folder.rootId, { folderId: folder.id })
+                              .catch((cause) =>
+                                reportAppearanceFailure(
+                                  activeLibraryId
+                                    ? { libraryId: activeLibraryId, libraryName: activeLibraryName }
+                                    : null,
+                                  "root-exclude-directory",
+                                  String(folder.id),
+                                  cause
+                                )
+                              );
+                          }}
+                        >
+                          从扫描中排除此目录
+                        </OverlayMenuItem>
+                      </OverlayMenuList>
+                    </AnchoredOverlay>
+                  )
+          },
           onRefreshAndRescan: (target) => {
-            void library.refreshFolder(target.rootId, target.id);
-            void library.rescanRoot(target.rootId);
+            void libraryRef.current.refreshFolder(target.rootId, target.id);
+            void libraryRef.current.rescanRoot(target.rootId);
           },
           beginFileOperation,
           closeMenu: closeContextMenu,
         })
       });
     },
-    [activeLibraryId, activeLibraryName, beginFileOperation, closeContextMenu, fileOps, library, openContextMenu]
+    [activeLibraryId, activeLibraryName, beginFileOperation, closeContextMenu, openContextMenu]
   );
 
   const handleRootContextMenu = useCallback(
@@ -1689,7 +1761,7 @@ export function App() {
               dismissOnFamilyExit={false}
               folder={{ name: root.displayName, icon: root.icon, color: root.color }}
               id="folder-appearance-editor"
-              onApply={(icon, color) => library.updateRootAppearance(root.id, { icon, color })}
+              onApply={(icon, color) => libraryRef.current.updateRootAppearance(root.id, { icon, color })}
               onClose={onClose}
               onFailure={(cause) =>
                 reportAppearanceFailure(
@@ -1706,18 +1778,40 @@ export function App() {
             />
           ),
           sortMenu: { id: "root-sort", label: "文件夹排序", icon: <ArrowDownUp size={14} />, renderSubmenu: (anchor, onClose, onDismissAll, options) =>
-            <DirectorySortMenu anchor={anchor} open={options?.open ?? true} onClose={onClose} onComplete={onDismissAll} library={library} target={{ kind: "root", id: root.id }} /> },
-          library,
+            <DirectorySortMenu anchor={anchor} open={options?.open ?? true} onClose={onClose} onComplete={onDismissAll} library={libraryRef.current} target={{ kind: "root", id: root.id }} /> },
+          exclusionsMenu: {
+            id: "root-exclusions",
+            label: (
+              <span className="context-menu-item-split">
+                <span>排除目录</span>
+                {root.excludedDirectoryCount ? (
+                  <span className="context-menu-item-meta">{root.excludedDirectoryCount} 项</span>
+                ) : null}
+              </span>
+            ),
+            icon: <FolderX size={14} />,
+            renderSubmenu: (anchor, onClose, _onDismissAll, options) => (
+              <RootExclusionsMenu
+                anchor={anchor}
+                activeLibraryId={activeLibraryId}
+                library={libraryRef.current}
+                onClose={onClose}
+                open={options?.open ?? true}
+                root={root}
+              />
+            )
+          },
+          library: libraryRef.current,
           onRemove: (target) => beginFileOperation(() => setRemovalRoot(target)),
           onRefreshAndRescan: () => {
-            void library.refreshFolder(root.id, root.rootFolderId);
-            void library.rescanRoot(root.id);
+            void libraryRef.current.refreshFolder(root.id, root.rootFolderId);
+            void libraryRef.current.rescanRoot(root.id);
           },
           closeMenu: closeContextMenu,
         }), ...rootContributions.map(({ plugin, view }) => ({ id: `plugin:${plugin.pluginId}:${view.id}`, label: view.title, onSelect: () => { closeContextMenu(); pluginView.open({ plugin, viewId: view.id, libraryUuid: activeLibraryId, rootId: root.id, rootUuid: null }); } }))]
       });
     },
-    [activeLibraryId, activeLibraryName, beginFileOperation, closeContextMenu, library, openContextMenu, rootContributions, pluginView]
+    [activeLibraryId, activeLibraryName, beginFileOperation, closeContextMenu, openContextMenu, rootContributions, pluginView]
   );
 
   function renderCenterTitlebar() {
@@ -2117,7 +2211,7 @@ export function App() {
                     onToggleSidebars={notebookActive ? () => setNotebookSidebarOpen(false) : toggleSidebars} />}
                   {notebookActive && !notebookSidebarOpen && <ShellSidebarToggle sidebarsHidden
                     onToggleSidebars={() => setNotebookSidebarOpen(true)} />}
-                  <strong title={activeLibraryName}>{activeLibraryName}</strong>
+                  <strong>{activeLibraryName}</strong>
                   <div className="shell-titlebar shell-titlebar-center">
                     {notebookActive ? <div className="notebook-titlebar-tabs" ref={setNotebookTitlebarTarget} /> : renderCenterTitlebar()}
                   </div>
@@ -2249,6 +2343,7 @@ interface BuildFolderItemsArgs {
   fileOps: FileOpsController;
   renderAppearance: (anchor: HTMLElement, onClose: () => void, autoFocus: boolean, open?: boolean) => ReactNode;
   sortMenu: ContextMenuItem;
+  moreMenu: ContextMenuItem;
   onRefreshAndRescan: (folder: FolderRecord) => void;
   beginFileOperation: (openOperation: () => void) => void;
   closeMenu: () => void;
@@ -2260,6 +2355,7 @@ interface BuildRootItemsArgs {
   onRemove: (root: RootRecord) => void;
   renderAppearance: (anchor: HTMLElement, onClose: () => void, autoFocus: boolean, open?: boolean) => ReactNode;
   sortMenu: ContextMenuItem;
+  exclusionsMenu: ContextMenuItem;
   onRefreshAndRescan: () => void;
   closeMenu: () => void;
 }
@@ -2402,6 +2498,7 @@ function buildFolderItems({
   fileOps,
   renderAppearance,
   sortMenu,
+  moreMenu,
   onRefreshAndRescan,
   beginFileOperation,
   closeMenu
@@ -2459,7 +2556,9 @@ function buildFolderItems({
         beginFileOperation(() => fileOps.openDelete({ kind: "folder", folder }, shiftKey));
       }
     },
-    ...pathMenuItems(run, closeMenu)
+    ...pathMenuItems(run, closeMenu),
+    { id: "folder-more-separator", separator: true },
+    moreMenu
   ];
 }
 
@@ -2469,6 +2568,7 @@ function buildRootItems({
   onRemove,
   renderAppearance,
   sortMenu,
+  exclusionsMenu,
   onRefreshAndRescan,
   closeMenu
 }: BuildRootItemsArgs): ContextMenuItem[] {
@@ -2483,6 +2583,7 @@ function buildRootItems({
         renderAppearance(anchor, onClose, options?.autoFocus ?? false, options?.open ?? true)
     },
     sortMenu,
+    exclusionsMenu,
     {
       id: "refresh-root",
       label: "刷新并重新扫描",

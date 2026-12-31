@@ -109,9 +109,9 @@ import {
 } from "./windowedMediaGeometry.ts";
 
 const AHEAD_THUMBNAIL_ROW_COUNT = 4;
-const VISIBLE_THUMBNAIL_REPOLL_MS = 150;
+const VISIBLE_THUMBNAIL_REPOLL_MS = 350;
 const AHEAD_THUMBNAIL_REPOLL_MS = 1000;
-const VISIBLE_ORIGINAL_FALLBACK_DELAY_MS = 3 * VISIBLE_THUMBNAIL_REPOLL_MS;
+const VISIBLE_ORIGINAL_FALLBACK_DELAY_MS = 450;
 // Share a bounded prefetch budget between the nearest rows above and below.
 const AHEAD_PRIORITY_ITEM_LIMIT = 20;
 const FAST_SCROLL_SETTLE_MS = 45;
@@ -129,6 +129,15 @@ const PROGRESSIVE_EXACT_LAYOUT_PAGE_SIZE = 96;
 const MAX_MEASURED_DIMENSIONS_CACHE = 12_000;
 const MEASURED_RATIO_CHANGE_EPSILON = 0.015;
 const scrollPositionByKey = new Map<string, number>();
+
+function isEphemeralScrollPositionKey(key: string | undefined): boolean {
+  return Boolean(key && key.startsWith("search:"));
+}
+
+function saveScrollPosition(key: string | undefined, top: number): void {
+  if (!key || isEphemeralScrollPositionKey(key)) return;
+  scrollPositionByKey.set(key, top);
+}
 const EMPTY_MEDIA_ITEMS: MediaRecord[] = [];
 const EMPTY_NUMBER_MAP = new Map<number, number>();
 
@@ -254,9 +263,11 @@ export interface MediaGridFolderEnterTransition {
 }
 
 export type MediaGridViewTransitionPhase = "idle" | "exiting" | "waiting" | "entering";
+export type MediaGridViewTransitionScope = "all" | "content";
 
 export interface MediaGridViewTransition {
   phase: MediaGridViewTransitionPhase;
+  scope?: MediaGridViewTransitionScope;
   source: "folder-cover" | "sidebar" | "view-switch";
   token: number;
   enteringFolderId?: number | null;
@@ -391,7 +402,10 @@ export function MediaGrid({
   onContextMenu
 }: MediaGridProps) {
   const savedScrollTop = useMemo(
-    () => scrollPositionKey ? (scrollPositionByKey.get(scrollPositionKey) ?? 0) : 0,
+    () =>
+      scrollPositionKey && !isEphemeralScrollPositionKey(scrollPositionKey)
+        ? (scrollPositionByKey.get(scrollPositionKey) ?? 0)
+        : 0,
     [scrollPositionKey]
   );
   const parentRef = useRef<HTMLDivElement | null>(null);
@@ -452,6 +466,7 @@ export function MediaGrid({
   const restoringScrollRef = useRef(false);
   const animatingLocateScrollRef = useRef(false);
   const compensatingScrollRef = useRef(false);
+  const compensatingScrollClearFrameRef = useRef(0);
   const anchorRebaseFrameRef = useRef(0);
   const isScrollingRef = useRef(false);
   const isViewportResizingRef = useRef(false);
@@ -495,6 +510,8 @@ export function MediaGrid({
   const lastSettledLocateRequestRef = useRef<string | null>(null);
   const [viewportSize, setViewportSize] = useState({ height: 0, width: 0 });
   const [scrollTop, setScrollTop] = useState(savedScrollTop);
+  const pendingScrollKeyReset = lastRestoredScrollKeyRef.current !== scrollPositionKey;
+  const effectiveScrollTop = pendingScrollKeyReset ? savedScrollTop : scrollTop;
   const [fastScrolling, setFastScrolling] = useState(false);
   const [visibilityRecoveryToken, setVisibilityRecoveryToken] = useState(0);
   const [layoutAnimateReady, setLayoutAnimateReady] = useState(false);
@@ -513,6 +530,33 @@ export function MediaGrid({
       }
     }
     zoomCellAnimationsRef.current = [];
+  }, []);
+
+  const applyCompensatingScrollTop = useCallback((element: HTMLDivElement, nextTop: number): number => {
+    const before = element.scrollTop;
+    element.scrollTop = nextTop;
+    const applied = element.scrollTop;
+    if (compensatingScrollClearFrameRef.current !== 0) {
+      window.cancelAnimationFrame(compensatingScrollClearFrameRef.current);
+      compensatingScrollClearFrameRef.current = 0;
+    }
+    if (Math.abs(applied - before) >= 0.5) {
+      compensatingScrollRef.current = true;
+      compensatingScrollClearFrameRef.current = window.requestAnimationFrame(() => {
+        compensatingScrollClearFrameRef.current = 0;
+        compensatingScrollRef.current = false;
+      });
+    } else {
+      compensatingScrollRef.current = false;
+    }
+    return applied;
+  }, []);
+
+  useEffect(() => () => {
+    if (compensatingScrollClearFrameRef.current !== 0) {
+      window.cancelAnimationFrame(compensatingScrollClearFrameRef.current);
+      compensatingScrollClearFrameRef.current = 0;
+    }
   }, []);
 
   const cancelFolderFlipAnimations = useCallback((clearAnimatingFlag = true) => {
@@ -783,8 +827,19 @@ export function MediaGrid({
       liveScrollTopRef.current = nextScrollTop;
       if (compensatingScrollRef.current) {
         compensatingScrollRef.current = false;
+        if (compensatingScrollClearFrameRef.current !== 0) {
+          window.cancelAnimationFrame(compensatingScrollClearFrameRef.current);
+          compensatingScrollClearFrameRef.current = 0;
+        }
         previousTop = nextScrollTop;
         previousTime = performance.now();
+        pendingScrollTop = nextScrollTop;
+        if (!scrollFrame) {
+          scrollFrame = window.requestAnimationFrame(() => {
+            scrollFrame = 0;
+            setScrollTop(pendingScrollTop);
+          });
+        }
         return;
       }
       if (isViewportResizingRef.current && !userScrollInputActiveRef.current) {
@@ -813,8 +868,8 @@ export function MediaGrid({
             setScrollTop(pendingScrollTop);
           });
         }
-        if (scrollPositionKey && !restoringScrollRef.current) {
-          scrollPositionByKey.set(scrollPositionKey, nextScrollTop);
+        if (!restoringScrollRef.current) {
+          saveScrollPosition(scrollPositionKey, nextScrollTop);
         }
         return;
       }
@@ -874,8 +929,8 @@ export function MediaGrid({
       if (!restoringScrollRef.current) {
         scrollPersistenceUnlockedRef.current = true;
       }
-      if (scrollPositionKey && !restoringScrollRef.current) {
-        scrollPositionByKey.set(scrollPositionKey, nextScrollTop);
+      if (!restoringScrollRef.current) {
+        saveScrollPosition(scrollPositionKey, nextScrollTop);
       }
     };
 
@@ -886,9 +941,7 @@ export function MediaGrid({
     updateViewportSize();
     liveScrollTopRef.current = savedScrollTop;
     setScrollTop(savedScrollTop);
-    if (scrollPositionKey) {
-      scrollPositionByKey.set(scrollPositionKey, savedScrollTop);
-    }
+    saveScrollPosition(scrollPositionKey, savedScrollTop);
 
     return () => {
       window.clearTimeout(settleTimer);
@@ -1544,16 +1597,16 @@ export function MediaGrid({
       mediaOffset,
       overscanSegments: mediaOverscanSegments,
       prefixVirtualRowCount: virtualSectionLayout.mediaRowStartIndex,
-      scrollTop,
+      scrollTop: effectiveScrollTop,
       scrollViewportHeight: viewportSize.height > 0 ? viewportSize.height : activeMediaEstimatedSegmentSize,
       viewportHeight: Math.max(viewportSize.height, activeMediaEstimatedSegmentSize)
     }),
     [
       activeMediaEstimatedSegmentSize,
+      effectiveScrollTop,
       mediaOffset,
       mediaOverscanSegments,
       mediaWindow,
-      scrollTop,
       viewportSize.height,
       virtualSectionLayout.mediaRowStartIndex
     ]
@@ -1649,6 +1702,12 @@ export function MediaGrid({
     overscan: mediaOverscanSegments,
   });
   const virtualItems = virtualRows.getVirtualItems();
+  const awaitingVirtualScrollSync =
+    pendingScrollKeyReset ||
+    (!windowedMedia &&
+      restoringScrollRef.current &&
+      virtualRows.scrollOffset !== null &&
+      Math.abs(virtualRows.scrollOffset - effectiveScrollTop) > 2);
 
   useLayoutEffect(() => {
     const previousKey = lastCenteredLayoutTransitionKeyRef.current;
@@ -1813,9 +1872,7 @@ export function MediaGrid({
     const syncGridAfterScroll = (top: number) => {
       liveScrollTopRef.current = top;
       setScrollTop(top);
-      if (scrollPositionKey) {
-        scrollPositionByKey.set(scrollPositionKey, top);
-      }
+      saveScrollPosition(scrollPositionKey, top);
     };
     const settle = (ok: boolean) => {
       if (cancelled) return;
@@ -2091,7 +2148,9 @@ export function MediaGrid({
     if (
       previewCovered ||
       isViewportResizingRef.current ||
-      (viewTransition !== null && viewTransition.phase !== "idle")
+      (viewTransition !== null &&
+        viewTransition.phase !== "idle" &&
+        viewTransition.scope !== "content")
     ) {
       pendingFolderToggleAnchorRef.current = null;
       cancelFolderFlipAnimations();
@@ -2182,9 +2241,7 @@ export function MediaGrid({
       scrollPersistenceUnlockedRef.current = true;
     }
     setScrollTop(appliedScrollTop);
-    if (scrollPositionKey) {
-      scrollPositionByKey.set(scrollPositionKey, appliedScrollTop);
-    }
+    saveScrollPosition(scrollPositionKey, appliedScrollTop);
 
     // Keep media offset and geometry scroll anchor in sync so downstream effects
     // do not overwrite scrollTop or set data-anchor-rebasing="true".
@@ -2484,7 +2541,11 @@ export function MediaGrid({
     const element = parentRef.current;
     const previousMediaOffset = previousMediaOffsetRef.current;
     previousMediaOffsetRef.current = mediaOffset;
-    if (!element || previousMediaOffset === mediaOffset) {
+    if (
+      !element ||
+      previousMediaOffset === mediaOffset ||
+      lastRestoredScrollKeyRef.current !== scrollPositionKey
+    ) {
       return;
     }
 
@@ -2498,20 +2559,20 @@ export function MediaGrid({
     }
 
     const nextScrollTop = Math.max(0, element.scrollTop + mediaOffsetDelta);
-    compensatingScrollRef.current = true;
-    element.scrollTop = nextScrollTop;
-    liveScrollTopRef.current = element.scrollTop;
-    setScrollTop(nextScrollTop);
-    if (scrollPositionKey) {
-      scrollPositionByKey.set(scrollPositionKey, nextScrollTop);
-    }
-  }, [mediaOffset, scrollPositionKey]);
+    const appliedScrollTop = applyCompensatingScrollTop(element, nextScrollTop);
+    liveScrollTopRef.current = appliedScrollTop;
+    setScrollTop(appliedScrollTop);
+    saveScrollPosition(scrollPositionKey, appliedScrollTop);
+  }, [applyCompensatingScrollTop, mediaOffset, scrollPositionKey]);
 
   useLayoutEffect(() => {
     const element = parentRef.current;
     if (!element) return;
     const scrollKeyChanged = lastRestoredScrollKeyRef.current !== scrollPositionKey;
     lastRestoredScrollKeyRef.current = scrollPositionKey;
+    if (scrollKeyChanged) {
+      scrollPersistenceUnlockedRef.current = false;
+    }
     if (!scrollKeyChanged && scrollPersistenceUnlockedRef.current) {
       return;
     }
@@ -2534,20 +2595,30 @@ export function MediaGrid({
     if (element.scrollTop !== savedScrollTop) {
       element.scrollTop = savedScrollTop;
     }
+    let scrollSyncCancelled = false;
+    if (Math.abs((virtualRows.scrollOffset ?? 0) - element.scrollTop) > 1) {
+      queueMicrotask(() => {
+        if (
+          !scrollSyncCancelled &&
+          Math.abs((virtualRows.scrollOffset ?? 0) - element.scrollTop) > 1
+        ) {
+          element.dispatchEvent(new Event("scroll"));
+        }
+      });
+    }
     liveScrollTopRef.current = element.scrollTop;
     setScrollTop(savedScrollTop);
-    if (scrollPositionKey) {
-      scrollPositionByKey.set(scrollPositionKey, savedScrollTop);
-    }
+    saveScrollPosition(scrollPositionKey, savedScrollTop);
 
     const restoreFrame = window.requestAnimationFrame(() => {
       restoringScrollRef.current = false;
     });
     return () => {
+      scrollSyncCancelled = true;
       window.cancelAnimationFrame(restoreFrame);
       restoringScrollRef.current = false;
     };
-  }, [folderSection?.itemCount, mediaItemCount, savedScrollTop, scrollPositionKey]);
+  }, [folderSection?.itemCount, mediaItemCount, savedScrollTop, scrollPositionKey, virtualRows]);
 
   useLayoutEffect(() => {
     virtualRows.measure();
@@ -2600,8 +2671,17 @@ export function MediaGrid({
   useLayoutEffect(() => {
     const gridEl = parentRef.current;
     const spacer = gridEl?.querySelector<HTMLElement>(".virtual-grid-spacer") ?? null;
+    const contentLayer = gridEl?.querySelector<HTMLElement>(".virtual-grid-content-layer") ?? null;
 
     if (viewTransition) {
+      const isContentOnly = viewTransition.scope === "content";
+      const targetEl = isContentOnly ? (contentLayer ?? spacer) : spacer;
+      const clearElementStyles = (el: HTMLElement | null) => {
+        if (!el) return;
+        el.style.opacity = "";
+        el.style.transform = "";
+        el.style.transformOrigin = "";
+      };
       const clearTimer = () => {
         if (viewTransitionTimerRef.current !== undefined) {
           window.clearTimeout(viewTransitionTimerRef.current);
@@ -2641,16 +2721,18 @@ export function MediaGrid({
           if (y + h < -viewportH * 0.4 || y > viewportH * 1.4) continue;
           media.set(id, { x, y });
         }
-        const folderCells = gridEl.querySelectorAll<HTMLElement>(".folder-gridcell[data-folder-key]");
-        for (const cell of folderCells) {
-          const key = cell.dataset.folderKey;
-          if (!key) continue;
-          const x = Number.parseFloat(cell.style.left);
-          const y = Number.parseFloat(cell.style.top) - currentScrollTop;
-          const h = Number.parseFloat(cell.style.height) || 0;
-          if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-          if (y + h < -viewportH * 0.4 || y > viewportH * 1.4) continue;
-          folders.set(key, { x, y });
+        if (!isContentOnly) {
+          const folderCells = gridEl.querySelectorAll<HTMLElement>(".folder-gridcell[data-folder-key]");
+          for (const cell of folderCells) {
+            const key = cell.dataset.folderKey;
+            if (!key) continue;
+            const x = Number.parseFloat(cell.style.left);
+            const y = Number.parseFloat(cell.style.top) - currentScrollTop;
+            const h = Number.parseFloat(cell.style.height) || 0;
+            if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+            if (y + h < -viewportH * 0.4 || y > viewportH * 1.4) continue;
+            folders.set(key, { x, y });
+          }
         }
         outgoingViewTilePosRef.current = { media, folders };
       };
@@ -2659,21 +2741,15 @@ export function MediaGrid({
         cancelRunning();
         activeViewExitTokenRef.current = null;
         activeViewEnterTokenRef.current = null;
-        if (spacer) {
-          spacer.style.opacity = "";
-          spacer.style.transform = "";
-          spacer.style.transformOrigin = "";
-        }
+        clearElementStyles(spacer);
+        clearElementStyles(contentLayer);
         return;
       }
 
-      if (previewCovered || prefersReducedMotion() || !gridEl || !spacer || typeof spacer.animate !== "function") {
+      if (previewCovered || prefersReducedMotion() || !gridEl || !targetEl || typeof targetEl.animate !== "function") {
         cancelRunning();
-        if (spacer) {
-          spacer.style.opacity = "";
-          spacer.style.transform = "";
-          spacer.style.transformOrigin = "";
-        }
+        clearElementStyles(spacer);
+        clearElementStyles(contentLayer);
         if (viewTransition.phase === "exiting") {
           viewTransition.onExitComplete?.(viewTransition.token);
         } else if (viewTransition.phase === "entering") {
@@ -2682,14 +2758,20 @@ export function MediaGrid({
         return;
       }
 
+      if (isContentOnly) {
+        clearElementStyles(spacer);
+      } else {
+        clearElementStyles(contentLayer);
+      }
+
       if (viewTransition.phase === "waiting") {
         clearTimer();
         viewSwitchAnimRef.current?.cancel();
         viewSwitchAnimRef.current = null;
         enteringCardAnimRef.current?.cancel();
         enteringCardAnimRef.current = null;
-        spacer.style.opacity = "0";
-        spacer.style.transform = "";
+        targetEl.style.opacity = "0";
+        targetEl.style.transform = "";
         return;
       }
 
@@ -2700,7 +2782,7 @@ export function MediaGrid({
         activeViewExitTokenRef.current = viewTransition.token;
         activeViewEnterTokenRef.current = null;
 
-        const computedOpacity = Number.parseFloat(window.getComputedStyle(spacer).opacity);
+        const computedOpacity = Number.parseFloat(window.getComputedStyle(targetEl).opacity);
         const startOpacity = Number.isFinite(computedOpacity)
           ? Math.max(0, Math.min(1, computedOpacity))
           : 1;
@@ -2709,20 +2791,20 @@ export function MediaGrid({
         captureOutgoingTilePositions();
 
         if (startOpacity <= 0.02) {
-          spacer.style.opacity = "0";
-          spacer.style.transform = "";
+          targetEl.style.opacity = "0";
+          targetEl.style.transform = "";
           viewTransition.onExitComplete?.(viewTransition.token);
           return;
         }
 
-        const isCoverEnter = viewTransition.source === "folder-cover";
+        const isCoverEnter = !isContentOnly && viewTransition.source === "folder-cover";
         const baseDuration = isCoverEnter ? 80 : 68;
         const duration = Math.max(36, Math.round(baseDuration * Math.max(0.35, startOpacity)));
         const originY = Math.round(gridEl.scrollTop + Math.max(120, gridEl.clientHeight) / 2);
-        spacer.style.transformOrigin = `50% ${originY}px`;
-        spacer.style.opacity = "";
+        targetEl.style.transformOrigin = `50% ${originY}px`;
+        targetEl.style.opacity = "";
 
-        const anim = spacer.animate(
+        const anim = targetEl.animate(
           [
             { opacity: startOpacity, transform: "scale(1)" },
             { opacity: 0, transform: isCoverEnter ? "scale(1.018)" : "scale(0.99)" }
@@ -2762,8 +2844,8 @@ export function MediaGrid({
           }
           enteringCardAnimRef.current?.cancel();
           enteringCardAnimRef.current = null;
-          spacer.style.opacity = "0";
-          spacer.style.transform = "";
+          targetEl.style.opacity = "0";
+          targetEl.style.transform = "";
           anim.cancel();
           viewTransition.onExitComplete?.(viewTransition.token);
         };
@@ -2780,12 +2862,12 @@ export function MediaGrid({
         activeViewExitTokenRef.current = null;
         cancelRunning();
 
-        const isCoverEnter = viewTransition.source === "folder-cover";
+        const isCoverEnter = !isContentOnly && viewTransition.source === "folder-cover";
         const duration = isCoverEnter ? 145 : 125;
         const originY = Math.round(gridEl.scrollTop + Math.max(120, gridEl.clientHeight) / 2);
-        spacer.style.transformOrigin = `50% ${originY}px`;
-        spacer.style.opacity = "";
-        spacer.style.transform = "";
+        targetEl.style.transformOrigin = `50% ${originY}px`;
+        targetEl.style.opacity = "";
+        targetEl.style.transform = "";
 
         const outgoing = outgoingViewTilePosRef.current;
         outgoingViewTilePosRef.current = null;
@@ -2829,15 +2911,17 @@ export function MediaGrid({
           );
         };
 
-        const folderCells = gridEl.querySelectorAll<HTMLElement>(".folder-gridcell[data-folder-key]");
-        for (const cell of folderCells) {
-          const key = cell.dataset.folderKey;
-          animateEnteringCell(
-            cell,
-            key ? outgoing?.folders.get(key) : undefined,
-            8,
-            duration + 18
-          );
+        if (!isContentOnly) {
+          const folderCells = gridEl.querySelectorAll<HTMLElement>(".folder-gridcell[data-folder-key]");
+          for (const cell of folderCells) {
+            const key = cell.dataset.folderKey;
+            animateEnteringCell(
+              cell,
+              key ? outgoing?.folders.get(key) : undefined,
+              8,
+              duration + 18
+            );
+          }
         }
         const mediaCells = gridEl.querySelectorAll<HTMLElement>(".media-gridcell[data-media-id]");
         for (const cell of mediaCells) {
@@ -2852,7 +2936,7 @@ export function MediaGrid({
         }
         viewEnterTileAnimsRef.current = tileAnims;
 
-        const anim = spacer.animate(
+        const anim = targetEl.animate(
           [
             { opacity: 0, transform: isCoverEnter ? "scale(0.982)" : "scale(0.992)" },
             { opacity: 1, transform: "scale(1)" }
@@ -2872,9 +2956,8 @@ export function MediaGrid({
           if (viewSwitchAnimRef.current === anim) {
             viewSwitchAnimRef.current = null;
           }
-          spacer.style.opacity = "";
-          spacer.style.transform = "";
-          spacer.style.transformOrigin = "";
+          clearElementStyles(spacer);
+          clearElementStyles(contentLayer);
           viewTransition.onEnterComplete?.(viewTransition.token);
         };
         anim.onfinish = finishEnter;
@@ -3005,8 +3088,9 @@ export function MediaGrid({
         const maxScrollTop = Math.max(0, element.scrollHeight - element.clientHeight);
         const clampedScrollTop = Math.max(0, Math.min(maxScrollTop, targetScrollTop));
         if (Math.abs(clampedScrollTop - element.scrollTop) >= 0.5) {
-          compensatingScrollRef.current = true;
-          element.scrollTop = clampedScrollTop;
+          const appliedScrollTop = applyCompensatingScrollTop(element, clampedScrollTop);
+          liveScrollTopRef.current = appliedScrollTop;
+          setScrollTop(appliedScrollTop);
         }
       }
     }
@@ -3078,7 +3162,7 @@ export function MediaGrid({
 
     liveScrollTopRef.current = element.scrollTop;
     setScrollTop(element.scrollTop);
-    if (scrollPositionKey) scrollPositionByKey.set(scrollPositionKey, element.scrollTop);
+    saveScrollPosition(scrollPositionKey, element.scrollTop);
   }, [cardMotionRef, layoutAnimate, thumbnailWidth, virtualRows, folderGridOffset, folderWindow, gridPreferences.tileGap, layout,
     mediaOffset, mediaWindow, scrollPositionKey, windowedMedia]);
 
@@ -3096,6 +3180,13 @@ export function MediaGrid({
     anchorTop: number;
     anchorViewportOffset: number;
   } | null>(null);
+
+  const selectedMediaIdRef = useRef(selectedMediaId);
+  selectedMediaIdRef.current = selectedMediaId;
+  const slotIndexByIdRef = useRef(slotIndexById);
+  slotIndexByIdRef.current = slotIndexById;
+  const layoutItemIndexByIdRef = useRef(layoutItemIndexById);
+  layoutItemIndexByIdRef.current = layoutItemIndexById;
 
   const captureGeometryScrollAnchor = useCallback(() => {
     const element = parentRef.current;
@@ -3119,10 +3210,11 @@ export function MediaGrid({
     // Prefer the selected media item when it is already visible inside the viewport
     // so sidebar toggles and window resizes keep the active subject rock-steady.
     let picked: { index: number; top: number } | null = null;
-    if (selectedMediaId !== null) {
+    const currentSelectedMediaId = selectedMediaIdRef.current;
+    if (currentSelectedMediaId !== null) {
       const selectedIndex = windowedMedia || justifiedFullTotal
-        ? slotIndexById.get(selectedMediaId)
-        : layoutItemIndexById.get(selectedMediaId);
+        ? slotIndexByIdRef.current.get(currentSelectedMediaId)
+        : layoutItemIndexByIdRef.current.get(currentSelectedMediaId);
       if (selectedIndex !== undefined) {
         const selectedPlacement = windowedMedia
           ? mediaWindow.resolvePlacement(selectedIndex)
@@ -3145,6 +3237,7 @@ export function MediaGrid({
           const placement = mediaWindow.resolvePlacement(index);
           if (!placement) continue;
           candidates.push({ index, placement });
+          if (candidates.length >= 24) break;
         }
       } else if (layout.placements.length > 0 && layout.segments.length > 0) {
         let low = 0;
@@ -3203,13 +3296,10 @@ export function MediaGrid({
     activeMediaEstimatedSegmentSize,
     justifiedFullTotal,
     layout,
-    layoutItemIndexById,
     layoutMode,
     mediaOffset,
     mediaWindow,
     scrollPositionKey,
-    selectedMediaId,
-    slotIndexById,
     thumbnailWidth,
     viewportSize.width,
     windowedMedia
@@ -3277,18 +3367,16 @@ export function MediaGrid({
         if (anchorRebaseFrameRef.current !== 0) {
           window.cancelAnimationFrame(anchorRebaseFrameRef.current);
         }
-        compensatingScrollRef.current = true;
-        element.scrollTop = restoredPhysical;
-        liveScrollTopRef.current = element.scrollTop;
+        compensatingScrollRef.current = false;
+        const appliedRestored = applyCompensatingScrollTop(element, restoredPhysical);
+        liveScrollTopRef.current = appliedRestored;
         void element.offsetHeight;
         anchorRebaseFrameRef.current = window.requestAnimationFrame(() => {
           anchorRebaseFrameRef.current = 0;
           delete element.dataset.anchorRebasing;
         });
-        setScrollTop(restoredPhysical);
-        if (scrollPositionKey) {
-          scrollPositionByKey.set(scrollPositionKey, restoredPhysical);
-        }
+        setScrollTop(appliedRestored);
+        saveScrollPosition(scrollPositionKey, appliedRestored);
       }
       if (!isViewportResizingRef.current && !previewCovered) {
         captureGeometryScrollAnchor();
@@ -3386,9 +3474,8 @@ export function MediaGrid({
         if (anchorRebaseFrameRef.current !== 0) {
           window.cancelAnimationFrame(anchorRebaseFrameRef.current);
         }
-        compensatingScrollRef.current = true;
-        element.scrollTop = nextPhysical;
-        liveScrollTopRef.current = element.scrollTop;
+        const appliedNextPhysical = applyCompensatingScrollTop(element, nextPhysical);
+        liveScrollTopRef.current = appliedNextPhysical;
         // Flush styles synchronously while anchorRebasing disables top transition so
         // scrollTop and cell top coordinates rebase on the exact same frame with 0px shift.
         void element.offsetHeight;
@@ -3396,10 +3483,8 @@ export function MediaGrid({
           anchorRebaseFrameRef.current = 0;
           delete element.dataset.anchorRebasing;
         });
-        setScrollTop(nextPhysical);
-        if (scrollPositionKey) {
-          scrollPositionByKey.set(scrollPositionKey, nextPhysical);
-        }
+        setScrollTop(appliedNextPhysical);
+        saveScrollPosition(scrollPositionKey, appliedNextPhysical);
       }
     }
 
@@ -3423,7 +3508,7 @@ export function MediaGrid({
 
   const mediaScrollTop = windowedMedia
     ? windowedVirtualization.logicalMediaScrollTop
-    : Math.max(0, scrollTop - mediaOffset);
+    : Math.max(0, effectiveScrollTop - mediaOffset);
   const visibleRangeEnd = Math.max(
     0,
     mediaScrollTop + Math.max(viewportSize.height, activeMediaEstimatedSegmentSize)
@@ -3540,7 +3625,7 @@ export function MediaGrid({
   const requestViewportWindow = useViewportWindowRequest(fastScrolling, onRequestMediaWindow);
 
   useEffect(() => {
-    if (!windowedMedia || !visibleMediaIndexRange || previewCovered) {
+    if (!windowedMedia || !visibleMediaIndexRange || previewCovered || awaitingVirtualScrollSync) {
       return;
     }
     requestViewportWindow(
@@ -3550,6 +3635,7 @@ export function MediaGrid({
   }, [
     aheadMediaIndexRange?.start,
     aheadMediaIndexRange?.end,
+    awaitingVirtualScrollSync,
     previewCovered,
     requestViewportWindow,
     visibilityRecoveryToken,
@@ -3692,10 +3778,12 @@ export function MediaGrid({
       return;
     }
 
-    const repollDelayMs = hasVisiblePending
+    const baseDelayMs = hasVisiblePending
       ? VISIBLE_THUMBNAIL_REPOLL_MS
       : AHEAD_THUMBNAIL_REPOLL_MS;
-    // Check the first visible batch sooner, then return to the normal cadence.
+    let attempt = 0;
+    // Check the first visible batch promptly, then gently back off while items
+    // remain queued (getThumbnailStates already performs server-side waitMs=200).
     const poll = () => {
       if (!document.hidden) {
         if (hasVisiblePending) {
@@ -3709,9 +3797,13 @@ export function MediaGrid({
           onRequestThumbnailStates(aheadPriorityMediaIds, "ahead");
         }
       }
-      timer = window.setTimeout(poll, repollDelayMs);
+      attempt += 1;
+      const nextDelayMs = hasVisiblePending
+        ? Math.min(1500, Math.round(baseDelayMs * Math.pow(1.4, Math.min(attempt, 4))))
+        : baseDelayMs;
+      timer = window.setTimeout(poll, nextDelayMs);
     };
-    let timer = window.setTimeout(poll, hasVisiblePending ? repollDelayMs / 2 : repollDelayMs);
+    let timer = window.setTimeout(poll, hasVisiblePending ? Math.round(baseDelayMs * 0.6) : baseDelayMs);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
@@ -3786,17 +3878,29 @@ export function MediaGrid({
   const exactRenderedStart = exactRenderedSlotIndexes.length ? Math.min(...exactRenderedSlotIndexes) : null;
   const exactRenderedEnd = exactRenderedSlotIndexes.length ? Math.max(...exactRenderedSlotIndexes) + 1 : null;
   useEffect(() => {
-    if (!previewCovered && exactRenderedStart !== null && exactRenderedEnd !== null) {
+    if (
+      !previewCovered &&
+      !awaitingVirtualScrollSync &&
+      exactRenderedStart !== null &&
+      exactRenderedEnd !== null
+    ) {
       requestViewportWindow(exactRenderedStart, exactRenderedEnd);
     }
-  }, [exactRenderedStart, exactRenderedEnd, previewCovered, requestViewportWindow, visibilityRecoveryToken]);
+  }, [
+    exactRenderedStart,
+    exactRenderedEnd,
+    awaitingVirtualScrollSync,
+    previewCovered,
+    requestViewportWindow,
+    visibilityRecoveryToken
+  ]);
   // Justified/masonry full-total prefetch: the rendered placement indices are
   // absolute slot indices, so request the media window covering the visible
   // range plus an ahead overscan. This loads real thumbnails before they scroll
   // into view, so the estimated-ratio placeholders are replaced without a
   // visible reflow.
   const justifiedPrefetchRange = useMemo(() => {
-    if (!justifiedFullTotal || renderedPlacementIndexes.length === 0) {
+    if (!justifiedFullTotal || awaitingVirtualScrollSync || renderedPlacementIndexes.length === 0) {
       return null;
     }
     let min = Infinity;
@@ -3816,17 +3920,24 @@ export function MediaGrid({
       start: Math.max(0, start),
       end: Math.min(mediaItemCount, Math.max(start + 1, max + 1 + span))
     };
-  }, [justifiedFullTotal, renderedPlacementIndexes, mediaItemCount, mediaSlots]);
+  }, [justifiedFullTotal, awaitingVirtualScrollSync, renderedPlacementIndexes, mediaItemCount, mediaSlots]);
   const justifiedPrefetchKey = justifiedPrefetchRange
     ? `${justifiedPrefetchRange.start}:${justifiedPrefetchRange.end}`
     : null;
   useEffect(() => {
-    if (!justifiedFullTotal || !justifiedPrefetchRange || previewCovered) {
+    if (!justifiedFullTotal || !justifiedPrefetchRange || previewCovered || awaitingVirtualScrollSync) {
       return;
     }
     requestViewportWindow(justifiedPrefetchRange.start, justifiedPrefetchRange.end);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [justifiedFullTotal, previewCovered, requestViewportWindow, justifiedPrefetchKey, visibilityRecoveryToken]);
+  }, [
+    justifiedFullTotal,
+    awaitingVirtualScrollSync,
+    previewCovered,
+    requestViewportWindow,
+    justifiedPrefetchKey,
+    visibilityRecoveryToken
+  ]);
   const renderedFolderSegmentIndexes = virtualItems
     .map((item) => resolveVirtualSegment(item.index))
     .filter((segment): segment is Extract<VirtualSegment, { type: "folder-row" }> =>
@@ -3851,10 +3962,10 @@ export function MediaGrid({
       return [];
     }
 
-    const folderVisibleStart = Math.max(0, scrollTop - folderGridOffset);
+    const folderVisibleStart = Math.max(0, effectiveScrollTop - folderGridOffset);
     const folderVisibleEnd = Math.min(
       folderWindow.totalSize,
-      Math.max(0, scrollTop + viewportSize.height - folderGridOffset)
+      Math.max(0, effectiveScrollTop + viewportSize.height - folderGridOffset)
     );
     if (folderVisibleEnd <= folderVisibleStart) {
       return [];
@@ -3875,10 +3986,10 @@ export function MediaGrid({
     }
     return indexes;
   }, [
+    effectiveScrollTop,
     folderGridOffset,
     folderSection,
     folderWindow,
-    scrollTop,
     viewportSize.height
   ]);
   const prioritizedRenderedFolderIndexes = useMemo(
@@ -3889,6 +4000,7 @@ export function MediaGrid({
 
   useEffect(() => {
     if (
+      awaitingVirtualScrollSync ||
       !progressiveExactLayoutHasMore ||
       loadingMore ||
       !onRequestMediaWindow ||
@@ -3917,6 +4029,7 @@ export function MediaGrid({
     loadingMore,
     mediaItemCount,
     onRequestMediaWindow,
+    awaitingVirtualScrollSync,
     progressiveExactLayoutHasMore,
     progressiveExactNextMissingIndex,
     renderedMediaSegmentIndexes
@@ -4099,13 +4212,13 @@ export function MediaGrid({
   const sectionHeaderOverscanPx = Math.max(viewportSize.height, 600);
   const contentHeaderVisible =
     Boolean(contentHeader) &&
-    contentHeaderOffset + contentHeaderHeight >= scrollTop - sectionHeaderOverscanPx &&
-    contentHeaderOffset <= scrollTop + Math.max(viewportSize.height, 600) + sectionHeaderOverscanPx;
+    contentHeaderOffset + contentHeaderHeight >= effectiveScrollTop - sectionHeaderOverscanPx &&
+    contentHeaderOffset <= effectiveScrollTop + Math.max(viewportSize.height, 600) + sectionHeaderOverscanPx;
   const emptyRowVisible =
     mediaItemCount === 0 &&
     emptyContent !== undefined &&
-    mediaOffset + EMPTY_ROW_HEIGHT >= scrollTop - sectionHeaderOverscanPx &&
-    mediaOffset <= scrollTop + Math.max(viewportSize.height, 600) + sectionHeaderOverscanPx;
+    mediaOffset + EMPTY_ROW_HEIGHT >= effectiveScrollTop - sectionHeaderOverscanPx &&
+    mediaOffset <= effectiveScrollTop + Math.max(viewportSize.height, 600) + sectionHeaderOverscanPx;
 
   const handleGridBackgroundClick = useCallback(
     (event: MouseEvent<HTMLDivElement>) => {
@@ -4145,7 +4258,9 @@ export function MediaGrid({
     >
       <div
         className="virtual-grid-spacer"
-        data-view-transition={viewTransition?.phase ?? "idle"}
+        data-view-transition={
+          viewTransition && viewTransition.scope !== "content" ? viewTransition.phase : "idle"
+        }
         style={{
           height: windowedMedia
             ? windowedVirtualization.spacerSize
@@ -4211,6 +4326,12 @@ export function MediaGrid({
             })
           : null}
 
+        <div
+          className="virtual-grid-content-layer"
+          data-view-transition={
+            viewTransition?.scope === "content" ? viewTransition.phase : "idle"
+          }
+        >
         {contentHeaderVisible ? (
           <div
             className="virtual-grid-section-header virtual-grid-content-header"
@@ -4386,6 +4507,7 @@ export function MediaGrid({
             </div>
           );
         })}
+        </div>
 
       </div>
     </div>
@@ -4496,7 +4618,6 @@ const MediaTile = memo(function MediaTile({
       data-dragging={dragging ? "true" : undefined}
       data-interactive-pointer-target-selector=".tile-thumb"
       draggable={draggable || undefined}
-      onPointerEnter={usesLibraryDrag ? () => libraryDrag?.warmFilePath(item) : undefined}
       onPointerDown={usesLibraryDrag ? () => libraryDrag?.warmFilePath(item) : undefined}
       onDragStart={
         usesPluginDrag && mediaDrag
@@ -4689,7 +4810,6 @@ const MediaTile = memo(function MediaTile({
                 textAlign: "left",
                 whiteSpace: "nowrap"
               }}
-              title={item.name}
             >
               {item.name}
             </div>
@@ -4704,7 +4824,6 @@ const MediaTile = memo(function MediaTile({
               textOverflow: "ellipsis",
               whiteSpace: "nowrap"
             }}
-            title={mediaMetadataSummary(item)}
           >
             {mediaMetadataSummary(item)}
           </div>
@@ -4722,7 +4841,7 @@ const MediaTile = memo(function MediaTile({
               variant="grid"
             />
           ) : (
-            <div className="tile-label" title={item.name}>
+            <div className="tile-label">
               {item.name}
             </div>
           )}
@@ -5127,31 +5246,6 @@ function OriginalFallbackThumbnail({
           setSrc(nextObjectUrl);
         };
 
-        if (!objectUrlRef.current) {
-          commitObjectUrl();
-          void preloadImageObjectUrl(nextObjectUrl)
-            .then(() => {
-              const dimensions = readDecodedImageDimensions(nextObjectUrl);
-              if (!revoked && dimensions && dimensions.width > 0 && dimensions.height > 0) {
-                onMeasureRef.current(
-                  itemRef.current.id,
-                  contentSignatureRef.current,
-                  dimensions.width,
-                  dimensions.height,
-                  true
-                );
-              }
-            })
-            .catch(() => {
-              if (revoked || objectUrlRef.current !== nextObjectUrl) {
-                return;
-              }
-              discardOriginalFallbackObjectUrl(fallbackToken, nextObjectUrl);
-              setError(true);
-            });
-          return;
-        }
-
         void preloadImageObjectUrl(nextObjectUrl)
           .then(() => {
             const dimensions = readDecodedImageDimensions(nextObjectUrl);
@@ -5317,7 +5411,7 @@ function ReadyThumbnail({
   // WebP is swapped in only once it is ready (via the decode-before-commit path
   // below). The bridge URL is owned by the library-scoped mediaResources cache
   // and is never assigned to `objectUrl`, so this component never revokes it.
-  const originalBridgeToken = captureOriginalFallbackObjectUrlToken(contentSignature);
+  const originalBridgeToken = captureOriginalFallbackObjectUrlToken(file);
   const originalBridgeUrl = readCachedOriginalFallbackObjectUrl(originalBridgeToken);
   const [src, setSrc] = useState<string | null>(
     () => readCachedThumbnailObjectUrl(cacheKey) ?? originalBridgeUrl
@@ -5411,35 +5505,15 @@ function ReadyThumbnail({
           return adoptedObjectUrl;
         };
 
-        if (!objectUrlRef.current) {
-          const committedObjectUrl = commitObjectUrl();
-          if (!committedObjectUrl) return;
-          void preloadImageObjectUrl(committedObjectUrl)
-            .then(() => {
-              const dimensions = readDecodedImageDimensions(committedObjectUrl);
-              if (!revoked && dimensions && dimensions.width > 0 && dimensions.height > 0) {
-                onMeasureRef.current(
-                  fileId,
-                  contentSignature,
-                  dimensions.width,
-                  dimensions.height,
-                  true
-                );
-              }
-            })
-            .catch(() => {
-              if (revoked || objectUrlRef.current !== committedObjectUrl) {
-                return;
-              }
-              setError(true);
-            });
-          return;
-        }
-
         void preloadImageObjectUrl(nextObjectUrl)
           .then(() => {
+            if (revoked) {
+              adoptThumbnailObjectUrl(cacheKey, nextObjectUrl, blob.size);
+              objectUrl = null;
+              return;
+            }
             const dimensions = readDecodedImageDimensions(nextObjectUrl);
-            if (!revoked && dimensions && dimensions.width > 0 && dimensions.height > 0) {
+            if (dimensions && dimensions.width > 0 && dimensions.height > 0) {
               onMeasureRef.current(
                 fileId,
                 contentSignature,
@@ -5451,14 +5525,13 @@ function ReadyThumbnail({
             commitObjectUrl();
           })
           .catch(() => {
-            if (revoked) {
-              return;
-            }
             if (objectUrl && objectUrlRef.current !== objectUrl) {
               URL.revokeObjectURL(objectUrl);
               objectUrl = null;
             }
-            setError(true);
+            if (!revoked) {
+              setError(true);
+            }
           });
       })
       .catch((cause) => {

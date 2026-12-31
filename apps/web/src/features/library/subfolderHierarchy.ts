@@ -17,12 +17,16 @@ export function buildVisibleSubfolderEntries({
   childFoldersByParentId,
   expandedFolderIds,
   parentFolderId,
-  recursiveExpansionEnabled
+  recursiveExpansionEnabled,
+  baseRelativePath = "",
+  shouldExcludeFolder
 }: {
   childFoldersByParentId: Record<number, FolderRecord[]>;
   expandedFolderIds: Set<number>;
   parentFolderId: number | null;
   recursiveExpansionEnabled: boolean;
+  baseRelativePath?: string;
+  shouldExcludeFolder?: (folder: FolderRecord, relativePath: string) => boolean;
 }): VisibleSubfolderEntry[] {
   if (parentFolderId === null) {
     return [];
@@ -31,13 +35,20 @@ export function buildVisibleSubfolderEntries({
   const entries: VisibleSubfolderEntry[] = [];
   const visited = new Set<number>();
 
-  const appendChildren = (parentId: number, depth: number) => {
-    const folders = childFoldersByParentId[parentId] ?? [];
+  const appendChildren = (parentId: number, depth: number, prefix: string) => {
+    const rawFolders = childFoldersByParentId[parentId] ?? [];
+    const folders = shouldExcludeFolder
+      ? rawFolders.filter((folder) => {
+          const relPath = prefix ? `${prefix}/${folder.name}` : folder.name;
+          return !shouldExcludeFolder(folder, relPath);
+        })
+      : rawFolders;
     folders.forEach((folder, siblingIndex) => {
       if (visited.has(folder.id)) {
         return;
       }
       visited.add(folder.id);
+      const relPath = prefix ? `${prefix}/${folder.name}` : folder.name;
       entries.push({
         ancestorGroupPositions: [],
         depth,
@@ -49,12 +60,12 @@ export function buildVisibleSubfolderEntries({
         siblingPosition: resolveSiblingPosition(siblingIndex, folders.length)
       });
       if (recursiveExpansionEnabled && expandedFolderIds.has(folder.id)) {
-        appendChildren(folder.id, depth + 1);
+        appendChildren(folder.id, depth + 1, relPath);
       }
     });
   };
 
-  appendChildren(parentFolderId, 0);
+  appendChildren(parentFolderId, 0, baseRelativePath);
   assignAncestorGroupPositions(entries);
   return entries;
 }

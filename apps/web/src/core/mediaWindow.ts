@@ -11,13 +11,22 @@ export function folderScanCovered(status: BrowseStatus | undefined, initialRootS
 export function scanRefreshIntervalMs(
   status: BrowseStatus | undefined,
   useInventory: boolean,
-  total: number
+  total: number,
+  options?: {
+    searchActive?: boolean;
+    hasCompletedInitialScan?: boolean;
+  }
 ): number | null {
-  if (!useInventory || status?.fileCount == null) return 800;
+  // Active search/filter views and already-scanned roots doing background
+  // rescans rely on browse-status revision updates and task-completion reloads;
+  // running a blind 1.5s interval timer would continuously re-execute full
+  // search/folder queries even when nothing in the catalog changed.
+  if (options?.searchActive || options?.hasCompletedInitialScan) return null;
+  if (!useInventory || status?.fileCount == null) return 1500;
   // Ordered inventory pages retain their positions. The revision poller
   // fills any gaps and replaces the snapshot when the scan ends.
   if (status.orderedInventory && status.fileCount === total) return null;
-  return status.fileCount >= 1000 && (status.counting || status.fileCount === total) ? 4000 : 800;
+  return status.fileCount >= 1000 && (status.counting || status.fileCount === total) ? 4000 : 1500;
 }
 
 export function folderCoverWindow(

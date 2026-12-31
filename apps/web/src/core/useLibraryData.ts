@@ -3,6 +3,7 @@ import { libraryItemPath, type PathTarget } from "./libraryPath";
 import { buildFolderParentMap, isFolderDescendantOf } from "../features/file-ops/libraryDragDrop";
 import type {
   ActiveLibraryResponse,
+  AddRootExclusionRequest,
   CreateWebLinkRequest,
   WebLinkCreated,
   FileOperationRecord,
@@ -16,6 +17,10 @@ import type {
   FolderReorderPlacement,
   MediaDetailsResponse,
   MediaRecord,
+  RootExcludedDirectoryRecord,
+  RootExclusionAddResponse,
+  RootExclusionCandidateRecord,
+  RootExclusionRemoveResponse,
   RootRecord,
   SaveTextPreviewResponse,
   ScanSummary,
@@ -33,6 +38,7 @@ import type {
 import type { MediaFocusRequest } from "@mangoo/notification-contract";
 import { CoreApiError } from "@mangoo/core-client";
 import { createCoreClient } from "./client";
+import { subscribeThumbnailBulkSync } from "./thumbnailBulkSync";
 import { useBrowseStatus } from "./useBrowseStatus";
 import { reconcileFolderAppearanceRead, replaceFolderAppearance, replaceFolderAppearanceInMap } from "./folderAppearanceState";
 import { readDesktopDiagnostics, subscribeLibraryPhase, type DesktopDiagnostics } from "./desktop";
@@ -91,17 +97,19 @@ import { subscribePluginChanges } from "../features/plugins/pluginQuerySync";
 
 const FOLDER_PAGE_LIMIT = 500;
 const RECURSIVE_EXPAND_CONCURRENCY = 6;
-const RECURSIVE_EXPAND_MAX_FOLDERS = 500;
+export const RECURSIVE_EXPAND_MAX_FOLDERS = 150;
+export const RECURSIVE_EXPAND_MAX_REVEALED_ITEMS = 1200;
 export type DirectorySortTarget = { kind: "root" | "folder"; id: number };
 const SEARCH_DEBOUNCE_MS = 250;
 const INTERACTIVE_FOLDER_SCAN_DEBOUNCE_MS = 300;
-const SELECTED_THUMBNAIL_REPOLL_MS = 150;
+const SELECTED_THUMBNAIL_REPOLL_MS = 400;
+const FOLDER_DETAILS_FRESH_TTL_MS = 5000;
 // Coalescing window for visible/ahead priority-scope syncs during continuous
-// scroll. A leading sync fires immediately on the first change, subsequent
-// changes inside the window are collapsed, and a trailing sync flushes the
-// latest viewport once the window elapses. `selected` stays off this path and
-// syncs near-immediately because it is a direct user action.
-const THUMBNAIL_SCOPE_SYNC_DEBOUNCE_MS = 50;
+// scroll and rapid browsing transitions. Leading visible and non-empty changed
+// selected updates coalesce onto a microtask so same-commit updates merge into
+// a single POST; subsequent updates inside the window collapse into a trailing
+// flush once the window elapses.
+const THUMBNAIL_SCOPE_SYNC_DEBOUNCE_MS = 260;
 // Grace window (ms) a file stays "retained" after it last left the viewport
 // scope. While retained, Core keeps its thumbnail task warm (demoted to
 // background, never cancelled), so scrolling back within the window does not
@@ -136,6 +144,15 @@ function hasInventoryOrder(sort: LibrarySort): boolean {
   return sort.startsWith("name_") || sort.startsWith("mtime_");
 }
 
+function sameNumberArray(left: readonly number[], right: readonly number[]): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
 export type MinRatingFilter = 1 | 2 | 3 | 4 | 5;
 
 export interface FileOpResult {
@@ -145,7 +162,19 @@ export interface FileOpResult {
   operations?: FileOperationRecord[];
 }
 
-export interface LibraryFilters extends Pick<SearchParams, "fileGroups" | "extensions" | "minBytes" | "maxBytes" | "modifiedSince" | "untagged" | "unrated"> {
+export interface LibraryFilters extends Pick<
+  SearchParams,
+  | "fileGroups"
+  | "extensions"
+  | "excludedExtensions"
+  | "excludedFileTerms"
+  | "excludedFolderTerms"
+  | "minBytes"
+  | "maxBytes"
+  | "modifiedSince"
+  | "untagged"
+  | "unrated"
+> {
   minRating?: MinRatingFilter;
   favorite?: boolean;
   tagIds: number[];
@@ -195,10 +224,12 @@ export interface LibraryState {
   rescanningRootIds: Set<number>;
   scanningRootIds?: ReadonlySet<number>;
   scanningFolderIds?: ReadonlySet<number>;
+  runningInteractiveFolderIds?: ReadonlySet<number>;
   scanActive: boolean;
   tags: TagRecord[];
   tagsById: Map<number, TagRecord>;
   searchState: SearchState;
+  debouncedSearchQuery: string;
   searchActive: boolean;
   metadataSaving: boolean;
   folderMetadataSaving: boolean;
@@ -257,11 +288,26 @@ export interface LibraryState {
   revealFolderPath: (folderId: number) => Promise<FolderRecord[]>;
   locateMedia: (request: MediaFocusRequest, options?: { signal?: AbortSignal }) => Promise<boolean>;
   requestThumbnailStates: (mediaIds: number[], priority: ThumbnailRequestPriority) => void;
+  setExtraVisibleThumbnailIds: (mediaIds: number[]) => void;
   requestMediaWindow: (startIndex: number, endIndex: number) => void;
   loadMoreFolderChildren: (folderId: number) => Promise<void>;
   loadMoreMedia: () => Promise<void>;
   rescanRoot: (rootId: number) => Promise<void>;
   removeRoot: (rootId: number) => Promise<boolean>;
+  listRootExclusions: (rootId: number, signal?: AbortSignal) => Promise<RootExcludedDirectoryRecord[]>;
+  listRootExclusionCandidates: (
+    rootId: number,
+    parentRelativePath?: string | null,
+    signal?: AbortSignal
+  ) => Promise<RootExclusionCandidateRecord[]>;
+  addRootExclusion: (
+    rootId: number,
+    input: AddRootExclusionRequest
+  ) => Promise<RootExclusionAddResponse>;
+  removeRootExclusion: (
+    rootId: number,
+    exclusionId: number
+  ) => Promise<RootExclusionRemoveResponse>;
   refresh: () => Promise<void>;
   refreshFolder: (rootId: number, folderId: number | null) => Promise<void>;
   runPathAction: (target: PathTarget, action: (path: string) => Promise<boolean>) => Promise<void>;
@@ -378,6 +424,7 @@ export function useLibraryData(
   const seenThumbnailPersistControllerRef = useRef<AbortController | null>(null);
   const seenThumbnailPersistActiveRef = useRef(true);
   const loadTasksRequestRef = useRef<Promise<TaskRecord[]> | null>(null);
+  const loadTasksControllerRef = useRef<AbortController | null>(null);
   const libraryRequestGenerationRef = useRef(0);
   const folderAppearanceVersionRef = useRef(0);
   const folderAppearanceSavedRef = useRef(new Map<number, { version: number; folder: FolderRecord }>());
@@ -407,6 +454,7 @@ export function useLibraryData(
     userMetadataCacheRef.current.clear();
     mediaDetailsCacheRef.current.clear();
     folderDetailsCacheRef.current.clear();
+    folderDetailsFetchedAtRef.current.clear();
     setFolderChildrenByParent({});
     setFolderDescendantsByParent({});
     setFolderChildNextCursorByParent({});
@@ -415,7 +463,9 @@ export function useLibraryData(
     setSelectedFolderDetails(null);
     setSelectedMediaDetails(null);
   }, [libraryAdmission]);
-  const prepareNavigationMediaReloadRef = useRef<(() => void) | null>(null);
+  const prepareNavigationMediaReloadRef = useRef<
+    ((options?: { preserveFolders?: boolean }) => void) | null
+  >(null);
   const interactiveFolderScanControllerRef = useRef<AbortController | null>(null);
   const thumbnailPriorityScopeSyncControllerRef = useRef<AbortController | null>(null);
   const thumbnailCacheStatsControllerRef = useRef<AbortController | null>(null);
@@ -430,6 +480,8 @@ export function useLibraryData(
   const thumbnailCacheActionControllerRef = useRef<AbortController | null>(null);
   const thumbnailCacheAutoRefreshTimerRef = useRef<number | null>(null);
   const lastThumbnailCacheAutoRefreshScopeKeyRef = useRef<string | null>(null);
+  const autoRefreshThumbnailsControllerRef = useRef<AbortController | null>(null);
+  const lastAutoInteractiveScanKeyRef = useRef<string | null>(null);
   // Independent from `thumbnailCacheActionControllerRef`: that ref is the
   // single shared "bulk action" slot behind the Settings buttons (generate
   // folder/tree/all, manual retry-failures), all funneled through
@@ -439,6 +491,7 @@ export function useLibraryData(
   // they browsed to a new folder.
   const autoRetryFailedThumbnailsControllerRef = useRef<AbortController | null>(null);
   const scanRefreshInFlightRef = useRef(false);
+  const lastPassiveScanRefreshAtRef = useRef(0);
   const scanRefreshActiveRootIdRef = useRef<number | null>(null);
   const scanRefreshSelectionVersionRef = useRef(0);
   const [roots, setRoots] = useState<RootRecord[]>([]);
@@ -522,6 +575,7 @@ export function useLibraryData(
   const selectedMediaSnapshotRef = useRef<MediaRecord | null>(null);
   const folderNavigationHistoryRef = useRef<FolderNavigationHistory>(folderNavigationHistory);
   const thumbnailPriorityScopeRef = useRef<ThumbnailPriorityScope>(emptyThumbnailPriorityScope());
+  const extraVisibleThumbnailIdsRef = useRef<number[]>([]);
   // file id -> last time it was in the visible/ahead scope (ms). Drives the
   // retention grace window: a file still within THUMBNAIL_SCOPE_RETENTION_MS is
   // sent as `retainedFileIds` so Core keeps its task warm across scroll-back.
@@ -529,7 +583,9 @@ export function useLibraryData(
   const thumbnailPriorityScopeSyncKeyRef = useRef<string | null>(null);
   const thumbnailPriorityScopeSyncTimerRef = useRef<number | null>(null);
   const thumbnailPriorityScopeSyncTrailingPendingRef = useRef(false);
+  const thumbnailPriorityScopeMicrotaskQueuedRef = useRef(false);
   const pendingInteractiveScanRequestRef = useRef<PendingInteractiveScanRequest | null>(null);
+  const pendingExclusionScanTasksRef = useRef<Map<number, number>>(new Map());
   const [loading, setLoading] = useState(true);
   // True during a library switch's teardown window (starting-core /
   // opening-library), so transient empty states (no roots / no selection) can be
@@ -561,6 +617,9 @@ export function useLibraryData(
   const [folderMetadataSaving, setFolderMetadataSaving] = useState(false);
   const folderMetadataEditGenerationRef = useRef(0);
   const folderDetailsCacheRef = useRef<Map<number, FolderDetailsResponse>>(new Map());
+  const folderDetailsFetchedAtRef = useRef<
+    Map<number, { fetchedAt: number; refreshVersion: number }>
+  >(new Map());
   const [folderDetailsRefreshVersion, setFolderDetailsRefreshVersion] = useState(0);
   const [diagnostics, setDiagnostics] = useState<DesktopDiagnostics | null>(null);
   const [diagnosticsProbed, setDiagnosticsProbed] = useState(false);
@@ -706,17 +765,29 @@ export function useLibraryData(
   inspectedFolderIdRef.current = inspectedFolderId;
   const activeTasks = useMemo(() => tasks.filter(isTaskActive), [tasks]);
   const tasksActive = activeTasks.length > 0;
-  const { scanningRootIds, scanningFolderIds, scanActive } = useMemo(
+  const { scanningRootIds, scanningFolderIds, runningInteractiveFolderIds, scanActive } = useMemo(
     () => scanTargets(activeTasks, folderChildrenByParent),
     [activeTasks, folderChildrenByParent]
   );
   const scanActiveRootTask = selectedRootId !== null && scanningRootIds.has(selectedRootId);
   const tagsById = useMemo(() => new Map(tags.map((tag) => [tag.id, tag])), [tags]);
 
-  const searchActive = Boolean(debouncedQ.trim() || searchState.fileGroups?.length || searchState.minRating ||
-    searchState.favorite !== undefined || searchState.tagIds.length || searchState.extensions?.length ||
-    searchState.minBytes !== undefined || searchState.maxBytes !== undefined || searchState.modifiedSince !== undefined ||
-    searchState.untagged || searchState.unrated);
+  const searchActive = Boolean(
+    debouncedQ.trim() ||
+    searchState.fileGroups?.length ||
+    searchState.minRating ||
+    searchState.favorite !== undefined ||
+    searchState.tagIds.length ||
+    searchState.extensions?.length ||
+    searchState.excludedExtensions?.length ||
+    searchState.excludedFileTerms?.length ||
+    searchState.excludedFolderTerms?.length ||
+    searchState.minBytes !== undefined ||
+    searchState.maxBytes !== undefined ||
+    searchState.modifiedSince !== undefined ||
+    searchState.untagged ||
+    searchState.unrated
+  );
   const searchActiveRef = useRef(searchActive);
   searchActiveRef.current = searchActive;
   const showChildFolderContentsRef = useRef(showChildFolderContents);
@@ -771,7 +842,10 @@ export function useLibraryData(
   );
 
   const refreshThumbnailCacheStats = useCallback(async (
-    refreshOptions: { requireNotificationPersistence?: boolean } = {}
+    refreshOptions: {
+      requireNotificationPersistence?: boolean;
+      requestPriority?: "metadata" | "background";
+    } = {}
   ) => {
     if (!libraryAdmissionRef.current?.library) return null;
     // The thumbnail-status tab shows LIBRARY-WIDE progress, so stats are always
@@ -791,7 +865,7 @@ export function useLibraryData(
       const stats = await client.getThumbnailCacheStats(
         {},
         {
-          requestPriority: "metadata",
+          requestPriority: refreshOptions.requestPriority ?? "metadata",
           signal: controller.signal
         }
       );
@@ -844,6 +918,8 @@ export function useLibraryData(
   useEffect(() => {
     thumbnailCacheStatsControllerRef.current?.abort();
     thumbnailCacheStatsControllerRef.current = null;
+    loadTasksControllerRef.current?.abort();
+    loadTasksControllerRef.current = null;
     setThumbnailCacheStatsSnapshot(null);
     setThumbnailCacheStatsLoading(false);
     loadTasksRequestRef.current = null;
@@ -895,12 +971,9 @@ export function useLibraryData(
       if (requestKey === keepRequestKey) {
         continue;
       }
-      if (searchMediaPageControllersRef.current.has(controller)) {
-        searchMediaPageControllersRef.current.delete(controller);
-        controller.abort();
-      } else {
-        retiredMediaPageControllersRef.current.add(controller);
-      }
+      searchMediaPageControllersRef.current.delete(controller);
+      retiredMediaPageControllersRef.current.delete(controller);
+      controller.abort();
       mediaPageControllersRef.current.delete(requestKey);
       inFlightMediaPageKeys.current.delete(requestKey);
     }
@@ -946,6 +1019,7 @@ export function useLibraryData(
       // A synchronous flush pushes the latest scope, so no coalesced trailing
       // flush is owed once the window timer is torn down.
       thumbnailPriorityScopeSyncTrailingPendingRef.current = false;
+      thumbnailPriorityScopeMicrotaskQueuedRef.current = false;
       if (rootId === null) {
         return;
       }
@@ -961,16 +1035,30 @@ export function useLibraryData(
           recency.delete(fileId);
         }
       }
+      const extraVisible = extraVisibleThumbnailIdsRef.current;
+      let visibleFileIds = scope.visible;
+      if (extraVisible.length > 0) {
+        const selectedSet = new Set(scope.selected);
+        const visibleSet = new Set(scope.visible);
+        const mergedVisible = [...scope.visible];
+        for (const fileId of extraVisible) {
+          if (fileId > 0 && !selectedSet.has(fileId) && !visibleSet.has(fileId)) {
+            visibleSet.add(fileId);
+            mergedVisible.push(fileId);
+          }
+        }
+        visibleFileIds = mergedVisible;
+      }
       const retained = new Set<number>([
         ...scope.selected,
-        ...scope.visible,
+        ...visibleFileIds,
         ...scope.ahead,
         ...recency.keys()
       ]);
       const input = {
         rootId,
         selectedFileIds: scope.selected,
-        visibleFileIds: scope.visible,
+        visibleFileIds,
         aheadFileIds: scope.ahead,
         retainedFileIds: Array.from(retained),
         generationMode: generationModeRef.current
@@ -1031,12 +1119,14 @@ export function useLibraryData(
         return;
       }
 
-      thumbnailPriorityScopeRef.current = nextThumbnailPriorityScope(
-        thumbnailPriorityScopeRef.current,
+      const previousScope = thumbnailPriorityScopeRef.current;
+      const nextScope = nextThumbnailPriorityScope(
+        previousScope,
         priority,
         mediaIds,
         selectedMediaIdRef.current
       );
+      thumbnailPriorityScopeRef.current = nextScope;
       // Stamp recency for every file that just entered a foreground tier so it
       // stays "retained" (task kept warm) for the grace window after it later
       // leaves the scope. selected/visible/ahead all count as "recently seen".
@@ -1052,6 +1142,7 @@ export function useLibraryData(
           thumbnailPriorityScopeSyncTimerRef.current = null;
         }
         thumbnailPriorityScopeSyncTrailingPendingRef.current = false;
+        thumbnailPriorityScopeMicrotaskQueuedRef.current = false;
         return;
       }
 
@@ -1080,47 +1171,115 @@ export function useLibraryData(
         }, THUMBNAIL_SCOPE_SYNC_DEBOUNCE_MS);
       };
 
-      // A direct user selection must sync immediately. A visible change leads the
-      // scroll burst: it flushes immediately on the leading edge, then coalesces
-      // the rest of the burst into the trailing window above.
-      if (priority === "selected" || priority === "visible") {
-        if (priority === "visible" && thumbnailPriorityScopeSyncTimerRef.current !== null) {
-          thumbnailPriorityScopeSyncTrailingPendingRef.current = true;
+      const queueCoalescedLeadingFlush = (sourcePriority: ThumbnailRequestPriority) => {
+        if (thumbnailPriorityScopeMicrotaskQueuedRef.current) {
           return;
         }
-        const reportingAttempt = createReportingAttempt();
-        void flushThumbnailPriorityScopeSync().catch((cause) => {
-          reportLibraryFailure(
-            cause,
-            "thumbnail-priority",
-            priority,
-            "scope-sync-failed",
-            reportingAttempt
-          );
+        thumbnailPriorityScopeMicrotaskQueuedRef.current = true;
+        queueMicrotask(() => {
+          if (!thumbnailPriorityScopeMicrotaskQueuedRef.current) {
+            return;
+          }
+          thumbnailPriorityScopeMicrotaskQueuedRef.current = false;
+          if (selectedRootIdRef.current === null) {
+            return;
+          }
+          const reportingAttempt = createReportingAttempt();
+          void flushThumbnailPriorityScopeSync().catch((cause) => {
+            reportLibraryFailure(
+              cause,
+              "thumbnail-priority",
+              sourcePriority,
+              "scope-sync-failed",
+              reportingAttempt
+            );
+          });
+          if (thumbnailPriorityScopeSyncTimerRef.current === null) {
+            openThumbnailScopeSyncWindow();
+          }
         });
+      };
+
+      if (priority === "selected") {
+        const hasChangedNonEmptySelection =
+          nextScope.selected.length > 0 &&
+          !sameNumberArray(previousScope.selected, nextScope.selected);
+        if (hasChangedNonEmptySelection) {
+          queueCoalescedLeadingFlush("selected");
+          return;
+        }
+        thumbnailPriorityScopeSyncTrailingPendingRef.current = true;
         if (thumbnailPriorityScopeSyncTimerRef.current === null) {
           openThumbnailScopeSyncWindow();
         }
         return;
       }
 
-      // ahead: coalesce on the same cadence as visible so prefetch churn does not
-      // burst the network during continuous scroll.
+      if (priority === "visible") {
+        if (thumbnailPriorityScopeSyncTimerRef.current !== null) {
+          thumbnailPriorityScopeSyncTrailingPendingRef.current = true;
+          return;
+        }
+        queueCoalescedLeadingFlush("visible");
+        return;
+      }
+
+      // ahead: never fire a leading-edge POST; always coalesce onto the trailing window.
+      thumbnailPriorityScopeSyncTrailingPendingRef.current = true;
+      if (thumbnailPriorityScopeSyncTimerRef.current === null) {
+        openThumbnailScopeSyncWindow();
+      }
+    },
+    [createReportingAttempt, flushThumbnailPriorityScopeSync, reportLibraryFailure]
+  );
+
+  const setExtraVisibleThumbnailIds = useCallback(
+    (mediaIds: number[]) => {
+      const normalized: number[] = [];
+      const seen = new Set<number>();
+      for (const mediaId of mediaIds) {
+        if (Number.isFinite(mediaId) && mediaId > 0 && !seen.has(mediaId)) {
+          seen.add(mediaId);
+          normalized.push(mediaId);
+        }
+      }
+      if (sameNumberArray(extraVisibleThumbnailIdsRef.current, normalized)) {
+        return;
+      }
+      extraVisibleThumbnailIdsRef.current = normalized;
+      const nowMs = Date.now();
+      for (const mediaId of normalized) {
+        thumbnailScopeRecencyRef.current.set(mediaId, nowMs);
+      }
+      if (selectedRootIdRef.current === null || normalized.length === 0) {
+        return;
+      }
       if (thumbnailPriorityScopeSyncTimerRef.current !== null) {
         thumbnailPriorityScopeSyncTrailingPendingRef.current = true;
         return;
       }
-      const reportingAttempt = createReportingAttempt();
-      void flushThumbnailPriorityScopeSync().catch((cause) => {
-        reportLibraryFailure(
-          cause,
-          "thumbnail-priority",
-          priority,
-          "scope-sync-failed",
-          reportingAttempt
-        );
-      });
-      openThumbnailScopeSyncWindow();
+      if (!thumbnailPriorityScopeMicrotaskQueuedRef.current) {
+        thumbnailPriorityScopeMicrotaskQueuedRef.current = true;
+        queueMicrotask(() => {
+          if (!thumbnailPriorityScopeMicrotaskQueuedRef.current) {
+            return;
+          }
+          thumbnailPriorityScopeMicrotaskQueuedRef.current = false;
+          if (selectedRootIdRef.current === null) {
+            return;
+          }
+          const reportingAttempt = createReportingAttempt();
+          void flushThumbnailPriorityScopeSync().catch((cause) => {
+            reportLibraryFailure(
+              cause,
+              "thumbnail-priority",
+              "visible",
+              "scope-sync-failed",
+              reportingAttempt
+            );
+          });
+        });
+      }
     },
     [createReportingAttempt, flushThumbnailPriorityScopeSync, reportLibraryFailure]
   );
@@ -1396,6 +1555,7 @@ export function useLibraryData(
       staged.set(thumbnail.fileId, { requestedMediaSignature, thumbnail });
     };
 
+    const retriedFailedTaskRequests: Promise<unknown>[] = [];
     for (const mediaRecord of mediaRecords) {
       const currentMediaSignature = mediaContentSignature(mediaRecord);
       const live = freshThumbnailStatesByMediaIdRef.current[mediaRecord.id];
@@ -1418,14 +1578,9 @@ export function useLibraryData(
             ...current,
             [mediaRecord.id]: optimisticQueuedThumbnail(mediaRecord.id)
           }));
-          const retryRequest = client
-            .retryTask(failedTask.id)
-            .then(() => client.listTasks({ signal: controller.signal }))
-            .then((response) => {
-              if (controller.signal.aborted) return;
-              setTasks(response.items);
-              setTaskPollFailures(0);
-            })
+          const retryTaskRequest = client.retryTask(failedTask.id);
+          retriedFailedTaskRequests.push(retryTaskRequest);
+          const retryRequest = retryTaskRequest
             .then(() =>
               requestThumbnailState(mediaRecord, priority, { signal: controller.signal })
             )
@@ -1457,6 +1612,21 @@ export function useLibraryData(
           // The visible/ahead poll will retry a transient miss without clearing other tiles.
         });
       pendingRequests.push(thumbnailRequest);
+    }
+    if (retriedFailedTaskRequests.length > 0) {
+      void Promise.allSettled(retriedFailedTaskRequests)
+        .then(() => {
+          if (controller.signal.aborted) return;
+          return client.listTasks({ signal: controller.signal });
+        })
+        .then((response) => {
+          if (!response || controller.signal.aborted) return;
+          setTasks(response.items);
+          setTaskPollFailures(0);
+        })
+        .catch(() => {
+          // A subsequent task refresh reconciles retried tasks.
+        });
     }
     if (pendingRequests.length === 0) {
       thumbnailStateControllersRef.current.delete(priority);
@@ -2257,9 +2427,11 @@ export function useLibraryData(
 
     const reportingAttempt = createReportingAttempt();
     const requestGeneration = libraryRequestGenerationRef.current;
+    const controller = new AbortController();
+    loadTasksControllerRef.current = controller;
     let request: Promise<TaskRecord[]>;
     request = client
-      .listTasks()
+      .listTasks({ requestPriority: "metadata", signal: controller.signal })
       .then((response) => {
         if (requestGeneration === libraryRequestGenerationRef.current) {
           setTasks(response.items);
@@ -2267,8 +2439,11 @@ export function useLibraryData(
         }
         return response.items;
       })
-      .catch((cause) =>
-        reportLibraryErrorAndRethrow(
+      .catch((cause) => {
+        if (isAbortError(cause)) {
+          return [];
+        }
+        return reportLibraryErrorAndRethrow(
           reportingAttempt,
           {
             source: "task-sync",
@@ -2277,9 +2452,12 @@ export function useLibraryData(
             message: errorMessage(cause)
           },
           cause
-        )
-      )
+        );
+      })
       .finally(() => {
+        if (loadTasksControllerRef.current === controller) {
+          loadTasksControllerRef.current = null;
+        }
         if (loadTasksRequestRef.current === request) {
           loadTasksRequestRef.current = null;
         }
@@ -2294,6 +2472,9 @@ export function useLibraryData(
       try {
         return await loadTasks();
       } catch (cause) {
+        if (isAbortError(cause)) {
+          return null;
+        }
         await reportLibraryFailure(cause, source, target, fallbackCode, attempt);
         return null;
       }
@@ -2468,7 +2649,19 @@ export function useLibraryData(
             : undefined;
         if (excludedIndexes) {
           loadedMediaPageKeys.current.clear();
-          mediaCursorByStartIndexRef.current.clear();
+          if (displacedIndexes.size > 0) {
+            // Displaced slots imply shifted item ordering; invalidate all cursors.
+            mediaCursorByStartIndexRef.current.clear();
+          } else {
+            // Pure distance eviction preserves ordering: prune only evicted cursor
+            // boundaries so the active scroll frontier keeps using keyset cursors
+            // instead of falling back to SQLite OFFSET on 1M+ rows.
+            for (const startIndex of mediaCursorByStartIndexRef.current.keys()) {
+              if (excludedIndexes.has(startIndex) || excludedIndexes.has(startIndex - 1)) {
+                mediaCursorByStartIndexRef.current.delete(startIndex);
+              }
+            }
+          }
         }
         setMediaSlots((current) =>
           applyMediaWindowSlots(current, totalCount, offset, mediaPage.items, eviction?.indexes).slots
@@ -2801,7 +2994,6 @@ export function useLibraryData(
         }
       } finally {
         if (
-          setLoadingState &&
           requestGeneration === mediaPageGeneration.current &&
           (!scanRefreshSelectionToken ||
             isCurrentScanRefreshSelection(scanRefreshSelectionToken))
@@ -2889,7 +3081,11 @@ export function useLibraryData(
         }
         failureTarget = `folder:${folderId}`;
         try {
-          await loadFolderChildren(folderId, { force: true, retainCount: folderChildrenByParentRef.current[folderId]?.length });
+          const existingCount = folderChildrenByParentRef.current[folderId]?.length;
+          await loadFolderChildren(folderId, {
+            force: true,
+            retainCount: existingCount !== undefined ? Math.min(existingCount, 2000) : undefined
+          });
           if (isCurrentScanRefreshSelection(selectionToken) && root?.rootFolderId && folderId !== root.rootFolderId
             && !tasksRef.current.some((task) => task.rootId === root.id && isTaskActive(task) && task.kind === "root_scan")
             && !folderChildrenByParentRef.current[root.rootFolderId]?.some((item) => item.id === folderId)) {
@@ -2904,8 +3100,16 @@ export function useLibraryData(
         if (!isCurrentScanRefreshSelection(selectionToken)) {
           return;
         }
-        if (root?.rootFolderId && root.rootFolderId !== folderId) {
-          await loadFolderChildren(root.rootFolderId, { force: true, retainCount: folderChildrenByParentRef.current[root.rootFolderId]?.length });
+        if (
+          root?.rootFolderId &&
+          root.rootFolderId !== folderId &&
+          expandedFolderIdsRef.current.has(root.rootFolderId)
+        ) {
+          const rootExistingCount = folderChildrenByParentRef.current[root.rootFolderId]?.length;
+          await loadFolderChildren(root.rootFolderId, {
+            force: true,
+            retainCount: rootExistingCount !== undefined ? Math.min(rootExistingCount, 2000) : undefined
+          });
         }
         await reloadCurrentMedia({
           rootId: selectionToken.rootId,
@@ -2913,7 +3117,6 @@ export function useLibraryData(
           scanRefreshSelectionToken: selectionToken,
           incremental: true
         });
-        setFolderDetailsRefreshVersion((value) => value + 1);
         return;
       }
 
@@ -2923,8 +3126,10 @@ export function useLibraryData(
         scanRefreshSelectionToken: selectionToken,
         incremental: true
       });
-      setFolderDetailsRefreshVersion((value) => value + 1);
     } catch (cause) {
+      if (isAbortError(cause)) {
+        return;
+      }
       return reportLibraryErrorAndRethrow(
         reportingAttempt,
         {
@@ -2947,6 +3152,78 @@ export function useLibraryData(
     revealFolderPath,
     reloadCurrentMedia
   ]);
+
+  const refreshRootFoldersAfterExclusionChange = useCallback(
+    (rootId: number) => {
+      const targetRoot = rootsRef.current.find((item) => item.id === rootId) ?? null;
+      const rootFolderId = targetRoot?.rootFolderId ?? null;
+      const invalidatedIds = new Set<number>();
+      if (rootFolderId !== null) invalidatedIds.add(rootFolderId);
+      for (const [parentKey, children] of Object.entries(folderChildrenByParentRef.current)) {
+        const parentId = Number(parentKey);
+        if (parentId === rootFolderId || children.some((child) => child.rootId === rootId)) {
+          invalidatedIds.add(parentId);
+          for (const child of children) {
+            invalidatedIds.add(child.id);
+          }
+        }
+      }
+
+      const parentsToReload = new Set<number>();
+      if (rootFolderId !== null) parentsToReload.add(rootFolderId);
+      if (selectedRootIdRef.current === rootId && selectedFolderIdRef.current !== null) {
+        parentsToReload.add(selectedFolderIdRef.current);
+      }
+      for (const id of expandedFolderIdsRef.current) {
+        if (invalidatedIds.has(id)) {
+          parentsToReload.add(id);
+        }
+      }
+
+      const nextDescendants: Record<number, FolderRecord[]> = {};
+      for (const [parentKey, descendants] of Object.entries(folderDescendantsByParentRef.current)) {
+        const parentId = Number(parentKey);
+        if (invalidatedIds.has(parentId) || descendants.some((child) => child.rootId === rootId)) {
+          invalidatedIds.add(parentId);
+        } else {
+          nextDescendants[parentId] = descendants;
+        }
+      }
+      folderDescendantsByParentRef.current = nextDescendants;
+      setFolderDescendantsByParent(nextDescendants);
+
+      for (const id of invalidatedIds) {
+        folderChildrenLoadedRef.current.delete(id);
+        folderDetailsCacheRef.current.delete(id);
+        folderDetailsFetchedAtRef.current.delete(id);
+        folderAncestorPathCacheRef.current.delete(id);
+        warmedAncestorFolderIdsRef.current.delete(id);
+      }
+      setFolderChildNextCursorByParent((current) => {
+        const next = { ...current };
+        for (const id of invalidatedIds) delete next[id];
+        return next;
+      });
+      setFolderDetailsRefreshVersion((value) => value + 1);
+
+      for (const parentId of parentsToReload) {
+        void loadFolderChildren(parentId, {
+          force: true,
+          retainCount: folderChildrenByParentRef.current[parentId]?.length
+        }).catch(() => undefined);
+      }
+      void refreshRootsList().catch(() => undefined);
+      if (selectedRootIdRef.current === rootId) {
+        const targetFolderId = selectedFolderIdRef.current ?? rootFolderId;
+        void reloadCurrentMedia({
+          rootId,
+          folderId: targetFolderId,
+          incremental: false
+        }).catch(() => undefined);
+      }
+    },
+    [loadFolderChildren, refreshRootsList, reloadCurrentMedia]
+  );
 
   const loadLibrary = useCallback(async (scope?: LibrarySelectionScope) => {
     if (scope?.signal?.aborted) return;
@@ -3177,6 +3454,7 @@ export function useLibraryData(
         // the media-cache epoch invalidates every thumbnail/preview cache + any
         // still-in-flight (unabortable) thumbnail fetch in one shot.
         libraryRequestGenerationRef.current += 1;
+        pendingExclusionScanTasksRef.current.clear();
         setSwitching(true);
         resetMediaCachesForLibrarySwitch();
         seenThumbnailPersistControllerRef.current?.abort();
@@ -3210,6 +3488,7 @@ export function useLibraryData(
         userMetadataCacheRef.current.clear();
         mediaDetailsCacheRef.current.clear();
         folderDetailsCacheRef.current.clear();
+        folderDetailsFetchedAtRef.current.clear();
         setSelectedFolderDetails(null);
         setSelectedMediaDetails(null);
         return;
@@ -3222,6 +3501,7 @@ export function useLibraryData(
       }
       if (phase === "loading-media") {
         libraryRequestGenerationRef.current += 1;
+        pendingExclusionScanTasksRef.current.clear();
         setSwitching(false);
         activeLibraryContextRef.current = null;
         thumbnailCacheStatsControllerRef.current?.abort();
@@ -3248,6 +3528,7 @@ export function useLibraryData(
         thumbnailPriorityScopeSyncTimerRef.current = null;
       }
       thumbnailPriorityScopeSyncTrailingPendingRef.current = false;
+      thumbnailPriorityScopeMicrotaskQueuedRef.current = false;
       seenThumbnailPersistActiveRef.current = false;
       seenThumbnailPersistIdsRef.current.clear();
       if (seenThumbnailPersistFlushTimerRef.current !== null) {
@@ -3303,7 +3584,7 @@ export function useLibraryData(
       showChildFolderContentsRef.current = next;
       setShowChildFolderContents(next);
       if (selectedRootIdRef.current !== null) {
-        prepareNavigationMediaReloadRef.current?.();
+        prepareNavigationMediaReloadRef.current?.({ preserveFolders: true });
         void reloadCurrentMedia({
           rootId: selectedRootIdRef.current,
           folderId: selectedFolderIdRef.current,
@@ -3341,6 +3622,9 @@ export function useLibraryData(
   }, [
     debouncedQ,
     searchState.extensions?.join(","),
+    searchState.excludedExtensions?.join("\0"),
+    searchState.excludedFileTerms?.join("\0"),
+    searchState.excludedFolderTerms?.join("\0"),
     searchState.minBytes,
     searchState.maxBytes,
     searchState.modifiedSince,
@@ -3435,6 +3719,14 @@ export function useLibraryData(
     const cached = folderDetailsCacheRef.current.get(inspectedFolderId) ?? null;
     if (cached) {
       setSelectedFolderDetails(cached);
+      const stamp = folderDetailsFetchedAtRef.current.get(inspectedFolderId);
+      if (
+        stamp &&
+        stamp.refreshVersion === folderDetailsRefreshVersion &&
+        Date.now() - stamp.fetchedAt < FOLDER_DETAILS_FRESH_TTL_MS
+      ) {
+        return;
+      }
     }
     let cancelled = false;
     const controller = new AbortController();
@@ -3461,6 +3753,10 @@ export function useLibraryData(
             ? { ...details, metadata: currentCached.metadata }
             : details;
         folderDetailsCacheRef.current.set(requestFolderId, merged);
+        folderDetailsFetchedAtRef.current.set(requestFolderId, {
+          fetchedAt: Date.now(),
+          refreshVersion: folderDetailsRefreshVersion
+        });
         if (inspectedFolderIdRef.current === requestFolderId) {
           setSelectedFolderDetails(merged);
         }
@@ -3469,6 +3765,7 @@ export function useLibraryData(
         if (cancelled || isAbortError(cause)) return;
         if (cause instanceof CoreApiError && cause.status === 404) {
           folderDetailsCacheRef.current.delete(requestFolderId);
+          folderDetailsFetchedAtRef.current.delete(requestFolderId);
           if (inspectedFolderIdRef.current === requestFolderId) {
             setSelectedFolderDetails(null);
           }
@@ -3618,10 +3915,24 @@ export function useLibraryData(
       return;
     }
 
-    const timer = window.setInterval(() => {
-      requestThumbnailStates([selectedMedia.id], "selected");
-    }, SELECTED_THUMBNAIL_REPOLL_MS);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+    let attempt = 0;
+    const scheduleNext = () => {
+      const delay = Math.min(2000, SELECTED_THUMBNAIL_REPOLL_MS * Math.pow(1.6, Math.min(attempt, 4)));
+      timer = window.setTimeout(() => {
+        attempt += 1;
+        if (!document.hidden) {
+          requestThumbnailStates([selectedMedia.id], "selected");
+        }
+        scheduleNext();
+      }, delay);
+    };
+    scheduleNext();
+    return () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    };
   }, [
     requestThumbnailStates,
     selectedMedia,
@@ -3630,13 +3941,18 @@ export function useLibraryData(
     selectedThumbnail?.updatedAt
   ]);
 
+  const thumbnailCacheFailedCountRef = useRef<number | null>(null);
+  thumbnailCacheFailedCountRef.current = thumbnailCacheStatsSnapshot?.stats.failedCount ?? null;
+
   useEffect(() => {
-    if (sessionOnlyThumbnails || !options.persistentThumbnailCacheAutoRefresh) {
+    if (sessionOnlyThumbnails || !options.persistentThumbnailCacheAutoRefresh || scanActiveRootTask) {
       if (thumbnailCacheAutoRefreshTimerRef.current !== null) {
         window.clearTimeout(thumbnailCacheAutoRefreshTimerRef.current);
         thumbnailCacheAutoRefreshTimerRef.current = null;
       }
       lastThumbnailCacheAutoRefreshScopeKeyRef.current = null;
+      autoRefreshThumbnailsControllerRef.current?.abort();
+      autoRefreshThumbnailsControllerRef.current = null;
       autoRetryFailedThumbnailsControllerRef.current?.abort();
       autoRetryFailedThumbnailsControllerRef.current = null;
       return;
@@ -3662,20 +3978,76 @@ export function useLibraryData(
         return;
       }
       lastThumbnailCacheAutoRefreshScopeKeyRef.current = scopeKey;
+      autoRefreshThumbnailsControllerRef.current?.abort();
+      const autoRefreshController = new AbortController();
+      autoRefreshThumbnailsControllerRef.current = autoRefreshController;
       const enqueueReportingAttempt = createReportingAttempt();
-      void client
-        .enqueueThumbnailCache(
-          {
-            ...scope,
-            refreshMode: "staleOrMissing",
-            limit: MEDIA_WINDOW_MAX_LIMIT
-          },
-          { requestPriority: "background" }
-        )
+      void runThumbnailCacheEnqueueBatches(
+        client,
+        scope,
+        "staleOrMissing",
+        autoRefreshController.signal,
+        yieldToBrowser
+      )
         .then(() => {
+          if (autoRefreshController.signal.aborted) {
+            return;
+          }
           // Refresh real whole-library stats (the enqueue response no longer
           // carries whole-scope stats — that query blocked the writer).
-          void refreshThumbnailCacheStats();
+          void refreshThumbnailCacheStats({ requestPriority: "background" });
+
+          // Chain retryFailedAndStale after staleOrMissing finishes so the two
+          // write loops never contend for DbWriter concurrently. Skip when the
+          // library is known to have zero failed thumbnails.
+          if (thumbnailCacheFailedCountRef.current === 0) {
+            return;
+          }
+          autoRetryFailedThumbnailsControllerRef.current?.abort();
+          const retryController = new AbortController();
+          autoRetryFailedThumbnailsControllerRef.current = retryController;
+          const retryReportingAttempt = createReportingAttempt();
+          void runThumbnailCacheEnqueueBatches(
+            client,
+            scope,
+            "retryFailedAndStale",
+            retryController.signal,
+            yieldToBrowser
+          )
+            .then(() => {
+              if (retryController.signal.aborted) {
+                return;
+              }
+              thumbnailPriorityScopeSyncKeyRef.current = null;
+              const syncReportingAttempt = createReportingAttempt();
+              void flushThumbnailPriorityScopeSync().catch((cause) => {
+                if (!isAbortError(cause)) {
+                  reportLibraryFailure(
+                    cause,
+                    "thumbnail-priority",
+                    scopeKey,
+                    "retry-sync-failed",
+                    syncReportingAttempt
+                  );
+                }
+              });
+            })
+            .catch((cause) => {
+              if (!isAbortError(cause)) {
+                reportLibraryFailure(
+                  cause,
+                  "thumbnail-cache",
+                  scopeKey,
+                  "auto-retry-failed",
+                  retryReportingAttempt
+                );
+              }
+            })
+            .finally(() => {
+              if (autoRetryFailedThumbnailsControllerRef.current === retryController) {
+                autoRetryFailedThumbnailsControllerRef.current = null;
+              }
+            });
         })
         .catch((cause) => {
           if (!isAbortError(cause)) {
@@ -3687,78 +4059,10 @@ export function useLibraryData(
               enqueueReportingAttempt
             );
           }
-        });
-
-      // Gap B: browsing this folder scope also revives transient-failed
-      // thumbnails in it, not just missing/stale ones — a separate request
-      // loop from the staleOrMissing enqueue above (independent success/
-      // failure). This intentionally does NOT go through
-      // `enqueueThumbnailCacheLoop`: that helper shares
-      // `thumbnailCacheActionControllerRef` / `thumbnailCacheActionBusy` with
-      // the explicit Settings buttons (generate folder/tree/all, manual
-      // retry-failures) — reusing it here would abort a user's in-flight
-      // "generate all" every time they browse to a new folder. Root
-      // reachability is enforced server-side (the enqueue route short-
-      // circuits to acceptedCount 0 for an unreachable root when refreshMode
-      // is retryFailedAndStale — see Gap A), so this loop naturally stops
-      // without hammering an offline NAS; it never needs its own
-      // reachability check.
-      autoRetryFailedThumbnailsControllerRef.current?.abort();
-      const retryController = new AbortController();
-      autoRetryFailedThumbnailsControllerRef.current = retryController;
-      const retryReportingAttempt = createReportingAttempt();
-      void runThumbnailCacheEnqueueBatches(
-        client,
-        scope,
-        "retryFailedAndStale",
-        retryController.signal,
-        yieldToBrowser
-      )
-        .then(() => {
-          if (retryController.signal.aborted) {
-            return;
-          }
-          // Revived rows go from `failed` to a `pending` bulk-priority task
-          // with the SAME file id, so the visible/selected/ahead file-id SET
-          // the client already synced for this scope is usually unchanged.
-          // `flushThumbnailPriorityScopeSync`'s own dedupe would then treat
-          // a same-scope resync as a no-op and skip re-POSTing it — which
-          // would leave every revived task sitting at bulk priority until the
-          // viewport happens to change (e.g. a scroll). Clearing the dedupe
-          // key here forces one more sync of the CURRENT scope so the
-          // existing server-side promotion (`sync_thumbnail_priority_scope_
-          // with_promotions`, which re-prioritizes any pending/running task
-          // whose file id is in the posted selected/visible/ahead scope) picks
-          // up the just-revived tasks at viewport priority — the same
-          // priority tier as first-time generation.
-          thumbnailPriorityScopeSyncKeyRef.current = null;
-          const syncReportingAttempt = createReportingAttempt();
-          void flushThumbnailPriorityScopeSync().catch((cause) => {
-            if (!isAbortError(cause)) {
-              reportLibraryFailure(
-                cause,
-                "thumbnail-priority",
-                scopeKey,
-                "retry-sync-failed",
-                syncReportingAttempt
-              );
-            }
-          });
-        })
-        .catch((cause) => {
-          if (!isAbortError(cause)) {
-            reportLibraryFailure(
-              cause,
-              "thumbnail-cache",
-              scopeKey,
-              "auto-retry-failed",
-              retryReportingAttempt
-            );
-          }
         })
         .finally(() => {
-          if (autoRetryFailedThumbnailsControllerRef.current === retryController) {
-            autoRetryFailedThumbnailsControllerRef.current = null;
+          if (autoRefreshThumbnailsControllerRef.current === autoRefreshController) {
+            autoRefreshThumbnailsControllerRef.current = null;
           }
         });
     }, INTERACTIVE_FOLDER_SCAN_DEBOUNCE_MS);
@@ -3769,6 +4073,8 @@ export function useLibraryData(
         window.clearTimeout(thumbnailCacheAutoRefreshTimerRef.current);
         thumbnailCacheAutoRefreshTimerRef.current = null;
       }
+      autoRefreshThumbnailsControllerRef.current?.abort();
+      autoRefreshThumbnailsControllerRef.current = null;
       autoRetryFailedThumbnailsControllerRef.current?.abort();
       autoRetryFailedThumbnailsControllerRef.current = null;
     };
@@ -3778,6 +4084,7 @@ export function useLibraryData(
     currentThumbnailCacheScope,
     flushThumbnailPriorityScopeSync,
     options.persistentThumbnailCacheAutoRefresh,
+    scanActiveRootTask,
     sessionOnlyThumbnails,
     reportLibraryFailure,
     refreshThumbnailCacheStats,
@@ -3795,20 +4102,43 @@ export function useLibraryData(
   }, async (status, previous) => {
     if (loading || scanRefreshInFlightRef.current) return false;
     const lostOrder = previous?.orderedInventory && !status.orderedInventory;
-    if (!lostOrder && scanActiveRootTask && status.fileCount != null && mediaTotalCountRef.current > 0) {
+    if (
+      !lostOrder &&
+      scanActiveRootTask &&
+      !status.counting &&
+      status.orderedInventory &&
+      status.fileCount != null &&
+      status.fileCount === mediaTotalCountRef.current &&
+      mediaTotalCountRef.current > 0
+    ) {
       // A completed inventory can satisfy a deep jump before the root scan
       // catches up. Retry just the missing viewport when a batch commits.
-      if (!status.counting && status.fileCount === mediaTotalCountRef.current &&
-          !searchActiveRef.current && hasInventoryOrder(searchStateRef.current.sort) && (status.orderedInventory ||
-            (showChildFolderContentsRef.current && selectedRoot?.rootFolderId === selectedFolderIdRef.current))) {
+      if (!searchActiveRef.current && hasInventoryOrder(searchStateRef.current.sort)) {
         const { start, end } = requestedMediaWindowRef.current;
         requestMediaWindow(start, end);
       }
       return true;
     }
+    if (scanActiveRootTask && selectedRoot?.lastScanAt != null) {
+      const minPassiveIntervalMs = searchActiveRef.current
+        ? 8000
+        : mediaTotalCountRef.current >= 1000
+          ? 4000
+          : 0;
+      if (
+        minPassiveIntervalMs > 0 &&
+        performance.now() - lastPassiveScanRefreshAtRef.current < minPassiveIntervalMs
+      ) {
+        return false;
+      }
+    }
     scanRefreshInFlightRef.current = true;
+    lastPassiveScanRefreshAtRef.current = performance.now();
     try {
       await refreshCurrentScanView();
+      if (status.fileCount == null && !status.counting && tasksRef.current.some(isTaskActive)) {
+        void loadTasksSafely("task-sync", "library", "scan-task-load-failed");
+      }
       return true;
     } catch (cause) {
       void retryLibraryErrorReport(cause);
@@ -3826,7 +4156,15 @@ export function useLibraryData(
     selectedFolderIdRef.current = folderId;
     selectFolder(folderId);
     setExpandedFolderIds((current) => new Set(current).add(folderId));
-  }, [loading, selectedRoot?.rootFolderId, selectedFolderId]);
+    if (!(folderId in folderChildrenByParentRef.current)) {
+      void loadFolderChildren(folderId).catch(retryLibraryErrorReport);
+    }
+  }, [loadFolderChildren, loading, retryLibraryErrorReport, selectedRoot?.rootFolderId, selectedFolderId]);
+
+  useEffect(() => {
+    lastAutoInteractiveScanKeyRef.current = null;
+    lastPassiveScanRefreshAtRef.current = 0;
+  }, [options.activeLibraryId, selectedRootId, selectedFolderId]);
 
   useEffect(() => {
     interactiveFolderScanControllerRef.current?.abort();
@@ -3842,8 +4180,21 @@ export function useLibraryData(
       return;
     }
 
+    // For an already-scanned root, wait for browseStatus to confirm coverage
+    // and never queue an interactive subfolder scan while a root_scan is active.
+    if (selectedRoot?.lastScanAt != null && (browseStatus === undefined || scanActiveRootTask)) {
+      pendingInteractiveScanRequestRef.current = null;
+      return;
+    }
+
     const rootId = selectedRootIdRef.current;
     if (rootId === null) {
+      pendingInteractiveScanRequestRef.current = null;
+      return;
+    }
+
+    const autoScanKey = `${options.activeLibraryId ?? ""}:${rootId}:${selectedFolderId}`;
+    if (lastAutoInteractiveScanKeyRef.current === autoScanKey) {
       pendingInteractiveScanRequestRef.current = null;
       return;
     }
@@ -3875,6 +4226,7 @@ export function useLibraryData(
       ) {
         return;
       }
+      lastAutoInteractiveScanKeyRef.current = autoScanKey;
       void client
         .enqueueInteractiveFolderScan(selectedFolderId, { signal: controller.signal })
         .then(() => {
@@ -3882,6 +4234,7 @@ export function useLibraryData(
         })
         .catch((cause) => {
           if (!cancelled && !isAbortError(cause)) {
+            lastAutoInteractiveScanKeyRef.current = null;
             pendingInteractiveScanRequestRef.current = null;
             reportLibraryFailure(
               cause,
@@ -3902,14 +4255,45 @@ export function useLibraryData(
       }
     };
   }, [
+    browseStatus,
     client,
     createReportingAttempt,
     loadTasksSafely,
+    options.activeLibraryId,
     reportLibraryFailure,
+    scanActiveRootTask,
     selectedFolderId,
     selectionCovered,
+    selectedRoot?.lastScanAt,
     selectedRoot?.rootFolderId
   ]);
+
+  const autoGenerateAllLatchedKeyRef = useRef<string | null>(null);
+  const autoGenerateAllInFlightKeyRef = useRef<string | null>(null);
+  const autoGenerateAllRetryTimerRef = useRef<number | null>(null);
+  const [allPersistTriggerVersion, setAllPersistTriggerVersion] = useState(0);
+  const scheduleAllPersistRetrigger = useCallback(() => {
+    if (generationModeRef.current !== "allPersist") {
+      return;
+    }
+    autoGenerateAllLatchedKeyRef.current = null;
+    if (autoGenerateAllRetryTimerRef.current !== null) {
+      window.clearTimeout(autoGenerateAllRetryTimerRef.current);
+    }
+    autoGenerateAllRetryTimerRef.current = window.setTimeout(() => {
+      autoGenerateAllRetryTimerRef.current = null;
+      setAllPersistTriggerVersion((value) => value + 1);
+    }, 1500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (autoGenerateAllRetryTimerRef.current !== null) {
+        window.clearTimeout(autoGenerateAllRetryTimerRef.current);
+        autoGenerateAllRetryTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const previousTaskStatusRef = useRef<Map<number, TaskRecord["status"]>>(new Map());
   useEffect(() => {
@@ -3945,8 +4329,33 @@ export function useLibraryData(
         }
       }
     }
+    const completedExclusionRootIds = new Set<number>();
+    if (pendingExclusionScanTasksRef.current.size > 0) {
+      for (const [taskId, targetRootId] of Array.from(pendingExclusionScanTasksRef.current.entries())) {
+        const task = tasks.find((item) => item.id === taskId);
+        if (task?.status === "succeeded") {
+          pendingExclusionScanTasksRef.current.delete(taskId);
+          completedExclusionRootIds.add(targetRootId);
+        } else if (task?.status === "failed" || task?.status === "cancelled") {
+          pendingExclusionScanTasksRef.current.delete(taskId);
+        }
+      }
+    }
     previousTaskStatusRef.current = new Map(tasks.map((task) => [task.id, task.status]));
+    if (
+      shouldReloadLibrary ||
+      shouldRefreshRootsList ||
+      interactiveRefreshScope ||
+      completedExclusionRootIds.size > 0
+    ) {
+      void refreshThumbnailCacheStats({ requestPriority: "background" });
+      scheduleAllPersistRetrigger();
+    }
+    for (const targetRootId of completedExclusionRootIds) {
+      refreshRootFoldersAfterExclusionChange(targetRootId);
+    }
     if (shouldReloadLibrary) {
+      setFolderDetailsRefreshVersion((value) => value + 1);
       void refreshCurrentScanView().catch(retryLibraryErrorReport);
       return;
     }
@@ -3963,7 +4372,25 @@ export function useLibraryData(
       });
     }
     if (interactiveRefreshScope) {
+      setFolderDetailsRefreshVersion((value) => value + 1);
       const reportingAttempt = createReportingAttempt();
+      if (interactiveRefreshScope.folderId !== null) {
+        void loadFolderChildren(interactiveRefreshScope.folderId, {
+          force: true,
+          retainCount: folderChildrenByParentRef.current[interactiveRefreshScope.folderId]?.length
+        }).catch(retryLibraryErrorReport);
+      }
+      if (!shouldRefreshRootsList) {
+        void refreshRootsList().catch((cause) => {
+          void reportLibraryFailure(
+            cause,
+            "root-load",
+            "library",
+            "refresh-failed",
+            reportingAttempt
+          );
+        });
+      }
       void reloadCurrentMedia({
         rootId: interactiveRefreshScope.rootId,
         folderId: interactiveRefreshScope.folderId,
@@ -3980,26 +4407,55 @@ export function useLibraryData(
     }
   }, [
     createReportingAttempt,
+    loadFolderChildren,
     refreshCurrentScanView,
+    refreshRootFoldersAfterExclusionChange,
+    refreshThumbnailCacheStats,
     reloadCurrentMedia,
     reportLibraryFailure,
     refreshRootsList,
+    retryLibraryErrorReport,
+    scheduleAllPersistRetrigger,
     selectedFolderId,
     selectedRootId,
     tasks
   ]);
 
   useEffect(() => {
-    if (!tasksActive || taskPollFailures >= 3) {
+    if (!tasksActive) {
       return;
     }
 
-    const timer = window.setInterval(() => {
-      void loadTasksSafely("task-sync", "library", "poll-failed").then((result) => {
-        if (result === null) setTaskPollFailures((failures) => failures + 1);
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
+    let cancelled = false;
+    let timer: number | undefined;
+    const schedule = (failures: number) => {
+      if (cancelled) {
+        return;
+      }
+      const delay = failures === 0 ? 2000 : Math.min(15_000, 2000 * 2 ** Math.min(failures, 3));
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void loadTasksSafely("task-sync", "library", "poll-failed").then((result) => {
+          if (cancelled) {
+            return;
+          }
+          if (result === null && !loadTasksControllerRef.current?.signal.aborted) {
+            const nextFailures = failures + 1;
+            setTaskPollFailures(nextFailures);
+            schedule(nextFailures);
+          } else {
+            schedule(0);
+          }
+        });
+      }, delay);
+    };
+    schedule(taskPollFailures);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+    };
   }, [loadTasksSafely, tasksActive, taskPollFailures]);
 
   const usesBrowseInventory = !searchActive && hasInventoryOrder(searchState.sort);
@@ -4007,7 +4463,11 @@ export function useLibraryData(
     browseStatus,
     usesBrowseInventory && (browseStatus?.orderedInventory === true ||
       (showChildFolderContents && selectedRoot?.rootFolderId === selectedFolderId)),
-    mediaTotalCount
+    mediaTotalCount,
+    {
+      searchActive,
+      hasCompletedInitialScan: selectedRoot?.lastScanAt != null
+    }
   );
 
   useEffect(() => {
@@ -4087,7 +4547,7 @@ export function useLibraryData(
       warmedAncestorFolderIdsRef.current.add(folderId);
       const generation = libraryRequestGenerationRef.current;
       void client
-        .listFolderAncestors(folderId, { requestPriority: "navigation" })
+        .listFolderAncestors(folderId, { requestPriority: "resource" })
         .then(({ items }) => {
           if (generation !== libraryRequestGenerationRef.current) return;
           if (items.length > 0 && items[items.length - 1]?.id === folderId) {
@@ -4156,11 +4616,16 @@ export function useLibraryData(
       const visited = new Set<number>([folderId]);
       const queue: number[] = [folderId];
       let processed = 0;
+      let revealedItems = 0;
 
       setExpandedFolderIds((current) => expandFolderBranchExpandedIds(current, [folderId]));
 
       try {
-        while (queue.length > 0 && processed < RECURSIVE_EXPAND_MAX_FOLDERS) {
+        while (
+          queue.length > 0 &&
+          processed < RECURSIVE_EXPAND_MAX_FOLDERS &&
+          revealedItems < RECURSIVE_EXPAND_MAX_REVEALED_ITEMS
+        ) {
           if (signal.aborted || generation !== libraryRequestGenerationRef.current) {
             return;
           }
@@ -4181,8 +4646,15 @@ export function useLibraryData(
           }
           const parentsWithChildren: number[] = [];
           for (const { id, children } of results) {
+            if (revealedItems >= RECURSIVE_EXPAND_MAX_REVEALED_ITEMS) {
+              break;
+            }
             if (children.length > 0) {
               parentsWithChildren.push(id);
+              revealedItems += children.length;
+            }
+            if (revealedItems >= RECURSIVE_EXPAND_MAX_REVEALED_ITEMS) {
+              break;
             }
             for (const child of children) {
               if (
@@ -4272,33 +4744,44 @@ export function useLibraryData(
     selectMedia(null);
   }, []);
 
-  const prepareNavigationMediaReload = useCallback(() => {
-    mediaPageGeneration.current += 1;
-    requestedMediaWindowRef.current = { start: 0, end: INITIAL_MEDIA_WINDOW_LIMIT };
-    scanRefreshSelectionVersionRef.current += 1;
-    retireStaleMediaPageRequests();
-    abortStaleFolderRequests();
-    abortAllControllers(thumbnailStateControllersRef.current);
-    abortPendingThumbnailBlobs();
-    thumbnailPriorityScopeSyncControllerRef.current?.abort();
-    thumbnailPriorityScopeSyncControllerRef.current = null;
-    if (thumbnailPriorityScopeSyncTimerRef.current !== null) {
-      window.clearTimeout(thumbnailPriorityScopeSyncTimerRef.current);
-      thumbnailPriorityScopeSyncTimerRef.current = null;
-    }
-    thumbnailPriorityScopeSyncTrailingPendingRef.current = false;
-    thumbnailScopeRecencyRef.current.clear();
-    setScanRefreshFailures(0);
-    setLoading(true);
-    setLoadingMoreMedia(false);
-    inFlightMediaPageKeys.current.clear();
-    loadedMediaPageKeys.current.clear();
-    mediaCursorByStartIndexRef.current.clear();
-    setSelectedFolderInfoState(null);
-    thumbnailPriorityScopeRef.current = emptyThumbnailPriorityScope();
-    thumbnailPriorityScopeSyncKeyRef.current = null;
-    navigationPendingCommitRef.current = true;
-  }, [abortStaleFolderRequests, retireStaleMediaPageRequests]);
+  const prepareNavigationMediaReload = useCallback(
+    (options?: { preserveFolders?: boolean }) => {
+      const preserveFolders = options?.preserveFolders === true;
+      mediaPageGeneration.current += 1;
+      requestedMediaWindowRef.current = { start: 0, end: INITIAL_MEDIA_WINDOW_LIMIT };
+      scanRefreshSelectionVersionRef.current += 1;
+      retireStaleMediaPageRequests();
+      if (!preserveFolders) {
+        abortStaleFolderRequests();
+      }
+      abortAllControllers(thumbnailStateControllersRef.current);
+      if (!preserveFolders) {
+        abortPendingThumbnailBlobs();
+      }
+      thumbnailPriorityScopeSyncControllerRef.current?.abort();
+      thumbnailPriorityScopeSyncControllerRef.current = null;
+      if (thumbnailPriorityScopeSyncTimerRef.current !== null) {
+        window.clearTimeout(thumbnailPriorityScopeSyncTimerRef.current);
+        thumbnailPriorityScopeSyncTimerRef.current = null;
+      }
+      thumbnailPriorityScopeSyncTrailingPendingRef.current = false;
+      thumbnailPriorityScopeMicrotaskQueuedRef.current = false;
+      thumbnailScopeRecencyRef.current.clear();
+      setScanRefreshFailures(0);
+      setLoading(true);
+      setLoadingMoreMedia(false);
+      inFlightMediaPageKeys.current.clear();
+      loadedMediaPageKeys.current.clear();
+      mediaCursorByStartIndexRef.current.clear();
+      if (!preserveFolders) {
+        setSelectedFolderInfoState(null);
+      }
+      thumbnailPriorityScopeRef.current = emptyThumbnailPriorityScope();
+      thumbnailPriorityScopeSyncKeyRef.current = null;
+      navigationPendingCommitRef.current = true;
+    },
+    [abortStaleFolderRequests, retireStaleMediaPageRequests]
+  );
   prepareNavigationMediaReloadRef.current = prepareNavigationMediaReload;
 
   const selectLibraryFolder = useCallback(
@@ -4411,7 +4894,6 @@ export function useLibraryData(
           setFolderDescendantsByParent({});
           setFolderChildNextCursorByParent({});
         }
-        await loadTasks();
         await loadLibrary(response.rootId ? { rootId: response.rootId, folderId: null } : undefined);
       } catch (cause) {
         void reportLibraryFailure(
@@ -4425,7 +4907,7 @@ export function useLibraryData(
         setAddingRoot(false);
       }
     },
-    [client, createReportingAttempt, loadLibrary, loadTasks, reportLibraryFailure]
+    [client, createReportingAttempt, loadLibrary, reportLibraryFailure]
   );
 
   const loadMoreMedia = useCallback(async () => {
@@ -4494,6 +4976,7 @@ export function useLibraryData(
         );
       } else if (redirect.kind === "blank") {
         prepareNavigationMediaReload();
+        setLoading(false);
         clearDisplayedMediaState();
         selectedRootIdRef.current = null;
         selectedFolderIdRef.current = null;
@@ -4538,6 +5021,211 @@ export function useLibraryData(
       reportLibraryFailure,
       selectLibraryFolder
     ]
+  );
+
+  const listRootExclusions = useCallback(
+    async (rootId: number, signal?: AbortSignal): Promise<RootExcludedDirectoryRecord[]> => {
+      const context = libraryAdmissionRef.current;
+      if (!context?.library) {
+        throw new Error("资源库尚未就绪，请稍后重试。");
+      }
+      const response = await client.listRootExclusions(rootId, { signal });
+      if (libraryAdmissionRef.current !== context) {
+        throw new DOMException("Library changed", "AbortError");
+      }
+      return response.items;
+    },
+    [client]
+  );
+
+  const listRootExclusionCandidates = useCallback(
+    async (
+      rootId: number,
+      parentRelativePath?: string | null,
+      signal?: AbortSignal
+    ): Promise<RootExclusionCandidateRecord[]> => {
+      const context = libraryAdmissionRef.current;
+      if (!context?.library) {
+        throw new Error("资源库尚未就绪，请稍后重试。");
+      }
+      const response = await client.listRootExclusionCandidates(
+        rootId,
+        { parent: parentRelativePath ?? undefined },
+        { signal }
+      );
+      if (libraryAdmissionRef.current !== context) {
+        throw new DOMException("Library changed", "AbortError");
+      }
+      return response.items;
+    },
+    [client]
+  );
+
+  const addRootExclusion = useCallback(
+    async (rootId: number, input: AddRootExclusionRequest): Promise<RootExclusionAddResponse> => {
+      const context = libraryAdmissionRef.current;
+      if (!context?.library) {
+        throw new Error("资源库尚未就绪，请稍后重试。");
+      }
+      const generation = libraryRequestGenerationRef.current;
+      const result = await client.addRootExclusion(rootId, input, {
+        contextRevision: context.contextRevision
+      });
+      if (
+        generation !== libraryRequestGenerationRef.current ||
+        libraryAdmissionRef.current !== context
+      ) {
+        return result;
+      }
+
+      replaceRoots(
+        rootsRef.current.map((item) =>
+          item.id === rootId ? { ...item, excludedDirectoryCount: result.items.length } : item
+        )
+      );
+
+      const targetRoot = rootsRef.current.find((item) => item.id === rootId) ?? null;
+      const rootFolderId = targetRoot?.rootFolderId ?? null;
+      const activeFolderIdNow = selectedFolderIdRef.current;
+      let shouldRedirectToRoot = false;
+      if (
+        selectedRootIdRef.current === rootId &&
+        activeFolderIdNow !== null &&
+        rootFolderId !== null &&
+        activeFolderIdNow !== rootFolderId
+      ) {
+        if (input.folderId != null) {
+          const parentMap = buildFolderParentMap(folderChildrenByParentRef.current);
+          if (isFolderDescendantOf(activeFolderIdNow, input.folderId, parentMap)) {
+            shouldRedirectToRoot = true;
+          }
+        }
+        if (!shouldRedirectToRoot && result.retiredFolders > 0) {
+          try {
+            const { items } = await client.listFolderAncestors(activeFolderIdNow, {
+              requestPriority: "navigation"
+            });
+            const tail = items[items.length - 1];
+            if (!tail || tail.status !== "active") {
+              shouldRedirectToRoot = true;
+            }
+          } catch {
+            shouldRedirectToRoot = true;
+          }
+        }
+      }
+
+      // Invalidate cached folder children/descendants/details belonging to this root
+      // so retired subtrees disappear immediately from sidebar and center pane.
+      const invalidatedParentIds = new Set<number>();
+      if (rootFolderId !== null) invalidatedParentIds.add(rootFolderId);
+      const nextChildren: Record<number, FolderRecord[]> = {};
+      for (const [parentKey, children] of Object.entries(folderChildrenByParentRef.current)) {
+        const parentId = Number(parentKey);
+        if (parentId === rootFolderId || children.some((child) => child.rootId === rootId)) {
+          invalidatedParentIds.add(parentId);
+          for (const child of children) {
+            invalidatedParentIds.add(child.id);
+          }
+        } else {
+          nextChildren[parentId] = children;
+        }
+      }
+      folderChildrenByParentRef.current = nextChildren;
+      setFolderChildrenByParent(nextChildren);
+
+      const nextDescendants: Record<number, FolderRecord[]> = {};
+      for (const [parentKey, descendants] of Object.entries(folderDescendantsByParentRef.current)) {
+        const parentId = Number(parentKey);
+        if (invalidatedParentIds.has(parentId) || descendants.some((child) => child.rootId === rootId)) {
+          invalidatedParentIds.add(parentId);
+        } else {
+          nextDescendants[parentId] = descendants;
+        }
+      }
+      folderDescendantsByParentRef.current = nextDescendants;
+      setFolderDescendantsByParent(nextDescendants);
+
+      for (const id of invalidatedParentIds) {
+        folderChildrenLoadedRef.current.delete(id);
+        folderDetailsCacheRef.current.delete(id);
+        folderDetailsFetchedAtRef.current.delete(id);
+        folderAncestorPathCacheRef.current.delete(id);
+        warmedAncestorFolderIdsRef.current.delete(id);
+      }
+      setFolderChildNextCursorByParent((current) => {
+        const next = { ...current };
+        for (const id of invalidatedParentIds) delete next[id];
+        return next;
+      });
+      setSelectedFolderInfoState((current) =>
+        current && current.rootId === rootId && invalidatedParentIds.has(current.id)
+          ? null
+          : current
+      );
+      setFolderDetailsRefreshVersion((value) => value + 1);
+
+      if (shouldRedirectToRoot && rootFolderId !== null) {
+        selectLibraryFolder({ rootId, folderId: rootFolderId }, { recordHistory: false });
+      } else {
+        if (rootFolderId !== null) {
+          void loadFolderChildren(rootFolderId, { force: true }).catch(() => undefined);
+        }
+        if (selectedRootIdRef.current === rootId) {
+          const targetFolderId = selectedFolderIdRef.current ?? rootFolderId;
+          if (targetFolderId !== null && targetFolderId !== rootFolderId) {
+            void loadFolderChildren(targetFolderId, { force: true }).catch(() => undefined);
+          }
+          void reloadCurrentMedia({
+            rootId,
+            folderId: targetFolderId,
+            incremental: false
+          }).catch(() => undefined);
+        }
+      }
+
+      void refreshRootsList().catch(() => undefined);
+      return result;
+    },
+    [
+      client,
+      loadFolderChildren,
+      refreshRootsList,
+      reloadCurrentMedia,
+      replaceRoots,
+      selectLibraryFolder
+    ]
+  );
+
+  const removeRootExclusion = useCallback(
+    async (rootId: number, exclusionId: number): Promise<RootExclusionRemoveResponse> => {
+      const context = libraryAdmissionRef.current;
+      if (!context?.library) {
+        throw new Error("资源库尚未就绪，请稍后重试。");
+      }
+      const generation = libraryRequestGenerationRef.current;
+      const result = await client.removeRootExclusion(rootId, exclusionId, {
+        contextRevision: context.contextRevision
+      });
+      if (
+        generation !== libraryRequestGenerationRef.current ||
+        libraryAdmissionRef.current !== context
+      ) {
+        return result;
+      }
+      replaceRoots(
+        rootsRef.current.map((item) =>
+          item.id === rootId ? { ...item, excludedDirectoryCount: result.items.length } : item
+        )
+      );
+      if (result.rescanQueued && result.taskId != null) {
+        pendingExclusionScanTasksRef.current.set(result.taskId, rootId);
+      }
+      refreshRootFoldersAfterExclusionChange(rootId);
+      void loadTasks().catch(() => undefined);
+      return result;
+    },
+    [client, loadTasks, refreshRootFoldersAfterExclusionChange, replaceRoots]
   );
 
   const setQ = useCallback((q: string) => {
@@ -5236,6 +5924,7 @@ export function useLibraryData(
       try {
         await client.renameFileOp({ folderId, newName });
         folderDetailsCacheRef.current.delete(folderId);
+        folderDetailsFetchedAtRef.current.delete(folderId);
         setFolderDetailsRefreshVersion((value) => value + 1);
         await loadLibrary();
         return { ok: true };
@@ -5335,6 +6024,7 @@ export function useLibraryData(
           folderAncestorPathCacheRef.current.clear();
           warmedAncestorFolderIdsRef.current.clear();
           folderDetailsCacheRef.current.clear();
+          folderDetailsFetchedAtRef.current.clear();
           setFolderDetailsRefreshVersion((value) => value + 1);
           setFolderDescendantsByParent((current) => {
             const next = { ...current };
@@ -5440,6 +6130,7 @@ export function useLibraryData(
           permanent: input.permanent
         });
         folderDetailsCacheRef.current.clear();
+        folderDetailsFetchedAtRef.current.clear();
         setFolderDetailsRefreshVersion((value) => value + 1);
         await loadLibrary();
         return { ok: true, operations: response.operations };
@@ -5480,7 +6171,7 @@ export function useLibraryData(
     await enqueueThumbnailCacheLoop(scope, "staleOrMissing");
   }, [currentThumbnailCacheScope, enqueueThumbnailCacheLoop]);
 
-  const generateAllThumbnailCache = useCallback(async () => {
+  const runGenerateAllThumbnailCache = useCallback(async (): Promise<boolean> => {
     const reportingAttempt = createReportingAttempt();
     // Whole-library generation walks the library with a keyset cursor: each
     // request scans one bounded window (Core returns `nextCursor`) and enqueues
@@ -5493,7 +6184,9 @@ export function useLibraryData(
     const controller = new AbortController();
     thumbnailCacheActionControllerRef.current = controller;
     setThumbnailCacheActionBusy(true);
+    let completed = false;
     try {
+      await client.getActiveLibrary({ requestPriority: "background", signal: controller.signal });
       let afterFileId = 0;
       while (!controller.signal.aborted) {
         const response = await client.enqueueThumbnailCache(
@@ -5505,11 +6198,13 @@ export function useLibraryData(
           { requestPriority: "background", signal: controller.signal }
         );
         if (response.nextCursor === undefined || response.nextCursor === null) {
+          completed = !controller.signal.aborted;
           break;
         }
         afterFileId = response.nextCursor;
         await yieldToBrowser();
       }
+      return completed;
     } catch (cause) {
       if (!isAbortError(cause)) {
         reportLibraryFailure(
@@ -5520,12 +6215,13 @@ export function useLibraryData(
           reportingAttempt
         );
       }
+      return false;
     } finally {
       if (thumbnailCacheActionControllerRef.current === controller) {
         thumbnailCacheActionControllerRef.current = null;
       }
       setThumbnailCacheActionBusy(false);
-      void refreshThumbnailCacheStats();
+      void refreshThumbnailCacheStats({ requestPriority: "background" });
     }
   }, [
     client,
@@ -5534,52 +6230,84 @@ export function useLibraryData(
     reportLibraryFailure
   ]);
 
-  // Whole-library background generation, only in "allPersist" mode. Kicked off
-  // once per root (the enqueue is idempotent server-side and bulk-priority, so
-  // it yields to interactive/viewport work). "renderedOnly" and "cacheOnly"
-  // never trigger it.
+  const generateAllThumbnailCache = useCallback(async () => {
+    await runGenerateAllThumbnailCache();
+  }, [runGenerateAllThumbnailCache]);
+
+  // Whole-library background generation, only in "allPersist" mode. Keyed by
+  // admitted library + runtime generation so it covers every root even when no
+  // root is selected, only latches after a full cursor walk completes, and
+  // re-triggers after scans, watcher changes, or cache clears.
   const generationMode = options.thumbnailGenerationMode ?? "renderedOnly";
-  const autoGenerateAllTriggeredRootRef = useRef<number | null>(null);
+  const lastObservedBrowseRevisionRef = useRef<number | null>(null);
+  useEffect(() => {
+    lastObservedBrowseRevisionRef.current = null;
+    autoGenerateAllLatchedKeyRef.current = null;
+    autoGenerateAllInFlightKeyRef.current = null;
+  }, [libraryAdmission]);
+
+  useEffect(() => {
+    if (!libraryAdmission?.library || browseStatus?.revision === undefined) {
+      return;
+    }
+    const prior = lastObservedBrowseRevisionRef.current;
+    lastObservedBrowseRevisionRef.current = browseStatus.revision;
+    if (scanActiveRootTask || browseStatus.counting) {
+      return;
+    }
+    if (prior !== null && browseStatus.revision > prior) {
+      scheduleAllPersistRetrigger();
+    }
+  }, [browseStatus?.counting, browseStatus?.revision, libraryAdmission, scanActiveRootTask, scheduleAllPersistRetrigger]);
+
   useEffect(() => {
     if (generationMode !== "allPersist") {
-      autoGenerateAllTriggeredRootRef.current = null;
+      autoGenerateAllLatchedKeyRef.current = null;
+      autoGenerateAllInFlightKeyRef.current = null;
       return;
     }
-    if (selectedRootId === null) {
+    if (!libraryAdmission?.library || roots.length === 0) {
       return;
     }
-    if (autoGenerateAllTriggeredRootRef.current === selectedRootId) {
+    const latchKey = `${libraryAdmission.library.libraryUuid}:${libraryAdmission.runtimeGeneration}`;
+    if (
+      autoGenerateAllLatchedKeyRef.current === latchKey ||
+      autoGenerateAllInFlightKeyRef.current === latchKey
+    ) {
       return;
     }
-    autoGenerateAllTriggeredRootRef.current = selectedRootId;
-    void generateAllThumbnailCache();
-  }, [generationMode, selectedRootId, generateAllThumbnailCache]);
+    autoGenerateAllInFlightKeyRef.current = latchKey;
+    void runGenerateAllThumbnailCache().then((completed) => {
+      if (autoGenerateAllInFlightKeyRef.current === latchKey) {
+        autoGenerateAllInFlightKeyRef.current = null;
+      }
+      if (completed && generationModeRef.current === "allPersist") {
+        autoGenerateAllLatchedKeyRef.current = latchKey;
+      }
+    });
+  }, [
+    allPersistTriggerVersion,
+    generationMode,
+    libraryAdmission,
+    roots.length,
+    runGenerateAllThumbnailCache
+  ]);
 
-  // When NOT in whole-library mode, cancel any leftover bulk-priority queue from
-  // a previous "allPersist"/"generate all" session so the worker does not keep
-  // generating thumbnails for files the user isn't looking at. Runs once when
-  // the mode becomes renderedOnly/cacheOnly. Viewport/ahead/selected tasks and
-  // already-generated blobs are untouched — only the whole-library bulk pending
-  // tasks are cancelled. (Fixes: "活动任务 30019" persisting in renderedOnly.)
-  const cancelledBulkForModeRef = useRef<ThumbnailGenerationMode | null>(null);
+  // Cancel leftover bulk-priority queue ONLY when transitioning away from
+  // "allPersist" to "renderedOnly"/"cacheOnly". Never cancel on startup or
+  // admission in "renderedOnly" mode so manual "generate all" runs survive.
+  const previousGenerationModeRef = useRef<ThumbnailGenerationMode | null>(null);
   useEffect(() => {
-    cancelledBulkForModeRef.current = null;
-  }, [libraryAdmission]);
-  useEffect(() => {
-    if (!libraryAdmission?.library) return;
-    if (generationMode === "allPersist") {
-      cancelledBulkForModeRef.current = null;
+    if (!libraryAdmission?.library) {
+      previousGenerationModeRef.current = null;
       return;
     }
-    if (cancelledBulkForModeRef.current === generationMode) {
+    const previousMode = previousGenerationModeRef.current;
+    previousGenerationModeRef.current = generationMode;
+    if (previousMode !== "allPersist" || generationMode === "allPersist") {
       return;
     }
-    cancelledBulkForModeRef.current = generationMode;
     const controller = new AbortController();
-    // A fresh renderer may reach this effect before any ordinary API response
-    // has taught core-client the active context revision. Prime that revision
-    // explicitly so this background mutation obeys the same stale-write fence
-    // as user-driven mutations instead of producing a noisy startup 409.
     void client
       .getActiveLibrary({ requestPriority: "background", signal: controller.signal })
       .then((snapshot) => {
@@ -5591,16 +6319,78 @@ export function useLibraryData(
         return client.cancelBulkThumbnailCache({ requestPriority: "background", signal: controller.signal }).then(() => true);
       })
       .then((cancelled) => {
-        if (cancelled && !controller.signal.aborted) void refreshThumbnailCacheStats();
+        if (cancelled && !controller.signal.aborted) {
+          void refreshThumbnailCacheStats({ requestPriority: "background" });
+        }
       })
       .catch((cause) => {
         if (!isAbortError(cause)) {
-          // Non-fatal: leftover bulk tasks are only wasted work, not a failure.
-          cancelledBulkForModeRef.current = null;
+          previousGenerationModeRef.current = "allPersist";
         }
       });
     return () => controller.abort();
   }, [client, generationMode, libraryAdmission, refreshThumbnailCacheStats]);
+
+  // Receive delegated bulk thumbnail commands from the Settings window so long
+  // cursor walks continue in the main window even if Settings is closed.
+  useEffect(() => {
+    const activeLibraryId = options.activeLibraryId ?? null;
+    if (!activeLibraryId) {
+      return;
+    }
+    return subscribeThumbnailBulkSync((message, ack) => {
+      if (message.libraryId !== activeLibraryId) {
+        return;
+      }
+      if (message.type === "start") {
+        ack();
+        if (message.scope && (message.scope.rootId !== undefined || message.scope.folderId !== undefined)) {
+          void enqueueThumbnailCacheLoop(message.scope, "staleOrMissing");
+        } else {
+          void runGenerateAllThumbnailCache();
+        }
+      } else if (message.type === "retry") {
+        ack();
+        void enqueueThumbnailCacheLoop(message.scope ?? {}, "retryFailedAndStale");
+      } else if (message.type === "stop") {
+        thumbnailCacheActionControllerRef.current?.abort();
+      } else if (message.type === "cleared") {
+        persistedThumbnailSignaturesRef.current.clear();
+        scheduleAllPersistRetrigger();
+        void refreshThumbnailCacheStats({ requestPriority: "background" });
+      }
+    });
+  }, [
+    enqueueThumbnailCacheLoop,
+    options.activeLibraryId,
+    refreshThumbnailCacheStats,
+    runGenerateAllThumbnailCache,
+    scheduleAllPersistRetrigger
+  ]);
+
+  // Keep Notification Center thumbnail summary fresh after admission and while
+  // bulk thumbnail work is active, without hammering the DB when idle.
+  useEffect(() => {
+    if (!libraryAdmission?.library) {
+      return;
+    }
+    void refreshThumbnailCacheStats({ requestPriority: "background" });
+  }, [libraryAdmission, refreshThumbnailCacheStats]);
+
+  const activeBulkThumbnailWork =
+    (thumbnailCacheStatsSnapshot?.stats.activeBulkTaskCount ?? 0) > 0 || thumbnailCacheActionBusy;
+  useEffect(() => {
+    if (!libraryAdmission?.library || !activeBulkThumbnailWork) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
+      void refreshThumbnailCacheStats({ requestPriority: "background" });
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [activeBulkThumbnailWork, libraryAdmission, refreshThumbnailCacheStats]);
 
   const retryThumbnailCacheFailures = useCallback(async () => {
     await enqueueThumbnailCacheLoop(currentThumbnailCacheScope() ?? {}, "retryFailedAndStale");
@@ -5701,10 +6491,12 @@ export function useLibraryData(
     rescanningRootIds,
     scanningRootIds,
     scanningFolderIds,
+    runningInteractiveFolderIds,
     scanActive,
     tags,
     tagsById,
     searchState,
+    debouncedSearchQuery: debouncedQ,
     searchActive,
     metadataSaving,
     folderMetadataSaving,
@@ -5749,7 +6541,7 @@ export function useLibraryData(
       const nextShowChildFolderContents = !showChildFolderContentsRef.current;
       showChildFolderContentsRef.current = nextShowChildFolderContents;
       setShowChildFolderContents(nextShowChildFolderContents);
-      prepareNavigationMediaReload();
+      prepareNavigationMediaReload({ preserveFolders: true });
       void reloadCurrentMedia({
         rootId: selectedRootIdRef.current ?? undefined,
         folderId: selectedFolderIdRef.current,
@@ -5765,6 +6557,7 @@ export function useLibraryData(
       selectMedia(mediaId);
     },
     requestThumbnailStates,
+    setExtraVisibleThumbnailIds,
     requestMediaWindow,
     requestFolderChildren: loadFolderChildren,
     runPathAction,
@@ -5802,6 +6595,10 @@ export function useLibraryData(
     loadMoreMedia,
     rescanRoot,
     removeRoot,
+    listRootExclusions,
+    listRootExclusionCandidates,
+    addRootExclusion,
+    removeRootExclusion,
     refresh,
     addRoot,
     setQ,
@@ -6122,6 +6919,9 @@ function buildSearchParams(
 ): SearchParams {
   const params: SearchParams = {
     extensions: state.extensions,
+    excludedExtensions: state.excludedExtensions,
+    excludedFileTerms: state.excludedFileTerms,
+    excludedFolderTerms: state.excludedFolderTerms,
     minBytes: state.minBytes,
     maxBytes: state.maxBytes,
     modifiedSince: state.modifiedSince,

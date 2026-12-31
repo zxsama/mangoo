@@ -6,7 +6,9 @@ import type { FolderRecord, MediaRecord } from "@mangoo/core-client";
 import {
   mediaFileContentSignature,
   mediaThumbnailContentSignature,
+  isBrowserRenderableImageExtension,
   mediaPreviewKind,
+  preloadImageObjectUrl,
   previewPlaceholderDataUrl,
   readCachedThumbnailObjectUrl,
   rememberThumbnailObjectUrl,
@@ -246,7 +248,6 @@ export const SubfolderCard = memo(function SubfolderCard({
         <span
           className="subfolder-card-magazine-stats"
           aria-label={countSummaryLabel}
-          title={countSummaryLabel}
         >
           <span aria-hidden="true" className="subfolder-card-magazine-colophon-rule" />
           {magazineMeta.loading ? (
@@ -382,7 +383,6 @@ export const SubfolderCard = memo(function SubfolderCard({
                   surface: "grid"
                 });
               }}
-              title={folder.name}
               type="button"
             >
               <span className="subfolder-card-cover">
@@ -477,6 +477,14 @@ function FolderCoverPreview({
   const [failed, setFailed] = useState(false);
   const presentationGeneration = coverMediaItem?.presentation?.generation;
   const [retryTick, setRetryTick] = useState(0);
+  const retryCountRef = useRef(0);
+  const repairRetryCountRef = useRef(0);
+  const retryCacheKeyRef = useRef<string | null>(cacheKey);
+  if (retryCacheKeyRef.current !== cacheKey) {
+    retryCacheKeyRef.current = cacheKey;
+    retryCountRef.current = 0;
+    repairRetryCountRef.current = 0;
+  }
   const loadedCacheKeyRef = useRef<string | null>(src ? cacheKey : null);
   const objectUrlRef = useRef<string | null>(src);
   const cacheOwnsObjectUrlRef = useRef(src !== null);
@@ -516,63 +524,147 @@ function FolderCoverPreview({
       setSrc(null);
     }
 
-    requestThumbnailState(coverMediaItem, "visible", { signal: controller.signal })
-      .then((thumbnail) => {
-        if (thumbnail.state === "ready" && thumbnail.updatedAt !== null) {
-          if (revoked) return null;
-          const shared = sharedCacheKey ? readCachedThumbnailObjectUrl(sharedCacheKey) : null;
-          if (shared) {
-            shouldFadeInRef.current = false;
-            loadedCacheKeyRef.current = cacheKey;
-            objectUrlRef.current = shared;
-            cacheOwnsObjectUrlRef.current = true;
-            setSrc(shared);
-            return null;
-          }
-          return requestThumbnailBlob(coverMediaItem.id, thumbnail.updatedAt, {
-            contentVersion: coverMediaItem.customThumbnailVersion ?? coverMediaItem.contentVersion,
+    const contentVersion =
+      coverMediaItem.customThumbnailVersion ?? coverMediaItem.contentVersion;
+    const canTryOriginalFallback =
+      mediaPreviewKind(coverMediaItem) === "original-image" &&
+      isBrowserRenderableImageExtension(coverMediaItem.ext) &&
+      coverMediaItem.size <= 16 * 1024 * 1024;
+
+    const schedulePendingRetry = () => {
+      if (revoked || retryCountRef.current >= 15) {
+        return;
+      }
+      const attempt = retryCountRef.current;
+      retryCountRef.current += 1;
+      const delayMs = attempt < 4 ? 450 : attempt < 9 ? 900 : 1500;
+      retryTimer = window.setTimeout(() => {
+        if (!revoked) setRetryTick((value) => value + 1);
+      }, delayMs);
+    };
+
+    const scheduleRepairRetry = (): boolean => {
+      if (revoked || repairRetryCountRef.current >= 3) {
+        return false;
+      }
+      repairRetryCountRef.current += 1;
+      retryTimer = window.setTimeout(() => {
+        if (!revoked) setRetryTick((value) => value + 1);
+      }, 600);
+      return true;
+    };
+
+    const fetchViaThumbnailState = async (): Promise<Blob | null> => {
+      const thumbnail = await requestThumbnailState(coverMediaItem, "visible", {
+        signal: controller.signal
+      });
+      if (revoked) return null;
+      if (thumbnail.state === "ready" && thumbnail.updatedAt !== null) {
+        const shared = sharedCacheKey ? readCachedThumbnailObjectUrl(sharedCacheKey) : null;
+        if (shared) {
+          shouldFadeInRef.current = false;
+          loadedCacheKeyRef.current = cacheKey;
+          objectUrlRef.current = shared;
+          cacheOwnsObjectUrlRef.current = true;
+          setSrc(shared);
+          return null;
+        }
+        try {
+          return await requestThumbnailBlob(coverMediaItem.id, thumbnail.updatedAt, {
+            contentVersion,
             requestPriority: "resource",
             resourcePriority: "visible",
             signal: controller.signal
           });
+        } catch (blobCause) {
+          if (isAbortError(blobCause)) {
+            throw blobCause;
+          }
+          if (scheduleRepairRetry()) {
+            return null;
+          }
+          throw blobCause;
         }
-        if (thumbnail.state === "pending" || thumbnail.state === "queued") {
-          retryTimer = window.setTimeout(() => { if (!revoked) setRetryTick((value) => value + 1); }, 450);
-          return null;
+      }
+      if (thumbnail.state === "pending" || thumbnail.state === "queued") {
+        schedulePendingRetry();
+        return null;
+      }
+      if (!canTryOriginalFallback) {
+        return null;
+      }
+      return requestOriginalPreviewBlob(coverMediaItem, {
+        requestPriority: "resource",
+        resourcePriority: "visible",
+        signal: controller.signal
+      });
+    };
+
+    const loadCoverBlob = async (): Promise<Blob | null> => {
+      if (
+        coverMediaItem.thumbnailState === "ready" &&
+        contentVersion &&
+        repairRetryCountRef.current === 0
+      ) {
+        try {
+          return await requestThumbnailBlob(coverMediaItem.id, null, {
+            contentVersion,
+            requestPriority: "resource",
+            resourcePriority: "visible",
+            signal: controller.signal
+          });
+        } catch (cause) {
+          if (isAbortError(cause)) {
+            throw cause;
+          }
+          return fetchViaThumbnailState();
         }
-        if (mediaPreviewKind(coverMediaItem) !== "original-image") return null;
-        return requestOriginalPreviewBlob(coverMediaItem, {
-          requestPriority: "resource",
-          resourcePriority: "visible",
-          signal: controller.signal
-        });
-      })
+      }
+      return fetchViaThumbnailState();
+    };
+
+    loadCoverBlob()
       .catch((cause) => {
         if (isAbortError(cause)) {
           throw cause;
         }
-        if (mediaPreviewKind(coverMediaItem) !== "original-image") return null;
+        if (!canTryOriginalFallback) {
+          return null;
+        }
         return requestOriginalPreviewBlob(coverMediaItem, {
           requestPriority: "resource",
           resourcePriority: "visible",
           signal: controller.signal
         });
       })
-      .then((blob) => {
-        if (!blob) return;
-        objectUrl = URL.createObjectURL(blob);
+      .then(async (blob) => {
+        if (!blob || revoked) return;
+        const createdUrl = URL.createObjectURL(blob);
+        objectUrl = createdUrl;
+        try {
+          await preloadImageObjectUrl(createdUrl);
+        } catch (decodeCause) {
+          if (objectUrl === createdUrl && objectUrlRef.current !== createdUrl) {
+            URL.revokeObjectURL(createdUrl);
+            objectUrl = null;
+          }
+          throw decodeCause;
+        }
         if (revoked) {
-          URL.revokeObjectURL(objectUrl);
+          if (objectUrl === createdUrl && objectUrlRef.current !== createdUrl) {
+            URL.revokeObjectURL(createdUrl);
+            objectUrl = null;
+          }
           return;
         }
         loadedCacheKeyRef.current = cacheKey;
-        objectUrlRef.current = objectUrl;
+        objectUrlRef.current = createdUrl;
         cacheOwnsObjectUrlRef.current = rememberThumbnailObjectUrl(
           cacheKey,
-          objectUrl,
+          createdUrl,
           blob.size
         );
-        setSrc(objectUrl);
+        setSrc(createdUrl);
         setFailed(false);
       })
       .catch((cause) => {

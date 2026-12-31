@@ -197,17 +197,39 @@ export function naturalSortKey(name: string): string {
   return `${out}\0${name}`;
 }
 
-export function compareFolderRecords(left: FolderRecord, right: FolderRecord, order: DirectorySortState["effectiveOrder"] = "name_desc"): number {
-  // SQLite BINARY compares UTF-8 bytes, equivalent to Unicode scalar order.
-  // JS string comparison compares UTF-16 units and differs for astral names.
-  const a = Array.from(naturalSortKey(left.name));
-  const b = Array.from(naturalSortKey(right.name));
-  let result = 0;
-  for (let index = 0; index < Math.min(a.length, b.length); index += 1) {
-    result = a[index].codePointAt(0)! - b[index].codePointAt(0)!;
-    if (result) break;
+const folderSortKeyCache = new WeakMap<FolderRecord, string>();
+const SURROGATE_RE = /[\uD800-\uDFFF]/;
+
+function cachedFolderSortKey(folder: FolderRecord): string {
+  let key = folderSortKeyCache.get(folder);
+  if (key === undefined) {
+    key = naturalSortKey(folder.name);
+    folderSortKeyCache.set(folder, key);
   }
-  result ||= a.length - b.length || left.id - right.id;
+  return key;
+}
+
+export function compareFolderRecords(left: FolderRecord, right: FolderRecord, order: DirectorySortState["effectiveOrder"] = "name_desc"): number {
+  const aKey = cachedFolderSortKey(left);
+  const bKey = cachedFolderSortKey(right);
+  let result = 0;
+  if (!SURROGATE_RE.test(aKey) && !SURROGATE_RE.test(bKey)) {
+    // For BMP-only strings (ASCII, CJK, etc.), UTF-16 code-unit order is
+    // identical to Unicode scalar / SQLite UTF-8 BINARY order.
+    if (aKey < bKey) result = -1;
+    else if (aKey > bKey) result = 1;
+  } else {
+    // SQLite BINARY compares UTF-8 bytes, equivalent to Unicode scalar order.
+    // JS string comparison compares UTF-16 units and differs for astral names.
+    const a = Array.from(aKey);
+    const b = Array.from(bKey);
+    for (let index = 0; index < Math.min(a.length, b.length); index += 1) {
+      result = a[index].codePointAt(0)! - b[index].codePointAt(0)!;
+      if (result) break;
+    }
+    result ||= a.length - b.length;
+  }
+  result ||= left.id - right.id;
   return order === "name_desc" ? -result : result;
 }
 

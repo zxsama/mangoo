@@ -13,8 +13,10 @@ import {
   type MediaGridFolderEnterTransition,
   type MediaGridFolderSection,
   type MediaGridViewTransition,
-  type MediaGridViewTransitionPhase
+  type MediaGridViewTransitionPhase,
+  type MediaGridViewTransitionScope
 } from "../media-grid/MediaGrid";
+import { resolveLibraryViewTransitionScope } from "./viewTransitionScope";
 import type { LibraryGridPreferences } from "../media-grid/gridPreferences";
 import {
   DEFAULT_FOLDER_COVER_STACKED,
@@ -43,7 +45,9 @@ const AHEAD_THUMBNAIL_ROW_COUNT = 4;
 const DOUBLE_PAGE_COMPANION_THUMBNAIL_REPOLL_MS = 180;
 const SUBFOLDER_CHILD_PROBE_LIMIT = 12;
 const SUBFOLDER_RECURSIVE_EXPAND_CONCURRENCY = 6;
-const SUBFOLDER_RECURSIVE_EXPAND_MAX_FOLDERS = 300;
+const EMPTY_FOLDER_COVER_MEDIA: MediaRecord[] = [];
+export const SUBFOLDER_RECURSIVE_EXPAND_MAX_FOLDERS = 120;
+export const SUBFOLDER_RECURSIVE_EXPAND_MAX_REVEALED_ITEMS = 600;
 const SUBFOLDER_STRIP_COLLAPSED_STORAGE_KEY = "mangoo.library.subfolder-strip-collapsed";
 
 export interface RecursiveSubfolderCommand {
@@ -256,13 +260,40 @@ export function LibraryCenterPane({
   sidebarLayoutTransitionKey
 }: LibraryViewProps) {
   const selectedRoot = library.roots.find((root) => root.id === library.selectedRootId) ?? null;
+  const selectedRootInitialScanPending =
+    selectedRoot !== null && (selectedRoot.rootFolderId === null || selectedRoot.lastScanAt == null);
+  const activeInteractiveFolderIds = library.runningInteractiveFolderIds ?? library.scanningFolderIds;
   const selectedMedia = library.selectedMedia;
   const previewMedia = previewOpen && selectedMedia ? selectedMedia : null;
-  const mediaScrollKey = library.searchActive ? undefined : mediaScrollPositionKey(
-    layoutMode,
-    library.selectedRootId,
-    library.selectedFolderId
+  const filterTransitionKey = useMemo(
+    () =>
+      JSON.stringify({
+        active: library.searchActive,
+        q: (library.debouncedSearchQuery ?? library.searchState.q).trim(),
+        fg: library.searchState.fileGroups ?? null,
+        ext: library.searchState.extensions ?? null,
+        exExt: library.searchState.excludedExtensions ?? null,
+        exFile: library.searchState.excludedFileTerms ?? null,
+        exDir: library.searchState.excludedFolderTerms ?? null,
+        minB: library.searchState.minBytes ?? null,
+        maxB: library.searchState.maxBytes ?? null,
+        mod: library.searchState.modifiedSince ?? null,
+        minR: library.searchState.minRating ?? null,
+        unr: Boolean(library.searchState.unrated),
+        fav: library.searchState.favorite ?? null,
+        unt: Boolean(library.searchState.untagged),
+        tags: library.searchState.tagIds,
+        sort: library.searchState.sort
+      }),
+    [library.debouncedSearchQuery, library.searchActive, library.searchState]
   );
+  const mediaScrollKey = library.searchActive
+    ? `search:${layoutMode}:${library.selectedRootId ?? "root"}:${library.selectedFolderId ?? "folder"}:${filterTransitionKey}`
+    : mediaScrollPositionKey(
+        layoutMode,
+        library.selectedRootId,
+        library.selectedFolderId
+      );
   const [subfolderStripCollapsed, setSubfolderStripCollapsed] = useState<boolean>(() =>
     readStoredSubfolderStripCollapsed()
   );
@@ -303,21 +334,59 @@ export function LibraryCenterPane({
   const folderChildrenByParentRef = useRef(library.folderChildrenByParent);
   folderChildrenByParentRef.current = library.folderChildrenByParent;
   const currentFolderId = library.selectedFolderId ?? selectedRoot?.rootFolderId ?? null;
-  const rawVisibleSubfolderEntries = useMemo(
-    () =>
-      buildVisibleSubfolderEntries({
-        childFoldersByParentId: library.folderChildrenByParent,
-        expandedFolderIds: expandedSubfolderIds,
-        parentFolderId: currentFolderId,
-        recursiveExpansionEnabled: library.showChildFolderContents
-      }),
-    [
-      currentFolderId,
-      expandedSubfolderIds,
-      library.folderChildrenByParent,
-      library.showChildFolderContents
-    ]
-  );
+  const excludedFolderTerms = library.searchState.excludedFolderTerms;
+  const currentFolderRelativePrefix = useMemo(() => {
+    if (!excludedFolderTerms?.length || currentFolderId === null) {
+      return "";
+    }
+    const byId = new Map<number, FolderRecord>();
+    for (const folder of library.folders) byId.set(folder.id, folder);
+    for (const children of Object.values(library.folderChildrenByParent)) {
+      for (const folder of children) byId.set(folder.id, folder);
+    }
+    const segments: string[] = [];
+    const seen = new Set<number>();
+    let cursor: number | null = currentFolderId;
+    while (cursor !== null && !seen.has(cursor)) {
+      seen.add(cursor);
+      const record = byId.get(cursor);
+      if (!record || record.parentId === null) break;
+      segments.push(record.name);
+      cursor = record.parentId;
+    }
+    segments.reverse();
+    return segments.join("/");
+  }, [currentFolderId, excludedFolderTerms, library.folderChildrenByParent, library.folders]);
+  const rawVisibleSubfolderEntries = useMemo(() => {
+    const normalizedTerms = excludedFolderTerms?.length
+      ? excludedFolderTerms.map((term) => term.toLowerCase())
+      : null;
+    return buildVisibleSubfolderEntries({
+      childFoldersByParentId: library.folderChildrenByParent,
+      expandedFolderIds: expandedSubfolderIds,
+      parentFolderId: currentFolderId,
+      recursiveExpansionEnabled: library.showChildFolderContents,
+      baseRelativePath: currentFolderRelativePrefix,
+      shouldExcludeFolder: normalizedTerms
+        ? (folder, relativePath) => {
+            const nameLower = folder.name.toLowerCase();
+            const relLower = relativePath.toLowerCase();
+            return normalizedTerms.some((term) =>
+              term.includes("/")
+                ? relLower.includes(term)
+                : nameLower.includes(term) || relLower.includes(term)
+            );
+          }
+        : undefined
+    });
+  }, [
+    currentFolderId,
+    currentFolderRelativePrefix,
+    excludedFolderTerms,
+    expandedSubfolderIds,
+    library.folderChildrenByParent,
+    library.showChildFolderContents
+  ]);
   const settledSubfolderSnapshotRef = useRef<{
     folderId: number | null;
     entries: typeof rawVisibleSubfolderEntries;
@@ -406,10 +475,40 @@ export function LibraryCenterPane({
     return folders;
   }, [folderCoverPriorityIndexes, visibleSubfolderEntries]);
   const coverMediaByFolderId = useFolderCovers(folderCoverPriorityFolders, {
-    disabled: foldersCollapsed || library.loading || library.countingFiles,
+    disabled: foldersCollapsed,
     activeScan: library.scanActive,
     revision: library.folderCoverRevision
   });
+  const pendingFolderCoverFileIds = useMemo(() => {
+    if (foldersCollapsed || library.loading) {
+      return [];
+    }
+    const ids: number[] = [];
+    const seen = new Set<number>();
+    for (const folder of folderCoverPriorityFolders) {
+      const cover = coverMediaByFolderId.get(folder.id)?.[0];
+      if (
+        !cover ||
+        seen.has(cover.id) ||
+        (cover.kind !== "image" && cover.kind !== "video") ||
+        cover.thumbnailState === "ready" ||
+        cover.thumbnailState === "failed" ||
+        cover.thumbnailState === "unavailable"
+      ) {
+        continue;
+      }
+      seen.add(cover.id);
+      ids.push(cover.id);
+    }
+    return ids;
+  }, [coverMediaByFolderId, folderCoverPriorityFolders, foldersCollapsed, library.loading]);
+  const { setExtraVisibleThumbnailIds } = library;
+  useEffect(() => {
+    setExtraVisibleThumbnailIds(pendingFolderCoverFileIds);
+  }, [pendingFolderCoverFileIds, setExtraVisibleThumbnailIds]);
+  useEffect(() => () => {
+    setExtraVisibleThumbnailIds([]);
+  }, [setExtraVisibleThumbnailIds]);
   const contentCount = Math.max(library.mediaTotalCount, library.media.length, library.inventoryCount ?? 0);
   const contentCountLabel = library.countingFiles ? `统计中 · ${contentCount}` : `${contentCount}`;
   const handleVisibleFolderIndexesChange = useCallback((indexes: number[]) => {
@@ -445,11 +544,16 @@ export function LibraryCenterPane({
       const visited = new Set<number>([folderId]);
       const queue: number[] = [folderId];
       let processed = 0;
+      let revealedItems = 0;
 
       setExpandedSubfolderIds((current) => expandFolderBranchExpandedIds(current, [folderId]));
 
       try {
-        while (queue.length > 0 && processed < SUBFOLDER_RECURSIVE_EXPAND_MAX_FOLDERS) {
+        while (
+          queue.length > 0 &&
+          processed < SUBFOLDER_RECURSIVE_EXPAND_MAX_FOLDERS &&
+          revealedItems < SUBFOLDER_RECURSIVE_EXPAND_MAX_REVEALED_ITEMS
+        ) {
           if (signal.aborted) return;
           const batch = queue.splice(0, SUBFOLDER_RECURSIVE_EXPAND_CONCURRENCY);
           processed += batch.length;
@@ -466,8 +570,15 @@ export function LibraryCenterPane({
           if (signal.aborted) return;
           const parentsWithChildren: number[] = [];
           for (const { id, children } of results) {
+            if (revealedItems >= SUBFOLDER_RECURSIVE_EXPAND_MAX_REVEALED_ITEMS) {
+              break;
+            }
             if (children.length > 0) {
               parentsWithChildren.push(id);
+              revealedItems += children.length;
+            }
+            if (revealedItems >= SUBFOLDER_RECURSIVE_EXPAND_MAX_REVEALED_ITEMS) {
+              break;
             }
             for (const child of children) {
               if (
@@ -589,8 +700,8 @@ export function LibraryCenterPane({
               const folderFileCount = folder.fileCount ?? folder.mediaCount;
               const fileCountPending =
                 folder.fileCount == null ||
-                Boolean(library.scanningFolderIds?.has(folder.id)) ||
-                (folderFileCount === 0 && Boolean(library.scanActive) && Boolean(library.countingFiles));
+                Boolean(activeInteractiveFolderIds?.has(folder.id)) ||
+                (folderFileCount === 0 && selectedRootInitialScanPending);
               const subfolderCountPending =
                 knownChildFolderCount === null &&
                 folder.hasChildren === true &&
@@ -640,7 +751,7 @@ export function LibraryCenterPane({
                   childStatus={childStatus}
                   countsLoading={countsLoading}
                   coverLoaded={coverLoaded}
-                  coverMedia={coverMediaByFolderId.get(folder.id) ?? []}
+                  coverMedia={coverMediaByFolderId.get(folder.id) ?? EMPTY_FOLDER_COVER_MEDIA}
                   depth={entry.depth}
                   expandable={library.showChildFolderContents && folderHasChildren}
                   expanded={folderExpanded}
@@ -680,11 +791,13 @@ export function LibraryCenterPane({
       handleToggleSubfolderStripCollapsed,
       handleVisibleFolderIndexesChange,
       inlineRename,
+      activeInteractiveFolderIds,
       library.countingFiles,
       library.failedFolderIds,
       library.folderChildNextCursorByParent,
       library.folderChildrenByParent,
       library.loadingFolderIds,
+      library.runningInteractiveFolderIds,
       library.scanActive,
       library.scanningFolderIds,
       library.selectedFolderInfo?.id,
@@ -695,6 +808,7 @@ export function LibraryCenterPane({
       newlyExpandedFolderIds,
       onEnterFolderFromCover,
       onFolderContextMenu,
+      selectedRootInitialScanPending,
       showSubfolderStrip,
       visibleSubfolderEntries
     ]
@@ -713,6 +827,7 @@ export function LibraryCenterPane({
             <button
               key={chip.key}
               className="library-filter-chip"
+              data-filter-tone={chip.tone}
               data-pointer-glow="off"
               onClick={() => library.applyFilters(chip.remove(library.searchState))}
               title={`移除筛选「${chip.label}」`}
@@ -747,7 +862,11 @@ export function LibraryCenterPane({
       {filterActions}
     </div>
   ) : null;
-  const emptyContent = library.countingFiles
+  const activeCountingFiles =
+    Boolean(library.countingFiles) &&
+    (selectedRootInitialScanPending ||
+      (currentFolderId !== null && Boolean(activeInteractiveFolderIds?.has(currentFolderId))));
+  const emptyContent = activeCountingFiles
     ? <span role="status">正在统计文件…</span>
     : library.searchActive && !library.loading
       ? <div className="library-no-matches">
@@ -780,7 +899,7 @@ export function LibraryCenterPane({
     requestedLoadMorePagesRef.current = new Set();
     subfolderRecursiveExpandAbortRef.current?.abort();
     subfolderRecursiveExpandAbortRef.current = null;
-  }, [currentFolderId, library.showChildFolderContents]);
+  }, [currentFolderId]);
 
   useEffect(() => () => {
     subfolderRecursiveExpandAbortRef.current?.abort();
@@ -810,6 +929,8 @@ export function LibraryCenterPane({
     if (library.showChildFolderContents) {
       return;
     }
+    subfolderRecursiveExpandAbortRef.current?.abort();
+    subfolderRecursiveExpandAbortRef.current = null;
     setExpandedSubfolderIds(new Set());
   }, [library.showChildFolderContents]);
 
@@ -917,29 +1038,13 @@ export function LibraryCenterPane({
     onOpenPreview(mediaId);
   }
 
-  const filterTransitionKey = useMemo(
-    () =>
-      JSON.stringify({
-        active: library.searchActive,
-        fg: library.searchState.fileGroups ?? null,
-        ext: library.searchState.extensions ?? null,
-        minB: library.searchState.minBytes ?? null,
-        maxB: library.searchState.maxBytes ?? null,
-        mod: library.searchState.modifiedSince ?? null,
-        minR: library.searchState.minRating ?? null,
-        unr: Boolean(library.searchState.unrated),
-        fav: library.searchState.favorite ?? null,
-        unt: Boolean(library.searchState.untagged),
-        tags: library.searchState.tagIds,
-        sort: library.searchState.sort
-      }),
-    [library.searchActive, library.searchState]
-  );
-
-  const dataScopeKey = [
+  const folderStripContextKey = [
     selectedRoot?.path ?? "",
     library.selectedRootId ?? "root:none",
-    currentFolderId ?? "folder:none",
+    currentFolderId ?? "folder:none"
+  ].join("|");
+  const dataScopeKey = [
+    folderStripContextKey,
     library.showChildFolderContents ? "desc" : "direct",
     filterTransitionKey
   ].join("|");
@@ -947,6 +1052,10 @@ export function LibraryCenterPane({
 
   interface PresentedGridSnapshot {
     dataScopeKey: string;
+    folderStripContextKey: string;
+    filterTransitionKey: string;
+    foldersCollapsed: boolean;
+    showChildFolderContents: boolean;
     viewKey: string;
     scrollPositionKey: string | undefined;
     layoutMode: LibraryLayoutMode;
@@ -960,6 +1069,10 @@ export function LibraryCenterPane({
 
   const liveSnapshot: PresentedGridSnapshot = {
     dataScopeKey,
+    folderStripContextKey,
+    filterTransitionKey,
+    foldersCollapsed,
+    showChildFolderContents: library.showChildFolderContents,
     viewKey: viewTransitionKey,
     scrollPositionKey: mediaScrollKey,
     layoutMode,
@@ -1024,11 +1137,13 @@ export function LibraryCenterPane({
 
   const [viewTransitionState, setViewTransitionState] = useState<{
     phase: MediaGridViewTransitionPhase;
+    scope: MediaGridViewTransitionScope;
     source: "folder-cover" | "sidebar" | "view-switch";
     token: number;
     enteringFolderId: number | null;
   }>({
     phase: "idle",
+    scope: "all",
     source: "view-switch",
     token: 0,
     enteringFolderId: null
@@ -1045,6 +1160,19 @@ export function LibraryCenterPane({
 
   const bypassViewTransition = Boolean(previewMedia) || prefersReducedMotion();
   const viewKeyChanged = viewTransitionKey !== presentedSnapshotRef.current.viewKey;
+  const pendingTransitionScope = resolveLibraryViewTransitionScope({
+    previousFolderStripContextKey: presentedSnapshotRef.current.folderStripContextKey,
+    nextFolderStripContextKey: liveSnapshot.folderStripContextKey,
+    previousFilterTransitionKey: presentedSnapshotRef.current.filterTransitionKey,
+    nextFilterTransitionKey: liveSnapshot.filterTransitionKey,
+    previousFoldersCollapsed: presentedSnapshotRef.current.foldersCollapsed,
+    nextFoldersCollapsed: liveSnapshot.foldersCollapsed,
+    previousLayoutMode: presentedSnapshotRef.current.layoutMode,
+    nextLayoutMode: liveSnapshot.layoutMode,
+    previousShowChildFolderContents: presentedSnapshotRef.current.showChildFolderContents,
+    nextShowChildFolderContents: liveSnapshot.showChildFolderContents,
+    switching: library.switching
+  });
 
   if (bypassViewTransition) {
     presentedSnapshotRef.current = liveSnapshot;
@@ -1063,6 +1191,12 @@ export function LibraryCenterPane({
     Boolean(snapshot.contentHeader) ||
     Boolean(snapshot.emptyContent);
 
+  const snapshotHasVisibleMediaContent = (snapshot: PresentedGridSnapshot): boolean =>
+    snapshot.items.length > 0 ||
+    snapshot.totalCount > 0 ||
+    Boolean(snapshot.contentHeader) ||
+    Boolean(snapshot.emptyContent);
+
   useLayoutEffect(() => {
     if (bypassViewTransition) {
       pendingCoverOpenFolderIdRef.current = null;
@@ -1072,11 +1206,23 @@ export function LibraryCenterPane({
       if (viewTransitionState.phase !== "idle") {
         setViewTransitionState((current) => ({
           phase: "idle",
+          scope: "all",
           source: current.source,
           token: current.token,
           enteringFolderId: null
         }));
       }
+      return;
+    }
+
+    if (
+      (viewTransitionState.phase === "exiting" || viewTransitionState.phase === "waiting") &&
+      viewTransitionState.scope === "content" &&
+      pendingTransitionScope === "all"
+    ) {
+      setViewTransitionState((current) =>
+        current.scope === "content" ? { ...current, scope: "all" } : current
+      );
       return;
     }
 
@@ -1097,13 +1243,20 @@ export function LibraryCenterPane({
         enteringFolderId !== null || freshFolderEnterCover
           ? "folder-cover"
           : "view-switch";
+      const nextScope: MediaGridViewTransitionScope =
+        source === "folder-cover" ? "all" : pendingTransitionScope;
+      const hasOutgoingVisible =
+        nextScope === "content"
+          ? snapshotHasVisibleMediaContent(presentedSnapshotRef.current)
+          : snapshotHasVisibleContent(presentedSnapshotRef.current);
 
-      if (!snapshotHasVisibleContent(presentedSnapshotRef.current)) {
+      if (!hasOutgoingVisible) {
         if (incomingReady && !library.switching) {
           presentedSnapshotRef.current = liveSnapshotRef.current;
           viewTransitionTokenRef.current += 1;
           setViewTransitionState({
             phase: "entering",
+            scope: nextScope,
             source,
             token: viewTransitionTokenRef.current,
             enteringFolderId: null
@@ -1111,6 +1264,7 @@ export function LibraryCenterPane({
         } else {
           setViewTransitionState({
             phase: "waiting",
+            scope: nextScope,
             source,
             token: viewTransitionTokenRef.current,
             enteringFolderId: null
@@ -1122,6 +1276,7 @@ export function LibraryCenterPane({
       viewTransitionTokenRef.current += 1;
       setViewTransitionState({
         phase: "exiting",
+        scope: nextScope,
         source,
         token: viewTransitionTokenRef.current,
         enteringFolderId
@@ -1134,6 +1289,7 @@ export function LibraryCenterPane({
       viewTransitionTokenRef.current += 1;
       setViewTransitionState((current) => ({
         phase: "entering",
+        scope: current.scope,
         source: current.source,
         token: viewTransitionTokenRef.current,
         enteringFolderId: null
@@ -1144,10 +1300,12 @@ export function LibraryCenterPane({
     folderEnterTransition,
     incomingReady,
     library.switching,
+    pendingTransitionScope,
     scopeGraceVersion,
     viewKeyChanged,
     viewTransitionKey,
-    viewTransitionState.phase
+    viewTransitionState.phase,
+    viewTransitionState.scope
   ]);
 
   const handleViewExitComplete = useCallback((token: number) => {
@@ -1160,6 +1318,7 @@ export function LibraryCenterPane({
         viewTransitionTokenRef.current += 1;
         return {
           phase: "entering",
+          scope: current.scope,
           source: current.source,
           token: viewTransitionTokenRef.current,
           enteringFolderId: null
@@ -1167,6 +1326,7 @@ export function LibraryCenterPane({
       }
       return {
         phase: "waiting",
+        scope: current.scope,
         source: current.source,
         token: current.token,
         enteringFolderId: null
@@ -1181,6 +1341,7 @@ export function LibraryCenterPane({
       }
       return {
         phase: "idle",
+        scope: "all",
         source: current.source,
         token: current.token,
         enteringFolderId: null
@@ -1188,9 +1349,19 @@ export function LibraryCenterPane({
     });
   }, []);
 
+  const activeTransitionScope: MediaGridViewTransitionScope =
+    viewTransitionState.phase === "idle"
+      ? viewKeyChanged || library.switching
+        ? pendingTransitionScope
+        : "all"
+      : viewTransitionState.scope === "content" && pendingTransitionScope === "all"
+        ? "all"
+        : viewTransitionState.scope;
+
   const mediaGridViewTransition = useMemo<MediaGridViewTransition>(
     () => ({
       phase: bypassViewTransition ? "idle" : viewTransitionState.phase,
+      scope: bypassViewTransition ? "all" : activeTransitionScope,
       source: viewTransitionState.source,
       token: viewTransitionState.token,
       enteringFolderId: viewTransitionState.enteringFolderId,
@@ -1198,6 +1369,7 @@ export function LibraryCenterPane({
       onEnterComplete: handleViewEnterComplete
     }),
     [
+      activeTransitionScope,
       bypassViewTransition,
       handleViewEnterComplete,
       handleViewExitComplete,
@@ -1217,6 +1389,10 @@ export function LibraryCenterPane({
   const displayedSnapshot = holdingOutgoingSnapshot
     ? presentedSnapshotRef.current
     : liveSnapshot;
+  const effectiveFolderSection =
+    holdingOutgoingSnapshot && activeTransitionScope === "content"
+      ? liveSnapshot.folderSection
+      : displayedSnapshot.folderSection;
 
   return (
     <section className="workspace" aria-label="Library workbench">
@@ -1242,7 +1418,7 @@ export function LibraryCenterPane({
               folderCoverStacked={folderCoverStacked}
               folderEnterTransition={folderEnterTransition}
               folderLayoutMode={folderLayoutMode}
-              folderSection={displayedSnapshot.folderSection}
+              folderSection={effectiveFolderSection}
               gridPreferences={gridPreferences}
               inlineRename={inlineRename}
               items={displayedSnapshot.items}
@@ -1344,17 +1520,24 @@ export function LibraryInspectorPane({
       folderId: selectedFolder.id
     });
   }, [library, selectedFolder, selectedFolderDetails?.fullPath]);
-  const selectedFolderCoverMediaByFolderId = useFolderCovers(
-    selectedFolder ? [selectedFolder] : [],
-    { disabled: selectedFolder === null || library.countingFiles, activeScan: library.scanActive, revision: library.folderCoverRevision }
-  );
-  const queriedFolderCoverMedia = selectedFolder
-    ? selectedFolderCoverMediaByFolderId.get(selectedFolder.id) ?? []
-    : [];
   const activeFolderId =
     library.selectedFolderId ??
     library.roots.find((root) => root.id === library.selectedRootId)?.rootFolderId ??
     null;
+  const selectedFolderCoverMediaByFolderId = useFolderCovers(
+    selectedFolder && selectedFolder.id !== activeFolderId ? [selectedFolder] : [],
+    {
+      disabled:
+        selectedFolder === null ||
+        selectedFolder.id === activeFolderId ||
+        selectedFolder.fileCount === 0,
+      activeScan: library.scanActive,
+      revision: library.folderCoverRevision
+    }
+  );
+  const queriedFolderCoverMedia = selectedFolder
+    ? selectedFolderCoverMediaByFolderId.get(selectedFolder.id) ?? []
+    : [];
   const liveFolderCoverResolved =
     selectedFolder !== null &&
     (selectedFolderCoverMediaByFolderId.has(selectedFolder.id) ||

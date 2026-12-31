@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { TagRecord } from "@mangoo/core-client";
 import type { LibraryFilters } from "../../core/useLibraryData";
 import {
@@ -13,7 +13,9 @@ import {
   FileImage,
   FileText,
   FileVideo,
+  FolderX,
   Heart,
+  Plus,
   RotateCcw,
   SlidersHorizontal,
   Star,
@@ -29,10 +31,42 @@ import {
 } from "../../design/overlays";
 import { LiquidGlassButton } from "../../design/liquid-glass";
 import { titlebarIcon } from "../../design/tokens";
+import {
+  areArraysEqual,
+  areFiltersEqual,
+  bytesToUnitInput,
+  DEFAULT_QUICK_EXTENSIONS,
+  describeActiveFilters,
+  EXCLUDE_QUICK_EXTENSIONS,
+  FILE_TYPE_SPECS,
+  formatDateInputValue,
+  formatSizeRangeLabel,
+  inferSizeUnit,
+  normalizeExclusionTerms,
+  normalizeFilters,
+  parseDateInputValue,
+  parseExclusionTerms,
+  parseExtensionTokens,
+  since,
+  SIZE_PRESETS,
+  SIZE_UNIT_BYTES,
+  summarizeFilters,
+  TIME_PRESETS,
+  type ActiveFilterDescriptor,
+  type FileGroupKey,
+  type SizeUnit
+} from "./filterModel";
 
-type FileGroupKey = NonNullable<LibraryFilters["fileGroups"]>[number];
-type SizeUnit = "KB" | "MB" | "GB";
-type FilterCategoryId = "file-type" | "time" | "size" | "rating" | "tags";
+export {
+  areFiltersEqual,
+  describeActiveFilters,
+  parseExclusionTerms,
+  parseExtensionTokens,
+  summarizeFilters,
+  type ActiveFilterDescriptor
+};
+
+type FilterCategoryId = "file-type" | "time" | "size" | "rating" | "tags" | "exclude";
 
 const SUBMENU_HOVER_CLOSE_DELAY_MS = 160;
 
@@ -44,318 +78,21 @@ interface FilterMenuProps {
   onApply: (value: LibraryFilters) => void;
 }
 
-export interface ActiveFilterDescriptor {
-  key: string;
-  label: string;
-  color?: string | null;
-  remove: (current: LibraryFilters) => LibraryFilters;
-}
-
-interface FileTypeSpec {
-  key: FileGroupKey;
-  label: string;
-  icon: AppIcon;
-  quickExtensions: readonly string[];
-}
-
-const FILE_TYPES: readonly FileTypeSpec[] = [
-  { key: "image", label: "图片", icon: FileImage, quickExtensions: ["jpg", "png", "webp", "gif", "psd"] },
-  { key: "video", label: "视频", icon: FileVideo, quickExtensions: ["mp4", "mkv", "mov", "webm", "avi"] },
-  { key: "audio", label: "音频", icon: FileAudio, quickExtensions: ["mp3", "flac", "wav", "m4a", "ogg"] },
-  { key: "document", label: "文档", icon: FileText, quickExtensions: ["pdf", "md", "txt", "docx", "xlsx"] },
-  { key: "code", label: "代码", icon: FileCode2, quickExtensions: ["ts", "tsx", "py", "rs", "json"] },
-  { key: "web", label: "网页", icon: Compass, quickExtensions: ["html", "css", "svg", "mhtml"] },
-  { key: "archive", label: "压缩包", icon: FileArchive, quickExtensions: ["zip", "7z", "rar", "tar"] },
-  { key: "other", label: "其他", icon: File, quickExtensions: [] }
-];
-
-const DEFAULT_QUICK_EXTENSIONS = ["jpg", "png", "webp", "mp4", "pdf", "zip"] as const;
-
-const KB = 1024;
-const MB = 1024 * KB;
-const GB = 1024 * MB;
-
-const SIZE_UNIT_BYTES: Record<SizeUnit, number> = {
-  KB,
-  MB,
-  GB
+const FILE_TYPE_ICONS: Record<FileGroupKey, AppIcon> = {
+  image: FileImage,
+  video: FileVideo,
+  audio: FileAudio,
+  document: FileText,
+  code: FileCode2,
+  web: Compass,
+  archive: FileArchive,
+  other: File
 };
 
-const SIZE_PRESETS: readonly (readonly [string, number | undefined, number | undefined])[] = [
-  ["< 1 MB", undefined, MB - 1],
-  ["1–10 MB", MB, 10 * MB - 1],
-  ["10–100 MB", 10 * MB, 100 * MB - 1],
-  ["100 MB–1 GB", 100 * MB, GB - 1],
-  ["≥ 100 MB", 100 * MB, undefined],
-  ["≥ 1 GB", GB, undefined]
-];
-
-const TIME_PRESETS = [
-  [1, "今天"],
-  [7, "近 7 天"],
-  [30, "近 30 天"],
-  [365, "近一年"]
-] as const;
-
-const EXTENSION_TOKEN_PATTERN = /^[a-z0-9_+#-]{1,32}$/;
-
-function since(days: number): number {
-  const date = new Date();
-  date.setHours(0, 0, 0, 0);
-  date.setDate(date.getDate() - days + 1);
-  return Math.floor(date.getTime() / 1000);
-}
-
-function formatDateInputValue(unixSeconds: number): string {
-  const date = new Date(unixSeconds * 1000);
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-
-function parseDateInputValue(value: string): number | undefined {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
-  if (!match) return undefined;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const date = new Date(year, month - 1, day, 0, 0, 0, 0);
-  if (
-    Number.isNaN(date.getTime()) ||
-    date.getFullYear() !== year ||
-    date.getMonth() !== month - 1 ||
-    date.getDate() !== day
-  ) {
-    return undefined;
-  }
-  return Math.floor(date.getTime() / 1000);
-}
-
-function formatCompactBytes(bytes: number): string {
-  if (bytes >= GB && bytes % GB === 0) return `${bytes / GB} GB`;
-  if (bytes >= GB) return `${Number((bytes / GB).toFixed(2))} GB`;
-  if (bytes >= MB && bytes % MB === 0) return `${bytes / MB} MB`;
-  if (bytes >= MB) return `${Number((bytes / MB).toFixed(1))} MB`;
-  if (bytes >= KB) return `${Number((bytes / KB).toFixed(0))} KB`;
-  return `${bytes} B`;
-}
-
-function formatSizeRangeLabel(minBytes?: number, maxBytes?: number): string | null {
-  if (minBytes === undefined && maxBytes === undefined) return null;
-  const preset = SIZE_PRESETS.find(([, min, max]) => min === minBytes && max === maxBytes);
-  if (preset) return preset[0];
-  if (minBytes !== undefined && maxBytes !== undefined) {
-    return `${formatCompactBytes(minBytes)}–${formatCompactBytes(maxBytes)}`;
-  }
-  if (minBytes !== undefined) {
-    return `≥ ${formatCompactBytes(minBytes)}`;
-  }
-  return `≤ ${formatCompactBytes(maxBytes!)}`;
-}
-
-function inferSizeUnit(minBytes?: number, maxBytes?: number): SizeUnit {
-  const sample = Math.max(minBytes ?? 0, maxBytes ?? 0);
-  if (sample >= GB && sample % MB === 0 && sample >= GB) return "GB";
-  if (sample > 0 && sample < MB) return "KB";
-  return "MB";
-}
-
-function bytesToUnitInput(bytes: number | undefined, unit: SizeUnit): string {
-  if (bytes === undefined) return "";
-  const scaled = bytes / SIZE_UNIT_BYTES[unit];
-  return Number.isInteger(scaled) ? String(scaled) : String(Number(scaled.toFixed(2)));
-}
-
-export function parseExtensionTokens(text: string): {
-  tokens: string[];
-  invalid: boolean;
-} {
-  const tokens = [
-    ...new Set(
-      text
-        .toLowerCase()
-        .split(/[\s,，;；]+/)
-        .map((segment) => segment.replace(/^\.+/, ""))
-        .filter(Boolean)
-    )
-  ];
-  const invalid =
-    tokens.length > 128 || tokens.some((token) => !EXTENSION_TOKEN_PATTERN.test(token));
-  return { tokens, invalid };
-}
-
-function normalizeFilters(filters: LibraryFilters): LibraryFilters {
-  const fileGroups = filters.fileGroups?.length ? [...filters.fileGroups] : undefined;
-  const extensions = filters.extensions?.length ? [...filters.extensions] : undefined;
-  return {
-    fileGroups,
-    extensions,
-    minBytes: filters.minBytes,
-    maxBytes: filters.maxBytes,
-    modifiedSince: filters.modifiedSince,
-    minRating: filters.minRating,
-    unrated: filters.unrated || undefined,
-    favorite: filters.favorite,
-    untagged: filters.untagged || undefined,
-    tagIds: filters.tagIds.length ? [...filters.tagIds] : []
-  };
-}
-
-function areArraysEqual<T>(a?: readonly T[], b?: readonly T[]): boolean {
-  const left = a ?? [];
-  const right = b ?? [];
-  return left.length === right.length && left.every((item, index) => item === right[index]);
-}
-
-export function areFiltersEqual(a: LibraryFilters, b: LibraryFilters): boolean {
-  return (
-    areArraysEqual(a.fileGroups, b.fileGroups) &&
-    areArraysEqual(a.extensions, b.extensions) &&
-    a.minBytes === b.minBytes &&
-    a.maxBytes === b.maxBytes &&
-    a.modifiedSince === b.modifiedSince &&
-    a.minRating === b.minRating &&
-    Boolean(a.unrated) === Boolean(b.unrated) &&
-    a.favorite === b.favorite &&
-    Boolean(a.untagged) === Boolean(b.untagged) &&
-    areArraysEqual(a.tagIds, b.tagIds)
-  );
-}
-
-export function describeActiveFilters(
-  value: LibraryFilters,
-  tags?: ReadonlyMap<number, TagRecord>
-): ActiveFilterDescriptor[] {
-  const items: ActiveFilterDescriptor[] = [];
-
-  for (const spec of FILE_TYPES) {
-    if (value.fileGroups?.includes(spec.key)) {
-      items.push({
-        key: `group:${spec.key}`,
-        label: spec.label,
-        remove: (current) => {
-          const nextGroups = (current.fileGroups ?? []).filter((group) => group !== spec.key);
-          return normalizeFilters({ ...current, fileGroups: nextGroups });
-        }
-      });
-    }
-  }
-
-  for (const ext of value.extensions ?? []) {
-    items.push({
-      key: `ext:${ext}`,
-      label: `.${ext}`,
-      remove: (current) => {
-        const nextExtensions = (current.extensions ?? []).filter((item) => item !== ext);
-        return normalizeFilters({ ...current, extensions: nextExtensions });
-      }
-    });
-  }
-
-  if (value.modifiedSince !== undefined) {
-    const preset = TIME_PRESETS.find(([days]) => since(days) === value.modifiedSince);
-    items.push({
-      key: "time",
-      label: preset ? preset[1] : `${formatDateInputValue(value.modifiedSince)} 起`,
-      remove: (current) => normalizeFilters({ ...current, modifiedSince: undefined })
-    });
-  }
-
-  const sizeLabel = formatSizeRangeLabel(value.minBytes, value.maxBytes);
-  if (sizeLabel) {
-    items.push({
-      key: "size",
-      label: sizeLabel,
-      remove: (current) =>
-        normalizeFilters({ ...current, minBytes: undefined, maxBytes: undefined })
-    });
-  }
-
-  if (value.minRating) {
-    items.push({
-      key: "rating",
-      label: `${value.minRating} 星及以上`,
-      remove: (current) => normalizeFilters({ ...current, minRating: undefined })
-    });
-  }
-
-  if (value.unrated) {
-    items.push({
-      key: "unrated",
-      label: "未评分",
-      remove: (current) => normalizeFilters({ ...current, unrated: undefined })
-    });
-  }
-
-  if (value.favorite !== undefined) {
-    items.push({
-      key: "favorite",
-      label: value.favorite ? "已收藏" : "未收藏",
-      remove: (current) => normalizeFilters({ ...current, favorite: undefined })
-    });
-  }
-
-  if (value.untagged) {
-    items.push({
-      key: "untagged",
-      label: "无标签",
-      remove: (current) => normalizeFilters({ ...current, untagged: undefined })
-    });
-  }
-
-  for (const tagId of value.tagIds) {
-    const tag = tags?.get(tagId);
-    items.push({
-      key: `tag:${tagId}`,
-      label: tag?.name ?? `标签 #${tagId}`,
-      color: tag?.color,
-      remove: (current) =>
-        normalizeFilters({
-          ...current,
-          tagIds: current.tagIds.filter((id) => id !== tagId)
-        })
-    });
-  }
-
-  return items;
-}
-
-export function summarizeFilters(
-  value: LibraryFilters,
-  tags?: ReadonlyMap<number, TagRecord>
-): string[] {
-  const labels: string[] = [];
-  const types = FILE_TYPES.filter((spec) => value.fileGroups?.includes(spec.key)).map(
-    (spec) => spec.label
-  );
-  const formats = value.extensions?.map((ext) => `.${ext}`).join("、");
-  const fileTypes = [types.join("、"), formats].filter(Boolean).join(" / ");
-  if (fileTypes) labels.push(fileTypes);
-
-  if (value.modifiedSince !== undefined) {
-    const preset = TIME_PRESETS.find(([days]) => since(days) === value.modifiedSince);
-    labels.push(preset?.[1] ?? `${formatDateInputValue(value.modifiedSince)} 起`);
-  }
-
-  const sizeLabel = formatSizeRangeLabel(value.minBytes, value.maxBytes);
-  if (sizeLabel) labels.push(sizeLabel);
-
-  if (value.minRating) labels.push(`${value.minRating} 星及以上`);
-  if (value.unrated) labels.push("未评分");
-  if (value.favorite !== undefined) labels.push(value.favorite ? "已收藏" : "未收藏");
-  if (value.untagged) labels.push("无标签");
-
-  if (value.tagIds.length) {
-    const names = value.tagIds.map((id) => tags?.get(id)?.name).filter(Boolean);
-    labels.push(
-      names.length === value.tagIds.length
-        ? names.join(" + ")
-        : `${value.tagIds.length} 个标签`
-    );
-  }
-  return labels;
-}
+const FILE_TYPES = FILE_TYPE_SPECS.map((spec) => ({
+  ...spec,
+  icon: FILE_TYPE_ICONS[spec.key]
+}));
 
 function FilterChoice({
   active,
@@ -398,10 +135,11 @@ const CATEGORY_META: Record<
   time: { label: "修改时间", icon: Calendar, width: 244 },
   size: { label: "文件大小", icon: Database, width: 256 },
   rating: { label: "评分与收藏", icon: Star, width: 244 },
-  tags: { label: "标签", icon: Tag, width: 248 }
+  tags: { label: "标签", icon: Tag, width: 248 },
+  exclude: { label: "排除", icon: FolderX, width: 276 }
 };
 
-export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterMenuProps) {
+function FilterMenuInner({ open, onOpenChange, value, tags, onApply }: FilterMenuProps) {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const count = summarizeFilters(value).length;
   const [submenu, setSubmenu] = useState<{
@@ -478,6 +216,12 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
 
   const normalizedValue = useMemo(() => normalizeFilters(value), [value]);
   const [extensionText, setExtensionText] = useState(() => value.extensions?.join(", ") ?? "");
+  const [excludeExtensionText, setExcludeExtensionText] = useState(
+    () => value.excludedExtensions?.join(", ") ?? ""
+  );
+  const [excludeFileInput, setExcludeFileInput] = useState("");
+  const [excludeFolderInput, setExcludeFolderInput] = useState("");
+  const suppressExcludeBlurCommitRef = useRef(false);
   const [tagText, setTagText] = useState("");
   const [tagLimit, setTagLimit] = useState(24);
   const [sizeUnit, setSizeUnit] = useState<SizeUnit>(() =>
@@ -499,6 +243,14 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
       }
       return nextExt;
     });
+    const nextExcludeExt = value.excludedExtensions?.join(", ") ?? "";
+    setExcludeExtensionText((current) => {
+      const currentParsed = parseExtensionTokens(current);
+      if (!currentParsed.invalid && areArraysEqual(currentParsed.tokens, value.excludedExtensions)) {
+        return current;
+      }
+      return nextExcludeExt;
+    });
     const matchedPreset = SIZE_PRESETS.find(
       ([, min, max]) => min === value.minBytes && max === value.maxBytes
     );
@@ -506,7 +258,7 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
       setMinSizeInput("");
       setMaxSizeInput("");
     }
-  }, [value.extensions, value.minBytes, value.maxBytes]);
+  }, [value.extensions, value.excludedExtensions, value.minBytes, value.maxBytes]);
 
   const tagsById = useMemo(() => new Map(tags.map((tag) => [tag.id, tag])), [tags]);
   const groups = normalizedValue.fileGroups ?? [];
@@ -514,6 +266,10 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
   const { invalid: extensionInvalid } = useMemo(
     () => parseExtensionTokens(extensionText),
     [extensionText]
+  );
+  const { invalid: excludeExtensionInvalid } = useMemo(
+    () => parseExtensionTokens(excludeExtensionText),
+    [excludeExtensionText]
   );
 
   const customSizeParse = useMemo(() => {
@@ -607,6 +363,37 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
     patchAndApply({ extensions: nextTokens.length ? nextTokens : undefined });
   };
 
+  const toggleExcludedExtensionToken = (ext: string) => {
+    const current = normalizedValue.excludedExtensions ?? [];
+    const nextTokens = current.includes(ext)
+      ? current.filter((item) => item !== ext)
+      : [...current, ext];
+    setExcludeExtensionText(nextTokens.join(", "));
+    patchAndApply({ excludedExtensions: nextTokens.length ? nextTokens : undefined });
+  };
+
+  const commitExcludedFileInput = () => {
+    const parsed = parseExclusionTerms(excludeFileInput, "file");
+    if (!parsed.length) return;
+    const next = normalizeExclusionTerms(
+      [...(normalizedValue.excludedFileTerms ?? []), ...parsed],
+      "file"
+    );
+    setExcludeFileInput("");
+    patchAndApply({ excludedFileTerms: next });
+  };
+
+  const commitExcludedFolderInput = () => {
+    const parsed = parseExclusionTerms(excludeFolderInput, "folder");
+    if (!parsed.length) return;
+    const next = normalizeExclusionTerms(
+      [...(normalizedValue.excludedFolderTerms ?? []), ...parsed],
+      "folder"
+    );
+    setExcludeFolderInput("");
+    patchAndApply({ excludedFolderTerms: next });
+  };
+
   const activeDescriptors = useMemo(
     () => describeActiveFilters(normalizedValue, tagsById),
     [normalizedValue, tagsById]
@@ -648,6 +435,12 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
       tagSummary = `已选 ${normalizedValue.tagIds.length} 个`;
     }
 
+    const excludeCount =
+      (normalizedValue.excludedExtensions?.length ?? 0) +
+      (normalizedValue.excludedFileTerms?.length ?? 0) +
+      (normalizedValue.excludedFolderTerms?.length ?? 0);
+    const excludeSummary = excludeCount === 0 ? "无" : `已排除 ${excludeCount} 项`;
+
     return {
       "file-type": { text: typeSummary, active: typeParts.length > 0 },
       time: { text: timeSummary, active: normalizedValue.modifiedSince !== undefined },
@@ -659,12 +452,20 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
       tags: {
         text: tagSummary,
         active: Boolean(normalizedValue.untagged) || normalizedValue.tagIds.length > 0
+      },
+      exclude: {
+        text: excludeSummary,
+        active: excludeCount > 0
       }
     } as Record<FilterCategoryId, { text: string; active: boolean }>;
   }, [groups, normalizedValue, tagsById]);
 
   const handleResetAll = () => {
+    suppressExcludeBlurCommitRef.current = false;
     setExtensionText("");
+    setExcludeExtensionText("");
+    setExcludeFileInput("");
+    setExcludeFolderInput("");
     setTagText("");
     setMinSizeInput("");
     setMaxSizeInput("");
@@ -691,6 +492,16 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
       patchAndApply({ minRating: undefined, unrated: undefined, favorite: undefined });
     } else if (category === "tags") {
       patchAndApply({ untagged: undefined, tagIds: [] });
+    } else if (category === "exclude") {
+      suppressExcludeBlurCommitRef.current = false;
+      setExcludeExtensionText("");
+      setExcludeFileInput("");
+      setExcludeFolderInput("");
+      patchAndApply({
+        excludedExtensions: undefined,
+        excludedFileTerms: undefined,
+        excludedFolderTerms: undefined
+      });
     }
   };
 
@@ -1012,6 +823,221 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
       );
     }
 
+    if (category === "exclude") {
+      const excludedFileTerms = normalizedValue.excludedFileTerms ?? [];
+      const excludedFolderTerms = normalizedValue.excludedFolderTerms ?? [];
+      return (
+        <>
+          <div
+            className="filter-menu-section"
+            aria-label="排除文件格式"
+            data-filter-group="ExcludeExtension"
+            role="group"
+          >
+            <div className="filter-menu-section-head">
+              <div className="filter-menu-section-title">排除文件格式</div>
+              <span className="filter-menu-section-hint">多选</span>
+            </div>
+            <div className="filter-menu-ext-presets" aria-label="常用排除格式快捷切换">
+              {EXCLUDE_QUICK_EXTENSIONS.map((ext) => {
+                const active = (normalizedValue.excludedExtensions ?? []).includes(ext);
+                return (
+                  <FilterChoice
+                    active={active}
+                    className="filter-menu-ext-chip filter-menu-exclude-choice"
+                    key={ext}
+                    onClick={() => toggleExcludedExtensionToken(ext)}
+                  >
+                    .{ext}
+                  </FilterChoice>
+                );
+              })}
+            </div>
+            <OverlayMenuSearchField
+              aria-invalid={excludeExtensionInvalid}
+              aria-label="按扩展名排除文件"
+              onChange={(event) => {
+                const text = event.target.value;
+                setExcludeExtensionText(text);
+                const parsed = parseExtensionTokens(text);
+                if (!parsed.invalid) {
+                  patchAndApply({
+                    excludedExtensions: parsed.tokens.length ? parsed.tokens : undefined
+                  });
+                }
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== "Escape") event.stopPropagation();
+              }}
+              placeholder="输入排除扩展名，如 psd, tmp, txt"
+              value={excludeExtensionText}
+            />
+            {excludeExtensionInvalid ? (
+              <span role="alert" className="filter-menu-error">
+                用空格或逗号分隔扩展名，最多 128 项。
+              </span>
+            ) : null}
+          </div>
+
+          <div
+            className="filter-menu-section"
+            aria-label="排除文件名"
+            data-filter-group="ExcludeFile"
+            role="group"
+          >
+            <div className="filter-menu-section-head">
+              <div className="filter-menu-section-title">排除文件名</div>
+              <span className="filter-menu-section-hint">回车添加</span>
+            </div>
+            <div className="filter-menu-term-form">
+              <span className="overlay-field-control filter-menu-term-field">
+                <input
+                  aria-label="添加排除文件名关键词"
+                  className="filter-menu-term-input"
+                  data-pointer-glow="off"
+                  onBlur={() => {
+                    if (suppressExcludeBlurCommitRef.current) {
+                      suppressExcludeBlurCommitRef.current = false;
+                      return;
+                    }
+                    if (excludeFileInput.trim()) {
+                      commitExcludedFileInput();
+                    }
+                  }}
+                  onChange={(event) => setExcludeFileInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      commitExcludedFileInput();
+                    } else if (event.key === "Escape") {
+                      suppressExcludeBlurCommitRef.current = true;
+                    } else if (event.key !== "Escape") {
+                      event.stopPropagation();
+                    }
+                  }}
+                  placeholder="包含关键词，如 拷贝, _bak"
+                  type="text"
+                  value={excludeFileInput}
+                />
+              </span>
+              <button
+                aria-label="添加排除文件名"
+                className="filter-menu-term-add"
+                data-pointer-glow="off"
+                disabled={!excludeFileInput.trim()}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={commitExcludedFileInput}
+                type="button"
+              >
+                <Plus aria-hidden="true" size={12} />
+              </button>
+            </div>
+            {excludedFileTerms.length > 0 ? (
+              <div className="filter-menu-term-chips" aria-label="已排除文件名关键词">
+                {excludedFileTerms.map((term) => (
+                  <button
+                    key={term}
+                    className="filter-menu-active-chip"
+                    data-filter-tone="exclude"
+                    data-pointer-glow="off"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => {
+                      const next = excludedFileTerms.filter((item) => item !== term);
+                      patchAndApply({ excludedFileTerms: next.length ? next : undefined });
+                    }}
+                    title={`移除排除文件「${term}」`}
+                    type="button"
+                  >
+                    <span>{term}</span>
+                    <X aria-hidden="true" size={11} />
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          <div
+            className="filter-menu-section"
+            aria-label="排除目录"
+            data-filter-group="ExcludeFolder"
+            role="group"
+          >
+            <div className="filter-menu-section-head">
+              <div className="filter-menu-section-title">排除目录</div>
+              <span className="filter-menu-section-hint">目录名或路径</span>
+            </div>
+            <div className="filter-menu-term-form">
+              <span className="overlay-field-control filter-menu-term-field">
+                <input
+                  aria-label="添加排除目录名或相对路径"
+                  className="filter-menu-term-input"
+                  data-pointer-glow="off"
+                  onBlur={() => {
+                    if (suppressExcludeBlurCommitRef.current) {
+                      suppressExcludeBlurCommitRef.current = false;
+                      return;
+                    }
+                    if (excludeFolderInput.trim()) {
+                      commitExcludedFolderInput();
+                    }
+                  }}
+                  onChange={(event) => setExcludeFolderInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      commitExcludedFolderInput();
+                    } else if (event.key === "Escape") {
+                      suppressExcludeBlurCommitRef.current = true;
+                    } else if (event.key !== "Escape") {
+                      event.stopPropagation();
+                    }
+                  }}
+                  placeholder="目录名或路径，如 cache, 导出/临时"
+                  type="text"
+                  value={excludeFolderInput}
+                />
+              </span>
+              <button
+                aria-label="添加排除目录"
+                className="filter-menu-term-add"
+                data-pointer-glow="off"
+                disabled={!excludeFolderInput.trim()}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={commitExcludedFolderInput}
+                type="button"
+              >
+                <Plus aria-hidden="true" size={12} />
+              </button>
+            </div>
+            {excludedFolderTerms.length > 0 ? (
+              <div className="filter-menu-term-chips" aria-label="已排除目录规则">
+                {excludedFolderTerms.map((term) => (
+                  <button
+                    key={term}
+                    className="filter-menu-active-chip"
+                    data-filter-tone="exclude"
+                    data-pointer-glow="off"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => {
+                      const next = excludedFolderTerms.filter((item) => item !== term);
+                      patchAndApply({ excludedFolderTerms: next.length ? next : undefined });
+                    }}
+                    title={`移除排除目录「${term}」`}
+                    type="button"
+                  >
+                    <span>{term}</span>
+                    <X aria-hidden="true" size={11} />
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </>
+      );
+    }
+
     return (
       <div className="filter-menu-section" aria-label="标签筛选" data-filter-group="Tags" role="group">
         <div className="filter-menu-section-head">
@@ -1159,7 +1185,13 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
               aria-label="Clear filters"
               className="filter-menu-heading-reset"
               data-pointer-glow="off"
-              disabled={activeDescriptors.length === 0 && !extensionText.trim()}
+              disabled={
+                activeDescriptors.length === 0 &&
+                !extensionText.trim() &&
+                !excludeExtensionText.trim() &&
+                !excludeFileInput.trim() &&
+                !excludeFolderInput.trim()
+              }
               onMouseDown={(event) => event.preventDefault()}
               onClick={handleResetAll}
               type="button"
@@ -1170,7 +1202,7 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
           </div>
 
           <div className="filter-menu-categories" role="group" aria-label="筛选分类">
-            {(["file-type", "time", "size", "rating", "tags"] as const).map((category) => {
+            {(["file-type", "time", "size", "rating", "tags", "exclude"] as const).map((category) => {
               const meta = CATEGORY_META[category];
               const Icon = meta.icon;
               const summary = categorySummaries[category];
@@ -1219,12 +1251,16 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
                 <button
                   key={item.key}
                   className="filter-menu-active-chip"
+                  data-filter-tone={item.tone}
                   data-pointer-glow="off"
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => {
                     const next = item.remove(normalizedValue);
                     if (item.key.startsWith("ext:")) {
                       setExtensionText(next.extensions?.join(", ") ?? "");
+                    }
+                    if (item.key.startsWith("exclude-ext:")) {
+                      setExcludeExtensionText(next.excludedExtensions?.join(", ") ?? "");
                     }
                     if (item.key === "size") {
                       setMinSizeInput("");
@@ -1310,3 +1346,5 @@ export function FilterMenu({ open, onOpenChange, value, tags, onApply }: FilterM
     </div>
   );
 }
+
+export const FilterMenu = memo(FilterMenuInner);

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import ts from "typescript";
 import {
   collapseFolderBranchExpandedIds,
   collectLoadedBranchFolderIds,
@@ -178,5 +180,136 @@ describe("folder tree interaction state", () => {
     const collapsed = collapseFolderBranchExpandedIds(expanded, childrenByParent, 10);
     assert.deepEqual([...collapsed], [20]);
     assert.equal(collapseFolderBranchExpandedIds(collapsed, childrenByParent, 10), collapsed);
+  });
+
+  it("bounds recursive folder expansion by both folder count and revealed item count", () => {
+    const libraryDataSource = readFileSync(
+      new URL("../../src/core/useLibraryData.ts", import.meta.url),
+      "utf8"
+    );
+    const libraryViewSource = readFileSync(
+      new URL("../../src/features/library/LibraryView.tsx", import.meta.url),
+      "utf8"
+    );
+    assert.match(libraryDataSource, /RECURSIVE_EXPAND_MAX_FOLDERS\s*=\s*150/);
+    assert.match(libraryDataSource, /RECURSIVE_EXPAND_MAX_REVEALED_ITEMS\s*=\s*1200/);
+    assert.match(
+      libraryDataSource,
+      /revealedItems\s*<\s*RECURSIVE_EXPAND_MAX_REVEALED_ITEMS[\s\S]*?revealedItems\s*\+=\s*children\.length/
+    );
+    assert.match(libraryViewSource, /SUBFOLDER_RECURSIVE_EXPAND_MAX_FOLDERS\s*=\s*120/);
+    assert.match(libraryViewSource, /SUBFOLDER_RECURSIVE_EXPAND_MAX_REVEALED_ITEMS\s*=\s*600/);
+    assert.match(
+      libraryViewSource,
+      /revealedItems\s*<\s*SUBFOLDER_RECURSIVE_EXPAND_MAX_REVEALED_ITEMS[\s\S]*?revealedItems\s*\+=\s*children\.length/
+    );
+  });
+
+  it("skips re-rendering expanded LibrarySidebar branches on unrelated library updates", () => {
+    const sidebarSource = readFileSync(
+      new URL("../../src/features/library/LibrarySidebar.tsx", import.meta.url),
+      "utf8"
+    );
+    const startIdx = sidebarSource.indexOf("function areTreeGuidesEqual(");
+    const endIdx = sidebarSource.indexOf("function treeItemStyle(");
+    assert.ok(startIdx > 0 && endIdx > startIdx, "expected areFolderNodePropsEqual block");
+    const snippet = sidebarSource
+      .slice(startIdx, endIdx)
+      .replace(/^export\s+function\s+areFolderNodePropsEqual/m, "function areFolderNodePropsEqual");
+    const { outputText } = ts.transpileModule(snippet, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+    });
+    const areFolderNodePropsEqual = new Function(
+      `${outputText}\nreturn areFolderNodePropsEqual;`
+    )() as (prev: Record<string, unknown>, next: Record<string, unknown>) => boolean;
+
+    const targetFolder = folder(10, "RootChild", 1);
+    const expandedFolderIds = new Set([10]);
+    const folderChildrenByParent = { 10: [folder(11, "Leaf", 10)] };
+    const folderChildNextCursorByParent = {};
+    const emptySet = new Set<number>();
+    const callbacks = {
+      setSelectedFolder: () => undefined,
+      expandFolder: () => undefined,
+      toggleFolderExpanded: () => undefined,
+      toggleFolderExpandedRecursive: () => undefined,
+      loadMoreFolderChildren: () => undefined
+    };
+    const baseLibrary = {
+      selectedFolderId: 10 as number | null,
+      expandedFolderIds,
+      folderChildrenByParent,
+      folderChildNextCursorByParent,
+      loadingFolderIds: emptySet,
+      loadingMoreFolderIds: emptySet,
+      failedFolderIds: emptySet,
+      runningInteractiveFolderIds: emptySet,
+      showChildFolderContents: true,
+      searchActive: false,
+      inventoryCount: 100,
+      countingFiles: false,
+      loading: false,
+      media: [{ id: 1 }],
+      mediaTotalCount: 100,
+      ...callbacks
+    };
+    const baseProps = {
+      depth: 1,
+      guides: [{ color: "#aaa", continues: false }],
+      folder: targetFolder,
+      inlineRename: null,
+      pending: false,
+      highlightedFolderId: null,
+      library: baseLibrary,
+      onFolderContextMenu: undefined
+    };
+
+    // Unrelated updates (grid scroll/media page/thumbnails creating a fresh library object)
+    // must NOT force expanded branches to re-render.
+    assert.equal(
+      areFolderNodePropsEqual(baseProps, {
+        ...baseProps,
+        library: { ...baseLibrary, media: [{ id: 2 }], mediaTotalCount: 200 }
+      }),
+      true
+    );
+
+    // Tree-relevant updates (expanded set, children map, selected folder, highlight, rename,
+    // loading sets, or selected-row count flags) MUST re-render the expanded branch.
+    assert.equal(
+      areFolderNodePropsEqual(baseProps, {
+        ...baseProps,
+        library: { ...baseLibrary, expandedFolderIds: new Set([10, 11]) }
+      }),
+      false
+    );
+    assert.equal(
+      areFolderNodePropsEqual(baseProps, {
+        ...baseProps,
+        library: { ...baseLibrary, folderChildrenByParent: { ...folderChildrenByParent } }
+      }),
+      false
+    );
+    assert.equal(
+      areFolderNodePropsEqual(baseProps, {
+        ...baseProps,
+        library: { ...baseLibrary, selectedFolderId: 11 }
+      }),
+      false
+    );
+    assert.equal(
+      areFolderNodePropsEqual(baseProps, {
+        ...baseProps,
+        highlightedFolderId: 11
+      }),
+      false
+    );
+    assert.equal(
+      areFolderNodePropsEqual(baseProps, {
+        ...baseProps,
+        library: { ...baseLibrary, inventoryCount: 101 }
+      }),
+      false
+    );
   });
 });

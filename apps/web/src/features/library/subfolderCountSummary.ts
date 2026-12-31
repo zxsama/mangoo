@@ -21,6 +21,12 @@ export interface SubfolderMagazineMeta {
 
 export type MagazineTitleLengthTier = "short" | "medium" | "long";
 
+const countNumberFormatter = new Intl.NumberFormat();
+
+function formatCountNumber(value: number): string {
+  return countNumberFormatter.format(value);
+}
+
 export function formatSubfolderCountSummary({
   fileCount,
   subfolderCount,
@@ -38,8 +44,8 @@ export function formatSubfolderCountSummary({
   if (pending || validFiles === null || validSubfolders === null) {
     return { loading: true, text: "" };
   }
-  const filePart = `${validFiles.toLocaleString()} 个文件`;
-  const subfolderPart = `${validSubfolders.toLocaleString()}${hasMoreSubfolders ? "+" : ""} 子文件夹`;
+  const filePart = `${formatCountNumber(validFiles)} 个文件`;
+  const subfolderPart = `${formatCountNumber(validSubfolders)}${hasMoreSubfolders ? "+" : ""} 子文件夹`;
   if (validSubfolders > 0) {
     if (validFiles === 0) {
       return { loading: false, text: subfolderPart };
@@ -52,8 +58,17 @@ export function formatSubfolderCountSummary({
 export function formatSubfolderMagazineMeta(
   input: SubfolderCountSummaryInput
 ): SubfolderMagazineMeta {
-  const summary = formatSubfolderCountSummary(input);
-  if (summary.loading) {
+  const validFiles =
+    typeof input.fileCount === "number" && Number.isFinite(input.fileCount) && input.fileCount >= 0
+      ? Math.floor(input.fileCount)
+      : null;
+  const validSubfolders =
+    typeof input.subfolderCount === "number" &&
+    Number.isFinite(input.subfolderCount) &&
+    input.subfolderCount >= 0
+      ? Math.floor(input.subfolderCount)
+      : null;
+  if (input.pending || validFiles === null || validSubfolders === null) {
     return {
       loading: true,
       label: "正在统计文件夹内容",
@@ -63,26 +78,30 @@ export function formatSubfolderMagazineMeta(
       secondaryUnit: null
     };
   }
-  const files = Math.floor(input.fileCount ?? 0);
-  const subfolders = Math.floor(input.subfolderCount ?? 0);
-  const subfolderText = `${subfolders.toLocaleString()}${input.hasMoreSubfolders ? "+" : ""}`;
-  if (files === 0 && subfolders > 0) {
+  const hasMore = Boolean(input.hasMoreSubfolders);
+  const filesText = formatCountNumber(validFiles);
+  const subfolderText = `${formatCountNumber(validSubfolders)}${hasMore ? "+" : ""}`;
+  if (validFiles === 0 && validSubfolders > 0) {
     return {
       loading: false,
-      label: summary.text,
+      label: `${subfolderText} 子文件夹`,
       primaryCount: subfolderText,
       primaryUnit: "子文件夹",
       secondaryCount: null,
       secondaryUnit: null
     };
   }
+  const label =
+    validSubfolders > 0
+      ? `${filesText} 个文件、${subfolderText} 子文件夹`
+      : `${filesText} 个文件`;
   return {
     loading: false,
-    label: summary.text,
-    primaryCount: files.toLocaleString(),
+    label,
+    primaryCount: filesText,
     primaryUnit: "文件",
-    secondaryCount: subfolders > 0 ? subfolderText : null,
-    secondaryUnit: subfolders > 0 ? "子文件夹" : null
+    secondaryCount: validSubfolders > 0 ? subfolderText : null,
+    secondaryUnit: validSubfolders > 0 ? "子文件夹" : null
   };
 }
 

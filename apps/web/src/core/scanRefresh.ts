@@ -25,9 +25,13 @@ export function scanTargets(
 ) {
   const scanningRootIds = new Set<number>();
   const scanningFolderIds = new Set<number>();
+  const runningInteractiveFolderIds = new Set<number>();
   for (const task of activeTasks) {
     if (task.kind === "root_scan" && task.rootId !== null) scanningRootIds.add(task.rootId);
-    if (task.kind === "interactive_folder_scan" && task.folderId != null) scanningFolderIds.add(task.folderId);
+    if (task.kind === "interactive_folder_scan" && task.folderId != null) {
+      scanningFolderIds.add(task.folderId);
+      if (task.status === "running") runningInteractiveFolderIds.add(task.folderId);
+    }
   }
   if (scanningFolderIds.size) {
     const parentById = new Map<number, number>();
@@ -47,8 +51,45 @@ export function scanTargets(
       for (const child of children[id] ?? []) scanningFolderIds.add(child.id);
     }
     for (const id of ancestors) scanningFolderIds.add(id);
+
+    if (runningInteractiveFolderIds.size) {
+      const runningAncestors = new Set<number>();
+      for (const id of runningInteractiveFolderIds) {
+        let parent = parentById.get(id);
+        while (parent !== undefined && !runningAncestors.has(parent)) {
+          runningAncestors.add(parent);
+          parent = parentById.get(parent);
+        }
+      }
+      for (const id of runningAncestors) runningInteractiveFolderIds.add(id);
+    }
   }
-  return { scanningRootIds, scanningFolderIds, scanActive: scanningRootIds.size + scanningFolderIds.size > 0 };
+  return {
+    scanningRootIds,
+    scanningFolderIds,
+    runningInteractiveFolderIds,
+    scanActive: scanningRootIds.size + scanningFolderIds.size > 0
+  };
+}
+
+export interface TreeFileCountSpinnerInput {
+  count: number;
+  useInventory: boolean;
+  countingFiles?: boolean;
+  loading: boolean;
+  pending: boolean;
+}
+
+export function resolveTreeFileCountSpinnerState({
+  count,
+  useInventory,
+  countingFiles,
+  loading,
+  pending
+}: TreeFileCountSpinnerInput): boolean {
+  const counting = useInventory && Boolean(countingFiles) && pending;
+  const unconfirmed = count === 0 && (pending || (useInventory && loading));
+  return counting || unconfirmed || !Number.isFinite(count) || count < 0;
 }
 
 export interface ScanRefreshDecision {

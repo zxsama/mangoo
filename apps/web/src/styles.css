@@ -179,6 +179,7 @@
   --surface-2: var(--glass-control);
   --surface-3: rgba(250, 252, 255, 0.16);
   --surface-elevated: #22292f;
+  --tile-thumb-placeholder-bg: var(--surface-elevated);
   --media-backdrop-base: #040608;
   --doc-bg: #172027;
   --doc-surface: #273036;
@@ -2822,7 +2823,7 @@ button:disabled {
     var(--subfolder-cover-radius-bottom-left);
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0.02) 100%),
-    color-mix(in srgb, var(--surface-2) 90%, transparent);
+    var(--tile-thumb-placeholder-bg);
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.24);
   color: var(--text-muted);
   transition:
@@ -2970,7 +2971,9 @@ button:disabled {
 .subfolder-card[data-drop-target="active"] .subfolder-card-cover {
   z-index: 3;
   opacity: 1;
-  background: rgb(var(--accent-rgb) / 0.22);
+  background:
+    linear-gradient(0deg, rgb(var(--accent-rgb) / 0.22), rgb(var(--accent-rgb) / 0.22)),
+    var(--tile-thumb-placeholder-bg);
   box-shadow: var(--library-thumbnail-selected-shadow);
 }
 
@@ -3023,11 +3026,11 @@ button:disabled {
   overflow: hidden;
   border: 0;
   border-radius: inherit;
-  /* Pale placeholder tone (not transparent-over-dark) so that while the cover
-     image fades in, no dark card surface shows through. */
+  /* Opaque placeholder tone so neither dark boxes nor behind-window Acrylic
+     bleed through while the cover image is loading or fading in. */
   background:
     linear-gradient(135deg, rgb(var(--accent-rgb) / 0.1), rgb(var(--accent-rgb) / 0.05)),
-    var(--surface-2);
+    var(--tile-thumb-placeholder-bg);
   box-shadow: 0 8px 18px rgba(0, 0, 0, 0.2);
 }
 
@@ -3066,8 +3069,8 @@ button:disabled {
   background:
     radial-gradient(circle at 50% 34%, rgb(var(--accent-rgb) / 0.14), transparent 68%),
     linear-gradient(180deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.02)),
-    color-mix(in srgb, var(--surface-2) 86%, transparent);
-  opacity: 0.92;
+    var(--tile-thumb-placeholder-bg);
+  opacity: 1;
 }
 
 .subfolder-card-expand {
@@ -3209,6 +3212,10 @@ button:disabled {
   font-size: 11px;
   line-height: 1;
   cursor: pointer;
+}
+
+.library-filter-chip[data-filter-tone="exclude"] {
+  background: color-mix(in srgb, var(--danger) 22%, transparent);
 }
 
 .library-filter-chip-swatch {
@@ -3398,6 +3405,28 @@ button:disabled {
 
 .virtual-grid-spacer[data-view-transition="waiting"] {
   opacity: 0;
+  pointer-events: none;
+}
+
+.virtual-grid-content-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.virtual-grid-content-layer > * {
+  pointer-events: auto;
+}
+
+.virtual-grid-content-layer[data-view-transition="exiting"] > * {
+  pointer-events: none;
+}
+
+.virtual-grid-content-layer[data-view-transition="waiting"] {
+  opacity: 0;
+}
+
+.virtual-grid-content-layer[data-view-transition="waiting"] > * {
   pointer-events: none;
 }
 
@@ -3630,7 +3659,7 @@ button:disabled {
   border-radius: var(--media-tile-thumb-radius, var(--radius-content));
   background:
     linear-gradient(135deg, rgb(var(--accent-rgb) / 0.24), rgb(var(--accent-rgb) / 0.15)),
-    var(--surface-2);
+    var(--tile-thumb-placeholder-bg);
 }
 
 .tile-thumb span {
@@ -3642,19 +3671,19 @@ button:disabled {
 .tile-thumb-loading {
   background:
     linear-gradient(135deg, rgb(var(--accent-rgb) / 0.12), rgb(var(--accent-rgb) / 0.06)),
-    var(--surface-2);
+    var(--tile-thumb-placeholder-bg);
 }
 
 .tile-thumb-ready {
   background:
     linear-gradient(135deg, rgb(var(--accent-rgb) / 0.22), rgb(from var(--text-primary) r g b / 0.08)),
-    var(--surface-2);
+    var(--tile-thumb-placeholder-bg);
 }
 
 .tile-thumb-placeholder {
   background:
     radial-gradient(circle at 40% 30%, rgba(255, 255, 255, 0.12), transparent 55%),
-    var(--surface-2);
+    var(--tile-thumb-placeholder-bg);
   filter: saturate(0.92);
 }
 
@@ -3667,7 +3696,7 @@ button:disabled {
 
 .tile-thumb-failed {
   border-color: color-mix(in srgb, var(--status-danger) 42%, transparent);
-  background: color-mix(in srgb, var(--status-danger) 13%, transparent);
+  background: color-mix(in srgb, var(--status-danger) 13%, var(--tile-thumb-placeholder-bg));
 }
 
 .tile-thumb-skipped {
@@ -3679,7 +3708,7 @@ button:disabled {
       transparent 8px,
       transparent 16px
     ),
-    var(--surface-2);
+    var(--tile-thumb-placeholder-bg);
 }
 
 .tile-caption {
@@ -4088,7 +4117,7 @@ button:disabled {
   justify-content: center;
   gap: 6px;
   overflow: hidden;
-  background: color-mix(in srgb, var(--file-format-color) 7%, var(--surface-2));
+  background: color-mix(in srgb, var(--file-format-color) 7%, var(--tile-thumb-placeholder-bg));
   color: var(--file-format-color);
   pointer-events: none;
 }
@@ -8848,38 +8877,36 @@ details[open] > .section-disclosure > .section-disclosure-chevron {
   border: 0;
   background:
     linear-gradient(135deg, rgb(var(--accent-rgb) / 0.16), rgb(var(--accent-rgb) / 0.08)),
-    rgba(10, 14, 18, 0.96);
+    var(--tile-thumb-placeholder-bg);
   box-shadow: none;
 }
 
-/* The ready container sits BEHIND the thumbnail image; keep it the pale
-   placeholder tone (not a dark box) so that while the image fades in — and for
-   any image with transparency — no dark background shows through. */
+/* The ready container sits BEHIND the thumbnail image; keep it an opaque
+   theme-elevated placeholder tone so that while the image fades in — and for
+   any image with transparency — neither dark boxes nor Acrylic bleed through. */
 .tile-thumb-ready {
   background:
     linear-gradient(135deg, rgb(var(--accent-rgb) / 0.1), rgb(var(--accent-rgb) / 0.05)),
-    var(--surface-2);
+    var(--tile-thumb-placeholder-bg);
 }
 
-/* A loading tile keeps the pale placeholder tone (matching the unloaded skeleton)
-   instead of the dark tile-thumb base, so a tile goes straight from the pale
-   placeholder to the faded-in image with no dark-box intermediate stage. */
+/* A loading tile keeps the same opaque placeholder tone (matching the unloaded
+   skeleton), so a tile goes straight from the opaque placeholder to the
+   faded-in image with no translucent bleed-through or dark-box intermediate. */
 .tile-thumb-loading {
   background:
     linear-gradient(135deg, rgb(var(--accent-rgb) / 0.1), rgb(var(--accent-rgb) / 0.05)),
-    var(--surface-2);
+    var(--tile-thumb-placeholder-bg);
 }
 
 /* The original-decode fallback container (shown while a WebP thumbnail is still
-   generating — most tiles on a cold library) must ALSO be the pale placeholder
-   tone, not the dark .tile-thumb base. Otherwise the dark base shows through
-   during the fade-in (opacity < 1) and for images with transparency — the brief
-   dark-box flash seen on some tiles while browsing a cold/scanning library. */
+   generating — most tiles on a cold library) must ALSO use the same opaque
+   placeholder tone so nothing behind the tile bleeds through during fade-in. */
 .tile-thumb-original-fallback,
 .tile-thumb[data-preview-placeholder] {
   background:
     linear-gradient(135deg, rgb(var(--accent-rgb) / 0.1), rgb(var(--accent-rgb) / 0.05)),
-    var(--surface-2);
+    var(--tile-thumb-placeholder-bg);
 }
 
 /* Freshly loaded thumbnails fade in over 0.4s (the --fade variant) while keeping
@@ -8905,6 +8932,7 @@ details[open] > .section-disclosure > .section-disclosure-chevron {
   display: grid;
   place-items: center;
   overflow: hidden;
+  background: var(--tile-thumb-placeholder-bg);
   pointer-events: none;
 }
 
