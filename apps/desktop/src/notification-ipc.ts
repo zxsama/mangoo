@@ -137,7 +137,7 @@ export function parseNotificationHistoryQuery(value: unknown): NotificationHisto
       input.categories,
       "categories",
       OPERATION_CATEGORIES,
-      4
+      5
     ) as NonNullable<NotificationHistoryQuery["categories"]>;
   }
   if (input.origins !== undefined) {

@@ -122,7 +122,11 @@ export function thumbnailSummary(
   const remainingCount = stats.missingCount + stats.staleCount;
   const totalCount = stats.cachedCount + remainingCount;
   const percent =
-    totalCount > 0 ? Math.min(100, Math.round((stats.cachedCount / totalCount) * 100)) : 100;
+    totalCount > 0
+      ? Math.min(100, Math.round((stats.cachedCount / totalCount) * 100))
+      : stats.failedCount > 0
+        ? 0
+        : 100;
 
   return {
     libraryId,

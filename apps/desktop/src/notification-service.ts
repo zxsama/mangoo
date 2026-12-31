@@ -128,6 +128,7 @@ interface ActiveLibrary {
   legacyImport: Promise<void> | null;
   legacyImportRequested: boolean;
   legacyImportComplete: boolean;
+  latestContextRevision: string | null;
 }
 
 interface PendingOutboxBatch {
@@ -501,7 +502,8 @@ export class NotificationService {
       loop: Promise.resolve(),
       legacyImport: null,
       legacyImportRequested: false,
-      legacyImportComplete: false
+      legacyImportComplete: false,
+      latestContextRevision: null
     };
     this.active = active;
     this.setHealth(this.store ? "syncing" : "degraded", library.id, this.health.detail);
@@ -811,6 +813,13 @@ export class NotificationService {
       this.store && !needsAcknowledgement ? OUTBOX_WAIT_MS : 0
     );
     signal.throwIfAborted();
+    if (
+      page.contextRevision !== null &&
+      this.active?.library.id === library.id &&
+      this.active.session === session
+    ) {
+      this.active.latestContextRevision = page.contextRevision;
+    }
     if (needsAcknowledgement && this.store) {
       const store = this.store;
       await this.acknowledge(session, cursor, signal, page.contextRevision);
@@ -1368,12 +1377,57 @@ export class NotificationService {
     if (action === "retry" && !operation.retryable) {
       return { ok: false, message: "This operation cannot be retried." };
     }
-    try {
+    const postAction = async (contextRevision: string | null): Promise<void> => {
       await this.requestJson(
         `${active.session.baseUrl}/tasks/${operation.taskId}/${action}`,
         active.session,
-        { method: "POST", signal }
+        {
+          method: "POST",
+          signal,
+          headers:
+            contextRevision === null
+              ? undefined
+              : { "x-mangoo-context-revision": contextRevision }
+        },
+        (headers) => {
+          if (this.isCurrentActive(active)) {
+            const revision = this.readLibraryRevision(headers, active.library, active.session);
+            if (revision !== null) active.latestContextRevision = revision;
+          }
+        }
       );
+    };
+    try {
+      const sentRevision = active.latestContextRevision;
+      try {
+        await postAction(sentRevision);
+      } catch (firstError) {
+        if (
+          isAbort(firstError, signal) ||
+          !this.isCurrentActive(active) ||
+          !errorMessage(firstError).includes("(409)")
+        ) {
+          throw firstError;
+        }
+        let refreshedRevision: string | null = null;
+        await this.requestJson(
+          `${active.session.baseUrl}/libraries/active`,
+          active.session,
+          { method: "GET", signal },
+          (headers) => {
+            refreshedRevision = this.readLibraryRevision(headers, active.library, active.session);
+          }
+        );
+        if (!this.isCurrentActive(active)) {
+          return { ok: false, message: "This operation belongs to an inactive library." };
+        }
+        if (refreshedRevision !== null && refreshedRevision !== sentRevision) {
+          active.latestContextRevision = refreshedRevision;
+          await postAction(refreshedRevision);
+        } else {
+          throw firstError;
+        }
+      }
       await this.persistActionError(operation, null);
       return { ok: true, message: null };
     } catch (error) {

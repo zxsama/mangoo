@@ -3195,4 +3195,85 @@ describe("notification service", () => {
     assert.ok(healthyListenerCalls >= 2);
     await service.close();
   });
+
+  it("sends x-mangoo-context-revision on task cancel and retry and recovers from initial 409", async () => {
+    const store = new FakeStore();
+    await store.applyOutboxBatch(LIBRARY_A, [
+      event(1, operation("task:7", 1, "running", { taskId: 7, cancellable: true, retryable: false })),
+      event(2, operation("task:8", 1, "failed", { taskId: 8, cancellable: false, retryable: true }))
+    ]);
+
+    const receivedHeaders: Array<{ url: string; method: string; revision: string | null }> = [];
+    let cancelAttempts = 0;
+    const service = await createNotificationService({
+      store,
+      fetch: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const headers = new Headers(init?.headers);
+        const revision = headers.get("x-mangoo-context-revision");
+        receivedHeaders.push({ url, method, revision });
+
+        if (url.endsWith("/notifications/outbox") || url.includes("/notifications/outbox?")) {
+          // Hold the background poll so cancel runs before any outbox response teaches the revision.
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+              { once: true }
+            );
+          });
+        }
+        if (url.endsWith("/libraries/active")) {
+          return new Response(JSON.stringify({ library: { libraryUuid: LIBRARY_A.id } }), {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-mangoo-library-id": LIBRARY_A.id,
+              "x-mangoo-context-revision": "12"
+            }
+          });
+        }
+        if (url.endsWith("/tasks/7/cancel")) {
+          cancelAttempts += 1;
+          if (revision !== "12") {
+            return response({ code: "stale_context_revision" }, 409);
+          }
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-mangoo-library-id": LIBRARY_A.id,
+              "x-mangoo-context-revision": "13"
+            }
+          });
+        }
+        if (url.endsWith("/tasks/8/retry")) {
+          assert.equal(revision, "13", "subsequent retry must reuse the latest context revision");
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-mangoo-library-id": LIBRARY_A.id,
+              "x-mangoo-context-revision": "14"
+            }
+          });
+        }
+        return response({ items: [], nextCursor: null });
+      },
+      now: () => NOW
+    });
+
+    await service.attachLibrary(LIBRARY_A, SESSION_A);
+    const cancelResult = await service.cancelOperation(LIBRARY_A.id, "task:7");
+    assert.deepEqual(cancelResult, { ok: true, message: null });
+    assert.equal(cancelAttempts, 2, "initial 409 without revision should probe /libraries/active and retry once");
+
+    const retryResult = await service.retryOperation(LIBRARY_A.id, "task:8");
+    assert.deepEqual(retryResult, { ok: true, message: null });
+    assert.ok(
+      receivedHeaders.some((entry) => entry.url.endsWith("/tasks/8/retry") && entry.revision === "13")
+    );
+    await service.close();
+  });
 });
