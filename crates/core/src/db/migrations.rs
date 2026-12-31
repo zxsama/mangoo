@@ -110,3 +110,11 @@ pub const FOLDER_METADATA_MIGRATION: &str =
     include_str!("../../migrations/0057_folder_metadata.sql");
 pub const FOLDER_MANUAL_SORT_MIGRATION: &str =
     include_str!("../../migrations/0058_folder_manual_sort.sql");
+pub const RETRY_OVERSIZED_THUMBNAIL_FAILURES_MIGRATION: &str =
+    include_str!("../../migrations/0059_retry_oversized_thumbnail_failures.sql");
+pub const ROOT_EXCLUDED_DIRECTORIES_MIGRATION: &str =
+    include_str!("../../migrations/0060_root_excluded_directories.sql");
+pub const SCAN_STATS_AND_NOTIFICATION_INDEXES_MIGRATION: &str =
+    include_str!("../../migrations/0061_scan_stats_and_notification_indexes.sql");
+pub const LARGE_LIBRARY_SCALE_INDEXES_MIGRATION: &str =
+    include_str!("../../migrations/0062_large_library_scale_indexes.sql");

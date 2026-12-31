@@ -120,7 +120,13 @@ pub fn visit(
                         "unsupported relative file name"
                     );
                     let item = if entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                        super::DirectoryEntry::Folder(seconds(entry.LastWriteTime))
+                        let identity = (entry.FileId != 0).then(|| {
+                            format!(
+                                "windows:{}:{}",
+                                info.dwVolumeSerialNumber, entry.FileId as u64
+                            )
+                        });
+                        super::DirectoryEntry::Folder(seconds(entry.LastWriteTime), identity)
                     } else {
                         let observation = (entry.FileId != 0
                             && entry.ChangeTime > 0

@@ -18,6 +18,9 @@ pub enum FileGroup {
 pub struct FileFilters {
     pub file_groups: Vec<FileGroup>,
     pub extensions: Vec<String>,
+    pub excluded_extensions: Vec<String>,
+    pub excluded_file_terms: Vec<String>,
+    pub excluded_folder_terms: Vec<String>,
     pub min_bytes: Option<i64>,
     pub max_bytes: Option<i64>,
     pub modified_since: Option<i64>,
@@ -36,6 +39,34 @@ fn matches_any(column: &str, values: &[impl AsRef<str>], parameters: &mut Vec<Va
 }
 
 impl FileFilters {
+    pub(super) fn artwork_extensions() -> &'static [String] {
+        &FILE_FORMATS.artwork
+    }
+
+    pub(super) fn single_media_group_only(&self) -> Option<FileGroup> {
+        if self.file_groups.is_empty()
+            || !self.extensions.is_empty()
+            || !self.excluded_extensions.is_empty()
+            || !self.excluded_file_terms.is_empty()
+            || !self.excluded_folder_terms.is_empty()
+            || self.min_bytes.is_some()
+            || self.max_bytes.is_some()
+            || self.modified_since.is_some()
+            || self.untagged
+            || self.unrated
+        {
+            return None;
+        }
+        let first = self.file_groups[0];
+        if matches!(first, FileGroup::Image | FileGroup::Video)
+            && self.file_groups.iter().all(|group| *group == first)
+        {
+            Some(first)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn matches_by_extension(&self) -> bool {
         !self.extensions.is_empty()
             || (!self.file_groups.is_empty()
@@ -47,16 +78,148 @@ impl FileFilters {
                 }))
     }
 
-    pub(super) fn append_predicates(
+    pub(super) fn only_excluded_extensions(&self) -> bool {
+        !self.excluded_extensions.is_empty()
+            && self.file_groups.is_empty()
+            && self.extensions.is_empty()
+            && self.excluded_file_terms.is_empty()
+            && self.excluded_folder_terms.is_empty()
+            && self.min_bytes.is_none()
+            && self.max_bytes.is_none()
+            && self.modified_since.is_none()
+            && !self.untagged
+            && !self.unrated
+    }
+
+    pub(super) fn only_excluded_folder_terms(&self) -> bool {
+        !self.excluded_folder_terms.is_empty()
+            && self.file_groups.is_empty()
+            && self.extensions.is_empty()
+            && self.excluded_extensions.is_empty()
+            && self.excluded_file_terms.is_empty()
+            && self.min_bytes.is_none()
+            && self.max_bytes.is_none()
+            && self.modified_since.is_none()
+            && !self.untagged
+            && !self.unrated
+    }
+
+    pub(super) fn only_excluded_file_terms(&self) -> bool {
+        !self.excluded_file_terms.is_empty()
+            && self.file_groups.is_empty()
+            && self.extensions.is_empty()
+            && self.excluded_extensions.is_empty()
+            && self.excluded_folder_terms.is_empty()
+            && self.min_bytes.is_none()
+            && self.max_bytes.is_none()
+            && self.modified_since.is_none()
+            && !self.untagged
+            && !self.unrated
+    }
+
+    pub(super) fn only_untagged(&self) -> bool {
+        self.untagged
+            && self.file_groups.is_empty()
+            && self.extensions.is_empty()
+            && self.excluded_extensions.is_empty()
+            && self.excluded_file_terms.is_empty()
+            && self.excluded_folder_terms.is_empty()
+            && self.min_bytes.is_none()
+            && self.max_bytes.is_none()
+            && self.modified_since.is_none()
+            && !self.unrated
+    }
+
+    pub(super) fn only_unrated(&self) -> bool {
+        self.unrated
+            && self.file_groups.is_empty()
+            && self.extensions.is_empty()
+            && self.excluded_extensions.is_empty()
+            && self.excluded_file_terms.is_empty()
+            && self.excluded_folder_terms.is_empty()
+            && self.min_bytes.is_none()
+            && self.max_bytes.is_none()
+            && self.modified_since.is_none()
+            && !self.untagged
+    }
+
+    pub(super) fn canonical_fingerprint(&self) -> String {
+        let mut groups: Vec<&'static str> = self
+            .file_groups
+            .iter()
+            .map(|group| match group {
+                FileGroup::Image => "image",
+                FileGroup::Video => "video",
+                FileGroup::Audio => "audio",
+                FileGroup::Document => "document",
+                FileGroup::Code => "code",
+                FileGroup::Web => "web",
+                FileGroup::Archive => "archive",
+                FileGroup::Other => "other",
+            })
+            .collect();
+        groups.sort_unstable();
+        groups.dedup();
+
+        let mut extensions = self.extensions.clone();
+        extensions.sort_unstable();
+        extensions.dedup();
+
+        let mut excluded_extensions = self.excluded_extensions.clone();
+        excluded_extensions.sort_unstable();
+        excluded_extensions.dedup();
+
+        let mut excluded_file_terms = self.excluded_file_terms.clone();
+        excluded_file_terms.sort_unstable();
+        excluded_file_terms.dedup();
+
+        let mut excluded_folder_terms = self.excluded_folder_terms.clone();
+        excluded_folder_terms.sort_unstable();
+        excluded_folder_terms.dedup();
+
+        let min_b = self.min_bytes.map(|v| v.to_string()).unwrap_or_default();
+        let max_b = self.max_bytes.map(|v| v.to_string()).unwrap_or_default();
+        let mod_since = self
+            .modified_since
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+
+        // Prefix with "\0filt\0" so this key can never collide with broad-name-search
+        // keys (which are non-empty tokens joined by "\0").
+        format!(
+            "\0filt\0{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{min_b}\x1f{max_b}\x1f{mod_since}\x1f{}\x1f{}",
+            groups.join(","),
+            extensions.join(","),
+            excluded_extensions.join(","),
+            excluded_file_terms.join("\x1e"),
+            excluded_folder_terms.join("\x1e"),
+            u8::from(self.untagged),
+            u8::from(self.unrated),
+        )
+    }
+
+    pub(super) fn append_predicates_with_flags(
         &self,
         predicates: &mut Vec<String>,
         parameters: &mut Vec<Value>,
+        skip_untagged: bool,
+        skip_unrated: bool,
     ) {
         if !self.file_groups.is_empty() {
             predicates.push(self.group_predicate(parameters));
         }
         if !self.extensions.is_empty() {
             predicates.push(matches_any(EXT, &self.extensions, parameters));
+        }
+        if !self.excluded_extensions.is_empty() {
+            predicates.push(format!(
+                "NOT ({})",
+                matches_any(EXT, &self.excluded_extensions, parameters)
+            ));
+        }
+        for term in &self.excluded_file_terms {
+            predicates.push("instr(lower(files.name), ?) = 0".into());
+            parameters.push(Value::Text(term.clone()));
         }
         for (value, predicate) in [
             (self.min_bytes, "files.size >= ?"),
@@ -68,10 +231,10 @@ impl FileFilters {
                 parameters.push(Value::Integer(n));
             }
         }
-        if self.untagged {
+        if self.untagged && !skip_untagged {
             predicates.push("NOT EXISTS (SELECT 1 FROM file_tags WHERE file_id = files.id)".into());
         }
-        if self.unrated {
+        if self.unrated && !skip_unrated {
             predicates.push("user_metadata.rating IS NULL".into());
         }
     }

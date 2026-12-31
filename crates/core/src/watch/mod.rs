@@ -17,8 +17,18 @@ use crate::decode::formats::{lowercase_extension as extension, media_kind_for_en
 use crate::tasks::TaskSender;
 
 const EVENT_COALESCE_WINDOW: Duration = Duration::from_millis(100);
-const ROOT_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const ROOT_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 const WATCH_QUEUE_CAPACITY: usize = 4096;
+const WATCH_RESCAN_DEBOUNCE: Duration = Duration::from_secs(2);
+const WATCH_RESCAN_COOLDOWN: Duration = Duration::from_secs(30);
+const WATCH_RETRY_MAX_ATTEMPTS: u8 = 4;
+const WATCH_RETRY_MAX_ENTRIES: usize = 512;
+const WATCH_RETRY_BACKOFFS: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
 
 pub struct WatcherHandle {
     cancelled: Arc<AtomicBool>,
@@ -123,6 +133,18 @@ impl Drop for WatcherHandle {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DeferredFileRetry {
+    next_attempt_at: Instant,
+    attempts: u8,
+}
+
+#[derive(Clone, Debug)]
+struct DeferredRootRescan {
+    due_at: Instant,
+    token: Option<SyncRootBindingToken>,
+}
+
 struct WatcherState {
     cancelled: Arc<AtomicBool>,
     database: Database,
@@ -132,7 +154,12 @@ struct WatcherState {
     writer: DbWriter,
     watcher: RecommendedWatcher,
     watched_roots: HashMap<i64, WatchedRoot>,
+    root_exclusions: HashMap<i64, crate::db::RootExclusionMatcher>,
+    exclusions_generation: u64,
     pending_events: Vec<notify::Result<Event>>,
+    deferred_file_retries: HashMap<PathBuf, DeferredFileRetry>,
+    deferred_root_rescans: HashMap<i64, DeferredRootRescan>,
+    last_root_rescan_queued_at: HashMap<i64, Instant>,
 }
 
 impl Drop for WatcherState {
@@ -179,10 +206,17 @@ fn run_watcher(
         writer,
         watcher,
         watched_roots: HashMap::new(),
+        root_exclusions: HashMap::new(),
+        exclusions_generation: u64::MAX,
         pending_events: Vec::new(),
+        deferred_file_retries: HashMap::new(),
+        deferred_root_rescans: HashMap::new(),
+        last_root_rescan_queued_at: HashMap::new(),
     };
 
-    sync_enabled_roots(&mut state)?;
+    if let Err(error) = sync_enabled_roots(&mut state) {
+        tracing::warn!(%error, "initial watcher root sync failed; retrying on refresh");
+    }
     let _ = ready_sender.send(());
     let mut last_refresh = Instant::now();
 
@@ -202,11 +236,16 @@ fn run_watcher(
                     .collect::<Vec<_>>();
                 let result = (|| {
                     for root_id in root_ids {
+                        state.deferred_root_rescans.remove(&root_id);
+                        state.last_root_rescan_queued_at.remove(&root_id);
                         if let Some(root) = state.watched_roots.remove(&root_id) {
                             state.database.browse.set_watching(root_id, false);
                             state.watcher.unwatch(&root.path)?;
                         }
                     }
+                    state
+                        .deferred_file_retries
+                        .retain(|candidate, _| !candidate.starts_with(&path));
                     state.pending_events.retain(|event| {
                         event.as_ref().is_ok_and(|event| {
                             !event
@@ -224,13 +263,15 @@ fn run_watcher(
             Err(std_mpsc::TryRecvError::Disconnected) => break,
         }
         if last_refresh.elapsed() >= ROOT_REFRESH_INTERVAL {
-            sync_enabled_roots(&mut state)?;
+            if let Err(error) = sync_enabled_roots(&mut state) {
+                tracing::warn!(%error, "watcher periodic root sync failed");
+            }
             last_refresh = Instant::now();
         }
         if overflow.swap(false, Ordering::AcqRel) {
             // Partial event sequences cannot be replayed reliably after overflow.
             for _ in event_rx.try_iter().take(WATCH_QUEUE_CAPACITY) {}
-            queue_all_watched_roots_for_rescan(&mut state)?;
+            schedule_all_watched_roots_for_rescan(&mut state);
         }
         match event_rx.recv_timeout(EVENT_COALESCE_WINDOW) {
             Ok(result) => {
@@ -245,14 +286,257 @@ fn run_watcher(
                     };
                     state.pending_events.push(next);
                 }
-                flush_pending_events(&mut state)?;
+                if let Err(error) = flush_pending_events(&mut state) {
+                    tracing::warn!(%error, "watcher pending event flush failed");
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        if let Err(error) = drain_deferred_file_retries(&mut state) {
+            tracing::warn!(%error, "watcher deferred file retry drain failed");
+        }
+        if let Err(error) = drain_deferred_root_rescans(&mut state) {
+            tracing::warn!(%error, "watcher deferred root rescan drain failed");
+        }
     }
 
     Ok(())
+}
+
+fn is_transient_file_error(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+            ) || matches!(io_err.raw_os_error(), Some(5) | Some(32) | Some(33))
+            {
+                return true;
+            }
+        }
+    }
+    let message = error.to_string();
+    message.contains("file changed while observing content fingerprint")
+        || message.contains("file changed while computing content fingerprint")
+}
+
+fn schedule_deferred_file_retries(state: &mut WatcherState, paths: &[PathBuf]) -> bool {
+    let now = Instant::now();
+    let mut scheduled_any = false;
+    for path in paths {
+        let Some(root) = root_for_path(state, path) else {
+            continue;
+        };
+        if is_root_excluded(state, &root, path) {
+            scheduled_any = true;
+            continue;
+        }
+        if !state.deferred_file_retries.contains_key(path)
+            && state.deferred_file_retries.len() >= WATCH_RETRY_MAX_ENTRIES
+        {
+            return false;
+        }
+        state
+            .deferred_file_retries
+            .entry(path.clone())
+            .and_modify(|entry| {
+                let next_at = now + WATCH_RETRY_BACKOFFS[usize::from(entry.attempts).min(3)];
+                if next_at < entry.next_attempt_at {
+                    entry.next_attempt_at = next_at;
+                }
+            })
+            .or_insert(DeferredFileRetry {
+                next_attempt_at: now + WATCH_RETRY_BACKOFFS[0],
+                attempts: 0,
+            });
+        scheduled_any = true;
+    }
+    scheduled_any
+}
+
+fn schedule_root_rescan(
+    state: &mut WatcherState,
+    root_id: i64,
+    token: Option<SyncRootBindingToken>,
+) {
+    let now = Instant::now();
+    let debounce_due = now + WATCH_RESCAN_DEBOUNCE;
+    let cooldown_due = state
+        .last_root_rescan_queued_at
+        .get(&root_id)
+        .map(|last| *last + WATCH_RESCAN_COOLDOWN)
+        .unwrap_or(now);
+    let target_due = debounce_due.max(cooldown_due);
+    state
+        .deferred_root_rescans
+        .entry(root_id)
+        .and_modify(|entry| {
+            entry.token = token;
+            if entry.due_at < cooldown_due {
+                entry.due_at = cooldown_due;
+            }
+        })
+        .or_insert(DeferredRootRescan {
+            due_at: target_due,
+            token,
+        });
+}
+
+fn schedule_all_watched_roots_for_rescan(state: &mut WatcherState) {
+    let roots: Vec<(i64, Option<SyncRootBindingToken>)> = state
+        .watched_roots
+        .iter()
+        .map(|(root_id, registration)| (*root_id, registration.token))
+        .collect();
+    for (root_id, token) in roots {
+        schedule_root_rescan(state, root_id, token);
+    }
+}
+
+fn schedule_affected_roots_rescan(state: &mut WatcherState, paths: &[PathBuf]) {
+    let mut scheduled = HashSet::new();
+    let mut saw_excluded_only = false;
+    for path in paths {
+        if let Some(root) = root_for_path(state, path) {
+            if is_root_excluded(state, &root, path) {
+                saw_excluded_only = true;
+                continue;
+            }
+            if scheduled.insert(root.id) {
+                schedule_root_rescan(state, root.id, root.token);
+            }
+        }
+    }
+    if scheduled.is_empty() && !saw_excluded_only {
+        schedule_all_watched_roots_for_rescan(state);
+    }
+}
+
+fn drain_deferred_file_retries(state: &mut WatcherState) -> anyhow::Result<()> {
+    let now = Instant::now();
+    let due_paths: Vec<PathBuf> = state
+        .deferred_file_retries
+        .iter()
+        .filter_map(|(path, retry)| (retry.next_attempt_at <= now).then_some(path.clone()))
+        .collect();
+    if due_paths.is_empty() {
+        return Ok(());
+    }
+    let _batch = (due_paths.len() > 1).then(|| state.writer.group_checkpoints());
+    for path in due_paths {
+        let Some(entry) = state.deferred_file_retries.remove(&path) else {
+            continue;
+        };
+        let Some(root) = root_for_path(state, &path) else {
+            continue;
+        };
+        if is_root_excluded(state, &root, &path) {
+            continue;
+        }
+        let result = match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                handle_remove_path(state, &path)
+            }
+            _ => handle_watched_path(state, &path, false),
+        };
+        if let Err(error) = result {
+            if is_transient_file_error(&error) {
+                let next_attempts = entry.attempts.saturating_add(1);
+                if next_attempts < WATCH_RETRY_MAX_ATTEMPTS {
+                    let backoff = WATCH_RETRY_BACKOFFS[usize::from(next_attempts).min(3)];
+                    state.deferred_file_retries.insert(
+                        path,
+                        DeferredFileRetry {
+                            next_attempt_at: Instant::now() + backoff,
+                            attempts: next_attempts,
+                        },
+                    );
+                } else {
+                    tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "watcher file retry exhausted; queueing targeted parent folder scan"
+                    );
+                    let target_dir = path
+                        .parent()
+                        .filter(|parent| parent.starts_with(&root.path))
+                        .unwrap_or(root.path.as_path())
+                        .to_path_buf();
+                    let root_id = root.id;
+                    let root_path = root.path.clone();
+                    let root_token = root.token;
+                    let queued = write_watcher_for_root(&state.writer, root_token, move |db| {
+                        let folder_id = match root_token.as_ref() {
+                            Some(token) => db.ensure_folder_chain_for_path_for_root_token(
+                                token,
+                                root_id,
+                                &root_path,
+                                &target_dir,
+                            )?,
+                            None => {
+                                db.ensure_folder_chain_for_path(root_id, &root_path, &target_dir)?
+                            }
+                        };
+                        db.queue_watched_folder_scan(root_id, folder_id, root_token.as_ref())
+                    })?;
+                    if let Some(task_id) = queued {
+                        notify_scan_worker(&state.task_queue, root_id, task_id);
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "watcher deferred file retry failed; scheduling root rescan"
+                );
+                schedule_root_rescan(state, root.id, root.token);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn drain_deferred_root_rescans(state: &mut WatcherState) -> anyhow::Result<()> {
+    let now = Instant::now();
+    let due_roots: Vec<i64> = state
+        .deferred_root_rescans
+        .iter()
+        .filter_map(|(root_id, rescan)| (rescan.due_at <= now).then_some(*root_id))
+        .collect();
+    for root_id in due_roots {
+        let Some(rescan) = state.deferred_root_rescans.remove(&root_id) else {
+            continue;
+        };
+        if !state.watched_roots.contains_key(&root_id) {
+            continue;
+        }
+        state.database.browse.watch_gap(root_id);
+        let _ = queue_root_rescan_via_writer(state, root_id, rescan.token.as_ref())?;
+        state
+            .last_root_rescan_queued_at
+            .insert(root_id, Instant::now());
+    }
+    Ok(())
+}
+
+fn write_watcher_for_root<T, F>(
+    writer: &DbWriter,
+    token: Option<SyncRootBindingToken>,
+    op: F,
+) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Database) -> anyhow::Result<T> + Send + 'static,
+{
+    if token.is_some() {
+        writer.write_background_authoritative_blocking(op)
+    } else {
+        writer.write_background_blocking(op)
+    }
 }
 
 fn flush_pending_events(state: &mut WatcherState) -> anyhow::Result<()> {
@@ -263,7 +547,7 @@ fn flush_pending_events(state: &mut WatcherState) -> anyhow::Result<()> {
             Ok(mut event) => {
                 if event.need_rescan() {
                     observed.clear();
-                    queue_affected_roots(state, &event.paths)?;
+                    schedule_affected_roots_rescan(state, &event.paths);
                     continue;
                 }
                 // A save often emits create + repeated data/attribute changes.
@@ -294,44 +578,41 @@ fn flush_pending_events(state: &mut WatcherState) -> anyhow::Result<()> {
                 }
                 let paths = event.paths.clone();
                 if let Err(error) = handle_event(state, event) {
-                    tracing::warn!(%error, "watcher event handling failed; queueing rescan");
-                    queue_affected_roots(state, &paths)?;
+                    if is_transient_file_error(&error)
+                        && !paths.is_empty()
+                        && schedule_deferred_file_retries(state, &paths)
+                    {
+                        tracing::debug!(
+                            %error,
+                            path_count = paths.len(),
+                            "watcher transient file error; scheduled deferred retry"
+                        );
+                    } else {
+                        tracing::warn!(%error, "watcher event handling failed; scheduling rescan");
+                        schedule_affected_roots_rescan(state, &paths);
+                    }
                 }
             }
             Err(error) => {
                 observed.clear();
-                tracing::warn!(%error, "watcher received error; queueing rescan");
-                queue_affected_roots(state, &error.paths)?;
+                tracing::warn!(%error, "watcher received error; scheduling rescan");
+                schedule_affected_roots_rescan(state, &error.paths);
             }
         }
     }
     Ok(())
 }
 
-fn queue_affected_roots(state: &mut WatcherState, paths: &[PathBuf]) -> anyhow::Result<()> {
-    let mut queued = HashSet::new();
-    for path in paths {
-        if let Some(root) = root_for_path(state, path) {
-            if queued.insert(root.id) {
-                state.database.browse.watch_gap(root.id);
-                queue_root_rescan(
-                    &state.database,
-                    &state.task_queue,
-                    root.id,
-                    root.token.as_ref(),
-                )?;
-            }
-        }
-    }
-    if queued.is_empty() {
-        queue_all_watched_roots_for_rescan(state)?;
-    }
-    Ok(())
+fn is_root_excluded(state: &WatcherState, root: &ResolvedWatchedRoot, path: &Path) -> bool {
+    state
+        .root_exclusions
+        .get(&root.id)
+        .is_some_and(|matcher| matcher.matches_path(&root.path, path))
 }
 
 fn handle_event(state: &mut WatcherState, event: Event) -> anyhow::Result<()> {
     if event.need_rescan() {
-        queue_affected_roots(state, &event.paths)?;
+        schedule_affected_roots_rescan(state, &event.paths);
         return Ok(());
     }
 
@@ -406,8 +687,8 @@ fn retire_internal_storage(
         return Ok(false);
     };
     let root_id = root.id;
-    let token = root.token.clone();
-    state.writer.write_blocking(move |database| {
+    let token = root.token;
+    write_watcher_for_root(&state.writer, token, move |database| {
         if let Some(token) = token {
             database.mark_folder_subtree_missing_by_path_for_root_token(
                 &token, root_id, &root_path, &directory,
@@ -433,6 +714,27 @@ fn try_handle_folder_rename(
     if from_root.id != to_root.id {
         return Ok(false);
     }
+    if is_root_excluded(state, &to_root, to) {
+        let root_id = from_root.id;
+        let root_path = from_root.path.clone();
+        let root_token = from_root.token;
+        let from_path = from.to_path_buf();
+        write_watcher_for_root(&state.writer, root_token, move |db| {
+            if let Some(token) = root_token.as_ref() {
+                db.mark_folder_subtree_missing_by_path_for_root_token(
+                    token, root_id, &root_path, &from_path,
+                )?;
+            } else {
+                db.mark_folder_subtree_missing_by_path(root_id, &root_path, &from_path)?;
+            }
+            db.browse.watch_changed(root_id, Some(&from_path));
+            Ok(())
+        })?;
+        return Ok(true);
+    }
+    if is_root_excluded(state, &from_root, from) {
+        return Ok(false);
+    }
     state.database.invalidate_storage_classification();
     if state
         .database
@@ -455,14 +757,14 @@ fn try_handle_folder_rename(
     let root_token = to_root.token;
     let from_path = from.to_path_buf();
     let to_path = to.to_path_buf();
-    let relocated = state
-        .writer
-        .write_blocking(move |db| match root_token.as_ref() {
-            Some(token) => db.relocate_folder_by_path_for_root_token(
-                token, root_id, &root_path, &from_path, &to_path,
-            ),
-            None => db.relocate_folder_by_path(root_id, &root_path, &from_path, &to_path),
-        })?;
+    let relocated = write_watcher_for_root(&state.writer, root_token, move |db| match root_token
+        .as_ref()
+    {
+        Some(token) => db.relocate_folder_by_path_for_root_token(
+            token, root_id, &root_path, &from_path, &to_path,
+        ),
+        None => db.relocate_folder_by_path(root_id, &root_path, &from_path, &to_path),
+    })?;
     if relocated {
         state.database.browse.watch_changed(root_id, None);
     }
@@ -481,6 +783,9 @@ fn handle_watched_path(state: &mut WatcherState, path: &Path, created: bool) -> 
     let Some(root) = root_for_path(state, path) else {
         return Ok(());
     };
+    if is_root_excluded(state, &root, path) {
+        return Ok(());
+    }
     let root_path = &root.path;
     state.database.invalidate_storage_classification();
     if retire_internal_storage(state, &root, path)? {
@@ -502,7 +807,7 @@ fn handle_watched_path(state: &mut WatcherState, path: &Path, created: bool) -> 
         let dir_path = path.to_path_buf();
         crate::debug_log!("watcher folder-chain -> writer (root {root_id})");
         let scan = created && fs::read_dir(path)?.next().transpose()?.is_some();
-        let queued = state.writer.write_blocking(move |db| {
+        let queued = write_watcher_for_root(&state.writer, root_token, move |db| {
             let folder_id = match root_token.as_ref() {
                 Some(token) => db.ensure_folder_chain_for_path_for_root_token(
                     token, root_id, &root_path, &dir_path,
@@ -533,9 +838,10 @@ fn handle_remove_path(state: &mut WatcherState, path: &Path) -> anyhow::Result<(
         return Ok(());
     };
     let root_id = root.id;
+    let root_token = root.token;
     let path = path.to_path_buf();
-    state.writer.write_blocking(move |db| {
-        if let Some(token) = &root.token {
+    write_watcher_for_root(&state.writer, root_token, move |db| {
+        if let Some(token) = &root_token {
             if !db.mark_file_missing_by_path_for_root_token(token, root_id, &root.path, &path)? {
                 db.mark_folder_subtree_missing_by_path_for_root_token(
                     token, root_id, &root.path, &path,
@@ -571,17 +877,14 @@ fn upsert_media_file(
     let root_token = root.token;
     let parent_path = parent.to_path_buf();
     crate::debug_log!("watcher folder-chain -> writer (root {root_id})");
-    let folder_id = state
-        .writer
-        .write_blocking(move |db| match root_token.as_ref() {
-            Some(token) => db.ensure_folder_chain_for_path_for_root_token(
-                token,
-                root_id,
-                &root_path,
-                &parent_path,
-            ),
-            None => db.ensure_folder_chain_for_path(root_id, &root_path, &parent_path),
-        })?;
+    let folder_id = write_watcher_for_root(&state.writer, root_token, move |db| match root_token
+        .as_ref()
+    {
+        Some(token) => {
+            db.ensure_folder_chain_for_path_for_root_token(token, root_id, &root_path, &parent_path)
+        }
+        None => db.ensure_folder_chain_for_path(root_id, &root_path, &parent_path),
+    })?;
     crate::debug_log!("watcher upsert -> writer (root {root_id}, folder {folder_id})");
     let file_key = crate::library_path::local_file_identity(path).ok();
     let file_identity = file_key.as_deref().unwrap_or_default().as_bytes().to_vec();
@@ -626,7 +929,7 @@ fn upsert_media_file(
         path,
     )?;
     let root_token = root.token;
-    state.writer.write_authoritative_blocking(move |db| {
+    write_watcher_for_root(&state.writer, root_token, move |db| {
         if let Some(token) = root_token.as_ref() {
             db.require_sync_root_binding_token(token)?;
         }
@@ -743,10 +1046,15 @@ mod sync_identity_tests {
 
 fn sync_enabled_roots(state: &mut WatcherState) -> anyhow::Result<()> {
     let current_by_id: HashMap<_, _> = state.database.enabled_root_paths()?.into_iter().collect();
+    let current_exclusions_gen = state.database.browse.exclusions_generation();
+    let exclusions_changed = current_exclusions_gen != state.exclusions_generation;
 
     let previous_ids: Vec<i64> = state.watched_roots.keys().copied().collect();
     for root_id in previous_ids {
         if !current_by_id.contains_key(&root_id) {
+            state.root_exclusions.remove(&root_id);
+            state.deferred_root_rescans.remove(&root_id);
+            state.last_root_rescan_queued_at.remove(&root_id);
             if let Some(registration) = state.watched_roots.remove(&root_id) {
                 state.database.browse.set_watching(root_id, false);
                 let _ = state.watcher.unwatch(&registration.path);
@@ -755,6 +1063,13 @@ fn sync_enabled_roots(state: &mut WatcherState) -> anyhow::Result<()> {
     }
 
     for (root_id, root_path) in current_by_id {
+        if exclusions_changed || !state.root_exclusions.contains_key(&root_id) {
+            let matcher = state
+                .database
+                .root_exclusion_matcher(root_id)
+                .unwrap_or_default();
+            state.root_exclusions.insert(root_id, matcher);
+        }
         let path = PathBuf::from(root_path);
         let token = state
             .database
@@ -799,6 +1114,7 @@ fn sync_enabled_roots(state: &mut WatcherState) -> anyhow::Result<()> {
             .watched_roots
             .insert(root_id, WatchedRoot { path, token });
     }
+    state.exclusions_generation = current_exclusions_gen;
 
     Ok(())
 }
@@ -838,21 +1154,47 @@ fn root_for_path(state: &WatcherState, path: &Path) -> Option<ResolvedWatchedRoo
 }
 
 fn queue_all_watched_roots_for_rescan(state: &mut WatcherState) -> anyhow::Result<()> {
-    let root_ids: Vec<i64> = state.watched_roots.keys().copied().collect();
-    for root_id in root_ids {
-        if let Some(registration) = state.watched_roots.get(&root_id) {
-            state.database.browse.watch_gap(root_id);
-            queue_root_rescan(
-                &state.database,
-                &state.task_queue,
-                root_id,
-                registration.token.as_ref(),
-            )?;
-        }
+    let roots: Vec<(i64, Option<SyncRootBindingToken>)> = state
+        .watched_roots
+        .iter()
+        .map(|(root_id, registration)| (*root_id, registration.token))
+        .collect();
+    for (root_id, token) in roots {
+        state.database.browse.watch_gap(root_id);
+        queue_root_rescan_via_writer(state, root_id, token.as_ref())?;
     }
     Ok(())
 }
 
+fn queue_root_rescan_via_writer(
+    state: &WatcherState,
+    root_id: i64,
+    token: Option<&SyncRootBindingToken>,
+) -> anyhow::Result<bool> {
+    let owned_token = token.copied();
+    let task_id = write_watcher_for_root(&state.writer, owned_token, move |database| {
+        if !database.root_enabled(root_id)? {
+            return Ok(None);
+        }
+        if database.has_pending_root_scan_task(root_id)? {
+            return Ok(None);
+        }
+        let task_id = database.create_root_scan_task_with_origin_for_root_token(
+            root_id,
+            owned_token.as_ref(),
+            NotificationOrigin::Background,
+        )?;
+        Ok(Some(task_id))
+    })?;
+    if let Some(task_id) = task_id {
+        notify_scan_worker(&state.task_queue, root_id, task_id);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn queue_root_rescan(
     database: &Database,
     task_queue: &TaskSender,
@@ -1045,7 +1387,12 @@ mod tests {
             writer: writer.clone(),
             watcher: recommended_watcher(|_| {}).unwrap(),
             watched_roots: HashMap::new(),
+            root_exclusions: HashMap::new(),
+            exclusions_generation: u64::MAX,
             pending_events: Vec::new(),
+            deferred_file_retries: HashMap::new(),
+            deferred_root_rescans: HashMap::new(),
+            last_root_rescan_queued_at: HashMap::new(),
         };
         sync_enabled_roots(&mut state).unwrap();
         fs::write(temp_root.join("empty"), b"").unwrap();
@@ -1288,7 +1635,12 @@ mod tests {
                     token: None,
                 },
             )]),
+            root_exclusions: HashMap::new(),
+            exclusions_generation: u64::MAX,
             pending_events: Vec::new(),
+            deferred_file_retries: HashMap::new(),
+            deferred_root_rescans: HashMap::new(),
+            last_root_rescan_queued_at: HashMap::new(),
         };
 
         state.database.disable_root(root_id).expect("disable root");
@@ -1324,6 +1676,13 @@ mod tests {
             Event::new(EventKind::Other).set_flag(Flag::Rescan),
         )
         .expect("duplicate rescan event should coalesce");
+        assert_eq!(state.deferred_root_rescans.len(), 1);
+        state
+            .deferred_root_rescans
+            .get_mut(&root_id)
+            .expect("scheduled root rescan")
+            .due_at = Instant::now() - Duration::from_secs(1);
+        drain_deferred_root_rescans(&mut state).expect("drain deferred root rescans");
 
         let first_task_id = task_receiver
             .blocking_recv()
@@ -1746,7 +2105,12 @@ mod tests {
                     token: None,
                 },
             )]),
+            root_exclusions: HashMap::new(),
+            exclusions_generation: u64::MAX,
             pending_events: Vec::new(),
+            deferred_file_retries: HashMap::new(),
+            deferred_root_rescans: HashMap::new(),
+            last_root_rescan_queued_at: HashMap::new(),
         }
     }
 
@@ -1960,6 +2324,177 @@ mod tests {
         drop(state);
         let _ = fs::remove_dir_all(&temp_root);
         let _ = fs::remove_dir_all(&db_dir);
+    }
+
+    #[test]
+    fn watcher_ignores_excluded_directory_events_and_retires_rename_into_excluded() {
+        let temp_root = unique_temp_dir("excluded_events");
+        let db_dir = unique_temp_dir("excluded_events_db");
+        fs::create_dir_all(temp_root.join(".moon/trash")).unwrap();
+        fs::create_dir_all(temp_root.join("active")).unwrap();
+        fs::write(temp_root.join("active/pic.png"), b"png").unwrap();
+        fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("catalog.sqlite");
+
+        let mut database = Database::open(&db_path).unwrap();
+        database.apply_migrations().unwrap();
+        let root_id = database
+            .add_root(crate::db::NewRoot {
+                path: temp_root.to_string_lossy().into_owned(),
+                display_name: "WatchRoot".into(),
+            })
+            .unwrap();
+        database
+            .add_root_exclusion(root_id, Some(".moon"), None)
+            .unwrap();
+        let root = database.get_root(root_id).unwrap().unwrap();
+        scan_root(&mut database, &root).unwrap();
+
+        let writer = DbWriter::spawn(Database::open(&db_path).unwrap());
+        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+        let mut state = WatcherState {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            database: Database::open(&db_path).unwrap(),
+            task_queue: sender,
+            writer,
+            watcher: recommended_watcher(|_| {}).unwrap(),
+            watched_roots: HashMap::new(),
+            root_exclusions: HashMap::new(),
+            exclusions_generation: u64::MAX,
+            pending_events: Vec::new(),
+            deferred_file_retries: HashMap::new(),
+            deferred_root_rescans: HashMap::new(),
+            last_root_rescan_queued_at: HashMap::new(),
+        };
+        sync_enabled_roots(&mut state).unwrap();
+
+        // 1. Creating a file inside an excluded directory is ignored by watcher.
+        let excluded_file = temp_root.join(".moon/trash/ignored.png");
+        fs::write(&excluded_file, b"ignored").unwrap();
+        handle_create_path(&mut state, &excluded_file).unwrap();
+
+        let active_names = || -> Vec<String> {
+            let check_db = Database::open(&db_path).unwrap();
+            let mut stmt = check_db
+                .connection_for_fsops()
+                .prepare("SELECT name FROM files WHERE status = 'active' ORDER BY name")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(active_names(), vec!["pic.png"]);
+
+        // 2. Renaming an active folder into an excluded path retires it without indexing target.
+        let from_dir = temp_root.join("active");
+        let to_dir = temp_root.join(".moon/moved_active");
+        fs::rename(&from_dir, &to_dir).unwrap();
+        let handled = try_handle_folder_rename(&mut state, &from_dir, &to_dir).unwrap();
+        assert!(handled);
+        assert!(active_names().is_empty());
+
+        drop(state);
+        let _ = fs::remove_dir_all(&temp_root);
+        let _ = fs::remove_dir_all(&db_dir);
+    }
+
+    #[test]
+    fn transient_locked_file_schedules_deferred_retry_without_root_rescan() {
+        let (mut state, reader, temp_root, db_dir, root, _path, _) = watcher_state_with_one_file();
+        let locked_path = temp_root.join("locked.jpg");
+        fs::write(&locked_path, b"locked-image-bytes").unwrap();
+
+        #[cfg(windows)]
+        let lock_guard = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&locked_path)
+                .expect("open exclusive lock")
+        };
+        #[cfg(not(windows))]
+        let lock_guard = ();
+
+        #[cfg(windows)]
+        {
+            use notify::event::CreateKind;
+            state.database.browse.set_watching(root.id, true);
+            state.pending_events.push(Ok(
+                Event::new(EventKind::Create(CreateKind::File)).add_path(locked_path.clone())
+            ));
+            flush_pending_events(&mut state).unwrap();
+            assert!(
+                state.deferred_file_retries.contains_key(&locked_path),
+                "transient sharing violation should queue deferred file retry"
+            );
+            assert!(
+                state.deferred_root_rescans.is_empty(),
+                "transient sharing violation must not schedule a full root rescan"
+            );
+            assert!(
+                !reader.has_pending_root_scan_task(root.id).unwrap(),
+                "transient sharing violation must not enqueue a root_scan task"
+            );
+
+            assert_eq!(
+                test_root(&reader, root.id).file_count,
+                0,
+                "locked file should not be indexed yet"
+            );
+
+            drop(lock_guard);
+            // Force retry due immediately and drain.
+            state
+                .deferred_file_retries
+                .get_mut(&locked_path)
+                .unwrap()
+                .next_attempt_at = Instant::now() - Duration::from_secs(1);
+            drain_deferred_file_retries(&mut state).unwrap();
+            assert!(state.deferred_file_retries.is_empty());
+            assert_eq!(test_root(&reader, root.id).file_count, 1);
+        }
+        #[cfg(not(windows))]
+        let _ = lock_guard;
+
+        drop(state);
+        drop(reader);
+        let _ = fs::remove_dir_all(temp_root);
+        let _ = fs::remove_dir_all(db_dir);
+    }
+
+    #[test]
+    fn root_rescan_debounce_and_cooldown_coalesce_repeated_requests() {
+        let (mut state, reader, temp_root, db_dir, root, _path, _) = watcher_state_with_one_file();
+        schedule_root_rescan(&mut state, root.id, None);
+        schedule_root_rescan(&mut state, root.id, None);
+        assert_eq!(state.deferred_root_rescans.len(), 1);
+        // Not due yet during debounce window.
+        drain_deferred_root_rescans(&mut state).unwrap();
+        assert!(!reader.has_pending_root_scan_task(root.id).unwrap());
+
+        // Make it due and drain -> enqueues once and records cooldown.
+        state
+            .deferred_root_rescans
+            .get_mut(&root.id)
+            .unwrap()
+            .due_at = Instant::now() - Duration::from_secs(1);
+        drain_deferred_root_rescans(&mut state).unwrap();
+        assert!(reader.has_pending_root_scan_task(root.id).unwrap());
+        assert!(state.last_root_rescan_queued_at.contains_key(&root.id));
+
+        // Scheduling again immediately respects 30s cooldown.
+        let before = Instant::now();
+        schedule_root_rescan(&mut state, root.id, None);
+        let next_due = state.deferred_root_rescans.get(&root.id).unwrap().due_at;
+        assert!(next_due >= before + WATCH_RESCAN_COOLDOWN - Duration::from_secs(2));
+
+        drop(state);
+        drop(reader);
+        let _ = fs::remove_dir_all(temp_root);
+        let _ = fs::remove_dir_all(db_dir);
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {

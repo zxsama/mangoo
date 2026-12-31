@@ -144,6 +144,38 @@ impl Database {
         if changed != 1 {
             bail!("stale root binding generation");
         }
+        let cancelled_task_ids: Vec<i64> = {
+            let mut stmt = transaction.prepare(
+                "SELECT id FROM tasks WHERE root_uuid=?1 AND local_binding_uuid=?2 AND binding_generation=?3 AND status IN ('pending','running')",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        root_uuid.as_bytes().as_slice(),
+                        local_binding_uuid.as_bytes().as_slice(),
+                        i64::try_from(old_generation)?
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let cancelled_file_op_groups: Vec<String> = {
+            let mut stmt = transaction.prepare(
+                "SELECT DISTINCT operation_group_id FROM file_operations WHERE root_uuid=?1 AND local_binding_uuid=?2 AND binding_generation=?3 AND status IN ('pending','running') AND operation_group_id IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        root_uuid.as_bytes().as_slice(),
+                        local_binding_uuid.as_bytes().as_slice(),
+                        i64::try_from(old_generation)?
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
         transaction.execute(
             "UPDATE tasks SET status='cancelled',error='stale-root-binding',updated_at=?1 WHERE root_uuid=?2 AND local_binding_uuid=?3 AND binding_generation=?4 AND status IN ('pending','running')",
             params![root_now_millis()/1000,root_uuid.as_bytes().as_slice(),local_binding_uuid.as_bytes().as_slice(),i64::try_from(old_generation)?],
@@ -151,6 +183,20 @@ impl Database {
         transaction.execute(
             "UPDATE file_operations SET status='cancelled',journal_phase='cancelled',error='stale-root-binding' WHERE root_uuid=?1 AND local_binding_uuid=?2 AND binding_generation=?3 AND status IN ('pending','running')",
             params![root_uuid.as_bytes().as_slice(),local_binding_uuid.as_bytes().as_slice(),i64::try_from(old_generation)?],
+        )?;
+        let mut notif_outcome = super::NotificationCommitOutcome::NONE;
+        for task_id in cancelled_task_ids {
+            notif_outcome |= self.publish_task_notification_in_transaction(
+                &transaction,
+                task_id,
+                None,
+                super::notification_outbox::PublishMode::Terminal,
+            )?;
+        }
+        notif_outcome |= self.cancel_file_operation_notification_heads_in_transaction(
+            &transaction,
+            &cancelled_file_op_groups,
+            "stale-root-binding",
         )?;
         transaction.execute(
             "UPDATE media_publication_jobs SET phase='cancelled',owner_token=NULL,lease_expires_at=NULL,error_code='stale-root-binding',updated_at=?1 WHERE root_uuid=?2 AND local_binding_uuid=?3 AND binding_generation=?4 AND phase NOT IN ('event-published','archived')",
@@ -165,6 +211,7 @@ impl Database {
             params![root_now_millis(),root_uuid.as_bytes().as_slice(),local_binding_uuid.as_bytes().as_slice(),i64::try_from(old_generation)?],
         )?;
         transaction.commit()?;
+        self.publish_task_notification_after_commit(notif_outcome);
         Ok(root_id)
     }
 
@@ -268,7 +315,14 @@ impl Database {
             params![root_id,root_now_millis()/1000,root_uuid.as_bytes().as_slice(),local_binding_uuid.as_bytes().as_slice(),i64::try_from(new_generation)?],
         )?;
         let scan_task_id = transaction.last_insert_rowid();
+        let notif_outcome = self.publish_task_notification_in_transaction(
+            &transaction,
+            scan_task_id,
+            Some(super::NotificationOrigin::Background),
+            super::notification_outbox::PublishMode::Phase,
+        )?;
         transaction.commit()?;
+        self.publish_task_notification_after_commit(notif_outcome);
         Ok(RootRelocationCatalogCutover {
             root_id,
             scan_task_id,
@@ -694,8 +748,54 @@ impl Database {
                 bail!("stale root binding generation");
             }
         }
+        let cancelled_task_ids: Vec<i64> = {
+            let mut stmt = transaction.prepare(
+                "SELECT id FROM tasks WHERE root_uuid=?1 AND local_binding_uuid=?2 AND binding_generation=?3 AND status IN ('pending','running')",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        root_uuid.as_bytes().as_slice(),
+                        local_binding_uuid.as_bytes().as_slice(),
+                        i64::try_from(old_generation)?
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let cancelled_file_op_groups: Vec<String> = {
+            let mut stmt = transaction.prepare(
+                "SELECT DISTINCT operation_group_id FROM file_operations WHERE root_uuid=?1 AND local_binding_uuid=?2 AND binding_generation=?3 AND status IN ('pending','running') AND operation_group_id IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        root_uuid.as_bytes().as_slice(),
+                        local_binding_uuid.as_bytes().as_slice(),
+                        i64::try_from(old_generation)?
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
         transaction.execute("UPDATE tasks SET status='cancelled',error='stale-root-binding' WHERE root_uuid=?1 AND local_binding_uuid=?2 AND binding_generation=?3 AND status IN ('pending','running')",params![root_uuid.as_bytes().as_slice(),local_binding_uuid.as_bytes().as_slice(),i64::try_from(old_generation)?])?;
         transaction.execute("UPDATE file_operations SET status='cancelled',journal_phase='cancelled',error='stale-root-binding' WHERE root_uuid=?1 AND local_binding_uuid=?2 AND binding_generation=?3 AND status IN ('pending','running')",params![root_uuid.as_bytes().as_slice(),local_binding_uuid.as_bytes().as_slice(),i64::try_from(old_generation)?])?;
+        let mut notif_outcome = super::NotificationCommitOutcome::NONE;
+        for task_id in cancelled_task_ids {
+            notif_outcome |= self.publish_task_notification_in_transaction(
+                &transaction,
+                task_id,
+                None,
+                super::notification_outbox::PublishMode::Terminal,
+            )?;
+        }
+        notif_outcome |= self.cancel_file_operation_notification_heads_in_transaction(
+            &transaction,
+            &cancelled_file_op_groups,
+            "stale-root-binding",
+        )?;
         transaction.execute("UPDATE sync_publication_intents SET state='archived',error_code='root-local-only-fork',updated_at=?1 WHERE root_uuid=?2 AND local_binding_uuid=?3 AND binding_generation=?4 AND state NOT IN ('canonicalized','cancelled','archived')",params![root_now_millis(),root_uuid.as_bytes().as_slice(),local_binding_uuid.as_bytes().as_slice(),i64::try_from(old_generation)?])?;
         transaction.execute("UPDATE media_publication_jobs SET phase='archived',error_code='root-local-only-fork',updated_at=?1 WHERE root_uuid=?2 AND local_binding_uuid=?3 AND binding_generation=?4 AND phase NOT IN ('event-published','cancelled','archived')",params![root_now_millis(),root_uuid.as_bytes().as_slice(),local_binding_uuid.as_bytes().as_slice(),i64::try_from(old_generation)?])?;
         transaction.execute("UPDATE media_materialization_jobs SET phase='cancelled',error_code='root-local-only-fork',updated_at=?1 WHERE root_uuid=?2 AND local_binding_uuid=?3 AND binding_generation=?4 AND phase NOT IN ('complete','cancelled')",params![root_now_millis(),root_uuid.as_bytes().as_slice(),local_binding_uuid.as_bytes().as_slice(),i64::try_from(old_generation)?])?;
@@ -711,6 +811,7 @@ impl Database {
         )?;
         transaction.execute("INSERT INTO sync_actor_epochs(actor_epoch,device_uuid,stream_uuid,stream_kind,binding_epoch,state,next_actor_seq,published_through_seq,created_at) VALUES (?1,?2,?3,'catalog',?4,'forked',1,0,?5) ON CONFLICT(actor_epoch) DO UPDATE SET state='forked',binding_epoch=excluded.binding_epoch",params![root_actor_epoch.as_bytes().as_slice(),device,stream,root_capture_epoch.as_bytes().as_slice(),root_now_millis()])?;
         transaction.commit()?;
+        self.publish_task_notification_after_commit(notif_outcome);
         Ok(())
     }
 
@@ -928,8 +1029,40 @@ impl Database {
             |row| row.get(0),
         )?;
         transaction.execute("INSERT OR IGNORE INTO sync_root_descriptors(root_uuid,root_folder_uuid,library_root_uuid,creation_event_uuid,winning_location_revision_uuid,requested_name,materialized_name,materialization_fingerprint,lifecycle,logical_revision,updated_at) VALUES (?1,?2,?3,NULL,?4,?5,?6,?7,'active',0,?8)",params![new_root_uuid.as_bytes().as_slice(),new_root_folder_uuid.as_bytes().as_slice(),library_root_uuid,derived_publish_uuid(operation_uuid,b"root-location").as_bytes().as_slice(),requested_name,materialized_name,materialization_fingerprint.as_slice(),root_now_millis()])?;
+        let cancelled_task_ids: Vec<i64> = {
+            let mut stmt = transaction.prepare(
+                "SELECT id FROM tasks WHERE root_uuid=?1 AND status IN ('pending','running')",
+            )?;
+            let rows = stmt
+                .query_map([source_root_uuid.as_bytes().as_slice()], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let cancelled_file_op_groups: Vec<String> = {
+            let mut stmt = transaction.prepare(
+                "SELECT DISTINCT operation_group_id FROM file_operations WHERE root_uuid=?1 AND status IN ('pending','running') AND operation_group_id IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([source_root_uuid.as_bytes().as_slice()], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
         transaction.execute("UPDATE tasks SET status='cancelled',error='root-published-as-new' WHERE root_uuid=?1 AND status IN ('pending','running')",[source_root_uuid.as_bytes().as_slice()])?;
         transaction.execute("UPDATE file_operations SET status='cancelled',journal_phase='cancelled',error='root-published-as-new' WHERE root_uuid=?1 AND status IN ('pending','running')",[source_root_uuid.as_bytes().as_slice()])?;
+        let mut notif_outcome = super::NotificationCommitOutcome::NONE;
+        for task_id in cancelled_task_ids {
+            notif_outcome |= self.publish_task_notification_in_transaction(
+                &transaction,
+                task_id,
+                None,
+                super::notification_outbox::PublishMode::Terminal,
+            )?;
+        }
+        notif_outcome |= self.cancel_file_operation_notification_heads_in_transaction(
+            &transaction,
+            &cancelled_file_op_groups,
+            "root-published-as-new",
+        )?;
         transaction.execute("UPDATE sync_publication_intents SET state='archived',error_code='root-published-as-new',updated_at=?1 WHERE root_uuid=?2 AND state NOT IN ('canonicalized','cancelled','archived')",params![root_now_millis(),source_root_uuid.as_bytes().as_slice()])?;
         transaction.execute("UPDATE media_publication_jobs SET phase='archived',error_code='root-published-as-new',updated_at=?1 WHERE root_uuid=?2 AND phase NOT IN ('event-published','cancelled','archived')",params![root_now_millis(),source_root_uuid.as_bytes().as_slice()])?;
         transaction.execute("UPDATE media_materialization_jobs SET phase='cancelled',error_code='root-published-as-new',updated_at=?1 WHERE root_uuid=?2 AND phase NOT IN ('complete','cancelled')",params![root_now_millis(),source_root_uuid.as_bytes().as_slice()])?;
@@ -1057,7 +1190,52 @@ impl Database {
         }
         transaction.execute("UPDATE sync_root_publish_cutovers SET new_root_id=?1,state='complete',updated_at=?2 WHERE operation_uuid=?3",params![source_root_id,root_now_millis(),operation_uuid.as_bytes().as_slice()])?;
         transaction.commit()?;
+        self.publish_task_notification_after_commit(notif_outcome);
         Ok(())
+    }
+
+    fn cancel_file_operation_notification_heads_in_transaction(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        group_ids: &[String],
+        error_code: &str,
+    ) -> anyhow::Result<super::NotificationCommitOutcome> {
+        let mut outcome = super::NotificationCommitOutcome::NONE;
+        let now_ms = super::unix_timestamp_millis();
+        for group_id in group_ids {
+            let payload: Option<String> = transaction
+                .query_row(
+                    "SELECT payload_json FROM notification_operation_heads WHERE operation_id = ?1 AND status IN ('pending', 'running')",
+                    [group_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(payload) = payload else {
+                continue;
+            };
+            let Ok(mut operation) =
+                serde_json::from_str::<super::notification_outbox::NotificationOperation>(&payload)
+            else {
+                continue;
+            };
+            if operation.is_thumbnail_task() {
+                continue;
+            }
+            operation.status = "cancelled".to_string();
+            operation.phase = Some("cancelled".to_string());
+            operation.error_code = Some(error_code.to_string());
+            operation.cancellable = false;
+            operation.retryable = false;
+            operation.updated_at = now_ms.max(operation.updated_at);
+            operation.completed_at = Some(operation.updated_at);
+            let appended = self.publish_notification_operation_in_transaction(
+                transaction,
+                &mut operation,
+                super::notification_outbox::PublishMode::Terminal,
+            )?;
+            outcome |= super::NotificationCommitOutcome::from_published(appended);
+        }
+        Ok(outcome)
     }
 
     pub(crate) fn sync_root_id(&self, root_uuid: &[u8; 16]) -> anyhow::Result<Option<i64>> {

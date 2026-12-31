@@ -584,27 +584,90 @@ impl Database {
         Ok(counts)
     }
 
-    /// One page-seeded bulk traversal for branch folders. Unrelated siblings are never counted.
-    fn page_folder_counts(&self, ids: &[i64]) -> anyhow::Result<HashMap<i64, (i64, i64, i64)>> {
+    /// Bounded page-seeded traversal for branch folders with O(non-empty) bottom-up fallback.
+    fn page_folder_counts(
+        &self,
+        root_id: i64,
+        ids: &[i64],
+    ) -> anyhow::Result<HashMap<i64, (i64, i64, i64)>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let sql = page_folder_counts_sql(ids.len());
+        let direct_children = self.direct_child_folder_counts(ids)?;
+        if let Some(cached) = self.cached_root_subtree_file_counts(root_id)? {
+            return Ok(ids
+                .iter()
+                .map(|&id| {
+                    let totals = cached.get(id).unwrap_or_default();
+                    let children = direct_children.get(&id).copied().unwrap_or(0);
+                    (id, (totals.media_count, totals.file_count, children))
+                })
+                .collect());
+        }
+        if !self.root_has_nonzero_file_counts(root_id)? {
+            return Ok(ids
+                .iter()
+                .map(|&id| (id, (0, 0, direct_children.get(&id).copied().unwrap_or(0))))
+                .collect());
+        }
+        const TOP_DOWN_CAP: usize = 1025;
+        let seeds = std::iter::repeat_n("(?)", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "WITH RECURSIVE page_roots(id) AS (VALUES {seeds}), scope(owner, id) AS (
+                SELECT id, id FROM page_roots
+                UNION ALL
+                SELECT scope.owner, child.id
+                FROM scope
+                JOIN folders child ON child.parent_id = scope.id AND child.status = 'active'
+            )
+            SELECT scope.owner, COALESCE(counts.media_count, 0), COALESCE(counts.file_count, 0)
+            FROM scope
+            LEFT JOIN folder_file_counts counts
+              ON counts.root_id = ? AND counts.folder_id = scope.id
+            LIMIT {TOP_DOWN_CAP}"
+        );
         let mut statement = self.connection.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(ids), |row| {
+        let params = ids.iter().copied().chain(std::iter::once(root_id));
+        let rows = statement.query_map(params_from_iter(params), |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
             ))
         })?;
-        let counts = rows
-            .map(|row| row.map(|(id, media, files, children)| (id, (media, files, children))))
-            .collect::<Result<_, _>>()
-            .map_err(anyhow::Error::from)?;
+        let mut visited = 0usize;
+        let mut file_totals: HashMap<i64, (i64, i64)> = HashMap::new();
+        for row in rows {
+            let (owner, media, files) = row?;
+            visited += 1;
+            let entry = file_totals.entry(owner).or_insert((0, 0));
+            entry.0 += media;
+            entry.1 += files;
+        }
         #[cfg(test)]
         trace_directory_statement(&statement, "page-counts");
+        drop(statement);
+
+        let counts = if visited < TOP_DOWN_CAP {
+            ids.iter()
+                .map(|&id| {
+                    let (media, files) = file_totals.get(&id).copied().unwrap_or((0, 0));
+                    let children = direct_children.get(&id).copied().unwrap_or(0);
+                    (id, (media, files, children))
+                })
+                .collect()
+        } else {
+            let bottom_up = self.root_subtree_file_counts_bottom_up(root_id)?;
+            ids.iter()
+                .map(|&id| {
+                    let totals = bottom_up.get(id).unwrap_or_default();
+                    let children = direct_children.get(&id).copied().unwrap_or(0);
+                    (id, (totals.media_count, totals.file_count, children))
+                })
+                .collect()
+        };
         Ok(counts)
     }
 
@@ -745,7 +808,11 @@ impl Database {
         } else {
             HashMap::new()
         };
-        let branch_counts = self.page_folder_counts(&branch_ids)?;
+        let branch_counts = if let Some(first) = folders.first() {
+            self.page_folder_counts(first.root_id, &branch_ids)?
+        } else {
+            HashMap::new()
+        };
         for folder in &mut folders {
             if folder.has_children {
                 (
@@ -769,6 +836,7 @@ impl Database {
     }
 }
 
+#[cfg(test)]
 pub(super) fn page_folder_counts_sql(count: usize) -> String {
     let seeds = std::iter::repeat_n("(?)", count)
         .collect::<Vec<_>>()
@@ -802,16 +870,20 @@ pub(super) fn folder_children_sql(
     } else {
         String::new()
     };
-    let (cte, join, parent) = if descendants {
-        ("WITH RECURSIVE descendants(id) AS (SELECT id FROM folders WHERE parent_id=?1 AND status='active'
-           UNION ALL SELECT f.id FROM descendants d JOIN folders f ON f.parent_id=d.id AND f.status='active')", "JOIN descendants d ON d.id=folders.id", "")
+    let (cte, from, parent) = if descendants {
+        (
+            "WITH RECURSIVE descendants(id) AS (SELECT id FROM folders WHERE parent_id=?1 AND status='active'
+           UNION ALL SELECT f.id FROM descendants d JOIN folders f ON f.parent_id=d.id AND f.status='active')",
+            "descendants d CROSS JOIN folders ON folders.id=d.id",
+            "",
+        )
     } else {
-        ("", "", "AND folders.parent_id=?1")
+        ("", "folders", "AND folders.parent_id=?1")
     };
     format!("{cte}
         SELECT folders.id,folders.root_id,folders.parent_id,folders.name,folders.status,
           EXISTS(SELECT 1 FROM folders child WHERE child.parent_id=folders.id AND child.status='active'),folders.icon,folders.color
-        FROM folders {join} JOIN roots ON roots.id=folders.root_id AND roots.enabled=1 AND roots.pending_delete_at IS NULL
+        FROM {from} JOIN roots ON roots.id=folders.root_id AND roots.enabled=1 AND roots.pending_delete_at IS NULL
         WHERE folders.status='active' {parent} {cursor_clause}
         ORDER BY folders.name_sort_key {direction}, folders.id {direction} LIMIT ?4")
 }

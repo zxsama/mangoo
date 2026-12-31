@@ -8,7 +8,7 @@ use crate::db::{
     Database, DbWriter, TaskScanProgress, ThumbBlobRecord, ThumbnailStateUpsert, PURGE_BATCH_SIZE,
     ROOT_SCAN_TASK_PRIORITY, THUMBNAIL_SELECTED_PRIORITY,
 };
-use crate::library_manager::{ReadDatabaseCache, ReadDatabaseLease};
+use crate::library_manager::ReadDatabaseCache;
 use crate::scan::{ScanOptions, TaskAttemptGuard};
 use crate::thumbnails::{
     generate_image_thumbnail_bytes_with_checkpoint, generate_video_thumbnail_bytes_with_checkpoint,
@@ -79,16 +79,9 @@ impl ThumbnailWorkerPermits {
             foreground: Arc::new(Semaphore::new(THUMBNAIL_FOREGROUND_WORKER_CONCURRENCY)),
             background: Arc::new(Semaphore::new(THUMBNAIL_BACKGROUND_WORKER_CONCURRENCY)),
             // A separate pool per worker, retired with this Library's dispatch loop.
-            connections: Arc::new(ReadDatabaseCache::default()),
+            // 16 covers all thumbnail worker permits (1 selected + 8 foreground + 4 background) with headroom.
+            connections: Arc::new(ReadDatabaseCache::with_capacity(16)),
         }
-    }
-
-    fn checkout(&self, database: &Database) -> anyhow::Result<ReadDatabaseLease> {
-        let mut lease = self.connections.checkout()?;
-        if lease.database.is_none() {
-            lease.database = database.reopen_for_thumbnail_worker()?;
-        }
-        Ok(lease)
     }
 }
 
@@ -125,6 +118,23 @@ impl std::fmt::Display for CooperativeInteractiveFolderScanYield {
 }
 
 impl std::error::Error for CooperativeInteractiveFolderScanYield {}
+
+#[derive(Debug)]
+struct CooperativeInteractiveFolderScanSuperseded {
+    task_id: i64,
+}
+
+impl std::fmt::Display for CooperativeInteractiveFolderScanSuperseded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "interactive_folder_scan task {} superseded by newer interactive folder request",
+            self.task_id
+        )
+    }
+}
+
+impl std::error::Error for CooperativeInteractiveFolderScanSuperseded {}
 
 #[derive(Debug)]
 struct CooperativeThumbnailYield {
@@ -321,6 +331,9 @@ fn start_managed_worker_with_ffmpeg(
         .fail_pending_root_scan_tasks_for_disabled_roots()
         .expect("fail disabled root_scan tasks for startup recovery");
     worker_database
+        .cancel_pending_interactive_folder_scan_tasks_for_inactive_folders()
+        .expect("cancel inactive interactive_folder_scan tasks for startup recovery");
+    worker_database
         .reset_running_thumbnail_tasks_for_recovery()
         .expect("reset running thumbnail tasks for startup recovery");
     worker_database
@@ -329,6 +342,9 @@ fn start_managed_worker_with_ffmpeg(
     worker_database
         .ensure_pending_delete_purge_tasks()
         .expect("re-enqueue root_purge for pending-delete roots at startup recovery");
+    if let Err(error) = worker_database.prune_completed_notification_heads(500) {
+        tracing::warn!(%error, "startup completed notification head pruning failed");
+    }
     // WAL checkpoints are run by the single writer actor between job batches
     // (see DbWriter), so no separate checkpoint thread/connection is needed.
     //
@@ -383,16 +399,18 @@ fn start_managed_worker_with_ffmpeg(
                             in_flight_thumbnail_task_ids.remove(&id);
                             in_flight_non_thumbnail_task_ids.remove(&id);
                         }
-                        schedule_pending_worker_tasks_with_concurrency(
-                            &mut worker_database,
-                            &writer,
-                            ffmpeg_available,
-                            &thumbnail_permits,
-                            &non_thumbnail_permit,
-                            &task_completion_sender,
-                            &mut in_flight_thumbnail_task_ids,
-                            &mut in_flight_non_thumbnail_task_ids,
-                        );
+                        if !receiver_closed {
+                            schedule_pending_worker_tasks_with_concurrency(
+                                &mut worker_database,
+                                &writer,
+                                ffmpeg_available,
+                                &thumbnail_permits,
+                                &non_thumbnail_permit,
+                                &task_completion_sender,
+                                &mut in_flight_thumbnail_task_ids,
+                                &mut in_flight_non_thumbnail_task_ids,
+                            );
+                        }
                     }
                 }
                 maybe_task_id = receiver.recv(), if !receiver_closed => {
@@ -422,7 +440,7 @@ fn start_managed_worker_with_ffmpeg(
                         }
                     }
                 }
-                _ = idle_drain_interval.tick() => {
+                _ = idle_drain_interval.tick(), if !receiver_closed => {
                     schedule_pending_worker_tasks_with_concurrency(
                         &mut worker_database,
                         &writer,
@@ -716,16 +734,14 @@ fn try_spawn_thumbnail_task(
     {
         return ThumbnailSpawnResult::Deferred;
     }
-    let Ok(mut lease) = thumbnail_permits.checkout(database) else {
-        return ThumbnailSpawnResult::Deferred;
-    };
-    let Some(thumbnail_database) = lease.database.take() else {
+    let Some(reopener) = database.reopener() else {
         return ThumbnailSpawnResult::Deferred;
     };
 
     in_flight_thumbnail_task_ids.insert(task_id);
     let thumbnail_completion_sender = thumbnail_completion_sender.clone();
     let writer = writer.clone();
+    let connections = Arc::clone(&thumbnail_permits.connections);
     tokio::task::spawn_blocking(move || {
         // Release the connection and permit before completion, including on unwind.
         let _completion = TaskCompletion {
@@ -733,8 +749,23 @@ fn try_spawn_thumbnail_task(
             sender: thumbnail_completion_sender,
         };
         let _thumbnail_permit = thumbnail_permit;
-        let mut lease = lease;
-        let mut thumbnail_database = thumbnail_database;
+        let Ok(mut lease) = connections.checkout() else {
+            return;
+        };
+        let mut thumbnail_database = match lease.database.take() {
+            Some(database) => database,
+            None => match reopener.reopen_for_thumbnail_worker() {
+                Ok(database) => database,
+                Err(error) => {
+                    crate::debug_log!(
+                        "thumbnail dispatch: reopen() failed for task {}: {}",
+                        task_id,
+                        error
+                    );
+                    return;
+                }
+            },
+        };
         run_task(
             &mut thumbnail_database,
             Some(&writer),
@@ -768,15 +799,39 @@ fn try_spawn_non_thumbnail_task(
         return ThumbnailSpawnResult::NotThumbnail;
     }
 
+    // Avoid tight dispatch->mark_running->yield->re-dispatch spin loops when
+    // foreground viewport thumbnails are pending.
+    if task.kind == "interactive_folder_scan"
+        && task.priority != crate::db::WATCH_FOLDER_SCAN_TASK_PRIORITY
+        && database
+            .has_pending_foreground_thumbnail_task()
+            .unwrap_or(false)
+    {
+        return ThumbnailSpawnResult::Deferred;
+    }
+    if task.kind == "root_scan"
+        && task.root_id.is_some_and(|root_id| {
+            database
+                .has_pending_interactive_folder_scan_task(root_id)
+                .unwrap_or(false)
+                || (task.priority <= ROOT_SCAN_TASK_PRIORITY
+                    && database
+                        .has_pending_foreground_thumbnail_task_for_root(root_id)
+                        .unwrap_or(false))
+        })
+    {
+        return ThumbnailSpawnResult::Deferred;
+    }
+
     let Ok(non_thumbnail_permit) = non_thumbnail_permit.clone().try_acquire_owned() else {
         return ThumbnailSpawnResult::Deferred;
     };
-    let Ok(Some(task_database)) = database.reopen() else {
+    let Some(reopener) = database.reopener() else {
         // Same reasoning as try_spawn_thumbnail_task: this is a confirmed
         // pending non-thumbnail (root_scan / interactive_folder_scan) task,
         // so a reopen failure must never fall through to an inline run.
         crate::debug_log!(
-            "non-thumbnail dispatch: reopen() failed for task {}, leaving pending for retry",
+            "non-thumbnail dispatch: database is in-memory for task {}, leaving pending for retry",
             task_id
         );
         return ThumbnailSpawnResult::Deferred;
@@ -795,7 +850,17 @@ fn try_spawn_non_thumbnail_task(
             sender: task_completion_sender,
         };
         let _non_thumbnail_permit = non_thumbnail_permit;
-        let mut task_database = task_database;
+        let mut task_database = match reopener.reopen() {
+            Ok(database) => database,
+            Err(error) => {
+                crate::debug_log!(
+                    "non-thumbnail dispatch: reopen() failed for task {}: {}",
+                    task_id,
+                    error
+                );
+                return;
+            }
+        };
         run_task(&mut task_database, Some(&writer), task_id, ffmpeg_available);
         invoke_worker_task_hook("task_completed", task_id, task_database.path());
         drop(task_database);
@@ -822,7 +887,28 @@ fn run_task(
             None
         }
     };
-    if let Err(error) = run_task_with_database(database, writer, task_id, ffmpeg_available) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_task_with_database(database, writer, task_id, ffmpeg_available)
+    }));
+    let result = match outcome {
+        Ok(result) => result,
+        Err(panic_payload) => {
+            let panic_message = if let Some(text) = panic_payload.downcast_ref::<&str>() {
+                (*text).to_string()
+            } else if let Some(text) = panic_payload.downcast_ref::<String>() {
+                text.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            tracing::error!(
+                task_id,
+                panic = %panic_message,
+                "worker task panicked; transitioning task to failed"
+            );
+            Err(anyhow::anyhow!("worker task panicked: {panic_message}"))
+        }
+    };
+    if let Err(error) = result {
         if error.downcast_ref::<CooperativeRootScanYield>().is_some() {
             return;
         }
@@ -832,21 +918,59 @@ fn run_task(
         {
             return;
         }
+        if error
+            .downcast_ref::<CooperativeInteractiveFolderScanSuperseded>()
+            .is_some()
+        {
+            return;
+        }
         if error.downcast_ref::<CooperativeThumbnailYield>().is_some() {
             return;
         }
         if let Some(attempt_generation) = attempt_generation {
-            handle_task_error_for_attempt(database, task_id, attempt_generation, error);
+            handle_task_error_for_attempt_with_writer(
+                database,
+                writer,
+                task_id,
+                attempt_generation,
+                error,
+            );
         } else {
-            handle_task_error(database, task_id, error);
+            handle_task_error_with_writer(database, writer, task_id, error);
         }
     }
 }
 
+#[cfg(test)]
 fn handle_task_error(database: &mut Database, task_id: i64, error: anyhow::Error) {
+    handle_task_error_with_writer(database, None, task_id, error);
+}
+
+#[cfg(test)]
+fn handle_task_error_for_attempt(
+    database: &mut Database,
+    task_id: i64,
+    attempt_generation: i64,
+    error: anyhow::Error,
+) {
+    handle_task_error_for_attempt_with_writer(database, None, task_id, attempt_generation, error);
+}
+
+fn handle_task_error_with_writer(
+    database: &mut Database,
+    writer: Option<&DbWriter>,
+    task_id: i64,
+    error: anyhow::Error,
+) {
     match database.current_task_attempt_generation(task_id) {
         Ok(attempt_generation) => {
-            handle_task_error_for_attempt(database, task_id, attempt_generation, error);
+            handle_task_error_for_attempt_with_writer(
+                database,
+                writer,
+                task_id,
+                attempt_generation,
+                error,
+            );
         }
         Err(database_error) => {
             tracing::error!(
@@ -859,8 +983,26 @@ fn handle_task_error(database: &mut Database, task_id: i64, error: anyhow::Error
     }
 }
 
-fn handle_task_error_for_attempt(
+fn run_task_write_blocking<T, F>(
+    database: &Database,
+    writer: Option<&DbWriter>,
+    background: bool,
+    op: F,
+) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Database) -> anyhow::Result<T> + Send + 'static,
+{
+    match writer {
+        Some(writer) if background => writer.write_background_blocking(move |db| op(db)),
+        Some(writer) => writer.write_blocking(move |db| op(db)),
+        None => op(database),
+    }
+}
+
+fn handle_task_error_for_attempt_with_writer(
     database: &mut Database,
+    writer: Option<&DbWriter>,
     task_id: i64,
     attempt_generation: i64,
     error: anyhow::Error,
@@ -919,20 +1061,22 @@ fn handle_task_error_for_attempt(
             return;
         }
     };
+    let is_background_write = task.kind == "root_scan"
+        || task.kind == "root_purge"
+        || (task.kind == "thumbnail" && task.priority <= ROOT_SCAN_TASK_PRIORITY);
     if task.kind == "thumbnail" {
         let builtin_source = task
             .file_id
             .and_then(|id| database.get_thumbnail_source(id).ok().flatten())
-            .is_some_and(|source| matches!(source.media_kind.as_deref(), Some("image" | "video")));
+            .is_some_and(|source| source.has_builtin_thumbnail());
         if !builtin_source {
             // Decoder content failures are committed only while their captured
             // publication guard is held. The outer worker may run after a new
             // plugin epoch starts, so it owns task cleanup, never image state.
-            let _ = database.try_mark_task_failed_for_attempt(
-                task_id,
-                attempt_generation,
-                &error_message,
-            );
+            let msg = error_message.clone();
+            let _ = run_task_write_blocking(database, writer, is_background_write, move |db| {
+                db.try_mark_task_failed_for_attempt(task_id, attempt_generation, &msg)
+            });
             return;
         }
     }
@@ -941,25 +1085,34 @@ fn handle_task_error_for_attempt(
         if let Some(file_id) = task.file_id {
             let source_changed = error_message.contains(THUMBNAIL_SOURCE_CHANGED_ERROR);
             let failure_kind = crate::thumbnails::classify_thumbnail_failure(&error_message);
-            database.try_mark_thumbnail_task_failed_for_attempt(
-                file_id,
-                GRID_320_PROFILE,
-                task.thumbnail_source_fingerprint.as_deref(),
-                &error_message,
-                failure_kind.as_str(),
-                source_changed,
-                task_id,
-                attempt_generation,
-            )
+            let fingerprint = task.thumbnail_source_fingerprint.clone();
+            let msg = error_message.clone();
+            let failure_kind_str = failure_kind.as_str().to_owned();
+            run_task_write_blocking(database, writer, is_background_write, move |db| {
+                db.try_mark_thumbnail_task_failed_for_attempt(
+                    file_id,
+                    GRID_320_PROFILE,
+                    fingerprint.as_deref(),
+                    &msg,
+                    &failure_kind_str,
+                    source_changed,
+                    task_id,
+                    attempt_generation,
+                )
+            })
         } else {
-            database
-                .try_mark_task_failed_for_attempt(task_id, attempt_generation, &error_message)
-                .map(|owned| owned.then_some(false))
+            let msg = error_message.clone();
+            run_task_write_blocking(database, writer, is_background_write, move |db| {
+                db.try_mark_task_failed_for_attempt(task_id, attempt_generation, &msg)
+                    .map(|owned| owned.then_some(false))
+            })
         }
     } else {
-        database
-            .try_mark_task_failed_for_attempt(task_id, attempt_generation, &error_message)
-            .map(|owned| owned.then_some(false))
+        let msg = error_message.clone();
+        run_task_write_blocking(database, writer, is_background_write, move |db| {
+            db.try_mark_task_failed_for_attempt(task_id, attempt_generation, &msg)
+                .map(|owned| owned.then_some(false))
+        })
     };
 
     match transition_result {
@@ -1010,18 +1163,18 @@ fn yield_thumbnail_if_higher_priority_pending(
     attempt_generation: i64,
 ) -> anyhow::Result<()> {
     let current_priority = database.running_thumbnail_priority(task_id, attempt_generation)?;
+    if current_priority >= THUMBNAIL_SELECTED_PRIORITY {
+        return Ok(());
+    }
     if database.has_pending_thumbnail_task_higher_priority(current_priority)? {
-        let release = move |db: &Database| {
+        let background = current_priority <= ROOT_SCAN_TASK_PRIORITY;
+        run_task_write_blocking(database, writer, background, move |db| {
             db.yield_running_thumbnail_task_to_pending(
                 task_id,
                 attempt_generation,
                 current_priority,
             )
-        };
-        match writer {
-            Some(writer) => writer.write_blocking(move |db| release(db))?,
-            None => release(database)?,
-        }
+        })?;
         return Err(CooperativeThumbnailYield { task_id }.into());
     }
     Ok(())
@@ -1061,7 +1214,9 @@ fn run_task_with_database(
     let root_binding_guard = database.root_binding_token_for_task(task_id)?;
     match task.kind.as_str() {
         "root_scan" => {
-            database.mark_task_running_for_attempt(task_id, attempt_generation)?;
+            run_task_write_blocking(database, writer, true, move |db| {
+                db.mark_task_running_for_attempt(task_id, attempt_generation)
+            })?;
             invoke_worker_task_hook("root_scan", task_id, database.path());
             let root_id = task
                 .root_id
@@ -1072,7 +1227,8 @@ fn run_task_with_database(
             if !root.enabled {
                 return Err(anyhow::anyhow!("root is disabled: {root_id}"));
             }
-            let progress_database = std::cell::RefCell::new(database.reopen()?);
+            let progress_database =
+                std::cell::RefCell::new(database.reopen_for_thumbnail_worker()?);
             let guard = TaskAttemptGuard {
                 task_id,
                 attempt_generation,
@@ -1103,8 +1259,9 @@ fn run_task_with_database(
                         ));
                     }
                     if progress_database.has_pending_interactive_folder_scan_task(root_id)? {
-                        progress_database
-                            .yield_running_root_scan_task_to_pending(task_id, attempt_generation)?;
+                        run_task_write_blocking(progress_database, writer, true, move |db| {
+                            db.yield_running_root_scan_task_to_pending(task_id, attempt_generation)
+                        })?;
                         return Err(CooperativeRootScanYield { task_id }.into());
                     }
                     // Thumbnails have a separate worker. Yielding an in-progress
@@ -1114,11 +1271,12 @@ fn run_task_with_database(
                         && progress_database
                             .has_pending_foreground_thumbnail_task_for_root(root_id)?
                     {
-                        progress_database
-                            .yield_running_root_scan_task_to_pending_after_foreground_thumbnail(
+                        run_task_write_blocking(progress_database, writer, true, move |db| {
+                            db.yield_running_root_scan_task_to_pending_after_foreground_thumbnail(
                                 task_id,
                                 attempt_generation,
-                            )?;
+                            )
+                        })?;
                         return Err(CooperativeRootScanYield { task_id }.into());
                     }
                 }
@@ -1150,16 +1308,20 @@ fn run_task_with_database(
                 files_seen: summary.files_seen as i64,
                 skipped_files: summary.skipped_files as i64,
             };
-            database.update_task_scan_progress_for_attempt(
-                task_id,
-                attempt_generation,
-                latest_progress,
-            )?;
-            database.mark_task_succeeded_for_attempt(task_id, attempt_generation)?;
+            run_task_write_blocking(database, writer, true, move |db| {
+                db.update_task_scan_progress_for_attempt(
+                    task_id,
+                    attempt_generation,
+                    latest_progress,
+                )?;
+                db.mark_task_succeeded_for_attempt(task_id, attempt_generation)
+            })?;
             Ok(())
         }
         "interactive_folder_scan" => {
-            database.mark_task_running_for_attempt(task_id, attempt_generation)?;
+            run_task_write_blocking(database, writer, false, move |db| {
+                db.mark_task_running_for_attempt(task_id, attempt_generation)
+            })?;
             invoke_worker_task_hook("interactive_folder_scan", task_id, database.path());
             let root_id = task.root_id.ok_or_else(|| {
                 anyhow::anyhow!("interactive_folder_scan task missing root id: {task_id}")
@@ -1176,7 +1338,8 @@ fn run_task_with_database(
             let folder_path = database
                 .resolve_folder_source_path(folder_id)?
                 .ok_or_else(|| anyhow::anyhow!("folder not found: {folder_id}"))?;
-            let progress_database = std::cell::RefCell::new(database.reopen()?);
+            let progress_database =
+                std::cell::RefCell::new(database.reopen_for_thumbnail_worker()?);
             let guard = TaskAttemptGuard {
                 task_id,
                 attempt_generation,
@@ -1203,14 +1366,28 @@ fn run_task_with_database(
                             "task {task_id} attempt superseded while scanning"
                         ));
                     }
+                    if task.priority != crate::db::WATCH_FOLDER_SCAN_TASK_PRIORITY
+                        && progress_database
+                            .has_newer_pending_interactive_folder_scan_task(task_id)?
+                    {
+                        run_task_write_blocking(progress_database, writer, false, move |db| {
+                            db.cancel_running_interactive_folder_scan_as_superseded(
+                                task_id,
+                                attempt_generation,
+                            )
+                        })?;
+                        return Err(CooperativeInteractiveFolderScanSuperseded { task_id }.into());
+                    }
                     if starting
                         && task.priority != crate::db::WATCH_FOLDER_SCAN_TASK_PRIORITY
                         && progress_database.has_pending_foreground_thumbnail_task()?
                     {
-                        progress_database.yield_running_interactive_folder_scan_task_to_pending(
-                            task_id,
-                            attempt_generation,
-                        )?;
+                        run_task_write_blocking(progress_database, writer, false, move |db| {
+                            db.yield_running_interactive_folder_scan_task_to_pending(
+                                task_id,
+                                attempt_generation,
+                            )
+                        })?;
                         return Err(CooperativeInteractiveFolderScanYield { task_id }.into());
                     }
                 }
@@ -1244,12 +1421,14 @@ fn run_task_with_database(
                 files_seen: summary.files_seen as i64,
                 skipped_files: summary.skipped_files as i64,
             };
-            database.update_task_scan_progress_for_attempt(
-                task_id,
-                attempt_generation,
-                latest_progress,
-            )?;
-            database.mark_task_succeeded_for_attempt(task_id, attempt_generation)?;
+            run_task_write_blocking(database, writer, false, move |db| {
+                db.update_task_scan_progress_for_attempt(
+                    task_id,
+                    attempt_generation,
+                    latest_progress,
+                )?;
+                db.mark_task_succeeded_for_attempt(task_id, attempt_generation)
+            })?;
             Ok(())
         }
         "thumbnail" => {
@@ -1264,7 +1443,9 @@ fn run_task_with_database(
             )
         }
         "root_purge" => {
-            database.mark_task_running_for_attempt(task_id, attempt_generation)?;
+            run_task_write_blocking(database, writer, true, move |db| {
+                db.mark_task_running_for_attempt(task_id, attempt_generation)
+            })?;
             invoke_worker_task_hook("root_purge", task_id, database.path());
             let root_id = task
                 .root_id
@@ -1273,22 +1454,14 @@ fn run_task_with_database(
                 database.ensure_task_not_cancelled(task_id)?;
                 // One bounded batch = one short writer job (or inline when there is no
                 // writer, i.e. in-memory tests).
-                let outcome = match writer {
-                    Some(writer) => writer.write_blocking(move |db| {
-                        db.purge_root_next_batch_for_task(
-                            root_id,
-                            task_id,
-                            attempt_generation,
-                            PURGE_BATCH_SIZE,
-                        )
-                    })?,
-                    None => database.purge_root_next_batch_for_task(
+                let outcome = run_task_write_blocking(database, writer, true, move |db| {
+                    db.purge_root_next_batch_for_task(
                         root_id,
                         task_id,
                         attempt_generation,
                         PURGE_BATCH_SIZE,
-                    )?,
-                };
+                    )
+                })?;
                 if outcome.done {
                     // The final batch deleted this task's own row + the roots row, so
                     // there is nothing left to mark succeeded or to update progress on.
@@ -1329,7 +1502,7 @@ fn scan_progress_reporter<'a>(
             )
         };
         if let Some(writer) = writer {
-            let _ = writer.write_blocking(move |db| update(db));
+            let _ = writer.write_background_blocking(move |db| update(db));
         } else if let Some(database) = fallback.borrow().as_ref() {
             let _ = update(database);
         }
@@ -1464,20 +1637,28 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
         .ok_or_else(|| anyhow::anyhow!("media item not found: {file_id}"))?;
     let policy = ThumbnailPolicy::grid_320();
     let source_fingerprint = source.source_fingerprint(GRID_320_PROFILE);
+    let is_background_thumb = task.priority <= ROOT_SCAN_TASK_PRIORITY;
     if task.status == "pending" {
         let fingerprint = source_fingerprint.clone();
-        let claim = move |db: &Database| {
+        run_task_write_blocking(database, writer, is_background_thumb, move |db| {
             db.mark_thumbnail_task_running_for_attempt(task_id, attempt_generation, &fingerprint)
-        };
-        match writer {
-            Some(writer) => writer.write_blocking(move |db| claim(db))?,
-            None => claim(database)?,
-        }
+        })?;
     }
     invoke_worker_task_hook("thumbnail", task_id, database.path());
     yield_thumbnail_if_higher_priority_pending(database, writer, task_id, attempt_generation)?;
     if let Some(token) = root_binding_guard.as_ref() {
         database.require_sync_root_binding_token(token)?;
+    }
+
+    if database.thumbnail_already_ready_for_fingerprint(
+        file_id,
+        GRID_320_PROFILE,
+        &source_fingerprint,
+    )? {
+        run_task_write_blocking(database, writer, is_background_thumb, move |db| {
+            db.mark_task_succeeded_for_attempt(task_id, attempt_generation)
+        })?;
+        return Ok(());
     }
 
     let dimensions = if source.metadata_status.as_deref() == Some("ready") {
@@ -1494,29 +1675,36 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
         if let Some(token) = root_binding_guard.as_ref() {
             database.require_sync_root_binding_token(token)?;
         }
-        let published = database
-            .upsert_thumbnail_state_if_source_fingerprint_and_task_attempt_current(
-                ThumbnailStateUpsert {
-                    file_id,
-                    profile: GRID_320_PROFILE.to_string(),
-                    state: "skipped_small".to_string(),
-                    cache_key: None,
-                    width: None,
-                    height: None,
-                    byte_size: None,
-                    error: None,
-                    source_fingerprint: Some(source_fingerprint.clone()),
-                },
-                &source_fingerprint,
-                task_id,
-                attempt_generation,
-            )?;
+        let fingerprint = source_fingerprint.clone();
+        let published =
+            run_task_write_blocking(database, writer, is_background_thumb, move |db| {
+                let published = db
+                    .upsert_thumbnail_state_if_source_fingerprint_and_task_attempt_current(
+                        ThumbnailStateUpsert {
+                            file_id,
+                            profile: GRID_320_PROFILE.to_string(),
+                            state: "skipped_small".to_string(),
+                            cache_key: None,
+                            width: None,
+                            height: None,
+                            byte_size: None,
+                            error: None,
+                            source_fingerprint: Some(fingerprint.clone()),
+                        },
+                        &fingerprint,
+                        task_id,
+                        attempt_generation,
+                    )?;
+                if published {
+                    db.mark_task_succeeded_for_attempt(task_id, attempt_generation)?;
+                }
+                Ok(published)
+            })?;
         if !published {
             return Err(anyhow::anyhow!(
                 "{THUMBNAIL_SOURCE_CHANGED_ERROR}: {file_id}"
             ));
         }
-        database.mark_task_succeeded_for_attempt(task_id, attempt_generation)?;
         return Ok(());
     }
 
@@ -1524,38 +1712,111 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
         .resolve_file_source_path(file_id)?
         .ok_or_else(|| anyhow::anyhow!("source path not found for file {file_id}"))?;
     let media_kind = source.media_kind.as_deref();
-    if !matches!(media_kind, Some("image" | "video")) {
+    let generated = if source.has_builtin_embedded_thumbnail() {
+        let ext = source.lowercase_ext();
+        match crate::thumbnails::generate_embedded_thumbnail_bytes_with_checkpoint(
+            &source_path,
+            &ext,
+            || run_thumbnail_processing_checkpoint(database, writer, task_id, attempt_generation),
+        )? {
+            crate::thumbnails::EmbeddedThumbnailResult::Ready(generated) => generated,
+            crate::thumbnails::EmbeddedThumbnailResult::Absent => {
+                let plugin_claims = database.decoder_context().is_some_and(|(manager, _)| {
+                    manager
+                        .snapshot()
+                        .matching(&ext, crate::plugins::decoder::DecoderPurpose::Thumbnail)
+                        .is_some()
+                });
+                if plugin_claims {
+                    return run_decoder_thumbnail_task(
+                        database,
+                        writer,
+                        is_background_thumb,
+                        task_id,
+                        attempt_generation,
+                        &source,
+                        &source_path,
+                        before_publish,
+                    );
+                }
+                before_publish(database);
+                database.running_thumbnail_priority(task_id, attempt_generation)?;
+                if let Some(token) = root_binding_guard.as_ref() {
+                    database.require_sync_root_binding_token(token)?;
+                }
+                let published = match writer {
+                    Some(writer) => {
+                        let fingerprint = source_fingerprint.clone();
+                        let publish = move |db: &mut Database| {
+                            db.publish_thumbnail_absent_for_task_attempt(
+                                file_id,
+                                GRID_320_PROFILE,
+                                &fingerprint,
+                                task_id,
+                                attempt_generation,
+                            )
+                        };
+                        if is_background_thumb {
+                            writer.write_background_blocking(publish)?
+                        } else {
+                            writer.write_blocking(publish)?
+                        }
+                    }
+                    None => database.publish_thumbnail_absent_for_task_attempt(
+                        file_id,
+                        GRID_320_PROFILE,
+                        &source_fingerprint,
+                        task_id,
+                        attempt_generation,
+                    )?,
+                };
+                if !published {
+                    return Err(anyhow::anyhow!(
+                        "{THUMBNAIL_SOURCE_CHANGED_ERROR}: {file_id}"
+                    ));
+                }
+                return Ok(());
+            }
+        }
+    } else if !matches!(media_kind, Some("image" | "video")) {
         return run_decoder_thumbnail_task(
             database,
             writer,
+            is_background_thumb,
             task_id,
             attempt_generation,
             &source,
             &source_path,
             before_publish,
         );
-    }
-    let generated = match media_kind {
-        Some("image") => generate_image_thumbnail_bytes_with_checkpoint(&source_path, || {
-            run_thumbnail_processing_checkpoint(database, writer, task_id, attempt_generation)
-        })?,
-        Some("video") => {
-            if !ffmpeg_available {
-                return Err(anyhow::anyhow!(FFMPEG_NOT_AVAILABLE_ERROR));
-            }
-            generate_video_thumbnail_bytes_with_checkpoint(&source_path, || {
+    } else {
+        match media_kind {
+            Some("image") => generate_image_thumbnail_bytes_with_checkpoint(&source_path, || {
                 run_thumbnail_processing_checkpoint(database, writer, task_id, attempt_generation)
-            })?
-        }
-        Some(other) => {
-            return Err(anyhow::anyhow!(
-                "thumbnail decode failed: unsupported media kind \"{other}\""
-            ));
-        }
-        None => {
-            return Err(anyhow::anyhow!(
-                "thumbnail decode failed: media kind not classified"
-            ));
+            })?,
+            Some("video") => {
+                if !ffmpeg_available {
+                    return Err(anyhow::anyhow!(FFMPEG_NOT_AVAILABLE_ERROR));
+                }
+                generate_video_thumbnail_bytes_with_checkpoint(&source_path, || {
+                    run_thumbnail_processing_checkpoint(
+                        database,
+                        writer,
+                        task_id,
+                        attempt_generation,
+                    )
+                })?
+            }
+            Some(other) => {
+                return Err(anyhow::anyhow!(
+                    "thumbnail decode failed: unsupported media kind \"{other}\""
+                ));
+            }
+            None => {
+                return Err(anyhow::anyhow!(
+                    "thumbnail decode failed: media kind not classified"
+                ));
+            }
         }
     };
     before_publish(database);
@@ -1566,7 +1827,9 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
     let now = unix_timestamp();
     // Captured from the decode this task already ran; persisted to media in the
     // publish transaction below so the layout engine gets real aspect ratios.
-    let source_dimensions = Some((generated.source_width, generated.source_height));
+    let source_dimensions = media_kind
+        .is_some()
+        .then_some((generated.source_width, generated.source_height));
     let source_duration_ms = generated.duration_ms;
     // Copy the scalar outputs before `generated.data` is moved into the blob so
     // the moved-into-writer closure and the inline path can both build the state
@@ -1612,7 +1875,7 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
                 blob.byte_size
             );
             let fingerprint = source_fingerprint.clone();
-            writer.write_blocking(move |db| {
+            let publish = move |db: &mut Database| {
                 db.publish_thumbnail_with_metadata(
                     state,
                     blob,
@@ -1623,7 +1886,12 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
                     attempt_generation,
                     None,
                 )
-            })?
+            };
+            if is_background_thumb {
+                writer.write_background_blocking(publish)?
+            } else {
+                writer.write_blocking(publish)?
+            }
         }
         None => {
             // No writer (in-memory tests): publish inline on the per-task
@@ -1651,6 +1919,7 @@ fn run_thumbnail_task_with_cache_and_before_publish_for_attempt(
 fn run_decoder_thumbnail_task(
     database: &mut Database,
     writer: Option<&DbWriter>,
+    is_background_thumb: bool,
     task_id: i64,
     attempt_generation: i64,
     source: &crate::db::ThumbnailSourceRecord,
@@ -1741,6 +2010,7 @@ fn run_decoder_thumbnail_task(
                 Ok(())
             };
             match writer {
+                Some(writer) if is_background_thumb => writer.write_background_blocking(publish)?,
                 Some(writer) => writer.write_blocking(publish)?,
                 None => publish(database)?,
             }
@@ -1808,6 +2078,7 @@ fn run_decoder_thumbnail_task(
             .unwrap_or(Ok(false))
     };
     let published = match writer {
+        Some(writer) if is_background_thumb => writer.write_background_blocking(publish)?,
         Some(writer) => writer.write_blocking(publish)?,
         None => publish(database)?,
     };
@@ -6148,5 +6419,132 @@ mod tests {
             database.get_task(task_id).expect("get task").is_none(),
             "root_purge task self-deletes on completion"
         );
+    }
+
+    #[test]
+    fn newer_pending_interactive_folder_scan_supersedes_running_interactive_scan() {
+        let temp_root = unique_temp_dir("supersede_interactive_root");
+        let dir_a = temp_root.join("folder_a");
+        let dir_b = temp_root.join("folder_b");
+        fs::create_dir_all(&dir_a).expect("create dir_a");
+        fs::create_dir_all(&dir_b).expect("create dir_b");
+        for i in 0..5 {
+            fs::write(dir_a.join(format!("a_{i}.jpg")), b"a").expect("write a file");
+        }
+        fs::write(dir_b.join("b_0.jpg"), b"b").expect("write b file");
+
+        let db_dir = unique_temp_dir("supersede_interactive_db");
+        fs::create_dir_all(&db_dir).expect("create db dir");
+        let db_path = db_dir.join("supersede-interactive.sqlite");
+        let mut database = Database::open(&db_path).expect("open db");
+        database.apply_migrations().expect("migrations");
+        let root_id = database
+            .add_root(NewRoot {
+                path: temp_root.to_string_lossy().to_string(),
+                display_name: "Supersede Root".into(),
+            })
+            .expect("add root");
+        let folder_a = database
+            .ensure_folder_chain_for_path(root_id, &temp_root, &dir_a)
+            .expect("seed folder_a");
+        let folder_b = database
+            .ensure_folder_chain_for_path(root_id, &temp_root, &dir_b)
+            .expect("seed folder_b");
+
+        let task_a = database
+            .create_interactive_folder_scan_task(folder_a)
+            .expect("create task_a");
+        let task_b_slot = Arc::new(Mutex::new(None::<i64>));
+        let task_b_slot_hook = Arc::clone(&task_b_slot);
+        let hook_db_path = db_path.clone();
+        let _hook = set_worker_task_hook_for_test(Arc::new(move |kind, hooked_id, _| {
+            if kind == "interactive_folder_scan" && hooked_id == task_a {
+                let side_db = Database::open(&hook_db_path).expect("open hook db");
+                let created = side_db
+                    .create_interactive_folder_scan_task(folder_b)
+                    .expect("enqueue newer interactive folder scan");
+                *task_b_slot_hook.lock().unwrap() = Some(created);
+            }
+        }));
+
+        run_task(&mut database, None, task_a, true);
+
+        let task_a_after = database
+            .get_task(task_a)
+            .expect("get task_a")
+            .expect("task_a exists");
+        assert_eq!(task_a_after.status, "cancelled");
+        assert_eq!(
+            task_a_after.error.as_deref(),
+            Some("superseded by newer interactive folder request")
+        );
+
+        let task_b = task_b_slot.lock().unwrap().expect("hook created task_b");
+        let task_b_before = database
+            .get_task(task_b)
+            .expect("get task_b")
+            .expect("task_b exists");
+        assert_eq!(task_b_before.status, "pending");
+
+        run_task(&mut database, None, task_b, true);
+        let task_b_after = database
+            .get_task(task_b)
+            .expect("get task_b after")
+            .expect("task_b exists");
+        assert_eq!(task_b_after.status, "succeeded");
+
+        drop(database);
+        fs::remove_dir_all(temp_root).expect("cleanup temp_root");
+        fs::remove_dir_all(db_dir).expect("cleanup db_dir");
+    }
+
+    #[tokio::test]
+    async fn try_spawn_non_thumbnail_task_defers_root_scan_when_interactive_folder_scan_pending() {
+        let temp_root = unique_temp_dir("defer_root_scan_root");
+        let child_dir = temp_root.join("child");
+        fs::create_dir_all(&child_dir).expect("create child dir");
+
+        let db_dir = unique_temp_dir("defer_root_scan_db");
+        fs::create_dir_all(&db_dir).expect("create db dir");
+        let db_path = db_dir.join("defer-root-scan.sqlite");
+        let database = Database::open(&db_path).expect("open db");
+        database.apply_migrations().expect("migrations");
+        let root_id = database
+            .add_root(NewRoot {
+                path: temp_root.to_string_lossy().to_string(),
+                display_name: "Defer Root".into(),
+            })
+            .expect("add root");
+        let folder_id = database
+            .ensure_folder_chain_for_path(root_id, &temp_root, &child_dir)
+            .expect("seed child folder");
+        let root_task_id = database
+            .create_root_scan_task(root_id)
+            .expect("create root_scan task");
+        let _interactive_task_id = database
+            .create_interactive_folder_scan_task(folder_id)
+            .expect("create interactive_folder_scan task");
+
+        let writer = DbWriter::spawn(database.reopen().expect("reopen").expect("file db"));
+        let permit = Arc::new(Semaphore::new(1));
+        let (completion_tx, _completion_rx) = mpsc::unbounded_channel();
+        let mut in_flight = HashSet::new();
+
+        let result = try_spawn_non_thumbnail_task(
+            &database,
+            &writer,
+            root_task_id,
+            true,
+            &permit,
+            &completion_tx,
+            &mut in_flight,
+        );
+        assert!(matches!(result, ThumbnailSpawnResult::Deferred));
+        assert!(in_flight.is_empty());
+
+        writer.shutdown().await.expect("shutdown writer");
+        drop(database);
+        fs::remove_dir_all(temp_root).expect("cleanup temp_root");
+        fs::remove_dir_all(db_dir).expect("cleanup db_dir");
     }
 }

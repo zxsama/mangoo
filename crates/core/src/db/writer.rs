@@ -1,7 +1,8 @@
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -23,9 +24,25 @@ pub enum WriteDurability {
     Authoritative,
 }
 
+/// Priority lane for writer actor jobs. Interactive user mutations and
+/// foreground viewport work always jump ahead of background scans, bulk
+/// thumbnail publishes, and periodic maintenance, with anti-starvation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WritePriority {
+    Interactive,
+    Background,
+}
+
+const MAX_CONSECUTIVE_INTERACTIVE_JOBS: usize = 8;
+const WRITER_PASSIVE_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
+const WRITER_MID_BATCH_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
+const WRITER_MID_BATCH_CHECKPOINT_WRITES: usize = 32;
+const WRITER_IDLE_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
+
 struct QueuedJob {
     job: WriteJob,
     durability: WriteDurability,
+    priority: WritePriority,
     notify_authoritative_commit: bool,
     reply: oneshot::Sender<BoxedResult>,
 }
@@ -74,7 +91,8 @@ impl Drop for DbWriterInner {
 }
 
 pub(super) struct NotificationFlushSignal {
-    generation: Mutex<u64>,
+    task_generation: AtomicU64,
+    dirty_generation: Mutex<u64>,
     changed: Condvar,
     task_reads: Mutex<TaskReads>,
 }
@@ -93,7 +111,8 @@ pub(super) struct CheckpointTasks {
 impl NotificationFlushSignal {
     pub(super) fn new() -> Self {
         Self {
-            generation: Mutex::new(0),
+            task_generation: AtomicU64::new(0),
+            dirty_generation: Mutex::new(0),
             changed: Condvar::new(),
             task_reads: Mutex::default(),
         }
@@ -115,7 +134,7 @@ impl NotificationFlushSignal {
             return None;
         }
         let snapshot = Arc::new(CheckpointTasks {
-            generation: self.generation(),
+            generation: self.task_generation(),
             items: database.list_tasks().ok()?,
         });
         self.task_reads
@@ -132,28 +151,41 @@ impl NotificationFlushSignal {
             reads.checkpoint.upgrade()?
         };
         // Reopened task connections share this post-commit signal.
-        (snapshot.generation == self.generation()).then(|| snapshot.items.clone())
+        (snapshot.generation == self.task_generation()).then(|| snapshot.items.clone())
     }
 
-    pub(super) fn notify(&self) {
+    pub(super) fn bump_task_generation(&self) {
+        self.task_generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn notify_dirty(&self) {
+        self.bump_task_generation();
         let mut generation = self
-            .generation
+            .dirty_generation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *generation = generation.wrapping_add(1);
         self.changed.notify_one();
     }
 
-    fn generation(&self) -> u64 {
+    pub(super) fn notify(&self) {
+        self.notify_dirty();
+    }
+
+    fn task_generation(&self) -> u64 {
+        self.task_generation.load(Ordering::Acquire)
+    }
+
+    fn dirty_generation(&self) -> u64 {
         *self
-            .generation
+            .dirty_generation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn wait_for_change(&self, observed: u64, timeout: Option<Duration>) -> bool {
+    fn wait_for_dirty_change(&self, observed: u64, timeout: Option<Duration>) -> bool {
         let generation = self
-            .generation
+            .dirty_generation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if *generation != observed {
@@ -390,6 +422,88 @@ impl DbWriter {
         downcast(boxed)
     }
 
+    /// Submit a background write job (scans, bulk thumbnail enqueue/publish,
+    /// FTS backfill, maintenance) that yields to queued interactive writes.
+    pub async fn write_background<T, F>(&self, op: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Database) -> anyhow::Result<T> + Send + 'static,
+    {
+        let (reply, reply_rx) = oneshot::channel();
+        self.enqueue_with_priority(
+            op,
+            WriteDurability::Derived,
+            WritePriority::Background,
+            false,
+            reply,
+        )?;
+        let boxed = reply_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("database writer dropped the job"))??;
+        downcast(boxed)
+    }
+
+    /// Submit a background authoritative write job (e.g., sync-bound scan/watch).
+    #[allow(dead_code)]
+    pub async fn write_background_authoritative<T, F>(&self, op: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Database) -> anyhow::Result<T> + Send + 'static,
+    {
+        let (reply, reply_rx) = oneshot::channel();
+        self.enqueue_with_priority(
+            op,
+            WriteDurability::Authoritative,
+            WritePriority::Background,
+            self.notify_authoritative_commit,
+            reply,
+        )?;
+        let boxed = reply_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("database writer dropped the job"))??;
+        downcast(boxed)
+    }
+
+    /// Blocking background write for non-async callers (scanner, watcher,
+    /// thumbnail workers, notification flush scheduler).
+    pub fn write_background_blocking<T, F>(&self, op: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Database) -> anyhow::Result<T> + Send + 'static,
+    {
+        let (reply, reply_rx) = oneshot::channel();
+        self.enqueue_with_priority(
+            op,
+            WriteDurability::Derived,
+            WritePriority::Background,
+            false,
+            reply,
+        )?;
+        let boxed = reply_rx
+            .blocking_recv()
+            .map_err(|_| anyhow::anyhow!("database writer dropped the job"))??;
+        downcast(boxed)
+    }
+
+    pub fn write_background_authoritative_blocking<T, F>(&self, op: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Database) -> anyhow::Result<T> + Send + 'static,
+    {
+        let (reply, reply_rx) = oneshot::channel();
+        self.enqueue_with_priority(
+            op,
+            WriteDurability::Authoritative,
+            WritePriority::Background,
+            self.notify_authoritative_commit,
+            reply,
+        )?;
+        let boxed = reply_rx
+            .blocking_recv()
+            .map_err(|_| anyhow::anyhow!("database writer dropped the job"))??;
+        downcast(boxed)
+    }
+
     // Consecutive blocking requests leave the queue empty between events. Group
     // their checkpoints without merging transactions or changing durability.
     pub(crate) fn group_checkpoints(&self) -> CheckpointBatch {
@@ -401,6 +515,27 @@ impl DbWriter {
         &self,
         op: F,
         durability: WriteDurability,
+        notify_authoritative_commit: bool,
+        reply: oneshot::Sender<BoxedResult>,
+    ) -> anyhow::Result<()>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Database) -> anyhow::Result<T> + Send + 'static,
+    {
+        self.enqueue_with_priority(
+            op,
+            durability,
+            WritePriority::Interactive,
+            notify_authoritative_commit,
+            reply,
+        )
+    }
+
+    fn enqueue_with_priority<T, F>(
+        &self,
+        op: F,
+        durability: WriteDurability,
+        priority: WritePriority,
         notify_authoritative_commit: bool,
         reply: oneshot::Sender<BoxedResult>,
     ) -> anyhow::Result<()>
@@ -423,6 +558,7 @@ impl DbWriter {
             .send(WriterMessage::Job(QueuedJob {
                 job,
                 durability,
+                priority,
                 notify_authoritative_commit,
                 reply,
             }))
@@ -437,6 +573,54 @@ fn downcast<T: 'static>(boxed: Box<dyn Any + Send>) -> anyhow::Result<T> {
         .map_err(|_| anyhow::anyhow!("database writer returned an unexpected type"))
 }
 
+fn enqueue_incoming_message(
+    message: WriterMessage,
+    interactive_queue: &mut VecDeque<QueuedJob>,
+    background_queue: &mut VecDeque<QueuedJob>,
+    checkpoint_batches: &mut usize,
+    exited_checkpoint_batch: &mut bool,
+    shutdown_reply: &mut Option<oneshot::Sender<()>>,
+) {
+    match message {
+        WriterMessage::Job(job) => match job.priority {
+            WritePriority::Interactive => interactive_queue.push_back(job),
+            WritePriority::Background => background_queue.push_back(job),
+        },
+        WriterMessage::BeginCheckpointBatch => {
+            *checkpoint_batches = checkpoint_batches.saturating_add(1);
+        }
+        WriterMessage::EndCheckpointBatch => {
+            *checkpoint_batches = checkpoint_batches.saturating_sub(1);
+            if *checkpoint_batches == 0 {
+                *exited_checkpoint_batch = true;
+            }
+        }
+        WriterMessage::Shutdown(reply) => {
+            *shutdown_reply = Some(reply);
+        }
+    }
+}
+
+fn pop_next_job(
+    interactive_queue: &mut VecDeque<QueuedJob>,
+    background_queue: &mut VecDeque<QueuedJob>,
+    consecutive_interactive: &mut usize,
+) -> Option<QueuedJob> {
+    let pick_background = !background_queue.is_empty()
+        && (interactive_queue.is_empty()
+            || *consecutive_interactive >= MAX_CONSECUTIVE_INTERACTIVE_JOBS);
+    if pick_background {
+        *consecutive_interactive = 0;
+        background_queue.pop_front()
+    } else if let Some(job) = interactive_queue.pop_front() {
+        *consecutive_interactive = consecutive_interactive.saturating_add(1);
+        Some(job)
+    } else {
+        *consecutive_interactive = 0;
+        None
+    }
+}
+
 fn run_writer_actor(
     mut database: Database,
     mut receiver: mpsc::UnboundedReceiver<WriterMessage>,
@@ -445,35 +629,121 @@ fn run_writer_actor(
     crate::debug_log!("writer actor started");
     let mut current_durability = WriteDurability::Derived;
     let mut checkpoint_batches = 0usize;
+    let mut interactive_queue: VecDeque<QueuedJob> = VecDeque::new();
+    let mut background_queue: VecDeque<QueuedJob> = VecDeque::new();
+    let mut consecutive_interactive = 0usize;
+    let mut writes_since_checkpoint = 0usize;
+    let mut background_writes_since_checkpoint = 0usize;
+    let mut last_checkpoint_at = Instant::now();
+
     while let Some(first) = receiver.blocking_recv() {
         let mut shutdown_reply = None;
-        for next in std::iter::once(first).chain(std::iter::from_fn(|| receiver.try_recv().ok())) {
-            match next {
-                WriterMessage::Job(job) => run_one(
-                    &mut database,
-                    job,
-                    &mut current_durability,
-                    authoritative_commit_hook.as_ref(),
+        let mut exited_checkpoint_batch = false;
+        enqueue_incoming_message(
+            first,
+            &mut interactive_queue,
+            &mut background_queue,
+            &mut checkpoint_batches,
+            &mut exited_checkpoint_batch,
+            &mut shutdown_reply,
+        );
+        while shutdown_reply.is_none() {
+            match receiver.try_recv() {
+                Ok(message) => enqueue_incoming_message(
+                    message,
+                    &mut interactive_queue,
+                    &mut background_queue,
+                    &mut checkpoint_batches,
+                    &mut exited_checkpoint_batch,
+                    &mut shutdown_reply,
                 ),
-                WriterMessage::BeginCheckpointBatch => checkpoint_batches += 1,
-                WriterMessage::EndCheckpointBatch => checkpoint_batches -= 1,
-                WriterMessage::Shutdown(reply) => {
-                    shutdown_reply = Some(reply);
-                    break;
+                Err(_) => break,
+            }
+        }
+
+        while let Some(job) = pop_next_job(
+            &mut interactive_queue,
+            &mut background_queue,
+            &mut consecutive_interactive,
+        ) {
+            let priority = job.priority;
+            let changes_before = database.total_changes();
+            run_one(
+                &mut database,
+                job,
+                &mut current_durability,
+                authoritative_commit_hook.as_ref(),
+            );
+            if database.total_changes() != changes_before {
+                writes_since_checkpoint = writes_since_checkpoint.saturating_add(1);
+                if priority == WritePriority::Background {
+                    background_writes_since_checkpoint =
+                        background_writes_since_checkpoint.saturating_add(1);
+                }
+            }
+            while shutdown_reply.is_none() {
+                match receiver.try_recv() {
+                    Ok(message) => enqueue_incoming_message(
+                        message,
+                        &mut interactive_queue,
+                        &mut background_queue,
+                        &mut checkpoint_batches,
+                        &mut exited_checkpoint_batch,
+                        &mut shutdown_reply,
+                    ),
+                    Err(_) => break,
+                }
+            }
+            if shutdown_reply.is_none()
+                && checkpoint_batches == 0
+                && background_writes_since_checkpoint >= WRITER_MID_BATCH_CHECKPOINT_WRITES
+                && database.wal_size_bytes() >= WRITER_MID_BATCH_CHECKPOINT_BYTES
+            {
+                if let Err(error) = database.run_wal_checkpoint_pass(false) {
+                    tracing::warn!(%error, "writer actor mid-batch checkpoint pass failed");
+                } else {
+                    writes_since_checkpoint = 0;
+                    background_writes_since_checkpoint = 0;
+                    last_checkpoint_at = Instant::now();
                 }
             }
         }
-        let checkpoint_start = std::time::Instant::now();
-        let defer = checkpoint_batches > 0 && shutdown_reply.is_none();
-        if let Err(error) = database.run_wal_checkpoint_pass(defer) {
-            tracing::warn!(%error, "writer actor checkpoint pass failed");
+
+        let wal_bytes = database.wal_size_bytes();
+        let should_checkpoint = if shutdown_reply.is_some() {
+            true
+        } else if checkpoint_batches > 0 {
+            writes_since_checkpoint > 0 && wal_bytes >= crate::db::BULK_CHECKPOINT_BYTES
+        } else if writes_since_checkpoint == 0 && !exited_checkpoint_batch {
+            // On Windows the WAL file stays at its high-water mark until
+            // truncated; avoid re-running PASSIVE checkpoints after no-op
+            // writer turns when no new frames were appended.
+            wal_bytes >= crate::db::WAL_TRUNCATE_THRESHOLD_BYTES
+                && last_checkpoint_at.elapsed() >= WRITER_IDLE_CHECKPOINT_INTERVAL
+        } else {
+            exited_checkpoint_batch
+                || (writes_since_checkpoint >= 16 && wal_bytes >= WRITER_PASSIVE_CHECKPOINT_BYTES)
+                || (writes_since_checkpoint > 0
+                    && wal_bytes > 0
+                    && last_checkpoint_at.elapsed() >= WRITER_IDLE_CHECKPOINT_INTERVAL)
+        };
+        if should_checkpoint {
+            let checkpoint_start = Instant::now();
+            let defer = checkpoint_batches > 0 && shutdown_reply.is_none();
+            if let Err(error) = database.run_wal_checkpoint_pass(defer) {
+                tracing::warn!(%error, "writer actor checkpoint pass failed");
+            } else {
+                writes_since_checkpoint = 0;
+                background_writes_since_checkpoint = 0;
+                last_checkpoint_at = Instant::now();
+            }
+            let elapsed = checkpoint_start.elapsed();
+            crate::debug_log!(
+                "writer checkpoint pass done in {}ms, wal now {} bytes",
+                elapsed.as_millis(),
+                database.wal_size_bytes()
+            );
         }
-        let elapsed = checkpoint_start.elapsed();
-        crate::debug_log!(
-            "writer checkpoint pass done in {}ms, wal now {} bytes",
-            elapsed.as_millis(),
-            database.wal_size_bytes()
-        );
         if let Some(reply) = shutdown_reply {
             if let Err(error) = database.run_shutdown_maintenance() {
                 tracing::warn!(%error, "writer shutdown database maintenance failed");
@@ -493,7 +763,7 @@ fn run_notification_flush_scheduler(
     signal: Arc<NotificationFlushSignal>,
 ) {
     loop {
-        let observed = signal.generation();
+        let observed = signal.dirty_generation();
         let Some(inner) = writer.upgrade() else {
             break;
         };
@@ -505,27 +775,27 @@ fn run_notification_flush_scheduler(
             notify_authoritative_commit: false,
             write_admission: None,
         };
-        let next_due =
-            handle.write_blocking(|database| database.next_dirty_notification_flush_at());
+        let next_due = handle
+            .write_background_blocking(|database| database.next_dirty_notification_flush_at());
         drop(handle);
         let next_due = match next_due {
             Ok(next_due) => next_due,
             Err(error) => {
                 tracing::warn!(%error, "notification trailing-flush scheduling query failed");
-                if !signal.wait_for_change(observed, None) {
+                if !signal.wait_for_dirty_change(observed, None) {
                     continue;
                 }
                 continue;
             }
         };
         let Some(next_due) = next_due else {
-            signal.wait_for_change(observed, None);
+            signal.wait_for_dirty_change(observed, None);
             continue;
         };
         let now = crate::db::unix_timestamp_millis();
         if next_due > now {
             let timeout = Duration::from_millis((next_due - now) as u64);
-            if signal.wait_for_change(observed, Some(timeout)) {
+            if signal.wait_for_dirty_change(observed, Some(timeout)) {
                 continue;
             }
         }
@@ -541,17 +811,18 @@ fn run_notification_flush_scheduler(
             write_admission: None,
         };
         let flush_at = crate::db::unix_timestamp_millis();
-        let flush_result =
-            handle.write_blocking(move |database| database.flush_due_notification_heads(flush_at));
+        let flush_result = handle.write_background_blocking(move |database| {
+            database.flush_due_notification_heads(flush_at)
+        });
         drop(handle);
         if let Err(error) = flush_result {
             tracing::warn!(%error, "notification trailing flush failed");
-            let failed_generation = signal.generation();
+            let failed_generation = signal.dirty_generation();
             let Some(liveness) = writer.upgrade() else {
                 break;
             };
             drop(liveness);
-            signal.wait_for_change(failed_generation, None);
+            signal.wait_for_dirty_change(failed_generation, None);
         }
     }
 }
@@ -674,6 +945,82 @@ mod tests {
             .unwrap();
         assert_eq!(count, 3);
         writer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interactive_writes_jump_ahead_of_background_with_anti_starvation() {
+        let database = Database::open_in_memory().expect("open in-memory db");
+        database.apply_migrations().expect("apply migrations");
+        let writer = DbWriter::spawn(database);
+        // Drain the startup notification-flush-scheduler probe so background_queue
+        // only contains this test's jobs once the blocker takes the actor.
+        writer.write_background(|_| Ok(())).await.unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let blocker_writer = writer.clone();
+        let blocker = tokio::spawn(async move {
+            blocker_writer
+                .write_background(move |_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        entered_rx.await.unwrap();
+
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let w = writer.clone();
+            let order = Arc::clone(&order);
+            handles.push(tokio::spawn(async move {
+                w.write_background(move |_| {
+                    order.lock().unwrap().push(format!("bg-{idx}"));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        // Queue 10 interactive jobs behind the 2 background jobs while the actor is blocked.
+        for idx in 0..10 {
+            let w = writer.clone();
+            let order = Arc::clone(&order);
+            handles.push(tokio::spawn(async move {
+                w.write(move |_| {
+                    order.lock().unwrap().push(format!("fg-{idx}"));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        // Let all tasks enqueue on the actor channel before releasing the blocker.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        release_tx.send(()).unwrap();
+
+        blocker.await.unwrap();
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        writer.shutdown().await.unwrap();
+
+        let recorded = order.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 12);
+        // The first 8 slots after the blocker must all be interactive jobs.
+        assert!(
+            recorded[..8].iter().all(|label| label.starts_with("fg-")),
+            "expected first 8 jobs to be interactive, got {recorded:?}"
+        );
+        // Anti-starvation must schedule a background job at slot 8 (9th job).
+        assert!(
+            recorded[8].starts_with("bg-"),
+            "expected anti-starvation background job at index 8, got {recorded:?}"
+        );
     }
 
     #[tokio::test]

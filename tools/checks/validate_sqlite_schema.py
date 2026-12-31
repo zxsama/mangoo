@@ -92,6 +92,10 @@ MIGRATIONS = [
     ROOT / "crates" / "core" / "migrations" / "0056_metadata_links_indexes_and_search.sql",
     ROOT / "crates" / "core" / "migrations" / "0057_folder_metadata.sql",
     ROOT / "crates" / "core" / "migrations" / "0058_folder_manual_sort.sql",
+    ROOT / "crates" / "core" / "migrations" / "0059_retry_oversized_thumbnail_failures.sql",
+    ROOT / "crates" / "core" / "migrations" / "0060_root_excluded_directories.sql",
+    ROOT / "crates" / "core" / "migrations" / "0061_scan_stats_and_notification_indexes.sql",
+    ROOT / "crates" / "core" / "migrations" / "0062_large_library_scale_indexes.sql",
 ]
 
 TASK_PROGRESS_COLUMNS = {
@@ -114,6 +118,7 @@ REQUIRED_TABLES = {
     "notebook_search_parts",
     "plugin_record_revisions",
     "directory_sort_rules",
+    "root_excluded_directories",
     "roots",
     "folders",
     "files",
@@ -196,6 +201,7 @@ REQUIRED_HOST_SYNC_ROOT_TABLES = {
 
 REQUIRED_INDEXES = {
     "idx_folder_file_counts_folder",
+    "idx_root_excluded_directories_root",
     "idx_notebook_search_parts_record",
     "idx_plugin_records_owner_collection",
     "idx_plugin_records_owner_revision",
@@ -246,6 +252,13 @@ REQUIRED_INDEXES = {
     "idx_preview_blobs_updated_at",
     "idx_roots_pending_delete",
     "idx_notification_heads_status_updated",
+    "idx_notification_operation_heads_dirty",
+    "idx_files_root_active_scan_seen",
+    "idx_folders_root_active_scan_seen",
+    "idx_tasks_file_id",
+    "idx_tasks_folder_id",
+    "idx_folders_root_active_parent",
+    "idx_files_global_active_mtime_id",
     "idx_file_operations_group",
     "idx_file_operations_pending",
     "ux_roots_root_uuid",
@@ -1949,6 +1962,39 @@ def verify_folder_file_counts() -> None:
             check_kinds()
         conn.rollback()
         check_kinds()
+
+        for step in MIGRATIONS[
+            next(i for i, p in enumerate(MIGRATIONS) if p.name == "0049_folder_kind_counts.sql") + 1 :
+        ]:
+            apply_migration(conn, step)
+            if step.name == "0061_scan_stats_and_notification_indexes.sql":
+                break
+
+        def check_sizes() -> None:
+            actual = conn.execute(
+                """SELECT root_id,folder_id,file_count,media_count,image_count,video_count,total_size_bytes
+                   FROM folder_file_counts WHERE file_count>0 ORDER BY root_id,folder_id"""
+            ).fetchall()
+            expected = conn.execute(
+                """SELECT root_id,folder_id,COUNT(*),SUM(browse_visible),SUM(browse_kind=1),SUM(browse_kind=2),COALESCE(SUM(size),0)
+                   FROM files WHERE status='active' GROUP BY root_id,folder_id ORDER BY root_id,folder_id"""
+            ).fetchall()
+            if actual != expected:
+                fail(f"folder size totals diverged: {actual} vs {expected}")
+
+        check_sizes()
+        for sql in [
+            "UPDATE files SET size=42 WHERE id=1",
+            "UPDATE files SET folder_id=2, size=100 WHERE id=1",
+            "UPDATE files SET status='active', size=25 WHERE id=3",
+            "UPDATE files SET status='missing' WHERE id=2",
+            "INSERT INTO files(root_id,folder_id,name,ext,size,mtime) VALUES (1,2,'added.jpg','jpg',19,10)",
+            "DELETE FROM files WHERE id=1",
+        ]:
+            conn.execute(sql)
+            check_sizes()
+        conn.rollback()
+        check_sizes()
     finally:
         conn.close()
 
@@ -2473,6 +2519,12 @@ def main() -> None:
                 fail("migration version 57 was not recorded")
             if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=58").fetchone():
                 fail("migration version 58 was not recorded")
+            if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=59").fetchone():
+                fail("migration version 59 was not recorded")
+            if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=61").fetchone():
+                fail("migration version 61 was not recorded")
+            if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=62").fetchone():
+                fail("migration version 62 was not recorded")
             metadata_columns = {row[1]: row for row in conn.execute("PRAGMA table_info(user_metadata)")}
             if "links_json" not in metadata_columns or metadata_columns["links_json"][2] != "TEXT":
                 fail("user_metadata.links_json must be nullable TEXT")

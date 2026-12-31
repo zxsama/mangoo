@@ -71,6 +71,10 @@ impl DirectoryReader {
         Ok(())
     }
 
+    pub fn discard_next(&mut self) {
+        let _ = self.pending.pop_front();
+    }
+
     pub fn visit(
         &mut self,
         root: &Path,
@@ -105,27 +109,37 @@ impl Drop for DirectoryReader {
 }
 
 fn read_chunks(
-    root: &Path,
+    _root: &Path,
     dir: &Path,
     policy: &crate::sync::file_policy::StoragePathPolicy,
     reply: &Reply,
     stopped: &AtomicBool,
 ) -> anyhow::Result<()> {
-    crate::sync::file_policy::require_no_links(root, dir)?;
+    if policy.matches_known_storage_path(dir) {
+        return Ok(());
+    }
     let mut entries = Vec::with_capacity(CHUNK_SIZE);
-    let mut parent_excluded = None;
+    let mut marked_storage_directory = false;
     visit_directory(dir, true, |path, kind| {
         anyhow::ensure!(!stopped.load(Ordering::Relaxed), "scan stopped");
-        if matches!(kind, DirectoryEntry::Folder(_)) {
-            // Siblings share the parent chain of this open directory. The child
-            // itself still needs a fresh storage snapshot, link and marker check.
-            let excluded = match parent_excluded {
-                Some(value) => value,
-                None => *parent_excluded.insert(policy.excludes(root, dir)?),
-            };
-            if excluded || policy.excludes(path, path)? {
-                return Ok(());
-            }
+        if marked_storage_directory {
+            return Ok(());
+        }
+        if matches!(kind, DirectoryEntry::File(_))
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case(crate::library_path::MARKER_FILE_NAME)
+                })
+            && policy.is_marked_storage_directory(dir)?
+        {
+            marked_storage_directory = true;
+            entries.clear();
+            return Ok(());
+        }
+        if matches!(kind, DirectoryEntry::Folder(_, _)) && policy.matches_known_storage_path(path) {
+            return Ok(());
         }
         entries.push((path.to_owned(), kind));
         if entries.len() == CHUNK_SIZE {
@@ -136,7 +150,7 @@ fn read_chunks(
         }
         Ok(())
     })?;
-    if !entries.is_empty() {
+    if !marked_storage_directory && !entries.is_empty() {
         reply
             .send(Ok(entries))
             .map_err(|_| anyhow::anyhow!("scan stopped"))?;

@@ -38,7 +38,7 @@ pub(crate) const NOTIFICATION_OUTBOX_READ_CONCURRENCY: usize = 4;
 /// Concurrent preview decodes. Deliberately small: each one can hold a
 /// full-resolution decoded image, and they share Tokio's blocking pool with
 /// every `run_read_database` call.
-pub(crate) const PREVIEW_DECODE_CONCURRENCY: usize = 3;
+pub(crate) const PREVIEW_DECODE_CONCURRENCY: usize = 4;
 
 #[cfg(test)]
 pub(crate) struct NotificationOutboxTestProbe {
@@ -352,6 +352,12 @@ impl AppState {
         Ok(Arc::clone(&self.resources()?.preview_decode_gate))
     }
 
+    pub(crate) fn preview_in_flight(
+        &self,
+    ) -> anyhow::Result<crate::library_manager::PreviewInFlightMap> {
+        Ok(Arc::clone(&self.resources()?.preview_in_flight))
+    }
+
     pub fn fsops_database(&self) -> anyhow::Result<Option<Arc<std::sync::Mutex<Database>>>> {
         Ok(self.resources()?.fsops_database.clone())
     }
@@ -401,7 +407,7 @@ impl AppState {
         let Some(path) = &resources.read_database_path else {
             return Ok(None);
         };
-        let mut database = Database::open(path)?;
+        let mut database = Database::open_read_only(path)?;
         database.browse = resources.browse.clone();
         if let Some(manager) = &self.library_manager {
             database
@@ -607,7 +613,7 @@ fn start_runtime_background_tasks(state: &AppState) {
                 break;
             }
             let delay = match writer
-                .write(|database| database.backfill_file_fts_batch(128))
+                .write_background(|database| database.backfill_file_fts_batch(128))
                 .await
             {
                 Ok(true) => break,
@@ -1205,7 +1211,12 @@ async fn run_root_reachability_probe(
     loop {
         if let Ok(reach) = probe_state.root_reachability() {
             match enabled_root_paths(probe_state.clone()).await {
-                Ok(roots) => refresh_root_reachability(&reach, &roots),
+                Ok(roots) => {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        refresh_root_reachability(&reach, &roots);
+                    })
+                    .await;
+                }
                 Err(error) => {
                     tracing::warn!(%error, "root reachability probe: failed to list roots");
                 }
@@ -1288,7 +1299,7 @@ async fn sweep_transient_retries(state: &AppState) -> anyhow::Result<usize> {
         let reach = state.root_reachability()?;
         return state
             .writer()?
-            .write(move |database| run_transient_retry_sweep(database, &reach))
+            .write_background(move |database| run_transient_retry_sweep(database, &reach))
             .await;
     }
 
@@ -1321,7 +1332,7 @@ async fn sweep_transient_retries(state: &AppState) -> anyhow::Result<usize> {
         }
         enqueued_count += state
             .writer()?
-            .write(move |database| enqueue_transient_retry_for_root(database, root_id))
+            .write_background(move |database| enqueue_transient_retry_for_root(database, root_id))
             .await?;
     }
     Ok(enqueued_count)
@@ -1411,6 +1422,7 @@ async fn enabled_root_paths(state: AppState) -> anyhow::Result<Vec<(i64, String)
 fn cors_layer(origin: HeaderValue) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(origin)
+        .max_age(std::time::Duration::from_secs(600))
         .allow_methods([
             Method::GET,
             Method::POST,

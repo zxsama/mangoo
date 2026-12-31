@@ -173,6 +173,9 @@ pub const PHASE1_API_PATHS: &[&str] = &[
     "/api/roots",
     "/api/roots/{rootId}/appearance",
     "/api/roots/{rootId}/sort",
+    "/api/roots/{rootId}/exclusions",
+    "/api/roots/{rootId}/exclusions/candidates",
+    "/api/roots/{rootId}/exclusions/{exclusionId}",
     "/api/folders/{folderId}/sort",
     "/api/roots/{rootId}",
     "/api/folders/{folderId}/appearance",
@@ -667,6 +670,12 @@ struct SearchMediaQuery {
     file_group: Vec<crate::db::FileGroup>,
     #[serde(default)]
     extension: Vec<String>,
+    #[serde(default, rename = "excludeExtension")]
+    exclude_extension: Vec<String>,
+    #[serde(default, rename = "excludeFile")]
+    exclude_file: Vec<String>,
+    #[serde(default, rename = "excludeFolder")]
+    exclude_folder: Vec<String>,
     #[serde(rename = "minBytes")]
     min_bytes: Option<i64>,
     #[serde(rename = "maxBytes")]
@@ -1087,6 +1096,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/roots/:root_id", axum::routing::delete(remove_root))
         .route("/api/roots/:root_id/appearance", axum::routing::patch(update_root_appearance))
         .route("/api/roots/:root_id/sort", get(get_root_sort).patch(update_root_sort).delete(reset_root_sort))
+        .route(
+            "/api/roots/:root_id/exclusions",
+            get(list_root_exclusions).post(add_root_exclusion),
+        )
+        .route(
+            "/api/roots/:root_id/exclusions/candidates",
+            get(list_root_exclusion_candidates),
+        )
+        .route(
+            "/api/roots/:root_id/exclusions/:exclusion_id",
+            axum::routing::delete(remove_root_exclusion),
+        )
         .route("/api/folders/:folder_id/sort", get(get_folder_sort).patch(update_folder_sort).delete(reset_folder_sort))
         .route(
             "/api/folders/:folder_id/appearance",
@@ -7210,14 +7231,23 @@ where
     }
 }
 
-/// Historical alias kept so route bodies read the same; identical to
-/// `run_shared_database` now that all writes flow through the single writer.
-async fn run_dedicated_or_shared_database<T, F>(state: AppState, operation: F) -> ApiResult<T>
+/// Run a low-priority background write (bulk thumbnail enqueue, periodic
+/// maintenance) so interactive user writes and viewport priority updates can
+/// jump ahead in the single writer actor.
+async fn run_background_database<T, F>(state: AppState, operation: F) -> ApiResult<T>
 where
     T: Send + 'static,
     F: FnOnce(&Database) -> ApiResult<T> + Send + 'static,
 {
-    run_shared_database(state, operation).await
+    let inner = state
+        .writer()
+        .expect("active library writer")
+        .write_background(move |database: &mut Database| Ok(operation(database)))
+        .await;
+    match inner {
+        Ok(api_result) => api_result,
+        Err(error) => Err(CoreError::from(error)),
+    }
 }
 
 async fn get_health() -> Json<HealthResponse> {
@@ -7527,37 +7557,43 @@ async fn add_root(
     State(state): State<AppState>,
     Json(payload): Json<AddRootRequest>,
 ) -> ApiResult<(StatusCode, Json<AcceptedResponse>)> {
-    let canonical_path = if let Some(manager) = state.library_manager.as_ref() {
-        if let Some(uuid) = manager.active_snapshot().library_uuid {
-            if manager
-                .registry()
-                .library(&uuid)?
-                .is_some_and(|library| !library.kind.is_media())
-            {
-                return Err(CoreError::bad_request(
-                    "invalid-notebook-content-roots".into(),
-                ));
+    let library_manager = state.library_manager.clone();
+    let requested_path = payload.path;
+    let canonical_path = tokio::task::spawn_blocking(move || -> ApiResult<std::path::PathBuf> {
+        let canonical_path = if let Some(manager) = library_manager.as_ref() {
+            if let Some(uuid) = manager.active_snapshot().library_uuid {
+                if manager
+                    .registry()
+                    .library(&uuid)?
+                    .is_some_and(|library| !library.kind.is_media())
+                {
+                    return Err(CoreError::bad_request(
+                        "invalid-notebook-content-roots".into(),
+                    ));
+                }
             }
+            manager
+                .admit_content_path(FilePath::new(&requested_path), false)
+                .map_err(map_library_error)?
+        } else {
+            crate::library_path::inspect_directory_path(FilePath::new(&requested_path), false)
+                .map_err(|reason| {
+                    CoreError::bad_request(format!(
+                        "root path does not exist or cannot be opened: {}",
+                        reason.as_str()
+                    ))
+                })?
+        };
+        if !canonical_path.is_dir() {
+            return Err(CoreError::bad_request(format!(
+                "root path is not a directory: {}",
+                canonical_path.display()
+            )));
         }
-        manager
-            .admit_content_path(FilePath::new(&payload.path), false)
-            .map_err(map_library_error)?
-    } else {
-        crate::library_path::inspect_directory_path(FilePath::new(&payload.path), false).map_err(
-            |reason| {
-                CoreError::bad_request(format!(
-                    "root path does not exist or cannot be opened: {}",
-                    reason.as_str()
-                ))
-            },
-        )?
-    };
-    if !canonical_path.is_dir() {
-        return Err(CoreError::bad_request(format!(
-            "root path is not a directory: {}",
-            canonical_path.display()
-        )));
-    }
+        Ok(canonical_path)
+    })
+    .await
+    .map_err(|error| CoreError::internal(format!("root path inspection task failed: {error}")))??;
     let canonical_path = canonical_path.to_string_lossy().into_owned();
     let display_name = payload
         .display_name
@@ -7573,11 +7609,14 @@ async fn add_root(
                 )));
             }
             let root_id = database.add_root(NewRoot {
-                path: canonical_path,
+                path: canonical_path.clone(),
                 display_name,
             })?;
-            let task_id =
-                database.create_root_scan_task_with_origin(root_id, NotificationOrigin::User)?;
+            database.ensure_root_folder_sentinel(root_id, FilePath::new(&canonical_path))?;
+            let task_id = database.create_or_reuse_pending_root_scan_task_with_origin(
+                root_id,
+                NotificationOrigin::User,
+            )?;
             let attempt_generation = database.current_task_attempt_generation(task_id)?;
             Ok((root_id, task_id, attempt_generation))
         })
@@ -7730,6 +7769,145 @@ async fn reset_root_sort(
     write_directory_sort(state, DirectoryTarget::Root(id), None).await
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddRootExclusionRequestBody {
+    path: Option<String>,
+    folder_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RootExclusionCandidatesQuery {
+    parent: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RootExclusionListResponseBody {
+    items: Vec<crate::db::RootExcludedDirectoryRecord>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RootExclusionCandidateListResponseBody {
+    items: Vec<crate::db::RootExclusionCandidateRecord>,
+}
+
+fn map_root_exclusion_error(error: crate::db::RootExclusionError) -> CoreError {
+    match error {
+        crate::db::RootExclusionError::RootNotFound => {
+            CoreError::not_found("root not found".into())
+        }
+        crate::db::RootExclusionError::FolderNotFound => {
+            CoreError::not_found("folder not found".into())
+        }
+        crate::db::RootExclusionError::InvalidPath(message) => CoreError::bad_request(message),
+        crate::db::RootExclusionError::Other(err) => CoreError::from(err),
+    }
+}
+
+async fn list_root_exclusions(
+    State(state): State<AppState>,
+    Path(root_id): Path<i64>,
+) -> ApiResult<Json<RootExclusionListResponseBody>> {
+    let items = run_read_database(state, move |database| {
+        database
+            .list_root_exclusions(root_id)
+            .map_err(map_root_exclusion_error)
+    })
+    .await?;
+    Ok(Json(RootExclusionListResponseBody { items }))
+}
+
+async fn list_root_exclusion_candidates(
+    State(state): State<AppState>,
+    Path(root_id): Path<i64>,
+    Query(query): Query<RootExclusionCandidatesQuery>,
+) -> ApiResult<Json<RootExclusionCandidateListResponseBody>> {
+    let parent = query.parent;
+    let items = run_read_database(state, move |database| {
+        database
+            .list_root_exclusion_candidates(root_id, parent.as_deref())
+            .map_err(map_root_exclusion_error)
+    })
+    .await?;
+    Ok(Json(RootExclusionCandidateListResponseBody { items }))
+}
+
+async fn add_root_exclusion(
+    State(state): State<AppState>,
+    Path(root_id): Path<i64>,
+    body: Result<Json<AddRootExclusionRequestBody>, JsonRejection>,
+) -> ApiResult<Json<crate::db::RootExclusionAddResult>> {
+    let Json(input) =
+        body.map_err(|_| CoreError::bad_request("invalid root exclusion payload".into()))?;
+    if input.folder_id.is_some_and(|id| id <= 0) {
+        return Err(CoreError::bad_request("folderId must be positive".into()));
+    }
+    let result = state
+        .writer()
+        .expect("active library writer")
+        .write_authoritative(move |database| {
+            Ok(database.add_root_exclusion(root_id, input.path.as_deref(), input.folder_id))
+        })
+        .await?
+        .map_err(map_root_exclusion_error)?;
+    if let Ok(resources) = state.resources() {
+        resources.request_watch_refresh();
+    }
+    Ok(Json(result))
+}
+
+async fn remove_root_exclusion(
+    State(state): State<AppState>,
+    Path((root_id, exclusion_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<crate::db::RootExclusionRemoveResult>> {
+    let (removed, items, restored_folder_id) = state
+        .writer()
+        .expect("active library writer")
+        .write_authoritative(move |database| {
+            Ok(database.remove_root_exclusion(root_id, exclusion_id))
+        })
+        .await?
+        .map_err(map_root_exclusion_error)?
+        .ok_or_else(|| CoreError::not_found("root exclusion not found".into()))?;
+    if let Ok(resources) = state.resources() {
+        resources.request_watch_refresh();
+    }
+    let mut rescan_queued = false;
+    let mut task_id_out = None;
+    if let Some(folder_id) = restored_folder_id {
+        let queued = run_shared_database(state.clone(), move |database| {
+            if !database.root_enabled(root_id)? || !database.folder_exists(folder_id)? {
+                return Ok(None);
+            }
+            let task_id = database.create_interactive_folder_scan_task_with_origin(
+                folder_id,
+                NotificationOrigin::User,
+            )?;
+            let attempt_generation = database.current_task_attempt_generation(task_id)?;
+            Ok(Some((task_id, attempt_generation)))
+        })
+        .await?;
+        if let Some((task_id, attempt_generation)) = queued {
+            if enqueue_task(&state, task_id, attempt_generation)
+                .await
+                .is_ok()
+            {
+                rescan_queued = true;
+                task_id_out = Some(task_id);
+            }
+        }
+    }
+    Ok(Json(crate::db::RootExclusionRemoveResult {
+        removed,
+        items,
+        rescan_queued,
+        task_id: task_id_out,
+    }))
+}
+
 async fn get_folder_sort(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -7815,27 +7993,20 @@ async fn list_folder_children(
     let cursor = query.cursor;
     let include_descendants = query.include_descendants.unwrap_or(false);
     let resources = state.resources()?;
-    let mut page = run_read_database(state, move |database| {
-        if !database.folder_exists(folder_id)? {
+    let (root_id, mut page) = run_read_database(state, move |database| {
+        let Some(root_id) = database.folder_root_id(folder_id)? else {
             return Err(CoreError::not_found(format!(
                 "folder not found: {folder_id}"
             )));
-        }
+        };
         let page = database
             .list_folder_children_page(folder_id, limit, cursor, include_descendants)
             .map_err(map_cursor_error)?;
-        Ok(page)
+        Ok((root_id, page))
     })
     .await?;
-    for folder in &mut page.items {
-        if let Some(count) = resources
-            .browse
-            .status(folder.root_id, Some(folder.id), true)
-            .file_count
-        {
-            folder.file_count = folder.file_count.max(count);
-        }
-    }
+    resources.browse.focus_folder(root_id, folder_id);
+    resources.browse.merge_folder_file_counts(&mut page.items);
     Ok(Json(page))
 }
 
@@ -7868,7 +8039,11 @@ async fn get_browse_status(
     State(state): State<AppState>,
     Query(query): Query<BrowseStatusQuery>,
 ) -> ApiResult<Json<crate::scan::BrowseStatus>> {
-    Ok(Json(state.resources()?.browse.status(
+    let resources = state.resources()?;
+    if let Some(folder_id) = query.folder_id {
+        resources.browse.focus_folder(query.root_id, folder_id);
+    }
+    Ok(Json(resources.browse.status(
         query.root_id,
         query.folder_id,
         query.include_descendants,
@@ -7879,6 +8054,11 @@ async fn list_media(
     State(state): State<AppState>,
     Query(query): Query<ListMediaQuery>,
 ) -> ApiResult<Json<ListResponse<MediaRecord>>> {
+    if let (Some(root_id), Some(folder_id)) = (query.root_id, query.folder_id) {
+        if let Ok(resources) = state.resources() {
+            resources.browse.focus_folder(root_id, folder_id);
+        }
+    }
     let sort = parse_media_sort(query.sort.as_deref())?.to_string();
     let kind = parse_media_kind(query.kind.as_deref())?.map(str::to_string);
     let media_query = MediaPageQuery {
@@ -8419,9 +8599,18 @@ async fn render_session_thumbnail(
             Some("image") => Ok(generate_image_thumbnail_bytes_with_checkpoint(&path, check)?.data),
             Some("video") => Ok(generate_video_thumbnail_bytes(&path)?.data),
             _ => {
+                let extension = crate::decode::formats::lowercase_extension(&path);
+                if crate::decode::formats::has_builtin_embedded_thumbnail(&extension) {
+                    if let crate::thumbnails::EmbeddedThumbnailResult::Ready(generated) =
+                        crate::thumbnails::generate_embedded_thumbnail_bytes_with_checkpoint(
+                            &path, &extension, check,
+                        )?
+                    {
+                        return Ok(generated.data);
+                    }
+                }
                 use crate::plugins::decoder::{DecoderError, DecoderPurpose};
                 let (manager, _) = decoder.ok_or(DecoderError::Unavailable)?;
-                let extension = crate::decode::formats::lowercase_extension(&path);
                 let (file, _guard) = crate::sync::file_policy::open_source(&path)?;
                 let _pin = file.try_clone()?;
                 let stamp = crate::sync::identity::source_stamp(&path)?;
@@ -8598,7 +8787,7 @@ async fn enqueue_thumbnail_cache(
     // cold library. A dedicated connection lets it proceed without head-of-line
     // blocking the smaller interactive writes (serialized only by the WAL writer,
     // which the scan and background blob workers yield via the interactive gate).
-    let (response, wakeup) = run_dedicated_or_shared_database(state.clone(), move |database| {
+    let (response, wakeup) = run_background_database(state.clone(), move |database| {
         let result = if file_ids.is_empty() {
             database
                 .enqueue_thumbnail_cache_tasks(scope, refresh_mode, limit, after_file_id)
@@ -8620,6 +8809,11 @@ async fn enqueue_thumbnail_cache(
         Ok((thumbnail_cache_enqueue_response(result), wakeup))
     })
     .await?;
+    if response.accepted_count > 0 {
+        if let Ok(resources) = state.resources() {
+            resources.browse.bump_thumbnail_stats_immediate();
+        }
+    }
     if let Some((task_id, attempt_generation)) = wakeup {
         enqueue_thumbnail_task_wakeup(
             &state,
@@ -8644,6 +8838,7 @@ async fn clear_thumbnail_cache(
         .await;
     run_shared_database(state, move |database| {
         let result = database.clear_thumbnail_cache()?;
+        database.browse.bump_thumbnail_stats_immediate();
         cache.clear();
         Ok(Json(thumbnail_cache_clear_response(result)))
     })
@@ -8653,13 +8848,16 @@ async fn clear_thumbnail_cache(
 async fn cancel_bulk_thumbnail_cache(
     State(state): State<AppState>,
 ) -> ApiResult<Json<ThumbnailCacheCancelBulkResponse>> {
-    let response = run_shared_database(state, move |database| {
+    let response = run_shared_database(state.clone(), move |database| {
         database
             .cancel_pending_bulk_thumbnail_tasks()
             .map(|cancelled_count| Json(ThumbnailCacheCancelBulkResponse { cancelled_count }))
             .map_err(CoreError::from)
     })
     .await?;
+    if let Ok(resources) = state.resources() {
+        resources.browse.bump_thumbnail_stats_immediate();
+    }
     Ok(response)
 }
 
@@ -9019,6 +9217,85 @@ async fn transform_image(
     ))
 }
 
+enum PreviewMediaLookup {
+    StaticThumbnail {
+        has_custom_thumbnail: bool,
+    },
+    Source {
+        source_path: std::path::PathBuf,
+        source_root_token: Option<crate::db::SyncRootBindingToken>,
+        media_kind: Option<String>,
+        source_max_px: u32,
+    },
+}
+
+fn is_transient_preview_open_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(32 | 33 | 53 | 59 | 64 | 67 | 121)) {
+        return true;
+    }
+    false
+}
+
+async fn open_preview_source_file(
+    source_path: &std::path::Path,
+) -> ApiResult<(tokio::fs::File, std::fs::Metadata)> {
+    const MAX_ATTEMPTS: usize = 2;
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        match tokio::fs::File::open(source_path).await {
+            Ok(file) => match file.metadata().await {
+                Ok(metadata) => {
+                    if !metadata.is_file() {
+                        return Err(CoreError::not_found(format!(
+                            "media source is not a file: {}",
+                            source_path.display()
+                        )));
+                    }
+                    return Ok((file, metadata));
+                }
+                Err(err) => {
+                    if attempt + 1 < MAX_ATTEMPTS && is_transient_preview_open_error(&err) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        last_err = Some(err);
+                        continue;
+                    }
+                    last_err = Some(err);
+                    break;
+                }
+            },
+            Err(err) => {
+                if attempt + 1 < MAX_ATTEMPTS && is_transient_preview_open_error(&err) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    last_err = Some(err);
+                    continue;
+                }
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    let err = last_err.expect("at least one open attempt ran");
+    if err.kind() != std::io::ErrorKind::NotFound && is_transient_preview_open_error(&err) {
+        return Err(CoreError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "source_unavailable",
+            format!("media source temporarily unavailable: {err}"),
+        ));
+    }
+    Err(CoreError::not_found(format!(
+        "media source file missing: {err}"
+    )))
+}
+
 async fn get_preview(
     State(state): State<AppState>,
     Path(file_id): Path<i64>,
@@ -9039,78 +9316,82 @@ async fn get_preview(
     use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
     use tokio_util::io::ReaderStream;
 
-    // Generic files may expose only a verified static result. Never stream
-    // arbitrary original bytes into the image/video preview surface.
-    let static_thumbnail = run_read_database(state.clone(), move |database| {
+    // Consolidate media lookup, source path resolution, and root-binding
+    // verification into a single read-DB hop to cut tail latency on rapid
+    // preview scrubbing.
+    let lookup = run_read_database(state.clone(), move |database| {
         let media = database
             .get_media(file_id)?
             .ok_or_else(|| CoreError::not_found(format!("file not found: {file_id}")))?;
-        Ok(media.presentation.preview_kind == "static-thumbnail")
-    })
-    .await?;
-    if static_thumbnail {
-        if let Some(response) = serve_decoder_preview(state.clone(), file_id).await? {
-            return Ok(response);
+        // Generic files may expose only a verified static result. Never stream
+        // arbitrary original bytes into the image/video preview surface.
+        if media.presentation.preview_kind == "static-thumbnail" {
+            return Ok(PreviewMediaLookup::StaticThumbnail {
+                has_custom_thumbnail: media.custom_thumbnail_version.is_some(),
+            });
         }
-        return get_thumbnail_blob(
-            State(state),
-            Path(file_id),
-            Query(ThumbnailBlobQuery {
-                target: Some(crate::thumbnails::GRID_320_PROFILE.to_string()),
-                v: None,
-                session_only: false,
-            }),
-        )
-        .await;
-    }
-
-    let (source_path, source_root_token, media_kind, source_max_px) =
-        run_read_database(state.clone(), move |database| {
-            let media = database
-                .get_media(file_id)?
-                .ok_or_else(|| CoreError::not_found(format!("media item not found: {file_id}")))?;
-            let (source_path, source_root_token) = database
-                .resolve_file_source_path_with_root_token(file_id)?
-                .ok_or_else(|| {
-                    CoreError::not_found(format!("media source not found: {file_id}"))
-                })?;
-            // `width`/`height` stay NULL until the thumbnail pass fills them in;
-            // 0 then means "unknown", which resolves to "stream the original".
-            let source_max_px = media
-                .width
-                .unwrap_or(0)
-                .max(media.height.unwrap_or(0))
-                .clamp(0, u32::MAX as i64) as u32;
-            Ok((source_path, source_root_token, media.kind, source_max_px))
-        })
-        .await?;
-
-    let token_for_open = source_root_token;
-    run_read_database(state.clone(), move |database| {
-        if let Some(token) = token_for_open.as_ref() {
+        let (source_path, source_root_token) = database
+            .resolve_file_source_path_with_root_token(file_id)?
+            .ok_or_else(|| CoreError::not_found(format!("media source not found: {file_id}")))?;
+        if let Some(token) = source_root_token.as_ref() {
             database.require_sync_root_binding_token(token)?;
         }
-        Ok(())
+        // `width`/`height` stay NULL until the thumbnail pass fills them in;
+        // 0 then means "unknown", which resolves to "stream the original".
+        let source_max_px = media
+            .width
+            .unwrap_or(0)
+            .max(media.height.unwrap_or(0))
+            .clamp(0, u32::MAX as i64) as u32;
+        Ok(PreviewMediaLookup::Source {
+            source_path,
+            source_root_token,
+            media_kind: media.kind,
+            source_max_px,
+        })
     })
     .await?;
+
+    let (source_path, source_root_token, media_kind, source_max_px) = match lookup {
+        PreviewMediaLookup::StaticThumbnail {
+            has_custom_thumbnail,
+        } => {
+            if !has_custom_thumbnail {
+                if let Some(response) =
+                    serve_builtin_embedded_preview(state.clone(), file_id).await?
+                {
+                    return Ok(response);
+                }
+                if let Some(response) = serve_decoder_preview(state.clone(), file_id).await? {
+                    return Ok(response);
+                }
+            }
+            return get_thumbnail_blob(
+                State(state),
+                Path(file_id),
+                Query(ThumbnailBlobQuery {
+                    target: Some(crate::thumbnails::GRID_320_PROFILE.to_string()),
+                    v: None,
+                    session_only: false,
+                }),
+            )
+            .await;
+        }
+        PreviewMediaLookup::Source {
+            source_path,
+            source_root_token,
+            media_kind,
+            source_max_px,
+        } => (source_path, source_root_token, media_kind, source_max_px),
+    };
+
+    let token_for_open = source_root_token;
     if let Some(token) = source_root_token.as_ref() {
         state
             .require_current_root_token(token)
             .map_err(CoreError::from)?;
     }
-    let file = tokio::fs::File::open(&source_path)
-        .await
-        .map_err(|err| CoreError::not_found(format!("media source file missing: {err}")))?;
-    let metadata = file
-        .metadata()
-        .await
-        .map_err(|err| CoreError::not_found(format!("media source metadata missing: {err}")))?;
-    if !metadata.is_file() {
-        return Err(CoreError::not_found(format!(
-            "media source is not a file: {}",
-            source_path.display()
-        )));
-    }
+    let (file, metadata) = open_preview_source_file(&source_path).await?;
     if let Some(token) = source_root_token.as_ref() {
         state
             .require_current_root_token(token)
@@ -9151,7 +9432,7 @@ async fn get_preview(
         }
     }
 
-    let body = Body::from_stream(ReaderStream::new(file));
+    let body = Body::from_stream(ReaderStream::with_capacity(file, 256 * 1024));
     let mut response = Response::builder()
         .header(
             CONTENT_TYPE,
@@ -9172,6 +9453,130 @@ const PREVIEW_TIER_HEADER: &str = "x-mangoo-preview-tier";
 /// Upper bound on a reported preview viewport. Far beyond any real display,
 /// and values above it are clamped rather than rejected.
 const MAX_VIEWPORT_LONG_PX: u32 = 16384;
+
+async fn serve_builtin_embedded_preview(
+    state: AppState,
+    file_id: i64,
+) -> ApiResult<Option<Response>> {
+    use crate::thumbnails::{generate_preview_webp_from, PREVIEW_3072_PROFILE};
+
+    let Some((source, path, token, cached, cached_failure)) =
+        run_read_database(state.clone(), move |db| {
+            let Some(source) = db.get_thumbnail_source(file_id)? else {
+                return Ok(None);
+            };
+            if !source.has_builtin_embedded_thumbnail() {
+                return Ok(None);
+            }
+            let Some((path, token)) = db.resolve_file_source_path_with_root_token(file_id)? else {
+                return Ok(None);
+            };
+            let cached = db.get_preview_blob(file_id, PREVIEW_3072_PROFILE)?;
+            let cached_failure = db.get_preview_failure(file_id, PREVIEW_3072_PROFILE)?;
+            Ok(Some((source, path, token, cached, cached_failure)))
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+
+    if let Some(token) = token.as_ref() {
+        state
+            .require_current_root_token(token)
+            .map_err(CoreError::from)?;
+    }
+
+    let source_size = source.size;
+    let source_mtime = source.mtime;
+    let cached =
+        cached.filter(|blob| blob.source_size == source_size && blob.source_mtime == source_mtime);
+    if let Some(blob) = cached {
+        return Response::builder()
+            .header("content-type", blob.output_format)
+            .header("cache-control", "private, max-age=0, must-revalidate")
+            .header(PREVIEW_TIER_HEADER, PREVIEW_3072_PROFILE)
+            .body(axum::body::Body::from(blob.data))
+            .map(Some)
+            .map_err(|error| CoreError::internal(error.to_string()));
+    }
+
+    let now = crate::db::unix_timestamp();
+    if cached_failure
+        .is_some_and(|failure| preview_failure_is_fresh(&failure, source_size, source_mtime, now))
+    {
+        return Ok(None);
+    }
+
+    let _decode_permit = state
+        .preview_decode_gate()
+        .map_err(CoreError::from)?
+        .acquire_owned()
+        .await
+        .map_err(|_| CoreError::internal("preview decode gate closed".to_string()))?;
+
+    let extension = source.lowercase_ext();
+    let decode_path = path.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        match crate::decode::embedded_thumb::extract_embedded_thumbnail(&decode_path, &extension)? {
+            crate::decode::embedded_thumb::EmbeddedThumbnailOutcome::Image(decoded) => {
+                generate_preview_webp_from(decoded, 3072).map(Some)
+            }
+            crate::decode::embedded_thumb::EmbeddedThumbnailOutcome::Absent => Ok(None),
+        }
+    })
+    .await
+    .map_err(|err| CoreError::internal(format!("embedded preview generation panicked: {err}")))?;
+
+    if let Some(token) = token.as_ref() {
+        state
+            .require_current_root_token(token)
+            .map_err(CoreError::from)?;
+    }
+
+    let generated = match outcome {
+        Ok(Some(tier)) => tier,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            crate::debug_log!("embedded preview extraction failed (file {file_id}): {error:#}");
+            return Ok(None);
+        }
+    };
+
+    let now = crate::db::unix_timestamp();
+    let record = PreviewBlobRecord {
+        file_id,
+        profile: PREVIEW_3072_PROFILE.to_string(),
+        data: generated.data,
+        width: generated.width,
+        height: generated.height,
+        byte_size: generated.byte_size,
+        output_format: generated.output_format.to_string(),
+        source_size,
+        source_mtime,
+        created_at: now,
+        updated_at: now,
+    };
+    let stored = record.clone();
+    if let Err(error) = run_shared_database(state, move |database| {
+        database.upsert_preview_blob_for_root_token(stored, token.as_ref())?;
+        Ok(())
+    })
+    .await
+    {
+        crate::debug_log!(
+            "embedded preview cache write failed (file {file_id}): {}",
+            error.message
+        );
+    }
+
+    Response::builder()
+        .header("content-type", record.output_format)
+        .header("cache-control", "private, max-age=0, must-revalidate")
+        .header(PREVIEW_TIER_HEADER, PREVIEW_3072_PROFILE)
+        .body(axum::body::Body::from(record.data))
+        .map(Some)
+        .map_err(|error| CoreError::internal(error.to_string()))
+}
 
 async fn serve_decoder_preview(state: AppState, file_id: i64) -> ApiResult<Option<Response>> {
     use crate::plugins::decoder::DecoderPurpose;
@@ -9443,6 +9848,80 @@ async fn serve_cached_preview_webp(
         }
     }
 
+    // Singleflight deduplication: if another request is already decoding this
+    // exact `(file_id, profile, source_size, source_mtime)` preview tier, wait
+    // for it to finish and reuse the cached result instead of decoding giant
+    // files (such as 900 MB PSDs) twice in parallel.
+    struct PreviewFlightGuard {
+        map: crate::library_manager::PreviewInFlightMap,
+        key: (i64, &'static str, i64, i64),
+        notify: Arc<tokio::sync::Notify>,
+    }
+    impl Drop for PreviewFlightGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.map.lock() {
+                if guard
+                    .get(&self.key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.notify))
+                {
+                    guard.remove(&self.key);
+                }
+            }
+            self.notify.notify_waiters();
+        }
+    }
+
+    let flight_key = (file_id, plan.profile, source_size, source_mtime);
+    let mut cached = cached;
+    let mut _flight_guard: Option<PreviewFlightGuard> = None;
+    if cached.is_none() {
+        let flight_map = state.preview_in_flight().map_err(CoreError::from)?;
+        loop {
+            let notified = {
+                let mut guard = flight_map.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.get(&flight_key) {
+                    // Register the waiter while still holding the map lock so a
+                    // leader completing right after lock release cannot miss us.
+                    Some(Arc::clone(existing).notified_owned())
+                } else {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    guard.insert(flight_key, Arc::clone(&notify));
+                    _flight_guard = Some(PreviewFlightGuard {
+                        map: Arc::clone(&flight_map),
+                        key: flight_key,
+                        notify,
+                    });
+                    None
+                }
+            };
+            let Some(notified) = notified else {
+                break;
+            };
+            notified.await;
+            let (rechecked, rechecked_failure) =
+                run_read_database(state.clone(), move |database| {
+                    Ok((
+                        database.get_preview_blob(file_id, plan.profile)?,
+                        database.get_preview_failure(file_id, plan.profile)?,
+                    ))
+                })
+                .await?;
+            let rechecked = rechecked.filter(|blob| {
+                blob.source_size == source_size && blob.source_mtime == source_mtime
+            });
+            if rechecked.is_some() {
+                cached = rechecked;
+                break;
+            }
+            let now = crate::db::unix_timestamp();
+            if rechecked_failure.is_some_and(|failure| {
+                preview_failure_is_fresh(&failure, source_size, source_mtime, now)
+            }) {
+                return Ok(None);
+            }
+        }
+    }
+
     let blob = match cached {
         Some(blob) => blob,
         None => {
@@ -9601,8 +10080,10 @@ async fn enqueue_scan(
                 root_id
             )));
         }
-        let task_id =
-            database.create_root_scan_task_with_origin(root_id, NotificationOrigin::User)?;
+        let task_id = database.create_or_reuse_pending_root_scan_task_with_origin(
+            root_id,
+            NotificationOrigin::User,
+        )?;
         let attempt_generation = database.current_task_attempt_generation(task_id)?;
         Ok((task_id, attempt_generation))
     })
@@ -9673,11 +10154,32 @@ async fn sync_thumbnail_priority_scope(
         Some("renderedOnly") | Some("cacheOnly") => ThumbnailScopeLeaverPolicy::Cancel,
         _ => ThumbnailScopeLeaverPolicy::DemoteToBulk,
     };
+    // Lock-free read fast path: when no thumbnail tasks are pending or running
+    // anywhere in the catalog, validate the root on the read pool and return
+    // immediately without queuing behind the single writer actor.
+    let has_active_tasks = run_read_database(state.clone(), move |database| {
+        if !database.active_root_exists(root_id)? {
+            return Err(CoreError::not_found(format!("root not found: {}", root_id)));
+        }
+        Ok(database.has_active_thumbnail_tasks()?)
+    })
+    .await?;
+    if !has_active_tasks {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(AcceptedResponse {
+                accepted: true,
+                task_id: None,
+                root_id: Some(root_id),
+                scan: None,
+            }),
+        ));
+    }
     // Per-scroll prioritization write. It goes through the single writer actor
     // (like every write), so it is serialized with — never blocked by — other
     // writes; the actor checkpoints between jobs.
     let promoted_tasks = run_shared_database(state.clone(), move |database| {
-        if database.get_root(root_id)?.is_none() {
+        if !database.active_root_exists(root_id)? {
             return Err(CoreError::not_found(format!("root not found: {}", root_id)));
         }
         let result = database.sync_thumbnail_priority_scope_with_promotions(
@@ -9843,9 +10345,18 @@ async fn list_file_operations(
             "limit must be between 1 and 200: {limit}"
         )));
     }
-    let database = fsops_database(&state)?;
-    let page = fsops::list_recent(database.as_ref(), limit, query.cursor.as_deref())
-        .map_err(map_fsops_error)?;
+    let database = fsops_database(&state)?.clone();
+    let cursor = query.cursor;
+    let page = tokio::task::spawn_blocking(move || {
+        fsops::list_recent(database.as_ref(), limit, cursor.as_deref())
+    })
+    .await
+    .map_err(|error| {
+        CoreError::from(anyhow::anyhow!(
+            "file operation list worker failed: {error}"
+        ))
+    })?
+    .map_err(map_fsops_error)?;
     Ok(Json(ListResponse {
         items: page.items,
         next_cursor: page.next_cursor,
@@ -11509,10 +12020,17 @@ async fn get_folder_details(
 ) -> ApiResult<Json<FolderDetailsResponse>> {
     let record = run_read_database(state, move |database| {
         database
-            .get_folder_details(folder_id)?
+            .get_folder_details_db_only(folder_id)?
             .ok_or_else(|| CoreError::not_found(format!("folder not found: {folder_id}")))
     })
     .await?;
+    let record = tokio::task::spawn_blocking(move || {
+        let mut record = record;
+        crate::db::enrich_folder_details_fs_metadata(&mut record);
+        record
+    })
+    .await
+    .map_err(|error| CoreError::internal(format!("folder metadata task failed: {error}")))?;
     Ok(Json(record))
 }
 
@@ -11558,23 +12076,14 @@ async fn set_folder_tags(
     Ok(Json(FolderTagsResponse { folder_id, tag_ids }))
 }
 
-fn file_filters(query: &SearchMediaQuery) -> ApiResult<crate::db::FileFilters> {
-    if query.file_group.len() > 8
-        || query.extension.len() > 128
-        || query.untagged && !query.tag_id.is_empty()
-        || query.unrated && query.min_rating.is_some()
-        || [query.min_bytes, query.max_bytes, query.modified_since]
-            .into_iter()
-            .flatten()
-            .any(|n| n < 0)
-        || matches!((query.min_bytes, query.max_bytes), (Some(min), Some(max)) if min > max)
-    {
+fn parse_filter_extensions(raw: &[String]) -> ApiResult<Vec<String>> {
+    if raw.len() > 128 {
         return Err(CoreError::bad_request(
             "Invalid file filter combination".into(),
         ));
     }
-    let mut extensions = Vec::with_capacity(query.extension.len());
-    for ext in &query.extension {
+    let mut extensions = Vec::with_capacity(raw.len());
+    for ext in raw {
         let ext = ext.strip_prefix('.').unwrap_or(ext);
         if !(1..=32).contains(&ext.len())
             || !ext
@@ -11587,9 +12096,68 @@ fn file_filters(query: &SearchMediaQuery) -> ApiResult<crate::db::FileFilters> {
     }
     extensions.sort_unstable();
     extensions.dedup();
+    Ok(extensions)
+}
+
+fn parse_exclude_terms(
+    raw: &[String],
+    max_len: usize,
+    normalize_path: bool,
+) -> ApiResult<Vec<String>> {
+    if raw.len() > 64 {
+        return Err(CoreError::bad_request(
+            "Invalid file filter combination".into(),
+        ));
+    }
+    let mut terms = Vec::with_capacity(raw.len());
+    for value in raw {
+        let trimmed = value.trim();
+        let normalized = if normalize_path {
+            trimmed.replace('\\', "/").trim_matches('/').to_lowercase()
+        } else {
+            trimmed.to_lowercase()
+        };
+        if normalized.is_empty()
+            || normalized.chars().count() > max_len
+            || normalized.chars().any(char::is_control)
+        {
+            return Err(CoreError::bad_request("Invalid exclusion term".into()));
+        }
+        terms.push(normalized);
+    }
+    terms.sort_unstable();
+    terms.dedup();
+    Ok(terms)
+}
+
+fn file_filters(query: &SearchMediaQuery) -> ApiResult<crate::db::FileFilters> {
+    if query.file_group.len() > 8
+        || query.extension.len() > 128
+        || query.exclude_extension.len() > 128
+        || query.exclude_file.len() > 64
+        || query.exclude_folder.len() > 64
+        || query.untagged && !query.tag_id.is_empty()
+        || query.unrated && query.min_rating.is_some()
+        || [query.min_bytes, query.max_bytes, query.modified_since]
+            .into_iter()
+            .flatten()
+            .any(|n| n < 0)
+        || matches!((query.min_bytes, query.max_bytes), (Some(min), Some(max)) if min > max)
+    {
+        return Err(CoreError::bad_request(
+            "Invalid file filter combination".into(),
+        ));
+    }
+    let extensions = parse_filter_extensions(&query.extension)?;
+    let excluded_extensions = parse_filter_extensions(&query.exclude_extension)?;
+    let excluded_file_terms = parse_exclude_terms(&query.exclude_file, 128, false)?;
+    let excluded_folder_terms = parse_exclude_terms(&query.exclude_folder, 256, true)?;
     Ok(crate::db::FileFilters {
         file_groups: query.file_group.clone(),
         extensions,
+        excluded_extensions,
+        excluded_file_terms,
+        excluded_folder_terms,
         min_bytes: query.min_bytes,
         max_bytes: query.max_bytes,
         modified_since: query.modified_since,
@@ -24315,6 +24883,154 @@ mod tests {
         assert_eq!(txt_res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
         let txt_body = response_json(txt_res).await;
         assert_eq!(txt_body["code"], "unsupported_image_format");
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn root_exclusions_crud_candidates_and_search_exclusion_filters() {
+        let dir = std::env::temp_dir().join(format!(
+            "mangoo-exclusions-route-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".moon/trash")).unwrap();
+        std::fs::create_dir_all(dir.join("Art/Cache")).unwrap();
+        std::fs::write(dir.join(".moon/trash/junk.png"), b"junk").unwrap();
+        std::fs::write(dir.join("Art/hero.png"), b"hero").unwrap();
+        std::fs::write(dir.join("Art/hero_bak.png"), b"bak").unwrap();
+        std::fs::write(dir.join("Art/draft.psd"), b"psd").unwrap();
+        std::fs::write(dir.join("Art/Cache/temp.png"), b"temp").unwrap();
+
+        let mut database = Database::open_in_memory().unwrap();
+        database.apply_migrations().unwrap();
+        let root_id = database
+            .add_root(crate::db::NewRoot {
+                path: dir.to_string_lossy().into_owned(),
+                display_name: "TestRoot".into(),
+            })
+            .unwrap();
+        let root = database.get_root(root_id).unwrap().unwrap();
+        crate::scan::scan_root(&mut database, &root).unwrap();
+
+        let state = AppState::new(database);
+        let app = router(state.clone());
+
+        // 1. Initial candidates list includes dot-folder ".moon" and "Art".
+        let cand_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/roots/{root_id}/exclusions/candidates"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cand_res.status(), StatusCode::OK);
+        let cand_json = response_json(cand_res).await;
+        let cand_items = cand_json["items"].as_array().unwrap();
+        assert!(cand_items
+            .iter()
+            .any(|item| item["name"] == ".moon" && item["excluded"] == false));
+        assert!(cand_items
+            .iter()
+            .any(|item| item["name"] == "Art" && item["hasChildren"] == true));
+
+        // 2. Invalid outside path returns 400.
+        let bad_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/roots/{root_id}/exclusions"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"path":"../outside"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+
+        // 3. POST exclusion for ".moon" retires its indexed files and folders.
+        let add_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/roots/{root_id}/exclusions"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"path":".moon"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_res.status(), StatusCode::OK);
+        let add_json = response_json(add_res).await;
+        let exclusion_id = add_json["item"]["id"].as_i64().unwrap();
+        assert_eq!(add_json["item"]["relativePath"], ".moon");
+        assert!(add_json["retiredFiles"].as_u64().unwrap() >= 1);
+
+        // 4. GET exclusions lists the added entry.
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/roots/{root_id}/exclusions"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_json = response_json(list_res).await;
+        assert_eq!(list_json["items"].as_array().unwrap().len(), 1);
+
+        // 5. GET /api/search with excludeExtension, excludeFile, excludeFolder.
+        let search_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/search?rootId={root_id}&excludeExtension=psd&excludeFile=_bak&excludeFolder=Art%2FCache&sort=name_asc"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_res.status(), StatusCode::OK);
+        let search_json = response_json(search_res).await;
+        let names: Vec<&str> = search_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["hero.png"]);
+
+        // 6. DELETE exclusion removes the rule cleanly.
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/roots/{root_id}/exclusions/{exclusion_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::OK);
+        let del_json = response_json(del_res).await;
+        assert_eq!(del_json["removed"]["relativePath"], ".moon");
+        assert_eq!(del_json["items"].as_array().unwrap().len(), 0);
 
         drop(state);
         let _ = std::fs::remove_dir_all(dir);

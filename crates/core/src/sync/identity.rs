@@ -5,10 +5,28 @@ pub fn stable_content_fingerprint(path: &std::path::Path) -> std::io::Result<Vec
     stable_content_fingerprint_with_cancel(path, || Ok(()))
 }
 
+fn anyhow_to_io_error(error: anyhow::Error) -> std::io::Error {
+    match error.downcast::<std::io::Error>() {
+        Ok(io_err) => io_err,
+        Err(other) => {
+            if let Some(io_err) = other
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            {
+                if let Some(code) = io_err.raw_os_error() {
+                    return std::io::Error::from_raw_os_error(code);
+                }
+                return std::io::Error::new(io_err.kind(), other);
+            }
+            std::io::Error::other(other)
+        }
+    }
+}
+
 /// High-resolution local cache stamp. Change time also detects same-size writes
 /// whose caller restores the last-write timestamp. Never sent to another device.
 pub fn source_stamp(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let (file, _guard) = super::file_policy::open_source(path).map_err(std::io::Error::other)?;
+    let (file, _guard) = super::file_policy::open_source(path).map_err(anyhow_to_io_error)?;
     let metadata = file.metadata()?;
     let mut stamp = metadata.len().to_le_bytes().to_vec();
     #[cfg(windows)]
@@ -87,9 +105,9 @@ pub fn stable_content_fingerprint_with_cancel(
 ) -> std::io::Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    super::file_policy::require_regular_source(path).map_err(std::io::Error::other)?;
+    super::file_policy::require_regular_source(path).map_err(anyhow_to_io_error)?;
     let (mut file, _directory_guard) =
-        super::file_policy::open_source(path).map_err(std::io::Error::other)?;
+        super::file_policy::open_source(path).map_err(anyhow_to_io_error)?;
     let before = file.metadata()?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];

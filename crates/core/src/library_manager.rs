@@ -29,10 +29,16 @@ use crate::watch::{start_watcher, WatcherHandle};
 
 const MAX_CACHED_READ_DATABASES: usize = 8;
 
-#[derive(Default)]
 pub(crate) struct ReadDatabaseCache {
+    max_idle: usize,
     state: Mutex<ReadDatabaseCacheState>,
     drained: Condvar,
+}
+
+impl Default for ReadDatabaseCache {
+    fn default() -> Self {
+        Self::with_capacity(MAX_CACHED_READ_DATABASES)
+    }
 }
 
 #[derive(Default)]
@@ -48,6 +54,14 @@ pub(crate) struct ReadDatabaseLease {
 }
 
 impl ReadDatabaseCache {
+    pub(crate) fn with_capacity(max_idle: usize) -> Self {
+        Self {
+            max_idle,
+            state: Mutex::new(ReadDatabaseCacheState::default()),
+            drained: Condvar::new(),
+        }
+    }
+
     pub(crate) fn checkout(self: &Arc<Self>) -> anyhow::Result<ReadDatabaseLease> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         anyhow::ensure!(!state.closed, "library read database cache is closed");
@@ -71,7 +85,7 @@ impl ReadDatabaseCache {
 impl Drop for ReadDatabaseLease {
     fn drop(&mut self) {
         let mut state = self.cache.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !state.closed && state.idle.len() < MAX_CACHED_READ_DATABASES {
+        if !state.closed && state.idle.len() < self.cache.max_idle {
             if let Some(database) = self.database.take() {
                 state.idle.push(database);
             }
@@ -93,6 +107,9 @@ pub(crate) struct ThumbnailStatsEntry {
     pub snapshot: crate::db::ThumbnailCacheSnapshot,
 }
 
+pub(crate) type PreviewInFlightMap =
+    Arc<Mutex<std::collections::HashMap<(i64, &'static str, i64, i64), Arc<tokio::sync::Notify>>>>;
+
 pub struct LibraryRuntimeResources {
     pub(crate) browse: crate::scan::BrowseActivity,
     pub(crate) thumbnail_stats: Arc<AsyncMutex<std::collections::VecDeque<ThumbnailStatsEntry>>>,
@@ -103,6 +120,7 @@ pub struct LibraryRuntimeResources {
     pub notification_outbox_wake: Arc<tokio::sync::Notify>,
     pub notification_outbox_read_gate: Arc<tokio::sync::Semaphore>,
     pub preview_decode_gate: Arc<tokio::sync::Semaphore>,
+    pub(crate) preview_in_flight: PreviewInFlightMap,
     pub fsops_database: Option<Arc<Mutex<Database>>>,
     pub task_queue: TaskSender,
     pub read_database_path: Option<PathBuf>,
@@ -157,6 +175,7 @@ impl LibraryRuntimeResources {
             preview_decode_gate: Arc::new(tokio::sync::Semaphore::new(
                 crate::api::PREVIEW_DECODE_CONCURRENCY,
             )),
+            preview_in_flight: Arc::new(Mutex::new(std::collections::HashMap::new())),
             fsops_database: None,
             task_queue,
             read_database_path: None,
@@ -238,6 +257,7 @@ impl LibraryRuntimeResources {
             preview_decode_gate: Arc::new(tokio::sync::Semaphore::new(
                 crate::api::PREVIEW_DECODE_CONCURRENCY,
             )),
+            preview_in_flight: Arc::new(Mutex::new(std::collections::HashMap::new())),
             fsops_database,
             task_queue,
             read_database_path,
@@ -2173,19 +2193,34 @@ impl LibraryManager {
         } else {
             crate::db::notification_outbox::PublishMode::Phase
         };
-        let database = Database::open(catalog_path)?;
-        database.apply_migrations()?;
-        let writer = DbWriter::spawn(database);
-        let result = writer
-            .write_authoritative(move |database| {
-                database
-                    .publish_notification_operation(&mut notification, mode)
-                    .map(|_| ())
-            })
-            .await;
-        let shutdown = writer.shutdown().await;
-        result?;
-        shutdown
+        let active = self.active_snapshot();
+        if active.library_uuid.as_deref() == Some(plan.library_uuid.as_str()) {
+            let runtime = active
+                .runtime
+                .ok_or_else(|| anyhow::anyhow!("library-runtime-unavailable"))?;
+            runtime
+                .writer
+                .write_authoritative(move |database| {
+                    database
+                        .publish_notification_operation(&mut notification, mode)
+                        .map(|_| ())
+                })
+                .await
+        } else {
+            let database = Database::open(catalog_path)?;
+            database.apply_migrations()?;
+            let writer = DbWriter::spawn(database);
+            let result = writer
+                .write_authoritative(move |database| {
+                    database
+                        .publish_notification_operation(&mut notification, mode)
+                        .map(|_| ())
+                })
+                .await;
+            let shutdown = writer.shutdown().await;
+            result?;
+            shutdown
+        }
     }
 
     pub async fn create_reconnect_plan(
@@ -3411,9 +3446,16 @@ impl LibraryManager {
             .join(format!("catalog.rollback-{}.sqlite", Uuid::now_v7()));
         let stage_src = backup_path.clone();
         let stage_dst = staged_path.clone();
+        let outgoing_catalog = catalog_path.clone();
         let swap_result: anyhow::Result<()> = async {
             tokio::task::spawn_blocking(move || {
-                crate::db::backup::prepare_restored_catalog(&stage_src, &stage_dst)
+                let continuity =
+                    crate::db::backup::capture_outgoing_notification_continuity(&outgoing_catalog);
+                crate::db::backup::prepare_restored_catalog_with_continuity(
+                    &stage_src,
+                    &stage_dst,
+                    Some(&continuity),
+                )
             })
             .await
             .map_err(|error| anyhow::anyhow!("stage restore task failed: {error}"))??;

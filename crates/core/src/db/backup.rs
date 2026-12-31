@@ -246,6 +246,7 @@ impl Database {
         if self.path.is_none() {
             return Ok(());
         }
+        let _ = self.prune_completed_notification_heads(500);
         let _ = self.connection.execute_batch("PRAGMA optimize;");
         let _ = self
             .connection
@@ -506,11 +507,82 @@ pub fn verify_library_core_backup(
     Ok(())
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct OutgoingNotificationContinuity {
+    pub min_outbox_sequence: i64,
+    pub interrupted_heads: Vec<crate::db::notification_outbox::NotificationOperation>,
+}
+
+/// Capture the outgoing catalog's notification outbox sequence high-water mark
+/// and any non-terminal operation heads before swapping in a restored backup.
+/// Best-effort: returns an empty continuity record if the outgoing file is
+/// missing, unreadable, or predates the notification outbox schema.
+pub fn capture_outgoing_notification_continuity(
+    catalog_path: &Path,
+) -> OutgoingNotificationContinuity {
+    if !catalog_path.is_file() {
+        return OutgoingNotificationContinuity::default();
+    }
+    let Ok(connection) = Connection::open_with_flags(
+        catalog_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return OutgoingNotificationContinuity::default();
+    };
+    let seq_table: i64 = connection
+        .query_row(
+            "SELECT COALESCE(seq, 0) FROM sqlite_sequence WHERE name = 'notification_outbox'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let max_outbox: i64 = connection
+        .query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM notification_outbox",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let min_outbox_sequence = seq_table.max(max_outbox).max(0);
+    let mut interrupted_heads = Vec::new();
+    if let Ok(mut statement) = connection.prepare(
+        "SELECT payload_json FROM notification_operation_heads WHERE status IN ('pending', 'running') ORDER BY updated_at ASC, operation_id ASC",
+    ) {
+        if let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) {
+            for payload in rows.flatten() {
+                if let Ok(operation) = serde_json::from_str::<
+                    crate::db::notification_outbox::NotificationOperation,
+                >(&payload)
+                {
+                    if !operation.is_thumbnail_task() {
+                        interrupted_heads.push(operation);
+                    }
+                }
+            }
+        }
+    }
+    OutgoingNotificationContinuity {
+        min_outbox_sequence,
+        interrupted_heads,
+    }
+}
+
 /// Stage a verified backup file into a ready-to-swap catalog with current
 /// migrations applied and search indexes backfilled or queued.
+#[allow(dead_code)]
 pub fn prepare_restored_catalog(
     backup_path: &Path,
     staged_catalog_path: &Path,
+) -> anyhow::Result<()> {
+    prepare_restored_catalog_with_continuity(backup_path, staged_catalog_path, None)
+}
+
+/// Stage a verified backup file and preserve notification outbox sequence
+/// monotonicity across restore so Desktop sync cursors never desync.
+pub fn prepare_restored_catalog_with_continuity(
+    backup_path: &Path,
+    staged_catalog_path: &Path,
+    continuity: Option<&OutgoingNotificationContinuity>,
 ) -> anyhow::Result<()> {
     if let Some(parent) = staged_catalog_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -529,6 +601,9 @@ pub fn prepare_restored_catalog(
 
     let staged = Database::open(staged_catalog_path)?;
     staged.apply_migrations()?;
+    if let Some(continuity) = continuity {
+        apply_restored_notification_continuity(&staged, continuity)?;
+    }
     let connection = staged.connection_for_fsops();
     let _ = connection.execute(
         "UPDATE file_browse_fts_progress \
@@ -552,6 +627,107 @@ pub fn prepare_restored_catalog(
 
     let _ = std::fs::remove_file(sidecar_path(staged_catalog_path, "-wal"));
     let _ = std::fs::remove_file(sidecar_path(staged_catalog_path, "-shm"));
+    Ok(())
+}
+
+fn apply_restored_notification_continuity(
+    staged: &Database,
+    continuity: &OutgoingNotificationContinuity,
+) -> anyhow::Result<()> {
+    if continuity.min_outbox_sequence <= 0 && continuity.interrupted_heads.is_empty() {
+        return Ok(());
+    }
+    let now_ms = crate::db::unix_timestamp_millis();
+    let transaction = rusqlite::Transaction::new_unchecked(
+        staged.connection_for_fsops(),
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    if continuity.min_outbox_sequence > 0 {
+        let current_seq: i64 = transaction
+            .query_row(
+                "SELECT COALESCE(seq, 0) FROM sqlite_sequence WHERE name = 'notification_outbox'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let max_outbox: i64 = transaction
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM notification_outbox",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let floor = current_seq
+            .max(max_outbox)
+            .max(continuity.min_outbox_sequence);
+        let updated = transaction.execute(
+            "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'notification_outbox'",
+            [floor],
+        )?;
+        if updated == 0 {
+            transaction.execute(
+                "INSERT INTO sqlite_sequence(name, seq) VALUES ('notification_outbox', ?1)",
+                [floor],
+            )?;
+        }
+    }
+    for outgoing in &continuity.interrupted_heads {
+        let mut operation = outgoing.clone();
+        let outgoing_revision = operation.revision.max(1);
+        // Ensure the restored catalog's head revision is at least the outgoing
+        // revision so publish_notification_operation_in_transaction produces a
+        // strictly higher revision that Desktop will never discard as stale.
+        let existing_rev: Option<i64> = transaction
+            .query_row(
+                "SELECT revision FROM notification_operation_heads WHERE operation_id = ?1",
+                [&operation.operation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match existing_rev {
+            Some(rev) if rev < outgoing_revision => {
+                transaction.execute(
+                    "UPDATE notification_operation_heads SET revision = ?1 WHERE operation_id = ?2",
+                    params![outgoing_revision, &operation.operation_id],
+                )?;
+            }
+            None => {
+                let placeholder = serde_json::to_string(&operation)?;
+                transaction.execute(
+                    r#"
+                    INSERT INTO notification_operation_heads(
+                      operation_id, kind, status, presentation, revision, payload_json,
+                      dirty, last_outbox_at, updated_at, completed_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL, ?7, NULL)
+                    "#,
+                    params![
+                        operation.operation_id,
+                        operation.kind,
+                        operation.status,
+                        operation.presentation,
+                        outgoing_revision,
+                        placeholder,
+                        operation.updated_at,
+                    ],
+                )?;
+            }
+            _ => {}
+        }
+        operation.status = "failed".to_string();
+        operation.phase = Some("interrupted".to_string());
+        operation.error_code = Some("interrupted".to_string());
+        operation.error_detail = Some("核心数据已从备份恢复，原操作已终止".to_string());
+        operation.cancellable = false;
+        operation.retryable = false;
+        operation.updated_at = now_ms.max(operation.updated_at);
+        operation.completed_at = Some(operation.updated_at);
+        staged.publish_notification_operation_in_transaction(
+            &transaction,
+            &mut operation,
+            crate::db::notification_outbox::PublishMode::Terminal,
+        )?;
+    }
+    transaction.commit()?;
     Ok(())
 }
 
@@ -1166,5 +1342,94 @@ mod tests {
         assert!(host_snap.is_file());
         assert!(summary.size_bytes > 0);
         assert!(summary.core_table_count > 0);
+    }
+
+    #[test]
+    fn restore_preserves_monotonic_outbox_sequence_and_terminalizes_outgoing_heads() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog_path = dir.path().join("catalog.sqlite");
+        let backup_path = dir.path().join("backup.sqlite");
+        let staged_path = dir.path().join("staged.sqlite");
+
+        // 1. Create catalog and take an early backup at low outbox sequence.
+        let catalog = Database::open(&catalog_path).unwrap();
+        catalog.apply_migrations().unwrap();
+        export_core_content_backup(&catalog_path, &backup_path).unwrap();
+
+        // 2. Advance outgoing catalog's notification outbox and leave an active running operation.
+        let mut active_op = crate::db::notification_outbox::NotificationOperation {
+            operation_id: "scan:active-before-restore".into(),
+            library_uuid: None,
+            root_uuid: None,
+            managed_root_action: None,
+            revision: 1,
+            kind: "root_scan".into(),
+            category: "scan".into(),
+            origin: "user".into(),
+            presentation: "important".into(),
+            status: "running".into(),
+            phase: Some("scanning".into()),
+            title: "扫描目录".into(),
+            summary: Some("正在扫描".into()),
+            task_id: Some(42),
+            root_id: Some(1),
+            folder_id: None,
+            file_id: None,
+            current_value: 10,
+            total_value: Some(100),
+            unit: Some("items".into()),
+            error_code: None,
+            error_detail: None,
+            cancellable: true,
+            retryable: false,
+            attempt: 1,
+            occurrence_count: 1,
+            started_at: 1000,
+            updated_at: 1000,
+            completed_at: None,
+        };
+        for step in 0..5 {
+            active_op.updated_at = 1000 + step * 2000;
+            active_op.current_value = step * 10;
+            catalog
+                .publish_notification_operation(
+                    &mut active_op,
+                    crate::db::notification_outbox::PublishMode::Phase,
+                )
+                .unwrap();
+        }
+        let outgoing_events = catalog.list_notification_outbox(0, 50).unwrap();
+        let outgoing_max_seq = outgoing_events
+            .last()
+            .map(|event| event.sequence)
+            .unwrap_or(0);
+        assert!(outgoing_max_seq >= 5);
+        let outgoing_revision = active_op.revision;
+        drop(catalog);
+
+        // 3. Capture continuity and stage the older backup.
+        let continuity = capture_outgoing_notification_continuity(&catalog_path);
+        assert_eq!(continuity.min_outbox_sequence, outgoing_max_seq);
+        assert_eq!(continuity.interrupted_heads.len(), 1);
+        prepare_restored_catalog_with_continuity(&backup_path, &staged_path, Some(&continuity))
+            .unwrap();
+
+        // 4. Desktop polling after outgoing_max_seq receives the terminal interrupted event.
+        let restored = Database::open(&staged_path).unwrap();
+        let next_events = restored
+            .list_notification_outbox(outgoing_max_seq, 50)
+            .unwrap();
+        assert_eq!(next_events.len(), 1);
+        assert!(next_events[0].sequence > outgoing_max_seq);
+        assert_eq!(
+            next_events[0].operation.operation_id,
+            "scan:active-before-restore"
+        );
+        assert_eq!(next_events[0].operation.status, "failed");
+        assert_eq!(
+            next_events[0].operation.error_code.as_deref(),
+            Some("interrupted")
+        );
+        assert!(next_events[0].operation.revision > outgoing_revision);
     }
 }

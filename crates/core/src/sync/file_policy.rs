@@ -30,6 +30,38 @@ impl StoragePathPolicy {
     pub fn reset(&self) {
         self.cache.borrow_mut().1.clear();
     }
+
+    pub fn matches_known_storage_path(&self, path: &Path) -> bool {
+        let (_epoch, known) = self
+            .source
+            .0
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        known
+            .iter()
+            .any(|storage| path == storage || path.starts_with(storage))
+    }
+
+    pub fn is_marked_storage_directory(&self, directory: &Path) -> anyhow::Result<bool> {
+        let marker = read_control_json::<crate::library_path::LibraryMarker>(
+            &directory.join(crate::library_path::MARKER_FILE_NAME),
+        )?;
+        Ok(marker.is_some_and(|marker| {
+            marker.format_version == crate::library_path::STORAGE_FORMAT_VERSION
+                && [
+                    &marker.library_uuid,
+                    &marker.root_uuid,
+                    &marker.creation_txn_uuid,
+                ]
+                .iter()
+                .all(|value| {
+                    uuid::Uuid::parse_str(value)
+                        .is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == **value)
+                })
+        }))
+    }
+
     pub fn excludes(&self, root: &Path, path: &Path) -> anyhow::Result<bool> {
         let (epoch, known) = self
             .source

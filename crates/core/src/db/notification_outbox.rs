@@ -123,7 +123,7 @@ impl NotificationOperation {
     /// Thumbnail work has a separate aggregate operation. Keeping the task
     /// rejection here prevents an accidental per-file/per-thumbnail stream at
     /// the persistence boundary while still allowing `thumbnail_cache` heads.
-    fn is_thumbnail_task(&self) -> bool {
+    pub(crate) fn is_thumbnail_task(&self) -> bool {
         self.category == "task" && self.kind == "thumbnail"
     }
 }
@@ -313,6 +313,32 @@ impl Database {
             [self.notification_progress_interval_ms],
             |row| row.get(0),
         )?)
+    }
+
+    /// Keep `notification_operation_heads` bounded by pruning old completed,
+    /// non-dirty heads beyond the newest `keep_latest` entries.
+    pub(crate) fn prune_completed_notification_heads(
+        &self,
+        keep_latest: usize,
+    ) -> anyhow::Result<usize> {
+        let keep_latest = i64::try_from(keep_latest).unwrap_or(i64::MAX).max(0);
+        let deleted = self.connection.execute(
+            r#"
+            DELETE FROM notification_operation_heads
+            WHERE status IN ('succeeded', 'failed', 'cancelled')
+              AND dirty = 0
+              AND operation_id NOT IN (
+                SELECT operation_id
+                FROM notification_operation_heads
+                WHERE status IN ('succeeded', 'failed', 'cancelled')
+                  AND dirty = 0
+                ORDER BY updated_at DESC, operation_id DESC
+                LIMIT ?1
+              )
+            "#,
+            [keep_latest],
+        )?;
+        Ok(deleted)
     }
 
     fn flush_notification_heads(&self, due_at: Option<i64>) -> anyhow::Result<usize> {
