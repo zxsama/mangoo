@@ -67,6 +67,29 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
     ".rm", ".rmvb", ".vob", ".webm", ".wmv",
 ];
 
+/// Non-image, non-video container formats that carry a real embedded preview
+/// image extractable via surgical seek-bounded reads (without reading full
+/// multi-GB bodies). Kept separate from `IMAGE_EXTENSIONS` so files retain
+/// `media.kind = None`, file-type filters remain accurate, and no catalog
+/// rescan is required.
+pub const EMBEDDED_THUMBNAIL_EXTENSIONS: &[&str] = &[
+    ".blend", ".c4d", ".docx", ".dwg", ".max", ".pptx", ".rdc", ".rfa", ".rft", ".rvt", ".skp",
+    ".swatch", ".uasset", ".umap", ".xlsx", ".xmind", ".zacs", ".zfab", ".zpac", ".zprj",
+];
+
+pub fn has_builtin_embedded_thumbnail(ext: &str) -> bool {
+    let trimmed = ext.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = if trimmed.starts_with('.') {
+        trimmed.to_ascii_lowercase()
+    } else {
+        format!(".{}", trimmed.to_ascii_lowercase())
+    };
+    EMBEDDED_THUMBNAIL_EXTENSIONS.contains(&normalized.as_str())
+}
+
 /// What Chromium paints from raw bytes in an `<img>`/`createImageBitmap`.
 /// Anything outside this set must be transcoded to WebP by Core before the
 /// frontend can show it.
@@ -259,6 +282,27 @@ mod tests {
         }
         for ext in [".jpg", ".png", ".bmp", ".heic"] {
             assert!(!is_animated_capable_image(ext), "{ext}");
+        }
+    }
+
+    #[test]
+    fn embedded_thumbnail_set_normalizes_and_stays_disjoint_from_media_kinds() {
+        for ext in EMBEDDED_THUMBNAIL_EXTENSIONS {
+            assert!(has_builtin_embedded_thumbnail(ext), "{ext}");
+            assert!(
+                has_builtin_embedded_thumbnail(ext.trim_start_matches('.')),
+                "undotted {ext}"
+            );
+            assert!(
+                has_builtin_embedded_thumbnail(&ext.to_ascii_uppercase()),
+                "uppercase {ext}"
+            );
+            assert!(!IMAGE_EXTENSIONS.contains(ext), "{ext} overlaps images");
+            assert!(!VIDEO_EXTENSIONS.contains(ext), "{ext} overlaps videos");
+            assert_eq!(media_kind_for_extension(ext), None, "{ext}");
+        }
+        for excluded in ["", ".", ".spsm", ".pur", ".txt", ".png", ".mp4", ".sbsar"] {
+            assert!(!has_builtin_embedded_thumbnail(excluded), "{excluded}");
         }
     }
 }

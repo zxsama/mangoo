@@ -8,11 +8,13 @@
 //! next claiming decoder runs. That is what lets `image` lose on an exotic
 //! TIFF variant and ffmpeg still produce a picture.
 
+pub mod embedded_thumb;
 pub mod exif;
 pub mod ffmpeg;
 pub mod formats;
 pub mod image_crate;
 pub(crate) mod image_transform;
+mod png_stream;
 pub mod psd;
 pub mod raw_finish;
 pub mod raw_preview;
@@ -20,6 +22,8 @@ pub mod rawler;
 pub mod subprocess;
 pub(crate) mod text;
 pub(crate) mod video;
+#[cfg(windows)]
+pub(crate) mod wic;
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -96,9 +100,37 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    /// Display-oriented dimensions of the original source when a decoder
+    /// downscaled on the fly. `None` means `(width, height)` are already the
+    /// original display dimensions.
+    pub source_width: Option<u32>,
+    pub source_height: Option<u32>,
 }
 
 impl DecodedImage {
+    pub fn from_rgba(rgba: Vec<u8>, width: u32, height: u32) -> Self {
+        Self {
+            rgba,
+            width,
+            height,
+            source_width: None,
+            source_height: None,
+        }
+    }
+
+    pub fn with_source_dimensions(mut self, source_width: u32, source_height: u32) -> Self {
+        self.source_width = Some(source_width);
+        self.source_height = Some(source_height);
+        self
+    }
+
+    pub fn source_dimensions(&self) -> (u32, u32) {
+        match (self.source_width, self.source_height) {
+            (Some(width), Some(height)) if width > 0 && height > 0 => (width, height),
+            _ => (self.width, self.height),
+        }
+    }
+
     fn expected_len(&self) -> Option<usize> {
         (self.width as usize)
             .checked_mul(self.height as usize)?
@@ -111,6 +143,119 @@ impl DecodedImage {
             anyhow::anyhow!("decoded rgba buffer does not match {width}x{height}")
         })?;
         Ok(image::DynamicImage::ImageRgba8(buffer))
+    }
+}
+
+pub(super) fn orientation_swaps_axes(orientation: image::metadata::Orientation) -> bool {
+    use image::metadata::Orientation;
+    matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ProbedHeader {
+    pub raw_width: u32,
+    pub raw_height: u32,
+    pub orientation: image::metadata::Orientation,
+}
+
+impl ProbedHeader {
+    pub(super) fn display_dimensions(&self) -> (u32, u32) {
+        if orientation_swaps_axes(self.orientation) {
+            (self.raw_height, self.raw_width)
+        } else {
+            (self.raw_width, self.raw_height)
+        }
+    }
+}
+
+pub(super) fn png_exif_orientation(path: &Path) -> image::metadata::Orientation {
+    crate::decode::exif::read_exif_summary(path, ".png")
+        .and_then(|summary| summary.orientation)
+        .and_then(|code| u8::try_from(code).ok())
+        .and_then(image::metadata::Orientation::from_exif)
+        .unwrap_or(image::metadata::Orientation::NoTransforms)
+}
+
+pub(super) fn png_exif_orientation_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+) -> image::metadata::Orientation {
+    crate::decode::exif::read_png_exif_orientation_from_reader(reader)
+        .and_then(|code| u8::try_from(code).ok())
+        .and_then(image::metadata::Orientation::from_exif)
+        .unwrap_or(image::metadata::Orientation::NoTransforms)
+}
+
+pub(super) fn probe_image_header(path: &Path, ext: &str) -> Option<ProbedHeader> {
+    use image::metadata::Orientation;
+    use image::{ImageDecoder, ImageFormat, ImageReader};
+
+    if let Ok(reader) = ImageReader::open(path).and_then(|reader| reader.with_guessed_format()) {
+        let format = reader.format();
+        if let Ok(mut decoder) = reader.into_decoder() {
+            let (raw_width, raw_height) = decoder.dimensions();
+            if raw_width > 0 && raw_height > 0 {
+                let mut orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+                if orientation == Orientation::NoTransforms && format == Some(ImageFormat::Png) {
+                    orientation = png_exif_orientation(path);
+                }
+                return Some(ProbedHeader {
+                    raw_width,
+                    raw_height,
+                    orientation,
+                });
+            }
+        }
+    }
+
+    if ext == ".psd" {
+        use std::io::Read;
+        let mut header = [0u8; 26];
+        if std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .is_ok()
+            && &header[0..4] == b"8BPS"
+        {
+            let raw_height = u32::from_be_bytes([header[14], header[15], header[16], header[17]]);
+            let raw_width = u32::from_be_bytes([header[18], header[19], header[20], header[21]]);
+            if raw_width > 0 && raw_height > 0 {
+                return Some(ProbedHeader {
+                    raw_width,
+                    raw_height,
+                    orientation: Orientation::NoTransforms,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+pub(super) fn compute_downscale_target(
+    display_width: u32,
+    display_height: u32,
+    request: &DecodeRequest<'_>,
+) -> Option<(u32, u32)> {
+    match (request.purpose, request.target_max_px) {
+        (DecodePurpose::Thumbnail, Some(max_px)) => Some(
+            crate::thumbnails::preview_tier_dimensions(display_width, display_height, max_px),
+        ),
+        (DecodePurpose::Thumbnail, None) => Some(crate::thumbnails::target_dimensions(
+            display_width,
+            display_height,
+            crate::thumbnails::GRID_320_SHORT_SIDE_PX as u32,
+        )),
+        (DecodePurpose::Preview, Some(max_px)) => Some(crate::thumbnails::preview_tier_dimensions(
+            display_width,
+            display_height,
+            max_px,
+        )),
+        (DecodePurpose::Preview, None) => None,
     }
 }
 
@@ -250,11 +395,7 @@ mod tests {
     }
 
     fn one_red_pixel() -> anyhow::Result<DecodedImage> {
-        Ok(DecodedImage {
-            rgba: vec![255, 0, 0, 255],
-            width: 1,
-            height: 1,
-        })
+        Ok(DecodedImage::from_rgba(vec![255, 0, 0, 255], 1, 1))
     }
 
     fn request<'a>(path: &'a Path, ext: &'a str) -> DecodeRequest<'a> {
@@ -400,13 +541,7 @@ mod tests {
                 claims: &[".png"],
                 // Claims 4x4 but returns one pixel: a contract violation that
                 // must not reach the caller as a valid image.
-                result: || {
-                    Ok(DecodedImage {
-                        rgba: vec![1, 2, 3, 4],
-                        width: 4,
-                        height: 4,
-                    })
-                },
+                result: || Ok(DecodedImage::from_rgba(vec![1, 2, 3, 4], 4, 4)),
                 calls: &BAD,
             }),
             Box::new(FakeDecoder {
@@ -453,13 +588,9 @@ mod tests {
 
     #[test]
     fn decoded_image_converts_into_a_dynamic_image() {
-        let dynamic = DecodedImage {
-            rgba: vec![255, 0, 0, 255, 0, 255, 0, 255],
-            width: 2,
-            height: 1,
-        }
-        .into_dynamic()
-        .expect("valid rgba buffer");
+        let dynamic = DecodedImage::from_rgba(vec![255, 0, 0, 255, 0, 255, 0, 255], 2, 1)
+            .into_dynamic()
+            .expect("valid rgba buffer");
 
         assert_eq!(dynamic.width(), 2);
         assert_eq!(dynamic.height(), 1);

@@ -69,6 +69,19 @@ const PREVIEW_TIER_HEADROOM_DENOMINATOR: u32 = 5;
 /// WebP quality for preview tiers. Higher than the 75 used for 320px grid
 /// thumbs because this IS the image the user looks at.
 const PREVIEW_WEBP_QUALITY: f32 = 82.0;
+const THUMBNAIL_WEBP_METHOD: i32 = 1;
+const PREVIEW_WEBP_METHOD: i32 = 2;
+
+fn encode_webp(rgba: &image::RgbaImage, quality: f32, method: i32) -> anyhow::Result<Vec<u8>> {
+    let mut config = webp::WebPConfig::new()
+        .map_err(|_| anyhow::anyhow!("webp encode: failed to initialize WebPConfig"))?;
+    config.quality = quality;
+    config.method = method;
+    let encoded = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
+        .encode_advanced(&config)
+        .map_err(|status| anyhow::anyhow!("webp encode failed: {status:?}"))?;
+    Ok(encoded.to_vec())
+}
 
 pub fn preview_profile_max_px(profile: &str) -> Option<u32> {
     match profile {
@@ -315,9 +328,7 @@ pub(crate) fn custom_thumbnail(bytes: &[u8]) -> anyhow::Result<GeneratedThumbnai
         image.into_rgba8()
     };
     loop {
-        let data = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
-            .encode(85.0)
-            .to_vec();
+        let data = encode_webp(&rgba, 85.0, PREVIEW_WEBP_METHOD)?;
         if data.len() <= MAX_COVER_BYTES {
             return Ok(GeneratedThumbnail {
                 width: rgba.width().into(),
@@ -365,14 +376,13 @@ pub fn generate_image_thumbnail_bytes_with_checkpoint(
             purpose: crate::decode::DecodePurpose::Thumbnail,
         })
         .map_err(|error| anyhow::anyhow!("thumbnail decode failed: {error}"))?;
+    let (source_width, source_height) = decoded.source_dimensions();
     let decoded = decoded
         .into_dynamic()
         .map_err(|error| anyhow::anyhow!("thumbnail decode failed: {error}"))?;
     checkpoint()?;
 
-    let source_width = decoded.width();
-    let source_height = decoded.height();
-    if source_width == 0 || source_height == 0 {
+    if source_width == 0 || source_height == 0 || decoded.width() == 0 || decoded.height() == 0 {
         return Err(anyhow::anyhow!(
             "thumbnail decode failed: zero-sized source image"
         ));
@@ -384,23 +394,76 @@ pub fn generate_image_thumbnail_bytes_with_checkpoint(
     // sources it is markedly faster than `resize_exact` with a separable
     // bilinear kernel, and gives equal-or-better quality at thumbnail scale
     // factors. Output dimensions are unchanged (still `target_dimensions`).
-    let resized = decoded.thumbnail_exact(target_width, target_height);
+    let resized = if (decoded.width(), decoded.height()) == (target_width, target_height) {
+        decoded
+    } else {
+        decoded.thumbnail_exact(target_width, target_height)
+    };
     checkpoint()?;
-    // `webp::Encoder::from_image` only accepts RGB8/RGBA8. Convert through
-    // `to_rgba8` so paletted, grayscale, and 16-bit decodes still encode.
-    let rgba = resized.to_rgba8();
-    let encoded = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height()).encode(75.0);
-    let bytes: &[u8] = &encoded;
+    // `into_rgba8` moves an already-RGBA8 buffer without copying (avoiding an
+    // extra allocation) while still normalizing paletted/grayscale/16-bit.
+    let rgba = resized.into_rgba8();
+    let data = encode_webp(&rgba, 75.0, THUMBNAIL_WEBP_METHOD)?;
 
     Ok(GeneratedThumbnail {
         width: target_width as i64,
         height: target_height as i64,
-        byte_size: bytes.len() as i64,
-        data: bytes.to_vec(),
+        byte_size: data.len() as i64,
+        data,
         source_width: source_width as i64,
         source_height: source_height as i64,
         duration_ms: None,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbeddedThumbnailResult {
+    Ready(GeneratedThumbnail),
+    Absent,
+}
+
+pub fn generate_embedded_thumbnail_bytes_with_checkpoint(
+    source_path: &Path,
+    ext: &str,
+    mut checkpoint: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<EmbeddedThumbnailResult> {
+    checkpoint()?;
+    let decoded = match crate::decode::embedded_thumb::extract_embedded_thumbnail(source_path, ext)?
+    {
+        crate::decode::embedded_thumb::EmbeddedThumbnailOutcome::Image(decoded) => decoded,
+        crate::decode::embedded_thumb::EmbeddedThumbnailOutcome::Absent => {
+            return Ok(EmbeddedThumbnailResult::Absent);
+        }
+    };
+    let (source_width, source_height) = decoded.source_dimensions();
+    let dynamic = decoded
+        .into_dynamic()
+        .map_err(|error| anyhow::anyhow!("thumbnail decode failed: {error}"))?;
+    checkpoint()?;
+
+    if source_width == 0 || source_height == 0 || dynamic.width() == 0 || dynamic.height() == 0 {
+        return Ok(EmbeddedThumbnailResult::Absent);
+    }
+    let (target_width, target_height) =
+        target_dimensions(source_width, source_height, GRID_320_SHORT_SIDE_PX as u32);
+    let resized = if (dynamic.width(), dynamic.height()) == (target_width, target_height) {
+        dynamic
+    } else {
+        dynamic.thumbnail_exact(target_width, target_height)
+    };
+    checkpoint()?;
+    let rgba = resized.into_rgba8();
+    let data = encode_webp(&rgba, 75.0, THUMBNAIL_WEBP_METHOD)?;
+
+    Ok(EmbeddedThumbnailResult::Ready(GeneratedThumbnail {
+        width: target_width as i64,
+        height: target_height as i64,
+        byte_size: data.len() as i64,
+        data,
+        source_width: source_width as i64,
+        source_height: source_height as i64,
+        duration_ms: None,
+    }))
 }
 
 #[allow(dead_code)]
@@ -428,15 +491,14 @@ pub fn generate_preview_placeholder(source_path: &Path) -> anyhow::Result<Previe
         PREVIEW_PLACEHOLDER_MAX_SIDE_PX,
     );
     let resized = decoded.thumbnail_exact(target_width, target_height);
-    let rgba = resized.to_rgba8();
-    let encoded = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height()).encode(45.0);
-    let bytes: &[u8] = &encoded;
+    let rgba = resized.into_rgba8();
+    let data = encode_webp(&rgba, 45.0, THUMBNAIL_WEBP_METHOD)?;
 
     Ok(PreviewPlaceholder {
-        data: bytes.to_vec(),
+        byte_size: data.len() as i64,
+        data,
         width: target_width as i64,
         height: target_height as i64,
-        byte_size: bytes.len() as i64,
         output_format: GENERATED_FORMAT,
     })
 }
@@ -487,15 +549,13 @@ pub fn generate_preview_webp_from(
         // Same single-pass area-average downscale the thumbnail path uses.
         dynamic.thumbnail_exact(target_width, target_height)
     };
-    let rgba = resized.to_rgba8();
-    let encoded = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
-        .encode(PREVIEW_WEBP_QUALITY);
-    let bytes: &[u8] = &encoded;
+    let rgba = resized.into_rgba8();
+    let data = encode_webp(&rgba, PREVIEW_WEBP_QUALITY, PREVIEW_WEBP_METHOD)?;
     Ok(GeneratedPreviewTier {
-        data: bytes.to_vec(),
+        byte_size: data.len() as i64,
+        data,
         width: rgba.width() as i64,
         height: rgba.height() as i64,
-        byte_size: bytes.len() as i64,
         output_format: GENERATED_FORMAT,
     })
 }
@@ -580,7 +640,15 @@ fn write_video_frame(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    command.args(["-hide_banner", "-loglevel", "error"]);
+    command.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        "2",
+        "-filter_threads",
+        "2",
+    ]);
     if let Some(secs) = seek_secs {
         command.args(["-ss", &format!("{secs:.3}")]);
     }
@@ -596,6 +664,9 @@ fn write_video_frame(
         .arg("-i")
         .arg(source_path)
         .args([
+            "-an",
+            "-sn",
+            "-dn",
             "-frames:v",
             "1",
             "-vf",
@@ -604,6 +675,10 @@ fn write_video_frame(
             "image2",
             "-codec:v",
             "webp",
+            "-compression_level",
+            "1",
+            "-q:v",
+            "75",
             "-y",
         ])
         .arg(cache_path)
@@ -711,7 +786,7 @@ pub fn generate_video_thumbnail_bytes_with_checkpoint(
     )
 }
 
-fn target_dimensions(width: u32, height: u32, short_side_px: u32) -> (u32, u32) {
+pub(crate) fn target_dimensions(width: u32, height: u32, short_side_px: u32) -> (u32, u32) {
     if width <= short_side_px && height <= short_side_px {
         return (width.max(1), height.max(1));
     }
@@ -1566,6 +1641,85 @@ mod tests {
                 && error.to_string().contains("rawler:"),
             "{error}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generates_thumbnail_and_preview_for_oversized_280mp_png_via_streaming_downscale() {
+        use std::io::Write;
+
+        let dir = unique_temp_dir();
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let source = dir.join("oversized_280mp.png");
+        let (width, height) = (20_000u32, 14_000u32);
+        {
+            let file = std::fs::File::create(&source).expect("create oversized png");
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder.write_header().expect("write header");
+            let mut stream = writer.stream_writer().expect("stream writer");
+            let mut row = Vec::with_capacity((width as usize) * 3);
+            for _ in 0..width {
+                row.extend_from_slice(&[40, 120, 200]);
+            }
+            for _ in 0..height {
+                stream.write_all(&row).expect("write scanline");
+            }
+            stream.finish().expect("finish png");
+        }
+
+        let thumb = generate_image_thumbnail_bytes(&source).expect("oversized png thumbnail");
+        assert_eq!((thumb.width, thumb.height), (457, 320));
+        assert_eq!((thumb.source_width, thumb.source_height), (20_000, 14_000));
+        assert_eq!(&thumb.data[0..4], b"RIFF");
+        assert_eq!(&thumb.data[8..12], b"WEBP");
+
+        let preview = generate_preview_webp(&source, 2048).expect("oversized png preview");
+        assert_eq!((preview.width, preview.height), (2048, 1433));
+        assert_eq!(&preview.data[0..4], b"RIFF");
+        assert_eq!(&preview.data[8..12], b"WEBP");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn generates_thumbnail_and_preview_for_oversized_274mp_jpeg() {
+        let dir = unique_temp_dir();
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Sanity-check that our pure-Rust baseline JFIF generator produces a
+        // standards-compliant JPEG that `image` decodes to the expected sky-blue.
+        let small = dir.join("small.jpg");
+        crate::decode::wic::write_solid_baseline_jpeg(&small, 64, 32);
+        let small_decoded = ImageReader::open(&small)
+            .expect("open small jpeg")
+            .decode()
+            .expect("decode small jpeg")
+            .to_rgb8();
+        assert_eq!(small_decoded.dimensions(), (64, 32));
+        let sample = small_decoded.get_pixel(32, 16).0;
+        assert!(
+            sample[0] < 70 && sample[1] > 120 && sample[2] > 200,
+            "unexpected sky-blue sample: {sample:?}"
+        );
+
+        let source = dir.join("oversized_34233x8000.jpg");
+        crate::decode::wic::write_solid_baseline_jpeg(&source, 34_233, 8_000);
+
+        let thumb = generate_image_thumbnail_bytes(&source).expect("oversized jpeg thumbnail");
+        assert_eq!((thumb.width, thumb.height), (1369, 320));
+        assert_eq!((thumb.source_width, thumb.source_height), (34_233, 8_000));
+        assert_eq!(&thumb.data[0..4], b"RIFF");
+        assert_eq!(&thumb.data[8..12], b"WEBP");
+
+        let preview = generate_preview_webp(&source, 2048).expect("oversized jpeg preview");
+        assert_eq!((preview.width, preview.height), (2048, 478));
+        assert_eq!(&preview.data[0..4], b"RIFF");
+        assert_eq!(&preview.data[8..12], b"WEBP");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -300,11 +300,7 @@ pub fn decode_embedded_preview(path: &Path) -> anyhow::Result<DecodedImage> {
 fn into_decoded(image: image::DynamicImage) -> DecodedImage {
     let rgba = image.to_rgba8();
     let (width, height) = (rgba.width(), rgba.height());
-    DecodedImage {
-        rgba: rgba.into_raw(),
-        width,
-        height,
-    }
+    DecodedImage::from_rgba(rgba.into_raw(), width, height)
 }
 
 /// EXIF orientation of a RAW (1..=8), from rawler's metadata reader.

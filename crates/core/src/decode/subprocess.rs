@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 
 /// Polling cadence for [`wait_with_timeout`]. Deliberately dependency-free so
 /// the worker doesn't pull in tokio/wait_timeout just to bound a subprocess.
-const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// Minimum interval between DB/cancellation checkpoints while supervising a child.
+const CHECKPOINT_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Outcome of [`wait_with_timeout`]. The exit-status case is mapped onto
 /// `std::process::Output` by callers that piped streams.
@@ -46,16 +49,21 @@ pub fn wait_with_timeout_and_checkpoint(
     mut checkpoint: impl FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<ChildWaitOutcome> {
     let deadline = Instant::now() + timeout;
+    let mut last_checkpoint: Option<Instant> = None;
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(ChildWaitOutcome::Exited(status));
         }
-        if let Err(err) = checkpoint() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
+        let now = Instant::now();
+        if last_checkpoint.is_none_or(|last| now.duration_since(last) >= CHECKPOINT_MIN_INTERVAL) {
+            last_checkpoint = Some(now);
+            if let Err(err) = checkpoint() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
         }
-        if Instant::now() >= deadline {
+        if now >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             return Ok(ChildWaitOutcome::TimedOut);

@@ -1680,6 +1680,7 @@ dependencies = [
  "base64",
  "encoding_rs",
  "filetime",
+ "flate2",
  "futures-util",
  "http-body-util",
  "image",
@@ -1687,6 +1688,7 @@ dependencies = [
  "ndarray",
  "notify",
  "ort",
+ "png",
  "psd",
  "rand 0.8.7",
  "rawler",
@@ -1710,6 +1712,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "webp",
+ "windows",
  "windows-sys 0.61.2",
  "zip",
 ]

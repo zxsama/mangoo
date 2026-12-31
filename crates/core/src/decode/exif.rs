@@ -5,7 +5,7 @@
 //! capped, and any malformed structure simply yields fewer fields — metadata
 //! is decoration and must never fail an image open.
 
-use std::io::Read;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::Serialize;
@@ -15,6 +15,7 @@ use serde::Serialize;
 /// IFD0/EXIF near the start; HEIF stores metadata items before `mdat` in the
 /// files cameras and phones write.
 const EXIF_SCAN_LIMIT: u64 = 8 * 1024 * 1024;
+const EXIF_PAYLOAD_LIMIT: usize = 256 * 1024;
 const MAX_IFD_ENTRIES: u16 = 512;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -55,6 +56,24 @@ impl ExifSummary {
 /// Read the EXIF summary of `path`, whose lowercase dotted extension is `ext`.
 /// `None` when the container has no (parseable) EXIF block.
 pub fn read_exif_summary(path: &Path, ext: &str) -> Option<ExifSummary> {
+    match ext {
+        ".png" => {
+            let file = std::fs::File::open(path).ok()?;
+            let mut reader = BufReader::with_capacity(4 * 1024, file);
+            let payload = read_png_exif_payload(&mut reader)?;
+            let summary = parse_tiff(&payload)?;
+            return (!summary.is_empty()).then_some(summary);
+        }
+        ".jpg" | ".jpeg" => {
+            let file = std::fs::File::open(path).ok()?;
+            let mut reader = BufReader::with_capacity(8 * 1024, file);
+            let payload = read_jpeg_exif_payload(&mut reader)?;
+            let summary = parse_tiff(&payload)?;
+            return (!summary.is_empty()).then_some(summary);
+        }
+        _ => {}
+    }
+
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .ok()?
@@ -62,8 +81,6 @@ pub fn read_exif_summary(path: &Path, ext: &str) -> Option<ExifSummary> {
         .read_to_end(&mut bytes)
         .ok()?;
     let tiff = match ext {
-        ".jpg" | ".jpeg" => jpeg_exif(&bytes)?,
-        ".png" => png_exif(&bytes)?,
         ".webp" => webp_exif(&bytes)?,
         ".heic" | ".heif" | ".avif" => heif_exif(&bytes)?,
         ".tif" | ".tiff" => bytes.as_slice(),
@@ -80,6 +97,164 @@ pub fn read_exif_summary(path: &Path, ext: &str) -> Option<ExifSummary> {
     };
     let summary = parse_tiff(tiff)?;
     (!summary.is_empty()).then_some(summary)
+}
+
+pub(crate) enum PngPrefixExifOrientation {
+    Found(Option<u16>),
+    NeedMoreData,
+}
+
+/// Inspects an already-buffered PNG prefix for an `eXIf` chunk before `IDAT`.
+/// Returns `Found(orientation)` if the prefix already determines the answer
+/// (either an `eXIf` chunk was completely contained or `IDAT`/`IEND` was
+/// reached), or `NeedMoreData` if pre-`IDAT` metadata extends past `prefix`.
+pub(crate) fn png_exif_orientation_in_prefix(prefix: &[u8]) -> PngPrefixExifOrientation {
+    if prefix.len() < 8 {
+        return PngPrefixExifOrientation::NeedMoreData;
+    }
+    if &prefix[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return PngPrefixExifOrientation::Found(None);
+    }
+    let mut offset = 8usize;
+    while offset + 8 <= prefix.len() {
+        let length = u32::from_be_bytes([
+            prefix[offset],
+            prefix[offset + 1],
+            prefix[offset + 2],
+            prefix[offset + 3],
+        ]) as usize;
+        let kind = &prefix[offset + 4..offset + 8];
+        if kind == b"IDAT" || kind == b"IEND" {
+            return PngPrefixExifOrientation::Found(None);
+        }
+        let Some(start) = offset.checked_add(8) else {
+            return PngPrefixExifOrientation::Found(None);
+        };
+        let Some(end) = start.checked_add(length) else {
+            return PngPrefixExifOrientation::Found(None);
+        };
+        if kind == b"eXIf" {
+            if length > EXIF_PAYLOAD_LIMIT {
+                return PngPrefixExifOrientation::Found(None);
+            }
+            if end > prefix.len() {
+                return PngPrefixExifOrientation::NeedMoreData;
+            }
+            let payload = strip_exif_prefix(&prefix[start..end]);
+            let orientation = parse_tiff(payload).and_then(|summary| summary.orientation);
+            return PngPrefixExifOrientation::Found(orientation);
+        }
+        let Some(next) = end.checked_add(4) else {
+            return PngPrefixExifOrientation::Found(None);
+        };
+        if next > prefix.len() {
+            return PngPrefixExifOrientation::NeedMoreData;
+        }
+        offset = next;
+    }
+    PngPrefixExifOrientation::NeedMoreData
+}
+
+pub(crate) fn read_png_exif_orientation_from_reader<R: Read + Seek>(reader: &mut R) -> Option<u16> {
+    let payload = read_png_exif_payload(reader)?;
+    parse_tiff(&payload)?.orientation
+}
+
+fn read_png_exif_payload<R: Read + Seek>(reader: &mut R) -> Option<Vec<u8>> {
+    let mut sig = [0u8; 8];
+    reader.read_exact(&mut sig).ok()?;
+    if &sig != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut scanned = 8u64;
+    let mut header = [0u8; 8];
+    while scanned < EXIF_SCAN_LIMIT {
+        reader.read_exact(&mut header).ok()?;
+        scanned = scanned.saturating_add(8);
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
+        let kind = &header[4..8];
+        if kind == b"IDAT" || kind == b"IEND" {
+            return None;
+        }
+        if kind == b"eXIf" {
+            if length > EXIF_PAYLOAD_LIMIT as u64 {
+                return None;
+            }
+            let mut payload = vec![0u8; length as usize];
+            reader.read_exact(&mut payload).ok()?;
+            return Some(strip_exif_prefix(&payload).to_vec());
+        }
+        let skip = length.checked_add(4)?;
+        scanned = scanned.checked_add(skip)?;
+        if scanned > EXIF_SCAN_LIMIT {
+            return None;
+        }
+        let skip_i64 = i64::try_from(skip).ok()?;
+        reader.seek(SeekFrom::Current(skip_i64)).ok()?;
+    }
+    None
+}
+
+fn read_jpeg_exif_payload<R: Read + Seek>(reader: &mut R) -> Option<Vec<u8>> {
+    let mut soi = [0u8; 2];
+    reader.read_exact(&mut soi).ok()?;
+    if soi != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut scanned = 2u64;
+    let mut byte = [0u8; 1];
+    while scanned < EXIF_SCAN_LIMIT {
+        reader.read_exact(&mut byte).ok()?;
+        scanned = scanned.saturating_add(1);
+        if byte[0] != 0xFF {
+            return None;
+        }
+        let mut marker = 0xFFu8;
+        while marker == 0xFF {
+            if scanned >= EXIF_SCAN_LIMIT {
+                return None;
+            }
+            reader.read_exact(&mut byte).ok()?;
+            scanned = scanned.saturating_add(1);
+            marker = byte[0];
+        }
+        // Start of scan / end of image: no metadata segments follow.
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        // Standalone markers without a 2-byte length field.
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        let mut len_bytes = [0u8; 2];
+        reader.read_exact(&mut len_bytes).ok()?;
+        scanned = scanned.saturating_add(2);
+        let length = u16::from_be_bytes(len_bytes) as usize;
+        if length < 2 {
+            return None;
+        }
+        let payload_len = length - 2;
+        scanned = scanned.checked_add(payload_len as u64)?;
+        if scanned > EXIF_SCAN_LIMIT {
+            return None;
+        }
+        if marker == 0xE1 && payload_len >= 6 {
+            let mut prefix = [0u8; 6];
+            reader.read_exact(&mut prefix).ok()?;
+            let remaining = payload_len - 6;
+            if &prefix == b"Exif\0\0" {
+                let mut payload = vec![0u8; remaining];
+                reader.read_exact(&mut payload).ok()?;
+                return Some(payload);
+            }
+            if remaining > 0 {
+                reader.seek(SeekFrom::Current(remaining as i64)).ok()?;
+            }
+        } else if payload_len > 0 {
+            reader.seek(SeekFrom::Current(payload_len as i64)).ok()?;
+        }
+    }
+    None
 }
 
 fn tiff_header(bytes: &[u8]) -> bool {
@@ -134,6 +309,7 @@ fn strip_exif_prefix(data: &[u8]) -> &[u8] {
     data.strip_prefix(b"Exif\0\0").unwrap_or(data)
 }
 
+#[cfg(test)]
 fn jpeg_exif(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.get(0..2)? != [0xFF, 0xD8] {
         return None;
@@ -167,6 +343,7 @@ fn jpeg_exif(bytes: &[u8]) -> Option<&[u8]> {
     None
 }
 
+#[cfg(test)]
 fn png_exif(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.get(0..8)? != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -736,5 +913,106 @@ mod tests {
             parse_tiff(webp_exif(&webp).unwrap()).unwrap().iso,
             Some(400)
         );
+    }
+
+    struct CountingReader<R> {
+        inner: R,
+        bytes_read: usize,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    impl<R: Seek> Seek for CountingReader<R> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn streaming_png_exif_stops_at_idat_without_reading_image_body() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        // Minimal IHDR chunk (13 bytes + 4-byte CRC)
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&[0u8; 13]);
+        png.extend_from_slice(&[0u8; 4]);
+        // Huge 2 MiB IDAT payload that must NOT be read.
+        let idat_len = 2 * 1024 * 1024usize;
+        png.extend_from_slice(&(idat_len as u32).to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.resize(png.len() + idat_len + 4, 0xAB);
+
+        let mut reader = CountingReader {
+            inner: std::io::Cursor::new(&png),
+            bytes_read: 0,
+        };
+        assert_eq!(read_png_exif_orientation_from_reader(&mut reader), None);
+        assert!(
+            reader.bytes_read < 1024,
+            "streaming PNG EXIF should stop at IDAT header, read {} bytes",
+            reader.bytes_read
+        );
+
+        assert!(matches!(
+            png_exif_orientation_in_prefix(&png[..256]),
+            PngPrefixExifOrientation::Found(None)
+        ));
+    }
+
+    #[test]
+    fn streaming_png_and_jpeg_exif_parse_orientation_and_skip_non_exif_segments() {
+        let tiff = sample_tiff();
+        // PNG with IHDR -> eXIf -> large IDAT
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&[0u8; 17]);
+        png.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"eXIf");
+        png.extend_from_slice(&tiff);
+        png.extend_from_slice(&[0u8; 4]);
+        png.extend_from_slice(&(64_000u32).to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.resize(png.len() + 64_004, 0);
+
+        let mut png_reader = CountingReader {
+            inner: std::io::Cursor::new(&png),
+            bytes_read: 0,
+        };
+        assert_eq!(
+            read_png_exif_orientation_from_reader(&mut png_reader),
+            Some(6)
+        );
+        assert!(png_reader.bytes_read < 1024);
+        assert!(matches!(
+            png_exif_orientation_in_prefix(&png[..512]),
+            PngPrefixExifOrientation::Found(Some(6))
+        ));
+
+        // JPEG with non-Exif APP1 (XMP) -> APP1 Exif -> SOS -> large scan data
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x/>";
+        jpeg.extend_from_slice(&((xmp.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(xmp);
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xDA]);
+        jpeg.resize(jpeg.len() + 64_000, 0x55);
+
+        let mut jpg_reader = CountingReader {
+            inner: std::io::Cursor::new(&jpeg),
+            bytes_read: 0,
+        };
+        let payload = read_jpeg_exif_payload(&mut jpg_reader).expect("jpeg exif");
+        assert_eq!(parse_tiff(&payload).unwrap().orientation, Some(6));
+        assert!(jpg_reader.bytes_read < 1024);
     }
 }
