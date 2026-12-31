@@ -17101,13 +17101,15 @@ mod tests {
         fs::create_dir_all(&temp_root).expect("create root dir");
         let db_dir = unique_temp_dir();
         fs::create_dir_all(&db_dir).expect("create db dir");
-        let (database, worker_database) = test_database_pair(db_dir.join("mangoo.sqlite"));
+        let (mut database, worker_database) = test_database_pair(db_dir.join("mangoo.sqlite"));
         let root_id = database
             .add_root(crate::db::NewRoot {
                 path: temp_root.to_string_lossy().into_owned(),
                 display_name: "Existing Root".to_string(),
             })
             .expect("add root");
+        let root = database.get_root(root_id).unwrap().unwrap();
+        crate::scan::scan_root(&mut database, &root).expect("complete initial scan");
         let state = AppState::new_with_worker(database, worker_database);
         let app = router(state);
 

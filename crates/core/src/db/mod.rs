@@ -3281,20 +3281,7 @@ impl Database {
             )
             .optional()?
         {
-            let mut appended = NotificationCommitOutcome::NONE;
-            if origin == NotificationOrigin::User
-                && task_notification_origin_in_transaction(&transaction, existing_id).as_deref()
-                    != Some(origin.as_str())
-            {
-                appended = self.publish_task_notification_in_transaction(
-                    &transaction,
-                    existing_id,
-                    Some(origin),
-                    notification_outbox::PublishMode::Phase,
-                )?;
-            }
             transaction.commit()?;
-            self.publish_task_notification_after_commit(appended);
             return Ok(existing_id);
         }
         if has_folder_column {
@@ -26696,7 +26683,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_scan_promotes_a_pending_recovery_notification_once() {
+    fn reusing_a_pending_root_scan_preserves_its_notification() {
         let database = migrated_database();
         let (root_id, _) = seed_media_page_fixture(&database);
         let task_id = database
@@ -26724,8 +26711,8 @@ mod tests {
                 task_id
             );
             let current = operation();
-            assert_eq!(current.origin, "user");
-            assert_eq!(current.revision, initial.revision + 1);
+            assert_eq!(current.origin, initial.origin);
+            assert_eq!(current.revision, initial.revision);
         }
     }
 
