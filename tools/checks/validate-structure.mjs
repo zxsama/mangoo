@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { isDeepStrictEqual } from "node:util";
 
 const root = process.cwd();
 
@@ -898,6 +899,25 @@ if (!packageJson.workspaces?.includes("packages/notification-contract")) {
 if (!packageJson.workspaces?.includes("packages/plugin-sdk")) {
   fail("root workspaces must include packages/plugin-sdk");
 }
+
+const lockedPackages = readJson("package-lock.json").packages;
+const lockFields = ["name", "version", "workspaces", "dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
+for (const dir of ["", ...packageJson.workspaces]) {
+  const file = dir ? `${dir}/package.json` : "package.json";
+  const manifest = dir ? readJson(file) : packageJson;
+  const entry = lockedPackages[dir];
+  const changed = lockFields.filter((key) => !isDeepStrictEqual(manifest[key], entry?.[key]));
+  if (!entry || changed.length) {
+    fail(`package-lock.json is out of sync with ${file} (${changed.join(", ")}). Run npm install --package-lock-only`);
+  }
+  if (dir) {
+    const link = lockedPackages[`node_modules/${manifest.name}`];
+    if (!link?.link || link.resolved !== dir) {
+      fail(`package-lock.json needs a workspace link for ${manifest.name} to ${dir}. Run npm install --package-lock-only`);
+    }
+  }
+}
+
 for (const scriptName of [
   "check:structure",
   "check:privacy",
