@@ -251,7 +251,7 @@ async fn create(
         streams: Arc::new(Semaphore::new(STREAMS_PER_GRANT)),
         compatibility: tokio::sync::OnceCell::new(),
     });
-    validate(&state, &grant).await?;
+    validate_live_state(&state, &grant)?;
     let mut grants = state
         .playback_sessions
         .grants
@@ -280,7 +280,7 @@ async fn create(
     ))
 }
 
-async fn validate(state: &AppState, grant: &Grant) -> Result<(), CoreError> {
+fn validate_live_state(state: &AppState, grant: &Grant) -> Result<(), CoreError> {
     if !grant.live() {
         return Err(CoreError::not_found("Playback session unavailable".into()));
     }
@@ -296,6 +296,11 @@ async fn validate(state: &AppState, grant: &Grant) -> Result<(), CoreError> {
     if let Some(root) = &grant.source.catalog.root {
         state.require_current_root_token(root)?;
     }
+    Ok(())
+}
+
+async fn validate(state: &AppState, grant: &Grant) -> Result<(), CoreError> {
+    validate_live_state(state, grant)?;
     if catalog_source(state.clone(), grant.source.file_id).await? != grant.source.catalog {
         return Err(conflict());
     }
@@ -308,14 +313,7 @@ async fn validate(state: &AppState, grant: &Grant) -> Result<(), CoreError> {
     {
         return Err(conflict());
     }
-    let snapshot = state.active.read().unwrap_or_else(|p| p.into_inner());
-    if !grant.live()
-        || snapshot.library_uuid != grant.source.library_uuid
-        || snapshot.context_revision != grant.source.context_revision
-        || snapshot.runtime_generation != grant.source.runtime_generation
-    {
-        return Err(conflict());
-    }
+    validate_live_state(state, grant).map_err(|_| conflict())?;
     Ok(())
 }
 
@@ -618,8 +616,7 @@ impl AsyncRead for PlaybackReader {
                             "Video source shortened",
                         ));
                     }
-                    validate(&state, &grant)
-                        .await
+                    validate_live_state(&state, &grant)
                         .map_err(|_| io::Error::other("Playback source changed"))?;
                     bytes.truncate(count);
                     Ok(bytes)
