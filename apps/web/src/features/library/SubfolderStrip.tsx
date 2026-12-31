@@ -455,7 +455,18 @@ function FolderCoverPreview({
   coverLoaded: boolean;
   coverMedia: MediaRecord[];
 }) {
-  const coverMediaItem = coverMedia[0] ?? null;
+  const coverSignature = coverMedia.map((item) => item.id).join(",");
+  const [candidateIndex, setCandidateIndex] = useState(0);
+  const prevCoverSignatureRef = useRef(coverSignature);
+  if (prevCoverSignatureRef.current !== coverSignature) {
+    prevCoverSignatureRef.current = coverSignature;
+    if (candidateIndex !== 0) {
+      setCandidateIndex(0);
+    }
+  }
+  const safeCandidateIndex = Math.min(candidateIndex, Math.max(0, coverMedia.length - 1));
+  const coverMediaItem = coverMedia[safeCandidateIndex] ?? null;
+  const hasNextCandidate = safeCandidateIndex + 1 < coverMedia.length;
   const cacheKey = coverMediaItem
     ? thumbnailObjectUrlCacheKey(
         coverMediaItem.id,
@@ -591,6 +602,9 @@ function FolderCoverPreview({
         return null;
       }
       if (!canTryOriginalFallback) {
+        if (hasNextCandidate && !revoked) {
+          setCandidateIndex((value) => Math.min(coverMedia.length - 1, value + 1));
+        }
         return null;
       }
       return requestOriginalPreviewBlob(coverMediaItem, {
@@ -673,7 +687,11 @@ function FolderCoverPreview({
           objectUrl = null;
         }
         if (!revoked && !isAbortError(cause)) {
-          setFailed(true);
+          if (hasNextCandidate) {
+            setCandidateIndex((value) => Math.min(coverMedia.length - 1, value + 1));
+          } else {
+            setFailed(true);
+          }
         }
       });
 
@@ -732,7 +750,13 @@ function FolderCoverPreview({
         onLoad={fade.onLoad}
         ref={fade.imgRef}
         src={src}
-        onError={() => setFailed(true)}
+        onError={() => {
+          if (hasNextCandidate) {
+            setCandidateIndex((value) => Math.min(coverMedia.length - 1, value + 1));
+          } else {
+            setFailed(true);
+          }
+        }}
       />
       {coverMediaItem ? <FileFormatBadge file={coverMediaItem} /> : null}
     </span>

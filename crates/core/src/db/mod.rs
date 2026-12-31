@@ -11236,17 +11236,33 @@ impl Database {
             )?
         };
 
-        let direct_cover_file_id = if direct_media_count > 0 {
-            self.newest_folder_cover_file_id(folder_id)?
+        let direct_image_cover = if direct_media_count > 0 {
+            self.newest_media_in_folder_by_browse_kind(folder_id, 1)?
+                .map(|(file_id, _)| file_id)
         } else {
             None
         };
-        let cover_file_id = if direct_cover_file_id.is_some() || recursive_media_count == 0 {
-            direct_cover_file_id
+        let cover_file_id = if direct_image_cover.is_some() {
+            direct_image_cover
+        } else if recursive_media_count == 0 {
+            None
         } else if parent_id.is_none() {
-            self.newest_root_cover_file_id(root_id)?
+            if let Some(image_id) = self.newest_root_cover_file_id_by_browse_kind(root_id, 1)? {
+                Some(image_id)
+            } else if let Some((video_id, _)) =
+                self.newest_media_in_folder_by_browse_kind(folder_id, 2)?
+            {
+                Some(video_id)
+            } else {
+                self.newest_root_cover_file_id(root_id)?
+            }
         } else {
-            self.newest_recursive_cover_file_id(root_id, folder_id)?
+            let direct_fallback = if direct_media_count > 0 {
+                self.newest_folder_cover_file_id(folder_id)?
+            } else {
+                None
+            };
+            self.newest_recursive_cover_file_id_with_fallback(root_id, folder_id, direct_fallback)?
         };
 
         let metadata = self
@@ -11298,9 +11314,12 @@ impl Database {
                 SELECT fl.id, fl.mtime
                 FROM files fl INDEXED BY idx_files_browse_folder_mtime
                 JOIN media m ON m.file_id = fl.id
+                LEFT JOIN thumbs t ON t.file_id = fl.id AND t.profile = 'grid_320'
                 WHERE fl.folder_id = ?1
                   AND fl.status = 'active'
                   AND fl.browse_kind = ?2
+                  AND fl.name NOT LIKE '._%'
+                  AND (t.state IS NULL OR t.state NOT IN ('failed', 'unavailable'))
                 ORDER BY fl.mtime DESC, fl.id DESC
                 LIMIT 1
                 "#,
@@ -11325,9 +11344,13 @@ impl Database {
                 SELECT fl.id
                 FROM files fl
                 JOIN media m ON m.file_id = fl.id
-                WHERE fl.folder_id = ?1 AND fl.status = 'active'
+                LEFT JOIN thumbs t ON t.file_id = fl.id AND t.profile = 'grid_320'
+                WHERE fl.folder_id = ?1
+                  AND fl.status = 'active'
                 ORDER BY
-                    CASE WHEN m.kind = 'image' THEN 0 ELSE 1 END ASC,
+                    CASE WHEN fl.name LIKE '._%' THEN 1 ELSE 0 END ASC,
+                    CASE WHEN m.kind = 'image' THEN 0 WHEN m.kind = 'video' THEN 1 ELSE 2 END ASC,
+                    CASE WHEN t.state IS NULL OR t.state NOT IN ('failed', 'unavailable') THEN 0 ELSE 1 END ASC,
                     fl.mtime DESC,
                     fl.id DESC
                 LIMIT 1
@@ -11337,24 +11360,36 @@ impl Database {
             .optional()?)
     }
 
+    fn newest_root_cover_file_id_by_browse_kind(
+        &self,
+        root_id: i64,
+        browse_kind: i64,
+    ) -> anyhow::Result<Option<i64>> {
+        Ok(self
+            .connection
+            .prepare_cached(
+                r#"
+                SELECT fl.id
+                FROM files fl INDEXED BY idx_files_browse_root_mtime
+                JOIN media m ON m.file_id = fl.id
+                LEFT JOIN thumbs t ON t.file_id = fl.id AND t.profile = 'grid_320'
+                WHERE fl.root_id = ?1
+                  AND fl.status = 'active'
+                  AND fl.browse_kind = ?2
+                  AND fl.name NOT LIKE '._%'
+                  AND (t.state IS NULL OR t.state NOT IN ('failed', 'unavailable'))
+                ORDER BY fl.mtime DESC, fl.id DESC
+                LIMIT 1
+                "#,
+            )?
+            .query_row((root_id, browse_kind), |row| row.get::<_, i64>(0))
+            .optional()?)
+    }
+
     fn newest_root_cover_file_id(&self, root_id: i64) -> anyhow::Result<Option<i64>> {
         for browse_kind in [1i64, 2i64] {
-            if let Some(file_id) = self
-                .connection
-                .prepare_cached(
-                    r#"
-                    SELECT fl.id
-                    FROM files fl INDEXED BY idx_files_browse_root_mtime
-                    JOIN media m ON m.file_id = fl.id
-                    WHERE fl.root_id = ?1
-                      AND fl.status = 'active'
-                      AND fl.browse_kind = ?2
-                    ORDER BY fl.mtime DESC, fl.id DESC
-                    LIMIT 1
-                    "#,
-                )?
-                .query_row((root_id, browse_kind), |row| row.get::<_, i64>(0))
-                .optional()?
+            if let Some(file_id) =
+                self.newest_root_cover_file_id_by_browse_kind(root_id, browse_kind)?
             {
                 return Ok(Some(file_id));
             }
@@ -11368,6 +11403,7 @@ impl Database {
                 JOIN media m ON m.file_id = fl.id
                 WHERE fl.root_id = ?1
                   AND fl.status = 'active'
+                  AND fl.name NOT LIKE '._%'
                 ORDER BY fl.mtime DESC, fl.id DESC
                 LIMIT 1
                 "#,
@@ -11390,9 +11426,12 @@ impl Database {
                 SELECT fl.id
                 FROM files fl INDEXED BY idx_files_browse_root_mtime
                 JOIN media m ON m.file_id = fl.id
+                LEFT JOIN thumbs t ON t.file_id = fl.id AND t.profile = 'grid_320'
                 WHERE fl.root_id = ?1
                   AND fl.status = 'active'
                   AND fl.browse_kind = ?2
+                  AND fl.name NOT LIKE '._%'
+                  AND (t.state IS NULL OR t.state NOT IN ('failed', 'unavailable'))
                   AND fl.folder_id IN (SELECT value FROM json_each(?3))
                 ORDER BY fl.mtime DESC, fl.id DESC
                 LIMIT 1
@@ -11422,9 +11461,12 @@ impl Database {
                 SELECT fl.id
                 FROM files fl INDEXED BY idx_files_browse_root_mtime
                 JOIN media m ON m.file_id = fl.id
+                LEFT JOIN thumbs t ON t.file_id = fl.id AND t.profile = 'grid_320'
                 WHERE fl.root_id = ?1
                   AND fl.status = 'active'
                   AND fl.browse_kind = ?3
+                  AND fl.name NOT LIKE '._%'
+                  AND (t.state IS NULL OR t.state NOT IN ('failed', 'unavailable'))
                   AND fl.folder_id IN (SELECT id FROM descendant_folders)
                 ORDER BY fl.mtime DESC, fl.id DESC
                 LIMIT 1
@@ -11453,9 +11495,12 @@ impl Database {
                  AND f.parent_id = ?2
                  AND f.status = 'active'
                 JOIN media m ON m.file_id = fl.id
+                LEFT JOIN thumbs t ON t.file_id = fl.id AND t.profile = 'grid_320'
                 WHERE fl.root_id = ?1
                   AND fl.status = 'active'
                   AND fl.browse_kind = ?3
+                  AND fl.name NOT LIKE '._%'
+                  AND (t.state IS NULL OR t.state NOT IN ('failed', 'unavailable'))
                 ORDER BY fl.mtime DESC, fl.id DESC
                 LIMIT 1
                 "#,
@@ -11512,10 +11557,20 @@ impl Database {
         Ok(best.map(|(_, file_id)| file_id))
     }
 
+    #[cfg(test)]
     fn newest_recursive_cover_file_id(
         &self,
         root_id: i64,
         folder_id: i64,
+    ) -> anyhow::Result<Option<i64>> {
+        self.newest_recursive_cover_file_id_with_fallback(root_id, folder_id, None)
+    }
+
+    fn newest_recursive_cover_file_id_with_fallback(
+        &self,
+        root_id: i64,
+        folder_id: i64,
+        direct_fallback: Option<i64>,
     ) -> anyhow::Result<Option<i64>> {
         const MAX_BFS_FRONTIER: usize = 512;
         const MAX_DIRECT_FOLDER_SEEKS: usize = 512;
@@ -11532,6 +11587,9 @@ impl Database {
                 if let Some(file_id) =
                     self.newest_media_in_subtree_by_browse_kind(root_id, folder_id, 1)?
                 {
+                    return Ok(Some(file_id));
+                }
+                if let Some(file_id) = direct_fallback {
                     return Ok(Some(file_id));
                 }
                 if let Some(file_id) =
@@ -11582,30 +11640,45 @@ impl Database {
                                 totals.get(parent_id).map(|v| v.media_count).unwrap_or(0);
                             root_media > 0 && sub_media.saturating_mul(50) >= root_media
                         });
-                    for browse_kind in [1i64, 2i64] {
-                        let direct_hit = if large_share_of_root {
-                            self.newest_media_in_direct_children_by_browse_kind(
-                                root_id,
-                                parent_id,
-                                browse_kind,
-                            )?
-                        } else {
-                            self.newest_media_in_sampled_direct_children_by_browse_kind(
-                                root_id,
-                                parent_id,
-                                browse_kind,
-                                128,
-                            )?
-                        };
-                        if let Some(file_id) = direct_hit {
-                            return Ok(Some(file_id));
-                        }
+                    let direct_image_hit = if large_share_of_root {
+                        self.newest_media_in_direct_children_by_browse_kind(root_id, parent_id, 1)?
+                    } else {
+                        self.newest_media_in_sampled_direct_children_by_browse_kind(
+                            root_id, parent_id, 1, 128,
+                        )?
+                    };
+                    if let Some(file_id) = direct_image_hit {
+                        return Ok(Some(file_id));
                     }
                 }
                 if let Some(file_id) =
                     self.newest_media_in_subtree_by_browse_kind(root_id, folder_id, 1)?
                 {
                     return Ok(Some(file_id));
+                }
+                if let Some(file_id) = direct_fallback {
+                    return Ok(Some(file_id));
+                }
+                if frontier.len() == 1 {
+                    let parent_id = frontier[0];
+                    let large_share_of_root = self
+                        .cached_root_subtree_file_counts(root_id)?
+                        .is_some_and(|totals| {
+                            let root_media = totals.root_totals().media_count;
+                            let sub_media =
+                                totals.get(parent_id).map(|v| v.media_count).unwrap_or(0);
+                            root_media > 0 && sub_media.saturating_mul(50) >= root_media
+                        });
+                    let direct_video_hit = if large_share_of_root {
+                        self.newest_media_in_direct_children_by_browse_kind(root_id, parent_id, 2)?
+                    } else {
+                        self.newest_media_in_sampled_direct_children_by_browse_kind(
+                            root_id, parent_id, 2, 128,
+                        )?
+                    };
+                    if let Some(file_id) = direct_video_hit {
+                        return Ok(Some(file_id));
+                    }
                 }
                 if let Some(file_id) =
                     self.newest_media_in_subtree_by_browse_kind(root_id, folder_id, 2)?
@@ -11680,6 +11753,10 @@ impl Database {
                 first_non_image_folders = Some(non_image_folders);
             }
             frontier = next_level;
+        }
+
+        if let Some(file_id) = direct_fallback {
+            return Ok(Some(file_id));
         }
 
         if let Some(non_image_folders) = first_non_image_folders {
@@ -37537,6 +37614,99 @@ mod tests {
             .newest_recursive_cover_file_id(root_id, deep_parent)
             .unwrap();
         assert_eq!(deep_cover, Some(deep_new_id));
+    }
+
+    #[test]
+    fn folder_details_cover_prefers_descendant_image_over_direct_video_and_skips_appledouble() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("catalog.sqlite");
+        let writer = Database::open(&db_path).unwrap();
+        writer.apply_migrations().unwrap();
+
+        let root_id = writer
+            .add_root(NewRoot {
+                path: "/cover-priority".into(),
+                display_name: "CoverPriority".into(),
+            })
+            .unwrap();
+        let root_folder = writer
+            .upsert_folder(FolderUpsert {
+                root_id,
+                parent_id: None,
+                name: String::new(),
+                path_hash: "root".into(),
+                mtime: Some(10),
+            })
+            .unwrap();
+        let parent_folder = writer
+            .upsert_folder(FolderUpsert {
+                root_id,
+                parent_id: Some(root_folder),
+                name: "mixed".into(),
+                path_hash: "mixed".into(),
+                mtime: Some(11),
+            })
+            .unwrap();
+        let child_folder = writer
+            .upsert_folder(FolderUpsert {
+                root_id,
+                parent_id: Some(parent_folder),
+                name: "pics".into(),
+                path_hash: "mixed/pics".into(),
+                mtime: Some(12),
+            })
+            .unwrap();
+
+        // Direct video inside parent_folder has a newer mtime than descendant image.
+        let direct_video = writer
+            .upsert_file(FileUpsert {
+                root_id,
+                folder_id: parent_folder,
+                name: "clip.mp4".into(),
+                ext: ".mp4".into(),
+                size: 4096,
+                mtime: 5000,
+                ctime: None,
+                file_key: None,
+            })
+            .unwrap();
+        writer.upsert_media_kind(direct_video, "video").unwrap();
+
+        // AppleDouble image in child_folder with even newer mtime must be skipped.
+        let apple_double = writer
+            .upsert_file(FileUpsert {
+                root_id,
+                folder_id: child_folder,
+                name: "._cover.png".into(),
+                ext: ".png".into(),
+                size: 128,
+                mtime: 9000,
+                ctime: None,
+                file_key: None,
+            })
+            .unwrap();
+        writer.upsert_media_kind(apple_double, "image").unwrap();
+
+        // Real descendant image should win over direct video and AppleDouble image.
+        let child_image = writer
+            .upsert_file(FileUpsert {
+                root_id,
+                folder_id: child_folder,
+                name: "real.png".into(),
+                ext: ".png".into(),
+                size: 1024,
+                mtime: 1000,
+                ctime: None,
+                file_key: None,
+            })
+            .unwrap();
+        writer.upsert_media_kind(child_image, "image").unwrap();
+
+        let details = writer
+            .get_folder_details_db_only(parent_folder)
+            .unwrap()
+            .unwrap();
+        assert_eq!(details.cover_file_id, Some(child_image));
     }
 
     #[test]

@@ -3,17 +3,29 @@ import { subscribePluginChanges } from "../plugins/pluginQuerySync";
 import type { FolderRecord, MediaRecord } from "@mangoo/core-client";
 import { createCoreClient } from "../../core/client";
 import { registerMediaCacheResetListener } from "../../core/mediaResources";
-import { coverCandidateRank, pickBestFolderCoverMedia } from "./folderCoverSelection.ts";
+import {
+  coverCandidateRank,
+  isUsableImageCoverCandidate,
+  pickBestFolderCoverMedia,
+  rankFolderCoverCandidates
+} from "./folderCoverSelection.ts";
 
-export { pickBestFolderCoverMedia };
+export { pickBestFolderCoverMedia, rankFolderCoverCandidates };
 
 const FOLDER_COVER_FETCH_LIMIT = 96;
 export const FOLDER_COVER_CONCURRENT_FETCH_LIMIT = 3;
-const FOLDER_COVER_IMAGE_CANDIDATE_LIMIT = 6;
-const FOLDER_COVER_VIDEO_CANDIDATE_LIMIT = 4;
+const FOLDER_COVER_IMAGE_CANDIDATE_LIMIT = 8;
+const FOLDER_COVER_IMAGE_MAX_PAGES = 2;
+const FOLDER_COVER_VIDEO_CANDIDATE_LIMIT = 8;
+const FOLDER_COVER_FALLBACK_CANDIDATE_LIMIT = 12;
+const FOLDER_COVER_MAX_STORED_CANDIDATES = 4;
 const FOLDER_COVER_EMPTY_RETRY_MS = 3000;
 const FOLDER_COVER_ERROR_RETRY_MS = 2500;
 const MAX_SHARED_FOLDER_COVERS = 2000;
+
+function hasUsableImageCover(media: readonly MediaRecord[]): boolean {
+  return media.length > 0 && isUsableImageCoverCandidate(media[0]);
+}
 
 interface SharedCoverCacheMeta {
   revision: number | undefined;
@@ -236,10 +248,11 @@ export function useFolderCovers(
         const scanSettled =
           meta.fetchedDuringScan &&
           !activeScan &&
-          revision !== undefined &&
-          (cachedMedia.length === 0 || meta.revision !== revision);
+          (cachedMedia.length === 0 ||
+            !hasUsableImageCover(cachedMedia) ||
+            (revision !== undefined && meta.revision !== revision));
         needsRefresh = fileCountChanged || scanSettled;
-        if (!needsRefresh && revision !== undefined) {
+        if (!needsRefresh && revision !== undefined && !(meta.fetchedDuringScan && activeScan)) {
           meta.revision = revision;
         }
       }
@@ -295,24 +308,44 @@ export function useFolderCovers(
         let media: MediaRecord[] | null = null;
         let transientError = false;
         try {
-          const imagePage = await client.listMedia(
-            {
-              folderId: folder.id,
-              includeDescendants: true,
-              kind: "image",
-              limit: FOLDER_COVER_IMAGE_CANDIDATE_LIMIT,
-              offset: 0,
-              rootId: folder.rootId,
-              sort: "name_asc"
-            },
-            {
-              requestPriority: "resource",
-              signal: controller.signal
+          const collectedImages: MediaRecord[] = [];
+          for (let page = 0; page < FOLDER_COVER_IMAGE_MAX_PAGES; page += 1) {
+            const offset = page * FOLDER_COVER_IMAGE_CANDIDATE_LIMIT;
+            const imagePage = await client.listMedia(
+              {
+                folderId: folder.id,
+                includeDescendants: true,
+                kind: "image",
+                limit: FOLDER_COVER_IMAGE_CANDIDATE_LIMIT,
+                offset,
+                rootId: folder.rootId,
+                sort: "name_asc"
+              },
+              {
+                requestPriority: "resource",
+                signal: controller.signal
+              }
+            );
+            if (imagePage.items.length > 0) {
+              collectedImages.push(...imagePage.items);
             }
+            const bestSoFar = pickBestFolderCoverMedia(collectedImages);
+            if (bestSoFar && coverCandidateRank(bestSoFar) <= 1) {
+              break;
+            }
+            if (
+              imagePage.items.length < FOLDER_COVER_IMAGE_CANDIDATE_LIMIT ||
+              (imagePage.totalCount !== undefined && collectedImages.length >= imagePage.totalCount)
+            ) {
+              break;
+            }
+          }
+          const rankedImages = rankFolderCoverCandidates(
+            collectedImages,
+            FOLDER_COVER_MAX_STORED_CANDIDATES
           );
-          const bestImage = pickBestFolderCoverMedia(imagePage.items);
-          if (bestImage && coverCandidateRank(bestImage) <= 1) {
-            media = [bestImage];
+          if (rankedImages.length > 0 && coverCandidateRank(rankedImages[0]) <= 1) {
+            media = rankedImages;
           } else {
             const videoPage = await client.listMedia(
               {
@@ -329,33 +362,29 @@ export function useFolderCovers(
                 signal: controller.signal
               }
             );
-            const bestVideo = pickBestFolderCoverMedia(videoPage.items);
-            if (bestVideo && coverCandidateRank(bestVideo) <= 3) {
-              media = [bestVideo];
-            } else if (imagePage.items.length > 0 || videoPage.items.length > 0) {
-              const bestMedia = pickBestFolderCoverMedia([
-                ...imagePage.items,
-                ...videoPage.items
-              ]);
-              media = bestMedia ? [bestMedia] : [];
-            } else {
-              const fallbackPage = await client.listMedia(
-                {
-                  folderId: folder.id,
-                  includeDescendants: true,
-                  limit: 1,
-                  offset: 0,
-                  rootId: folder.rootId,
-                  sort: "name_asc"
-                },
-                {
-                  requestPriority: "resource",
-                  signal: controller.signal
-                }
-              );
-              const bestFallback = pickBestFolderCoverMedia(fallbackPage.items);
-              media = bestFallback ? [bestFallback] : [];
-            }
+            const fallbackPage =
+              rankedImages.length === 0 && videoPage.items.length === 0
+                ? await client.listMedia(
+                    {
+                      folderId: folder.id,
+                      includeDescendants: true,
+                      limit: FOLDER_COVER_FALLBACK_CANDIDATE_LIMIT,
+                      offset: 0,
+                      rootId: folder.rootId,
+                      sort: "name_asc"
+                    },
+                    {
+                      requestPriority: "resource",
+                      signal: controller.signal
+                    }
+                  )
+                : null;
+            const combined = [
+              ...collectedImages,
+              ...videoPage.items,
+              ...(fallbackPage?.items ?? [])
+            ];
+            media = rankFolderCoverCandidates(combined, FOLDER_COVER_MAX_STORED_CANDIDATES);
           }
         } catch (cause) {
           if (!isAbortError(cause)) {
@@ -406,7 +435,7 @@ export function useFolderCovers(
     const timer = window.setInterval(() => {
       let next: Map<number, MediaRecord[]> | null = null;
       for (const [folderId, media] of sharedCoversSnapshot) {
-        if (media.length === 0) {
+        if (media.length === 0 || !hasUsableImageCover(media)) {
           if (!next) {
             next = new Map(sharedCoversSnapshot);
           }

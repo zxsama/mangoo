@@ -38,6 +38,10 @@ import { describeActiveFilters } from "./FilterMenu";
 import { SubfolderCard, SubfolderStrip } from "./SubfolderStrip";
 import { buildVisibleSubfolderEntries } from "./subfolderHierarchy";
 import { useFolderCovers } from "./useFolderCovers";
+import {
+  isUsableImageCoverCandidate,
+  rankFolderCoverCandidates
+} from "./folderCoverSelection";
 import type { InlineRenameSession } from "../file-ops/InlineRenameInput";
 import type { MediaGridLocateRequest } from "../../app/mediaFocusWorkflow";
 
@@ -46,6 +50,7 @@ const DOUBLE_PAGE_COMPANION_THUMBNAIL_REPOLL_MS = 180;
 const SUBFOLDER_CHILD_PROBE_LIMIT = 12;
 const SUBFOLDER_RECURSIVE_EXPAND_CONCURRENCY = 6;
 const EMPTY_FOLDER_COVER_MEDIA: MediaRecord[] = [];
+const EMPTY_FOLDER_COVER_TARGETS: FolderRecord[] = [];
 export const SUBFOLDER_RECURSIVE_EXPAND_MAX_FOLDERS = 120;
 export const SUBFOLDER_RECURSIVE_EXPAND_MAX_REVEALED_ITEMS = 600;
 const SUBFOLDER_STRIP_COLLAPSED_STORAGE_KEY = "mangoo.library.subfolder-strip-collapsed";
@@ -1524,13 +1529,26 @@ export function LibraryInspectorPane({
     library.selectedFolderId ??
     library.roots.find((root) => root.id === library.selectedRootId)?.rootFolderId ??
     null;
+  const activeFolderRankedMedia = useMemo(() => {
+    if (!selectedFolder || library.loading || selectedFolder.id !== activeFolderId) {
+      return EMPTY_FOLDER_COVER_MEDIA;
+    }
+    return rankFolderCoverCandidates(library.media, 4);
+  }, [activeFolderId, library.loading, library.media, selectedFolder]);
+  const activeFolderHasUsableImage =
+    activeFolderRankedMedia.length > 0 && isUsableImageCoverCandidate(activeFolderRankedMedia[0]);
+  const shouldQuerySelectedFolderCover =
+    selectedFolder !== null &&
+    selectedFolder.fileCount !== 0 &&
+    (selectedFolder.id !== activeFolderId || !activeFolderHasUsableImage);
+  const selectedFolderCoverTargets = useMemo(
+    () => (shouldQuerySelectedFolderCover && selectedFolder ? [selectedFolder] : EMPTY_FOLDER_COVER_TARGETS),
+    [selectedFolder, shouldQuerySelectedFolderCover]
+  );
   const selectedFolderCoverMediaByFolderId = useFolderCovers(
-    selectedFolder && selectedFolder.id !== activeFolderId ? [selectedFolder] : [],
+    selectedFolderCoverTargets,
     {
-      disabled:
-        selectedFolder === null ||
-        selectedFolder.id === activeFolderId ||
-        selectedFolder.fileCount === 0,
+      disabled: !shouldQuerySelectedFolderCover,
       activeScan: library.scanActive,
       revision: library.folderCoverRevision
     }
@@ -1541,13 +1559,14 @@ export function LibraryInspectorPane({
   const liveFolderCoverResolved =
     selectedFolder !== null &&
     (selectedFolderCoverMediaByFolderId.has(selectedFolder.id) ||
-      (!library.loading && selectedFolder.id === activeFolderId));
+      (!library.loading && selectedFolder.id === activeFolderId && activeFolderHasUsableImage));
   const liveFolderCoverMedia =
-    queriedFolderCoverMedia.length > 0
+    queriedFolderCoverMedia.length > 0 &&
+    (activeFolderRankedMedia.length === 0 || isUsableImageCoverCandidate(queriedFolderCoverMedia[0]) || !activeFolderHasUsableImage)
       ? queriedFolderCoverMedia
-      : selectedFolder && !library.loading && selectedFolder.id === activeFolderId && library.media.length > 0
-        ? [library.media[0]]
-        : [];
+      : activeFolderRankedMedia.length > 0
+        ? activeFolderRankedMedia
+        : queriedFolderCoverMedia;
   const parentId = selectedFolder?.parentId;
   const parentFolderName = useMemo(() => parentId == null ? undefined :
     library.roots.find(root => root.rootFolderId === parentId)?.displayName ??

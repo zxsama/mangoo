@@ -4,7 +4,11 @@ import { describe, test } from "node:test";
 
 import type { MediaRecord } from "@mangoo/core-client";
 
-import { pickBestFolderCoverMedia } from "../../src/features/library/folderCoverSelection.ts";
+import {
+  isImageLikeCoverCandidate,
+  pickBestFolderCoverMedia,
+  rankFolderCoverCandidates
+} from "../../src/features/library/folderCoverSelection.ts";
 
 register("./resolve-source-imports.mjs", import.meta.url);
 (globalThis as typeof globalThis & { window: Record<string, unknown> }).window = {
@@ -85,6 +89,21 @@ describe("pickBestFolderCoverMedia", () => {
     assert.equal(pickBestFolderCoverMedia([unavailableDoc, pendingContainer, readyRdc])?.id, 3);
     assert.equal(pickBestFolderCoverMedia([unavailableDoc, pendingContainer])?.id, 2);
     assert.equal(pickBestFolderCoverMedia([unavailableDoc, readyRdc, pendingVideo])?.id, 4);
+  });
+
+  test("prefers image-like files (.svg/.ico) over videos and non-media and ranks multiple candidates", () => {
+    const doc = makeMedia({ id: 1, name: "00_readme.txt", ext: "txt", kind: "other", thumbnailState: "unavailable" });
+    const video = makeMedia({ id: 2, name: "01_clip.mp4", ext: "mp4", kind: "video", thumbnailState: "ready" });
+    const svg = makeMedia({ id: 3, name: "02_logo.svg", ext: "svg", kind: "other", thumbnailState: "ready" });
+    const img1 = makeMedia({ id: 4, name: "03_a.png", ext: "png", kind: "image", thumbnailState: "pending" });
+    const img2 = makeMedia({ id: 5, name: "04_b.jpg", ext: "jpg", kind: "image", thumbnailState: "ready" });
+    assert.equal(isImageLikeCoverCandidate(svg), true);
+    assert.equal(isImageLikeCoverCandidate(video), false);
+    assert.equal(pickBestFolderCoverMedia([doc, video, svg])?.id, 3);
+    assert.deepEqual(
+      rankFolderCoverCandidates([doc, video, svg, img1, img2], 4).map((item) => item.id),
+      [5, 4, 3, 2]
+    );
   });
 
   test("caps concurrent folder cover fetches at <= 3 so interactive HTTP/1.1 slots stay free", () => {
