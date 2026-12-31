@@ -17,11 +17,25 @@ function decoderCapabilityFingerprint(plugins: HostPluginProjection[]): string {
       [...plugin.grantedPermissions].sort()]).sort((left, right) => String(left[0]).localeCompare(String(right[0]))));
 }
 
+const DECODER_MONITOR_ACTIVE_INTERVAL_MS = 2000;
+const DECODER_MONITOR_STEADY_INTERVAL_MS = 15000;
+
+function hasTransitioningDecoderPlugin(plugins: HostPluginProjection[]): boolean {
+  return plugins.some((plugin) => {
+    if (!plugin.capabilities.includes("file-decoder.v1")) {
+      return false;
+    }
+    const state = String(plugin.runtimeState ?? "");
+    return state === "starting" || state === "stopping" || state === "crashed-backoff";
+  });
+}
+
 function startDecoderMonitor(): () => void {
   const client = createCoreClient();
   let stopped = false;
   let switching = false;
   let fingerprint = "[]";
+  let nextPollIntervalMs = DECODER_MONITOR_STEADY_INTERVAL_MS;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let controller: AbortController | null = null;
   const pause = () => {
@@ -38,16 +52,20 @@ function startDecoderMonitor(): () => void {
     try {
       const response = await client.listPlugins({ signal: request.signal });
       if (stopped || request.signal.aborted) return;
+      nextPollIntervalMs = hasTransitioningDecoderPlugin(response.items)
+        ? DECODER_MONITOR_ACTIVE_INTERVAL_MS
+        : DECODER_MONITOR_STEADY_INTERVAL_MS;
       const next = decoderCapabilityFingerprint(response.items);
       if (next !== fingerprint) {
         fingerprint = next;
         broadcastPluginChange();
       }
     } catch {
+      nextPollIntervalMs = DECODER_MONITOR_ACTIVE_INTERVAL_MS;
       // A later bounded Host status read reconciles an offline/starting Core.
     } finally {
       controller = null;
-      if (!stopped && !switching && !document.hidden) timer = setTimeout(() => void refresh(), 2000);
+      if (!stopped && !switching && !document.hidden) timer = setTimeout(() => void refresh(), nextPollIntervalMs);
     }
   };
   const visibilityChanged = () => { if (document.hidden) pause(); else void refresh(); };
