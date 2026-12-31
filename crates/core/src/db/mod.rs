@@ -1721,6 +1721,9 @@ impl Database {
                 Some("failed" | "unavailable")
             ),
         )? {
+            if media.kind.is_none() && media.thumbnail_state.as_deref() == Some("ready") {
+                (media.width, media.height) = (None, None);
+            }
             media.thumbnail_state = None;
         }
         if available || media.thumbnail_state.as_deref() == Some("ready") {
@@ -18799,7 +18802,6 @@ fn media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
         presentation.thumbnail = "unavailable";
     }
     let (width, height) = if kind.is_none()
-        && presentation.thumbnail == "available"
         && width.is_none()
         && height.is_none()
         && thumbnail_state.as_deref() == Some("ready")
@@ -21443,13 +21445,13 @@ mod tests {
             .unwrap()
             .unwrap()
             .source_fingerprint(GRID_320_PROFILE);
-        database.connection.execute("INSERT INTO thumbs(file_id,profile,state,source_fingerprint,width,height,byte_size,updated_at) VALUES (?1,'grid_320','ready',?2,320,320,4,1)",rusqlite::params![generic,fingerprint]).unwrap();
+        database.connection.execute("INSERT INTO thumbs(file_id,profile,state,source_fingerprint,width,height,byte_size,updated_at) VALUES (?1,'grid_320','ready',?2,480,320,4,1)",rusqlite::params![generic,fingerprint]).unwrap();
         database
             .upsert_thumb_blob(ThumbBlobRecord {
                 file_id: generic,
                 profile: GRID_320_PROFILE.into(),
                 data: vec![1, 2, 3, 4],
-                width: 320,
+                width: 480,
                 height: 320,
                 byte_size: 4,
                 output_format: GENERATED_FORMAT.into(),
@@ -21480,12 +21482,10 @@ mod tests {
                 .data,
             vec![1, 2, 3, 4]
         );
-        assert!(database
-            .get_media(generic)
-            .unwrap()
-            .unwrap()
-            .width
-            .is_none());
+        let cached = database.get_media(generic).unwrap().unwrap();
+        assert_eq!((cached.width, cached.height), (Some(480), Some(320)));
+        let source = database.get_thumbnail_source(generic).unwrap().unwrap();
+        assert_eq!((source.width, source.height), (None, None));
         let temporary = tempfile::tempdir().unwrap();
         let manager = crate::plugins::decoder::DecoderManager::new(temporary.path().to_path_buf());
         manager.close_plugin("com.example.unavailable", 1);
@@ -21493,6 +21493,7 @@ mod tests {
         let detail = database.get_media(generic).unwrap().unwrap();
         assert_eq!(detail.presentation.generation, 1);
         assert_eq!(detail.presentation.thumbnail, "available");
+        assert_eq!((detail.width, detail.height), (Some(480), Some(320)));
         for q in [Some("a.bin".into()), None] {
             let page = database
                 .search_media_page(SearchQuery {
@@ -21521,7 +21522,21 @@ mod tests {
                 detail.presentation.thumbnail
             );
             assert_eq!(searched.thumbnail_state, detail.thumbnail_state);
+            assert_eq!(
+                (searched.width, searched.height),
+                (detail.width, detail.height)
+            );
         }
+        database
+            .connection
+            .execute(
+                "UPDATE decoder_presentations SET source_fingerprint='stale' WHERE file_id=?1",
+                [generic],
+            )
+            .unwrap();
+        let stale = database.get_media(generic).unwrap().unwrap();
+        assert_ne!(stale.thumbnail_state.as_deref(), Some("ready"));
+        assert_eq!((stale.width, stale.height), (None, None));
     }
 
     #[test]
@@ -21737,12 +21752,8 @@ mod tests {
                 .data,
             vec![1, 2, 3, 4]
         );
-        assert!(database
-            .get_media(generic)
-            .unwrap()
-            .unwrap()
-            .width
-            .is_none());
+        let rescanned = database.get_media(generic).unwrap().unwrap();
+        assert_eq!((rescanned.width, rescanned.height), (Some(320), Some(320)));
         drop(database);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -30264,6 +30275,18 @@ mod tests {
                 updated_at: 1,
             })
             .expect("seed thumb blob");
+
+        let pending = database.get_media(file_id).unwrap().unwrap();
+        assert_eq!((pending.width, pending.height), (None, None));
+        database
+            .connection
+            .execute(
+                "UPDATE media SET width=1920, height=960, metadata_status='ready' WHERE file_id=?1",
+                [file_id],
+            )
+            .unwrap();
+        let original = database.get_media(file_id).unwrap().unwrap();
+        assert_eq!((original.width, original.height), (Some(1920), Some(960)));
 
         let updated_file_id = database
             .upsert_file(FileUpsert {
