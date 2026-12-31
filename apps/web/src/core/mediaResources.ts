@@ -11,6 +11,12 @@ import {
   rememberThumbnailObjectUrl as rememberThumbnailObjectUrlInternal,
   thumbnailObjectUrlCache as thumbnailObjectUrlCacheInternal
 } from "./thumbnailObjectUrlCache";
+import {
+  createMissingMediaCache,
+  isNotFoundMediaError
+} from "./missingMediaCache";
+
+export { isNotFoundMediaError };
 
 // The durable thumbnail object-URL cache is an isolated, unit-tested unit;
 // re-export it so existing consumers keep importing it from here.
@@ -160,6 +166,23 @@ export function mediaCacheEpochToken(): number {
 const mediaCacheResetListeners = new Set<() => void>();
 const mediaFileInvalidationListeners = new Set<(fileId: number) => void>();
 
+const missingMediaSourceCache = createMissingMediaCache();
+
+export function isMediaSourceKnownMissing(
+  mediaId: number,
+  contentSignature?: string | null
+): boolean {
+  return missingMediaSourceCache.isKnownMissing(mediaCacheEpoch, mediaId, contentSignature);
+}
+
+export function markMediaSourceMissing(
+  mediaId: number,
+  contentSignature?: string | null,
+  ttlMs?: number
+): void {
+  missingMediaSourceCache.markMissing(mediaCacheEpoch, mediaId, contentSignature, ttlMs);
+}
+
 export function registerMediaCacheResetListener(listener: () => void): () => void {
   mediaCacheResetListeners.add(listener);
   return () => {
@@ -192,6 +215,7 @@ export function invalidateMediaResourceCaches(fileId: number): void {
   const targetId = String(fileId);
   thumbnailResourceCache.delete(fileId);
   deleteOriginalPreviewCacheEntry(fileId);
+  missingMediaSourceCache.invalidateMediaId(fileId);
 
   for (const [key, entry] of [...inFlightThumbnailRequests.entries()]) {
     if (cacheKeyHasSegmentAt(key, 1, targetId)) {
@@ -267,6 +291,7 @@ export function resetMediaCachesForLibrarySwitch(): void {
   clearThumbnailObjectUrlCacheInternal();
   clearOriginalFallbackObjectUrlCache();
   decodedImageDimensionsCache.clear();
+  missingMediaSourceCache.clear();
 
   for (const listener of [...mediaCacheResetListeners]) {
     try {
@@ -715,6 +740,11 @@ export function requestOriginalPreviewBlob(
     return Promise.reject(new Error("Original preview unavailable for this file"));
   }
   const mediaSignature = mediaPreviewContentSignature(mediaRecord);
+  if (isMediaSourceKnownMissing(mediaRecord.id, mediaSignature)) {
+    return Promise.reject(
+      new CoreApiError(404, { message: "Original preview unavailable (cached 404)" })
+    );
+  }
   const cached = originalPreviewBlobCache.get(mediaRecord.id);
   if (cached) {
     if (cached.mediaSignature === mediaSignature) {
@@ -795,7 +825,8 @@ export function prefetchOriginalPreview(
   if (
     mediaRecord.size === 0 ||
     mediaPreviewKind(mediaRecord) !== "original-image" ||
-    !isBrowserRenderableImageExtension(mediaRecord.ext)
+    !isBrowserRenderableImageExtension(mediaRecord.ext) ||
+    isMediaSourceKnownMissing(mediaRecord.id, mediaPreviewContentSignature(mediaRecord))
   ) {
     return;
   }
@@ -1404,6 +1435,12 @@ function fetchOriginalPreviewBlob(
         rememberOriginalPreviewBlob(mediaRecord, mediaSignature, blob);
       }
       return blob;
+    })
+    .catch((cause) => {
+      if (requestEpoch === mediaCacheEpoch && isNotFoundMediaError(cause)) {
+        markMediaSourceMissing(mediaRecord.id, null);
+      }
+      throw cause;
     });
 }
 

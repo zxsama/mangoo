@@ -371,14 +371,16 @@ describe("empty preview source fast-fail", () => {
     }
   });
 
-  it("evicts an aborted in-flight request so an immediate retry succeeds instead of inheriting AbortError", async () => {
+  it("keeps the shared fetch until the last caller aborts and lets an immediate retry start fresh", async () => {
     const originalFetch = globalThis.fetch;
     const originalCreateImageBitmap = globalThis.createImageBitmap;
     let releaseFirstFetch!: () => void;
+    let firstSignal: AbortSignal | null | undefined;
     let fetchCount = 0;
-    globalThis.fetch = (async () => {
+    globalThis.fetch = (async (_input, init) => {
       fetchCount += 1;
       if (fetchCount === 1) {
+        firstSignal = init?.signal;
         await new Promise<void>((resolve) => {
           releaseFirstFetch = resolve;
         });
@@ -409,8 +411,18 @@ describe("empty preview source fast-fail", () => {
         viewportLongPx: 1024,
         signal: firstController.signal
       });
+      const remainingController = new AbortController();
+      const remainingPromise = requestPreviewBitmap(media, {
+        viewportLongPx: 1024,
+        signal: remainingController.signal
+      });
       firstController.abort();
       await assert.rejects(firstPromise, /abort/i);
+      assert.equal(fetchCount, 1);
+      assert.equal(firstSignal?.aborted, false);
+      remainingController.abort();
+      await assert.rejects(remainingPromise, /abort/i);
+      assert.equal(firstSignal?.aborted, true);
 
       const secondController = new AbortController();
       const secondPromise = requestPreviewBitmap(media, {

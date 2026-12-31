@@ -1,9 +1,12 @@
-import type { MediaRecord } from "@mangoo/core-client";
+import { CoreApiError, type MediaRecord } from "@mangoo/core-client";
 
 import { createCoreClient } from "../../core/client";
 import {
   configureOriginalPreviewBuffer,
   isBrowserRenderableImageExtension,
+  isMediaSourceKnownMissing,
+  isNotFoundMediaError,
+  markMediaSourceMissing,
   mediaCacheEpochToken,
   mediaFileContentSignature,
   registerMediaCacheResetListener,
@@ -595,6 +598,9 @@ export async function requestPreviewBitmap(
   }
   const epoch = mediaCacheEpochToken();
   const contentSignature = mediaFileContentSignature(media);
+  if (isMediaSourceKnownMissing(media.id, contentSignature)) {
+    throw new CoreApiError(404, { message: "Preview media unavailable (cached 404)" });
+  }
   const effectiveOriginal =
     Boolean(options.original) && isBrowserRenderableImageExtension(media.ext);
   const effectiveViewportLongPx = effectiveOriginal
@@ -642,9 +648,17 @@ export async function requestPreviewBitmap(
     });
 
   const sharedPromise = (async (): Promise<PooledPreviewFrame> => {
-    const resource = requestedPriority === "ahead"
-      ? await aheadPreviewFetchGate.run(fetchResource, controller.signal)
-      : await interactivePreviewFetchGate.run(fetchResource, controller.signal);
+    let resource;
+    try {
+      resource = requestedPriority === "ahead"
+        ? await aheadPreviewFetchGate.run(fetchResource, controller.signal)
+        : await interactivePreviewFetchGate.run(fetchResource, controller.signal);
+    } catch (cause) {
+      if (mediaCacheEpochToken() === epoch && isNotFoundMediaError(cause)) {
+        markMediaSourceMissing(media.id, null);
+      }
+      throw cause;
+    }
     if (resource.blob.size === 0) {
       throw new Error("empty preview image");
     }
@@ -717,6 +731,9 @@ export function prefetchPreviewBitmap(
   }
   const wantedViewport = options.viewportLongPx ?? 0;
   const contentSignature = mediaFileContentSignature(media);
+  if (isMediaSourceKnownMissing(media.id, contentSignature)) {
+    return;
+  }
   const warmed = warmedViewportByMediaId.get(media.id);
   if (
     warmed?.viewportLongPx === wantedViewport &&

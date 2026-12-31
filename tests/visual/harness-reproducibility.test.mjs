@@ -467,16 +467,20 @@ test("departed preview consumers keep the shared cacheable request alive", async
   assert.match(source, /abortSharedRequests\(inFlightOriginalPreviewRequests\)/);
 });
 
-test("preview navigation cancels decode without aborting the bounded Core response", async () => {
+test("preview navigation cancels shared fetch and decode only after the last caller leaves", async () => {
   const source = await readFile(previewBitmapSourcePath, "utf8");
   const start = source.indexOf("export async function requestPreviewBitmap");
   const end = source.indexOf("export function prefetchPreviewBitmap", start);
   const request = source.slice(start, end);
 
   assert.ok(start >= 0 && end > start);
-  assert.match(request, /getPreviewResource\(media\.id, \{[\s\S]*?signal: undefined/);
+  assert.match(request, /return attachCallerToInFlight\(existingRequest, options\.signal\)/);
+  assert.match(request, /return attachCallerToInFlight\(entry, options\.signal\)/);
+  assert.match(request, /getPreviewResource\(media\.id, \{[^}]*signal: controller\.signal/);
+  assert.match(request, /aheadPreviewFetchGate\.run\(fetchResource, controller\.signal\)/);
+  assert.match(request, /interactivePreviewFetchGate\.run\(fetchResource, controller\.signal\)/);
   assert.match(request, /decodeBlob\(resource\.blob, controller\.signal, key\)/);
-  assert.match(source, /if \(abortIfEmpty && entry\.waiters === 0\) \{\s*entry\.controller\.abort\(\);/);
+  assert.match(source, /entry\.waiters = Math\.max\(0, entry\.waiters - 1\);\s*if \(abortIfEmpty && entry\.waiters === 0\) \{\s*entry\.controller\.abort\(\);/);
 });
 
 test("DPI, preference, and appearance checks assert effective production state", async () => {
