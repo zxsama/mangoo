@@ -220,7 +220,7 @@ async function run() {
 
     await expand(90); await expand(900);
     const last = guides(90).at(-1)!;
-    check(last.dataset.treeGuideLast === "true" && Math.abs(last.getBoundingClientRect().height - 16) < 0.1, "last child guide ends at row midpoint");
+    check(last.dataset.treeGuideLast === "true" && Math.abs(last.getBoundingClientRect().height - row(90).getBoundingClientRect().height / 2) < 0.1, "last child guide ends at row midpoint");
     check(guides(900).length === 1, "last root branch does not run through descendants");
     check(guides(901).at(-1)!.dataset.treeGuideLast === "true", "last nested sibling connector stops");
     const treeHost = document.querySelector<HTMLElement>('.library-sidebar')!.parentElement!;
@@ -231,7 +231,7 @@ async function run() {
     }
     treeHost.style.width = '280px'; treeHost.style.zoom = '1'; window.dispatchEvent(new Event('resize')); await delay();
     await expand(900);
-    check(!document.querySelector('.tree-item[data-folder-id="9000"]') && !row(900).parentElement!.querySelector('[role="group"]'), 'collapse removes descendant guides with rows');
+    await waitFor(() => !document.querySelector('.tree-item[data-folder-id="9000"]') && !row(900).parentElement!.querySelector('[role="group"]'), 'collapse removes descendant guides with rows');
     checkGuideGroups(1);
     await expand(900);
     for (const guide of guides(9000)) check(getComputedStyle(guide).pointerEvents === "none", "guide never intercepts input");
@@ -266,7 +266,11 @@ async function run() {
       check(bounds.width >= 28 && bounds.height === 28 && getComputedStyle(group).gap === '0px', '28px minimum targets and zero grid gap');
       check(cell.querySelector('svg')!.getBoundingClientRect().width === 18, '18px glyph preserved');
       check(firstRow.length === (width === 344 ? 11 : 8), 'normal and narrow popups use eleven and eight columns');
-      check(scroll.scrollWidth === scroll.clientWidth && popup.scrollWidth === popup.clientWidth, 'no horizontal overflow');
+      const viewport = popup.querySelector<HTMLElement>(':scope > .overlay-scroll-viewport')!;
+      const borderGlow = Math.max(0, -parseFloat(getComputedStyle(popup, '::after').right) || 0);
+      check(scroll.scrollWidth === scroll.clientWidth && viewport.scrollWidth === viewport.clientWidth &&
+        viewport.clientWidth <= popup.clientWidth && popup.scrollWidth - popup.clientWidth <= borderGlow &&
+        borderGlow <= parseFloat(getComputedStyle(popup).borderRightWidth), 'no horizontal overflow beyond the shared border glow');
       check(scroll.clientHeight > 172 && scroll.scrollHeight > scroll.clientHeight, 'expanded group viewport keeps its own scroll range');
       const body = popup.querySelector<HTMLElement>('.overlay-dialog-body')!;
       check(body.scrollHeight <= body.clientHeight + 1, 'no nested body scrollbar at standard height');
