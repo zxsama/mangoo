@@ -1062,10 +1062,20 @@ export function createCoreClient(config: CoreClientConfig) {
       request<PlaybackCompatibility>(`/playback-sessions/${encodeURIComponent(sessionId)}/compatibility`, {
         ...options, requestPriority: options.requestPriority ?? "interactive"
       }),
-    getPlaybackSegment: (sessionId: string, index: number, profile: "hover" | "preview", options: BlobRequestOptions = {}) =>
-      fetchBlob(`/playback-sessions/${encodeURIComponent(sessionId)}/segments/${index}?profile=${encodeURIComponent(profile)}`, {
-        ...options, requestPriority: options.requestPriority ?? "interactive"
-      }),
+    getPlaybackSegment: (
+      sessionId: string,
+      index: number,
+      profile: "hover" | "preview",
+      options: BlobRequestOptions & { format?: "mp4" | "webm" } = {}
+    ) => {
+      const formatQuery = options.format ? `&format=${encodeURIComponent(options.format)}` : "";
+      return fetchBlob(
+        `/playback-sessions/${encodeURIComponent(sessionId)}/segments/${index}?profile=${encodeURIComponent(profile)}${formatQuery}`,
+        {
+          ...options, requestPriority: options.requestPriority ?? "interactive"
+        }
+      );
+    },
     renewPlaybackSession: (sessionId: string, options: CoreRequestOptions = {}) =>
       request<PlaybackSession>(`/playback-sessions/${encodeURIComponent(sessionId)}/renew`, {
         ...options, method: "POST", requestPriority: options.requestPriority ?? "interactive"

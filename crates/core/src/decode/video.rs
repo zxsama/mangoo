@@ -514,16 +514,18 @@ pub(crate) const INPUT_OPTIONS: [&str; 4] = [
     "asf,avi,flv,mpeg,mpegts,mpegvideo,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,ogg,mxf,rm",
 ];
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Compatibility {
     pub duration: f64,
     has_audio: bool,
     segment_seconds: u32,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
 }
 
 impl Compatibility {
-    pub fn contains(self, index: u32) -> bool {
+    pub fn contains(&self, index: u32) -> bool {
         f64::from(index) * f64::from(self.segment_seconds) < self.duration
     }
 }
@@ -533,6 +535,23 @@ impl Compatibility {
 pub(crate) enum Profile {
     Hover,
     Preview,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SegmentFormat {
+    #[default]
+    Mp4,
+    Webm,
+}
+
+impl SegmentFormat {
+    pub(crate) fn content_type(self) -> &'static str {
+        match self {
+            Self::Mp4 => "video/mp4",
+            Self::Webm => "video/webm",
+        }
+    }
 }
 
 async fn output(mut command: Command, path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
@@ -574,7 +593,7 @@ pub(crate) async fn inspect(path: &Path) -> anyhow::Result<Compatibility> {
         .args(INPUT_OPTIONS)
         .args([
             "-show_entries",
-            "format=duration:stream=codec_type,duration:stream_disposition=attached_pic",
+            "format=duration:stream=codec_type,codec_name,duration:stream_disposition=attached_pic,default",
             "-of",
             "json",
             "-i",
@@ -596,57 +615,176 @@ pub(crate) async fn inspect(path: &Path) -> anyhow::Result<Compatibility> {
         .filter_map(|value| value.as_str()?.parse::<f64>().ok())
         .find(|value| value.is_finite() && *value > 0.0 && *value < 31_536_000.0)
         .context("video duration missing")?;
+    let video_codec = video["codec_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase());
+    let audio = streams
+        .iter()
+        .find(|stream| stream["codec_type"] == "audio" && stream["disposition"]["default"] == 1)
+        .or_else(|| {
+            streams
+                .iter()
+                .find(|stream| stream["codec_type"] == "audio")
+        });
+    let audio_codec = audio
+        .and_then(|stream| stream["codec_name"].as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase());
     Ok(Compatibility {
         duration,
-        has_audio: streams.iter().any(|stream| stream["codec_type"] == "audio"),
+        has_audio: audio.is_some(),
         segment_seconds: SEGMENT_SECONDS,
+        video_codec,
+        audio_codec,
     })
 }
 
 pub(crate) async fn segment(
     path: &Path,
-    info: Compatibility,
+    info: &Compatibility,
     index: u32,
     profile: Profile,
+    format: SegmentFormat,
 ) -> anyhow::Result<Vec<u8>> {
     ensure!(info.contains(index), "segment out of range");
     let hover = matches!(profile, Profile::Hover);
     let mut command = Command::new("ffmpeg");
-    command.args(["-nostdin", "-v", "error"]).args(INPUT_OPTIONS)
-        .args(["-threads", "2", "-ss"]).arg((index * SEGMENT_SECONDS).to_string())
-        .arg("-i").arg(path).arg("-t").arg(SEGMENT_SECONDS.to_string())
+    command
+        .args(["-nostdin", "-v", "error"])
+        .args(INPUT_OPTIONS)
+        .args(["-threads", "2", "-ss"])
+        .arg((index * SEGMENT_SECONDS).to_string())
+        .arg("-i")
+        .arg(path)
+        .arg("-t")
+        .arg(SEGMENT_SECONDS.to_string())
+        .args(["-avoid_negative_ts", "make_zero"])
         .args(["-map", "0:V:0", "-filter_threads", "2", "-vf"])
         .arg(if hover {
             "fps=15,scale=w='min(480,iw)':h='min(480,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
         } else {
             "fps=30,scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
-        })
-        .args(["-c:v", "libx264", "-threads", "3", "-preset", if hover { "ultrafast" } else { "veryfast" },
-            "-profile:v", "main", "-level", "4.1", "-pix_fmt", "yuv420p", "-bf", "0", "-g", "60",
-            "-crf", if hover { "27" } else { "21" }, "-maxrate", if hover { "1M" } else { "8M" }, "-bufsize", "8M"]);
-    if info.has_audio && !hover {
-        command.args([
-            "-map", "0:a:0", "-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "128k",
-        ]);
-    } else {
-        command.arg("-an");
+        });
+    match format {
+        SegmentFormat::Mp4 => {
+            command.args([
+                "-c:v",
+                "libx264",
+                "-threads",
+                "3",
+                "-preset",
+                if hover { "ultrafast" } else { "veryfast" },
+                "-profile:v",
+                "main",
+                "-level",
+                "4.1",
+                "-pix_fmt",
+                "yuv420p",
+                "-bf",
+                "0",
+                "-g",
+                "60",
+                "-crf",
+                if hover { "27" } else { "21" },
+                "-maxrate",
+                if hover { "1M" } else { "8M" },
+                "-bufsize",
+                "8M",
+            ]);
+            if info.has_audio && !hover {
+                command.args([
+                    "-map",
+                    "0:a:0?",
+                    "-af",
+                    "aresample=async=1:first_pts=0",
+                    "-c:a",
+                    "aac",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "48000",
+                    "-b:a",
+                    "128k",
+                ]);
+            } else {
+                command.arg("-an");
+            }
+            command.args([
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ]);
+        }
+        SegmentFormat::Webm => {
+            command.args([
+                "-c:v",
+                "libvpx",
+                "-threads",
+                "3",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                if hover { "8" } else { "6" },
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "60",
+                "-crf",
+                if hover { "28" } else { "22" },
+                "-b:v",
+                if hover { "1M" } else { "4M" },
+            ]);
+            if info.has_audio && !hover {
+                command.args([
+                    "-map",
+                    "0:a:0?",
+                    "-af",
+                    "aresample=async=1:first_pts=0",
+                    "-c:a",
+                    "libopus",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "48000",
+                    "-b:a",
+                    "128k",
+                ]);
+            } else {
+                command.arg("-an");
+            }
+            command.args([
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-f",
+                "webm",
+                "pipe:1",
+            ]);
+        }
     }
-    command.args([
-        "-map_metadata",
-        "-1",
-        "-map_chapters",
-        "-1",
-        "-movflags",
-        "+frag_keyframe+empty_moov+default_base_moof",
-        "-f",
-        "mp4",
-        "pipe:1",
-    ]);
     let bytes = output(command, path, MAX_SEGMENT_BYTES).await?;
-    ensure!(
-        bytes.windows(4).any(|chunk| chunk == b"moof"),
-        "empty segment"
-    );
+    match format {
+        SegmentFormat::Mp4 => ensure!(
+            bytes.windows(4).any(|chunk| chunk == b"moof"),
+            "empty segment"
+        ),
+        SegmentFormat::Webm => ensure!(
+            bytes
+                .windows(4)
+                .any(|chunk| chunk == [0x1F, 0x43, 0xB6, 0x75]),
+            "empty webm segment"
+        ),
+    }
     Ok(bytes)
 }
 

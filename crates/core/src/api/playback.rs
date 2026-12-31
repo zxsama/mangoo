@@ -2,7 +2,7 @@
 //! accepted by the media route and no source bytes are cached in the renderer.
 use super::routes::{preview_content_type, run_read_database, CoreError};
 use super::AppState;
-use crate::decode::video::{self, Compatibility, Profile};
+use crate::decode::video::{self, Compatibility, Profile, SegmentFormat};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
@@ -25,7 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
-const MAX_GRANTS: usize = 8;
+const MAX_GRANTS: usize = 16;
 const STREAMS_PER_GRANT: usize = 2;
 const CHUNK_BYTES: usize = 256 * 1024;
 const RENEW_TTL: Duration = Duration::from_secs(60);
@@ -329,7 +329,7 @@ async fn inspect(grant: &Grant) -> Result<Compatibility, CoreError> {
     tokio::select! {
         _ = grant.ended() => Err(conflict()),
         result = grant.compatibility.get_or_try_init(|| video::inspect(&grant.source.catalog.path)) =>
-            result.copied().map_err(decode_error),
+            result.cloned().map_err(decode_error),
     }
 }
 
@@ -347,6 +347,8 @@ async fn compatibility(
 #[derive(serde::Deserialize)]
 struct SegmentQuery {
     profile: Profile,
+    #[serde(default)]
+    format: SegmentFormat,
 }
 
 async fn segment(
@@ -366,13 +368,13 @@ async fn segment(
     }
     let bytes = tokio::select! {
         _ = grant.ended() => return Err(conflict()),
-        output = video::segment(&grant.source.catalog.path, info, index, query.profile) =>
+        output = video::segment(&grant.source.catalog.path, &info, index, query.profile, query.format) =>
             output.map_err(decode_error)?,
     };
     validate(&state, &grant).await?;
     Ok((
         [
-            (header::CONTENT_TYPE, "video/mp4"),
+            (header::CONTENT_TYPE, query.format.content_type()),
             (header::CACHE_CONTROL, "no-store"),
         ],
         bytes,

@@ -1487,6 +1487,16 @@ describe("createCoreClient", () => {
     assert.equal(recorded[0].url, `${BASE_URL}/thumbnails/cache/clear`);
   });
 
+  test("playback segments preserve the default and forward an explicit container format", async () => {
+    mockFetch("segment bytes");
+    const api = client();
+    await api.getPlaybackSegment("abc/xyz", 4, "hover");
+    await api.getPlaybackSegment("abc/xyz", 5, "preview", { format: "webm" });
+    const base = `${BASE_URL}/playback-sessions/abc%2Fxyz/segments`;
+    assert.equal(recorded[0].url, `${base}/4?profile=hover`);
+    assert.equal(recorded[1].url, `${base}/5?profile=preview&format=webm`);
+  });
+
   test("getThumbnailBlob requests the default grid target", async () => {
     mockFetch("thumbnail bytes");
     await client().getThumbnailBlob(42);

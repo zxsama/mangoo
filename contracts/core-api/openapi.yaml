@@ -2097,16 +2097,19 @@ paths:
   /playback-sessions/{sessionId}/segments/{index}:
     get:
       operationId: getPlaybackSegment
-      description: Read one bounded fragmented MP4 segment. Hover uses a small muted profile. Preview includes audio when available.
+      description: Read one bounded compatible video segment (fragmented MP4 or WebM). Hover uses a small muted profile. Preview includes audio when available.
       parameters:
         - { name: sessionId, in: path, required: true, schema: { type: string } }
         - { name: index, in: path, required: true, schema: { type: integer, minimum: 0 } }
         - { name: profile, in: query, required: true, schema: { type: string, enum: [hover, preview] } }
+        - { name: format, in: query, required: false, schema: { type: string, enum: [mp4, webm], default: mp4 } }
       responses:
         "200":
           description: Independently decodable segment with an initialization header.
           content:
             video/mp4:
+              schema: { type: string, format: binary }
+            video/webm:
               schema: { type: string, format: binary }
         "401": { description: Session authentication required. }
         "404": { description: Playback session unavailable. }
@@ -4614,6 +4617,8 @@ components:
         duration: { type: number }
         hasAudio: { type: boolean }
         segmentSeconds: { type: integer }
+        videoCodec: { type: string, nullable: true }
+        audioCodec: { type: string, nullable: true }
     PlaybackSession:
       type: object
       required: [id, src, expiresAt, renewAfterMs]

@@ -540,7 +540,7 @@ assertOperationRequestSchema("transformImage", "TransformImageRequest");
 assertExactOperationParameters("transformImage", ["fileId", "contextRevision"]);
 assertOperationRoute("getPlaybackCompatibility", "get", "/playback-sessions/{sessionId}/compatibility");
 assertOperationRoute("getPlaybackSegment", "get", "/playback-sessions/{sessionId}/segments/{index}");
-assertExactOperationParameters("getPlaybackSegment", ["sessionId", "index", "profile"]);
+assertExactOperationParameters("getPlaybackSegment", ["sessionId", "index", "profile", "format"]);
 assertInterfaceMatchesSchema("MediaPositionResponse");
 assertInterfaceMatchesSchema("ThumbnailFailureRecord");
 assertInterfaceMatchesSchema("ThumbnailAsset");

@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import { describe, test } from "node:test";
+import { selectCompatibleCodec } from "../../src/core/compatibleVideo.ts";
 
 import {
   attemptVideoAutoplay,
@@ -13,6 +14,14 @@ import {
 import { waitForVideoFrameReady } from "../../src/features/preview/videoFrameReady.ts";
 
 describe("video playback helpers", () => {
+  test("selects only container and codec pairs produced by the Core segment encoders", () => {
+    const webm = { isTypeSupported: (mime: string) => mime.startsWith("video/webm") };
+    assert.equal(selectCompatibleCodec(true, { isTypeSupported: () => true })?.format, "mp4");
+    assert.deepEqual(selectCompatibleCodec(true, webm), { format: "webm", mime: 'video/webm; codecs="vp8,opus"' });
+    assert.equal(selectCompatibleCodec(false, webm)?.mime, 'video/webm; codecs="vp8"');
+    assert.equal(selectCompatibleCodec(true, { isTypeSupported: mime => mime.includes("vp9") }), null);
+  });
+
   test("formats safe media times", () => {
     assert.equal(formatMediaTime(Number.NaN), "0:00");
     assert.equal(formatMediaTime(-3), "0:00");

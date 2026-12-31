@@ -1,5 +1,25 @@
-import { createCoreClient } from "./client";
+import { createCoreClient } from "./client.ts";
 import type { VideoPlaybackLease } from "./videoPlaybackSession";
+
+type CompatibleFormat = "mp4" | "webm";
+
+interface NegotiatedCodec {
+  format: CompatibleFormat;
+  mime: string;
+}
+
+export function selectCompatibleCodec(
+  audio: boolean,
+  mediaSource: Pick<typeof MediaSource, "isTypeSupported"> | undefined = globalThis.MediaSource
+): NegotiatedCodec | null {
+  if (!mediaSource) return null;
+  // The Core segment encoders produce H.264/AAC or VP8/Opus.
+  const candidates: NegotiatedCodec[] = [
+    { format: "mp4", mime: audio ? 'video/mp4; codecs="avc1.4d4029,mp4a.40.2"' : 'video/mp4; codecs="avc1.4d4029"' },
+    { format: "webm", mime: audio ? 'video/webm; codecs="vp8,opus"' : 'video/webm; codecs="vp8"' }
+  ];
+  return candidates.find(candidate => mediaSource.isTypeSupported(candidate.mime)) ?? null;
+}
 
 export async function createCompatibleVideo(
   lease: VideoPlaybackLease,
@@ -12,11 +32,11 @@ export async function createCompatibleVideo(
   const { duration, segmentSeconds, hasAudio } = await client.getPlaybackCompatibility(lease.session.id, { signal });
   signal.throwIfAborted();
   const audio = profile === "preview" && hasAudio;
-  const mime = `video/mp4; codecs="avc1.4d4029${audio ? ",mp4a.40.2" : ""}"`;
-  if (!Number.isFinite(duration) || duration <= 0 || !(segmentSeconds > 0) ||
-      typeof MediaSource === "undefined" || !MediaSource.isTypeSupported(mime)) {
+  const codec = selectCompatibleCodec(audio);
+  if (!Number.isFinite(duration) || duration <= 0 || !(segmentSeconds > 0) || !codec) {
     throw new Error("无法播放此视频");
   }
+  const activeCodec = codec;
   const media = new MediaSource();
   const url = URL.createObjectURL(media);
   const count = Math.ceil(duration / segmentSeconds);
@@ -56,14 +76,30 @@ export async function createCompatibleVideo(
       }
       const controller = new AbortController();
       pending = { index, controller };
-      void client.getPlaybackSegment(lease.session.id, index, profile, { signal: controller.signal })
+      void client.getPlaybackSegment(lease.session.id, index, profile, {
+        format: activeCodec.format,
+        signal: controller.signal
+      })
         .then(blob => blob.arrayBuffer())
         .then(bytes => {
           if (signal.aborted || controller.signal.aborted || media.readyState === "closed") return;
           pending = null;
           buffer.timestampOffset = index * segmentSeconds;
           appending = index;
-          buffer.appendBuffer(bytes);
+          try {
+            buffer.appendBuffer(bytes);
+          } catch (error) {
+            appending = null;
+            if (error instanceof DOMException && error.name === "QuotaExceededError") {
+              const evict = [...loaded].find((i) => i !== current);
+              if (evict !== undefined && !buffer.updating) {
+                loaded.delete(evict);
+                buffer.remove(evict * segmentSeconds, (evict + 1) * segmentSeconds);
+                return;
+              }
+            }
+            fail();
+          }
         })
         .catch(() => { if (!controller.signal.aborted) fail(); });
     } catch { fail(); }
@@ -73,7 +109,7 @@ export async function createCompatibleVideo(
     try {
       const video = player();
       if (!video || signal.aborted) return;
-      buffer = media.addSourceBuffer(mime);
+      buffer = media.addSourceBuffer(activeCodec.mime);
       media.duration = duration;
       buffer.addEventListener("error", fail, { signal });
       buffer.addEventListener("updateend", () => {

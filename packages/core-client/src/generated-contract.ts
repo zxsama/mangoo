@@ -28,6 +28,8 @@ export interface PlaybackCompatibility {
   duration: number;
   hasAudio: boolean;
   segmentSeconds: number;
+  videoCodec?: string | null;
+  audioCodec?: string | null;
 }
 
 export interface PlaybackSession {
