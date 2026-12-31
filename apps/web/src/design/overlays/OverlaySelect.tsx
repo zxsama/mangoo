@@ -223,7 +223,6 @@ function OverlaySelectDropdown({
     if (match !== null) setActiveIndex(enabled[match].index);
   };
 
-  const covered = present;
   const groups: { key: number; label: string | null; options: SelectOption[] }[] = [];
   for (const option of snapshot.options.filter((item) => !item.hidden)) {
     const previous = groups.at(-1);
@@ -252,10 +251,10 @@ function OverlaySelectDropdown({
   return (
     <div className="overlay-field overlay-select-field" data-disabled={props.disabled || undefined}>
       <label className="overlay-field-label" htmlFor={selectId}>{label}</label>
-      <div className="overlay-field-control overlay-select-control" data-covered={covered || undefined}
+      <div className="overlay-field-control overlay-select-control" data-covered={(present && open) || undefined}
         aria-disabled={props.disabled || undefined}
-        data-interactive-pointer-owner={!covered ? "true" : undefined}
-        data-pointer-glow={covered ? "off" : undefined}>
+        data-interactive-pointer-owner={!present ? "true" : undefined}
+        data-pointer-glow={present ? "off" : undefined}>
         <select
           {...props}
           aria-activedescendant={open && activeIndex >= 0 ? `${popupId}-option-${activeIndex}` : undefined}
@@ -263,7 +262,7 @@ function OverlaySelectDropdown({
           aria-expanded={open}
           aria-haspopup="listbox"
           className={`overlay-field-select overlay-select-trigger${className ? ` ${className}` : ""}`}
-          data-pointer-glow={covered ? "off" : undefined}
+          data-pointer-glow={present ? "off" : undefined}
           id={selectId}
           onChange={(event) => { onChange?.(event); sync(); }}
           onClick={(event) => {

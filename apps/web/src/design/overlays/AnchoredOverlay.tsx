@@ -122,7 +122,7 @@ export function AnchoredOverlay({
   }
   const renderedAnchor = anchor ?? retainedAnchorRef.current;
   const renderedChildren = open ? children : retainedChildrenRef.current;
-  const renderedHeader = open ? integratedHeader : retainedHeaderRef.current;
+  const renderedHeader = integratedHeader ?? retainedHeaderRef.current;
   const integratedAnchor = renderedHeader !== undefined;
 
   useLayoutEffect(() => {

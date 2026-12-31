@@ -24,7 +24,7 @@ before(async () => {
 });
 after(async () => server?.close());
 for (const name of [
-  "stable first visible frames and compact spacing in both motion modes",
+  "aligned dropdown crossfade, reduced motion and compact option spacing",
   "native forms, labels and defaults",
   "empty choices, all-disabled choices and controlled ownership",
   "controlled selection and real HTMLSelectElement change event",

@@ -218,7 +218,6 @@
 }
 
 .liquid-glass.overlay-surface.overlay-select-popup {
-  --select-collapsed-clip: inset(0 0 calc(100% - var(--overlay-anchor-height)) 0 round var(--radius-control));
   display: flex;
   flex-direction: column;
   padding: 0;
@@ -229,7 +228,6 @@
 }
 
 .liquid-glass.overlay-select-popup[data-overlay-placement^="top"] {
-  --select-collapsed-clip: inset(calc(100% - var(--overlay-anchor-height)) 0 0 0 round var(--radius-control));
   flex-direction: column-reverse;
 }
 
@@ -4052,19 +4050,13 @@
 
 @keyframes overlay-select-enter {
   from {
-    clip-path: var(--select-collapsed-clip);
-  }
-  to {
-    clip-path: inset(0 round var(--radius-control));
+    opacity: 0;
   }
 }
 
 @keyframes overlay-select-exit {
-  from {
-    clip-path: inset(0 round var(--radius-control));
-  }
   to {
-    clip-path: var(--select-collapsed-clip);
+    opacity: 0;
   }
 }
 
@@ -4210,6 +4202,12 @@
   }
   .overlay-modal-surface[data-overlay-state="closing"] {
     animation: overlay-modal-surface-exit 160ms var(--motion-ease-exit) both;
+  }
+  .overlay-select-control {
+    transition: opacity 140ms var(--motion-ease-exit);
+  }
+  .overlay-select-control[data-covered="true"] {
+    transition-timing-function: var(--motion-ease-out);
   }
   .liquid-glass.overlay-surface.overlay-select-popup[data-overlay-state="opening"] {
     animation: overlay-select-enter 140ms var(--motion-ease-out) both;

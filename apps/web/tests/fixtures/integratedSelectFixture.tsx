@@ -64,36 +64,52 @@ function paintedOpacity(node: HTMLElement | null): number {
   }
   return opacity;
 }
-async function openingFrames(select: HTMLSelectElement, name: string) {
-  const frames: { expanded: boolean; controlOpacity: number; popupVisible: boolean; phase?: string; headerDelta?: number; headerHeight?: number; rowHeight?: number; rowPadding?: string; listPadding?: string }[] = [];
-  let frameId = 0;
-  const record = () => {
-    const control = select.closest<HTMLElement>(".overlay-select-control")!;
+async function checkSelectTransition(select: HTMLSelectElement, name: string) {
+  const control = select.closest<HTMLElement>(".overlay-select-control")!;
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const sample = () => {
     const surface = document.getElementById(`${select.id}-popup`);
     const header = surface?.querySelector<HTMLElement>(".overlay-select-header");
     const row = surface?.querySelector<HTMLElement>(".overlay-select-option");
     const list = surface?.querySelector<HTMLElement>(".overlay-select-options");
-    frames.push({ expanded: select.getAttribute("aria-expanded") === "true", controlOpacity: paintedOpacity(control),
-      popupVisible: paintedOpacity(surface) > 0 && paintedOpacity(header ?? null) > 0, phase: surface?.dataset.overlayState,
-      headerDelta: header ? header.getBoundingClientRect().top - select.getBoundingClientRect().top : undefined,
-      headerHeight: header?.getBoundingClientRect().height, rowHeight: row?.getBoundingClientRect().height,
-      rowPadding: row ? getComputedStyle(row).padding : undefined, listPadding: list ? getComputedStyle(list).padding : undefined });
+    const trigger = select.getBoundingClientRect(), bounds = header?.getBoundingClientRect();
+    return {
+      phase: surface?.dataset.overlayState, controlOpacity: paintedOpacity(control), headerOpacity: paintedOpacity(header ?? null),
+      aligned: bounds && Math.abs(bounds.top - trigger.top) < 1 && Math.abs(bounds.left - trigger.left) < 1 && bounds.height === trigger.height,
+      rowHeight: row?.getBoundingClientRect().height, rowPadding: row && getComputedStyle(row).padding,
+      listPadding: list && getComputedStyle(list).padding
+    };
+  };
+  const frames: ReturnType<typeof sample>[] = [];
+  let frameId = 0;
+  const record = () => {
+    frames.push(sample());
     frameId = requestAnimationFrame(record);
   };
   frameId = requestAnimationFrame(record);
   try {
     await pointer(select);
     await settle(180);
+    const opened = sample();
+    check(opened.phase === "open" && opened.controlOpacity === 0 && opened.headerOpacity === 1, `${name}: popup did not replace the trigger`);
+    await key("Escape"); await settle(180);
+    check(!document.getElementById(`${select.id}-popup`) && paintedOpacity(control) === 1, `${name}: trigger did not return`);
   } finally {
     cancelAnimationFrame(frameId);
     evidence[name] = frames;
   }
-  check(frames.some((frame) => frame.expanded && frame.popupVisible), `${name}: no visible opening frames captured`);
-  check(frames.every((frame) => frame.controlOpacity === 1 || frame.popupVisible), `${name}: opening left both trigger and popup invisible`);
-  check(frames.every((frame) => !frame.popupVisible || (frame.controlOpacity === 0 && Math.abs(frame.headerDelta ?? Infinity) < 1 && frame.headerHeight === select.getBoundingClientRect().height)), `${name}: first visible header detached or duplicated the trigger`);
-  check(frames.filter((frame) => frame.popupVisible).every((frame) => frame.rowHeight === 24 && frame.rowPadding === "3px 8px" && frame.listPadding === "2px 4px"), `${name}: option spacing is not compact`);
-  await key("Escape"); await settle(180);
-  return frames;
+  const visible = frames.filter((frame) => frame.headerOpacity > 0);
+  check(visible.length > 0 && visible.every((frame) => frame.aligned), `${name}: visible header detached from the trigger`);
+  check(frames.every((frame) => frame.controlOpacity > 0 || frame.headerOpacity > 0), `${name}: blank frame during transition`);
+  check(visible.every((frame) => frame.rowHeight === 24 && frame.rowPadding === "3px 8px" && frame.listPadding === "2px 4px"), `${name}: option spacing is not compact`);
+  const fading = visible.filter((frame) => frame.headerOpacity < 1);
+  if (reduced) {
+    check(fading.length === 0, `${name}: reduced motion still fades the popup`);
+  } else {
+    for (const phase of ["opening", "closing"]) {
+      check(fading.some((frame) => frame.phase === phase && frame.controlOpacity > 0 && frame.controlOpacity < 1), `${name}: no crossfade during ${phase}`);
+    }
+  }
 }
 let update: (action: "dynamic" | "modal" | "unmount" | "disable" | "enable") => void;
 
@@ -158,14 +174,14 @@ async function run() {
   await settle(200);
   const select = get<HTMLSelectElement>("#controlled");
   await input({ type: "motion", reduced: false });
-  await openingFrames(select, "opening-below-first");
-  await openingFrames(select, "opening-below-repeat");
-  await openingFrames(get<HTMLSelectElement>("#edge"), "opening-above");
+  await checkSelectTransition(select, "below-first");
+  await checkSelectTransition(select, "below-repeat");
+  await checkSelectTransition(get<HTMLSelectElement>("#edge"), "above");
   await input({ type: "motion", reduced: true });
-  await openingFrames(select, "opening-reduced-below");
-  await openingFrames(get<HTMLSelectElement>("#edge"), "opening-reduced-above");
+  await checkSelectTransition(select, "reduced-below");
+  await checkSelectTransition(get<HTMLSelectElement>("#edge"), "reduced-above");
   await input({ type: "motion", reduced: false });
-  cases.push("stable first visible frames and compact spacing in both motion modes");
+  cases.push("aligned dropdown crossfade, reduced motion and compact option spacing");
   check(get<HTMLSelectElement>("#uncontrolled").value === "charlie" && get<HTMLSelectElement>("#empty").value === "", "Default values lost");
   check(new FormData(get<HTMLFormElement>("#select-form")).get("controlled") === "alpha", "Native form value missing");
   check(select.labels?.[0]?.textContent === "Controlled choice", "Native label association lost");
@@ -187,7 +203,9 @@ async function run() {
   check(options().length === 6 && option("Beta").getAttribute("aria-disabled") === "true" && option("Delta").getAttribute("aria-disabled") === "true", "Disabled option/group projection wrong");
   await pointer(option("Beta"));
   check(select.value === "alpha" && changes.length === 0, "Disabled option committed");
+  const headerLabel = get("#controlled-popup .overlay-select-header > span");
   await pointer(option("Charlie"));
+  check(headerLabel.textContent === "Charlie", "Fading header must show the committed selection");
   check(select.value === "charlie" && changes.length === 1 && changes[0].target && changes[0].currentTarget && changes[0].name === "controlled", "Change callback is not a real select event");
   cases.push("controlled selection and real HTMLSelectElement change event");
   cases.push("disabled options and optgroups");
@@ -273,9 +291,9 @@ async function run() {
 
   await act(async () => update("modal")); await settle(250);
   const modalSelect = get<HTMLSelectElement>("#modal-select");
-  await openingFrames(modalSelect, "opening-modal");
+  await checkSelectTransition(modalSelect, "modal");
   await pointer(modalSelect);
-  await openingFrames(get<HTMLSelectElement>("#modal-sibling"), "opening-modal-sibling");
+  await checkSelectTransition(get<HTMLSelectElement>("#modal-sibling"), "modal-sibling");
   await pointer(modalSelect);
   check(document.querySelector('#plugin-choice-modal [aria-expanded="true"]') && document.activeElement === modalSelect, "Opening select closed modal or stole focus");
   const hit = option("Organization").getBoundingClientRect();
