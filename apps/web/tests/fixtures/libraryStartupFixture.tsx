@@ -98,14 +98,15 @@ globalThis.fetch = async (input, init) => {
   return json({ items: [] }, snapshot.contextRevision);
 };
 
-function Probe() {
+function Probe({ allPersist = false }: { allPersist?: boolean }) {
   library = useLibraryData({
     // Intentionally not tied to discovery: App's sidebar identity follows ready.
     activeLibraryId: "report-context",
     activeLibraryName: "Fixture",
-    persistentThumbnailCacheAutoRefresh: false
+    persistentThumbnailCacheAutoRefresh: false,
+    thumbnailGenerationMode: allPersist ? "allPersist" : "renderedOnly"
   });
-  return <span>{library.loading ? "Loading" : "Settled"}</span>;
+  return <span data-all-persist={allPersist}>{library.loading ? "Loading" : "Settled"}</span>;
 }
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 function check(value: unknown, message: string): asserts value { if (!value) throw new Error(message); }
@@ -127,6 +128,20 @@ const create = (name: string, activate = true) => createLibrary({ name, activate
 
 async function run() {
   let root = createRoot(document.getElementById("root")!);
+  async function verifyBulkPolicy(revision: number) {
+    const cancellations = () => requests.filter((request) =>
+      request.revision === revision && request.path.endsWith("cancel-bulk"));
+    await waitFor(() => library.tags[0]?.name === `tag-${revision}` && !library.loading,
+      `activation refreshes tags for revision ${revision}`);
+    check(cancellations().length === 0, "activation preserves manual bulk generation");
+    root.render(<StrictMode><Probe allPersist /></StrictMode>);
+    await waitFor(() => !!document.querySelector('[data-all-persist="true"]'), "enable full library generation");
+    check(cancellations().length === 0, "enabling full library generation preserves queued work");
+    root.render(<StrictMode><Probe /></StrictMode>);
+    await waitFor(() => cancellations().length > 0, "leaving full library generation cancels queued bulk work");
+    check(cancellations().length === 1 && cancellations()[0].header === String(revision),
+      "bulk cancellation targets the active revision exactly once");
+  }
   try {
     root.render(<StrictMode><Probe /></StrictMode>);
     await waitFor(() => releaseDiscovery !== null, "discovery started");
@@ -140,9 +155,8 @@ async function run() {
     check(requests.length === 0, "no Catalog requests for confirmed empty Host");
 
     await create("a");
-    await waitFor(() => library.tags[0]?.name === "tag-1" && requests.some((request) => request.path.endsWith("cancel-bulk")), "activation loads tags and cancels bulk");
+    await verifyBulkPolicy(1);
     check(requests.some((request) => request.path === "/api/roots"), "activation loads roots");
-    check(requests.filter((request) => request.path.endsWith("cancel-bulk")).every((request) => request.header === "1"), "mutations use the active revision");
 
     phase("starting-core");
     await delay(50);
@@ -151,10 +165,10 @@ async function run() {
     await delay(100);
     check(requests.length === before, "switch teardown closes Catalog admission");
     await switchLibrary("b");
-    await waitFor(() => library.tags[0]?.name === "tag-2" && requests.some((request) => request.path.endsWith("cancel-bulk") && request.header === "2"), "switch reloads the new Library");
+    await verifyBulkPolicy(2);
 
     activate("b", 3);
-    await waitFor(() => library.tags[0]?.name === "tag-3" && requests.some((request) => request.path.endsWith("cancel-bulk") && request.header === "3"), "same Library revision refreshes data and bulk policy");
+    await verifyBulkPolicy(3);
     rootConflict = true;
     await library.refresh();
     await waitFor(() => reports.includes("fixture_conflict"), "real 409 remains reported");

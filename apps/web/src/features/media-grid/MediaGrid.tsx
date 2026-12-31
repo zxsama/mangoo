@@ -46,6 +46,7 @@ import {
   readCachedOriginalFallbackObjectUrl,
   readCachedThumbnailObjectUrl,
   readDecodedImageDimensions,
+  registerMediaCacheResetListener,
   requestOriginalPreviewBlob,
   requestThumbnailBlob,
   thumbnailObjectUrlCacheKey,
@@ -129,6 +130,9 @@ const PROGRESSIVE_EXACT_LAYOUT_PAGE_SIZE = 96;
 const MAX_MEASURED_DIMENSIONS_CACHE = 12_000;
 const MEASURED_RATIO_CHANGE_EPSILON = 0.015;
 const scrollPositionByKey = new Map<string, number>();
+registerMediaCacheResetListener(() => {
+  scrollPositionByKey.clear();
+});
 
 function isEphemeralScrollPositionKey(key: string | undefined): boolean {
   return Boolean(key && key.startsWith("search:"));

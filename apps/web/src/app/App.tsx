@@ -39,6 +39,7 @@ import {
   copyText,
   getDesktopBridge,
   getDesktopShellActions,
+  getWindowControls,
   notifyDesktopShellReady,
   openNotificationsWindow,
   openPluginsWindow,
@@ -54,6 +55,7 @@ import {
   prefetchOriginalPreview
 } from "../core/mediaResources";
 import { useLibraryData, type LibraryState } from "../core/useLibraryData";
+import type { NavigationHistoryEntry } from "../core/navigationHistory";
 import { LiquidGlassLayer, useInterfaceStyle } from "../design/liquid-glass";
 import {
   AnchoredOverlay,
@@ -140,7 +142,10 @@ import {
   startPreviewEnterExpandAnimation
 } from "../features/preview/previewEnterAnimation";
 import {
+  cancelActivePreviewExitAnimations,
+  capturePreviewDismissSnapshot,
   capturePreviewExitSnapshot,
+  startPreviewDismissAnimation,
   startPreviewExitShrinkAnimation
 } from "../features/preview/previewExitAnimation";
 import {
@@ -350,12 +355,20 @@ export function App() {
   );
   const mediaFocusSwitchKeyRef = useRef<string | null>(null);
   const mediaFocusLocateKeyRef = useRef<string | null>(null);
+  const handleHistoryNavigateRef = useRef<
+    (entry: NavigationHistoryEntry, meta: { sameDirectory: boolean }) => void
+  >(() => {});
+  const handleBeforeDirectorySwitchRef = useRef<
+    (target: { rootId: number; folderId: number | null; sameDirectory: boolean }) => void
+  >(() => {});
   const library = useLibraryData({
     activeLibraryId,
     activeLibraryName,
     persistentThumbnailCacheAutoRefresh:
       previewPreferences.persistentThumbnailCacheAutoRefresh,
-    thumbnailGenerationMode: previewPreferences.thumbnailGenerationMode
+    thumbnailGenerationMode: previewPreferences.thumbnailGenerationMode,
+    onBeforeDirectorySwitch: (target) => handleBeforeDirectorySwitchRef.current(target),
+    onHistoryNavigate: (entry, meta) => handleHistoryNavigateRef.current(entry, meta)
   });
 
   // Apply preference changes broadcast from the separate settings OS window so the
@@ -539,47 +552,65 @@ export function App() {
     scrubberDragging
   ]);
 
-  const handleClosePreview = useCallback(() => {
-    const targetMediaId = library.selectedMediaId;
-    const shouldAnimateLocate =
-      previewOpen && targetMediaId !== null && pendingMediaFocusRef.current === null;
-    previewEnterAnimationCleanupRef.current?.();
-    previewEnterAnimationCleanupRef.current = null;
-    previewExitAnimationCleanupRef.current?.();
-    previewExitAnimationCleanupRef.current = null;
-    const exitSnapshot =
-      shouldAnimateLocate && targetMediaId !== null
-        ? capturePreviewExitSnapshot(
-            targetMediaId,
-            previewPreferences.previewReadingMode === "single"
-              ? previewImageTransform
-              : undefined
-          )
-        : null;
-    pendingPreviewSelectionRef.current = null;
-    setScrubberDragging(false);
-    setPreviewOpen(false);
-    setPreviewDisplayedMediaId(null);
-    setPreviewViewCommands(null);
-    if (shouldAnimateLocate) {
-      previewExitLocateSeqRef.current += 1;
-      const locateRequest: MediaGridLocateRequest = {
-        requestId: `${PREVIEW_EXIT_LOCATE_REQUEST_PREFIX}${previewExitLocateSeqRef.current}`,
-        mediaId: targetMediaId,
-        animated: exitSnapshot === null
-      };
-      mediaGridLocateRequestRef.current = locateRequest;
-      setMediaGridLocateRequest(locateRequest);
-      if (exitSnapshot) {
-        previewExitAnimationCleanupRef.current = startPreviewExitShrinkAnimation(exitSnapshot);
+  const handleClosePreview = useCallback(
+    (closeOptions?: {
+      recordHistory?: boolean;
+      reason?: "return-to-grid" | "directory-switch";
+    }) => {
+      const targetMediaId = library.selectedMediaId;
+      const reason = closeOptions?.reason ?? "return-to-grid";
+      const shouldAnimateLocate =
+        reason === "return-to-grid" &&
+        previewOpen &&
+        targetMediaId !== null &&
+        pendingMediaFocusRef.current === null;
+      previewEnterAnimationCleanupRef.current?.();
+      previewEnterAnimationCleanupRef.current = null;
+      previewExitAnimationCleanupRef.current?.();
+      previewExitAnimationCleanupRef.current = null;
+      cancelActivePreviewExitAnimations();
+      const appliedTransform =
+        previewPreferences.previewReadingMode === "single" ? previewImageTransform : undefined;
+      const exitSnapshot =
+        shouldAnimateLocate && targetMediaId !== null
+          ? capturePreviewExitSnapshot(targetMediaId, appliedTransform)
+          : null;
+      const dismissSnapshot =
+        reason === "directory-switch" && previewOpen && targetMediaId !== null
+          ? capturePreviewDismissSnapshot(targetMediaId, appliedTransform)
+          : null;
+      pendingPreviewSelectionRef.current = null;
+      setScrubberDragging(false);
+      setPreviewOpen(false);
+      setPreviewDisplayedMediaId(null);
+      setPreviewViewCommands(null);
+      setPreviewViewState({ mode: "fit-long-edge", scale: 1 });
+      if (closeOptions?.recordHistory !== false && previewOpen && reason === "return-to-grid") {
+        library.recordPreviewHistory(false, targetMediaId);
       }
-    }
-  }, [
-    library.selectedMediaId,
-    previewImageTransform,
-    previewOpen,
-    previewPreferences.previewReadingMode
-  ]);
+      if (shouldAnimateLocate) {
+        previewExitLocateSeqRef.current += 1;
+        const locateRequest: MediaGridLocateRequest = {
+          requestId: `${PREVIEW_EXIT_LOCATE_REQUEST_PREFIX}${previewExitLocateSeqRef.current}`,
+          mediaId: targetMediaId,
+          animated: exitSnapshot === null
+        };
+        mediaGridLocateRequestRef.current = locateRequest;
+        setMediaGridLocateRequest(locateRequest);
+        if (exitSnapshot) {
+          previewExitAnimationCleanupRef.current = startPreviewExitShrinkAnimation(exitSnapshot);
+        }
+      } else if (dismissSnapshot) {
+        previewExitAnimationCleanupRef.current = startPreviewDismissAnimation(dismissSnapshot);
+      }
+    },
+    [
+      library,
+      previewImageTransform,
+      previewOpen,
+      previewPreferences.previewReadingMode
+    ]
+  );
 
   const clearMediaFocusState = useCallback((requestId: string) => {
     if (mediaFocusAbortRef.current?.requestId === requestId) {
@@ -688,7 +719,7 @@ export function App() {
           return;
         }
         return prepareMediaFocusNavigation(pendingMediaFocus, {
-          closePreview: handleClosePreview,
+          closePreview: () => handleClosePreview({ reason: "directory-switch" }),
           locateMedia: (command, locateSignal) =>
             library.locateMedia(command, { signal: locateSignal })
         }, signal).then((locateRequest) => {
@@ -1190,7 +1221,9 @@ export function App() {
       paintedMediaIdRef.current = null;
       setPreviewDisplayedMediaId(null);
       library.setSelectedMediaId(mediaId);
+      library.recordPreviewHistory(true, mediaId);
       setPreviewViewCommands(null);
+      setPreviewViewState({ mode: "fit-long-edge", scale: 1 });
       setPreviewOpen(true);
       if (enterSnapshot) {
         previewEnterAnimationCleanupRef.current = startPreviewEnterExpandAnimation(enterSnapshot);
@@ -1198,6 +1231,82 @@ export function App() {
     },
     [fileOps, library]
   );
+
+  handleBeforeDirectorySwitchRef.current = ({ sameDirectory }) => {
+    if (previewOpen) {
+      handleClosePreview({
+        recordHistory: false,
+        reason: sameDirectory ? "return-to-grid" : "directory-switch"
+      });
+    }
+  };
+
+  handleHistoryNavigateRef.current = (
+    entry: NavigationHistoryEntry,
+    meta: { sameDirectory: boolean }
+  ) => {
+    if (entry.folderId !== null && !sidebarsHidden) {
+      locateRequestIdRef.current += 1;
+      setLocateRequest({
+        folderId: entry.folderId,
+        requestId: locateRequestIdRef.current
+      });
+    }
+    if (entry.previewOpen && entry.selectedMediaId !== null) {
+      if (!previewOpen) {
+        paintedMediaIdRef.current = null;
+        setPreviewDisplayedMediaId(null);
+        setPreviewViewCommands(null);
+        setPreviewOpen(true);
+      }
+    } else if (previewOpen) {
+      handleClosePreview({
+        recordHistory: false,
+        reason: meta.sameDirectory ? "return-to-grid" : "directory-switch"
+      });
+    }
+  };
+
+  useEffect(() => {
+    let lastHistoryStepAt = 0;
+    const triggerHistory = (direction: "back" | "forward") => {
+      if (
+        overlays.activeRootId !== null ||
+        notificationsOpen ||
+        Boolean(document.querySelector('[role="dialog"], [role="alertdialog"]'))
+      ) {
+        return;
+      }
+      const now = performance.now();
+      if (now - lastHistoryStepAt < 120) {
+        return;
+      }
+      lastHistoryStepAt = now;
+      if (direction === "back") {
+        library.navigateFolderBack();
+      } else {
+        library.navigateFolderForward();
+      }
+    };
+
+    const unsubscribeNative = getWindowControls()?.onNavigateHistory?.((direction) => {
+      triggerHistory(direction);
+    });
+    const handleMouseUp = (event: MouseEvent) => {
+      if (event.button === 3) {
+        event.preventDefault();
+        triggerHistory("back");
+      } else if (event.button === 4) {
+        event.preventDefault();
+        triggerHistory("forward");
+      }
+    };
+    window.addEventListener("mouseup", handleMouseUp);
+    return () => {
+      unsubscribeNative?.();
+      window.removeEventListener("mouseup", handleMouseUp);
+    };
+  }, [library, notificationsOpen, overlays.activeRootId]);
 
   function startPreviewNavigation(
     target: MediaRecord | undefined,
@@ -1408,7 +1517,7 @@ export function App() {
   const handleQuickSearchOpenFolder = useCallback(
     (candidate: QuickSearchFolderCandidate) => {
       if (previewOpen) {
-        handleClosePreview();
+        handleClosePreview({ reason: "directory-switch" });
       }
       if (candidate.kind === "root") {
         library.setSelectedRootId(candidate.rootId);
@@ -1428,7 +1537,10 @@ export function App() {
   const handleQuickSearchLocateMedia = useCallback(
     (media: MediaRecord) => {
       if (previewOpen) {
-        handleClosePreview();
+        handleClosePreview({
+          reason:
+            media.folderId === library.selectedFolderId ? "return-to-grid" : "directory-switch"
+        });
       }
       void library
         .locateMedia({
@@ -1487,7 +1599,7 @@ export function App() {
   const handleQuickSearchApplyToLibrary = useCallback(
     (searchQuery: string) => {
       if (previewOpen) {
-        handleClosePreview();
+        handleClosePreview({ reason: "directory-switch" });
       }
       library.setQ(searchQuery);
     },
@@ -2025,6 +2137,7 @@ export function App() {
       />
     ) : (
       <LibraryCenterPane
+        activeLibraryId={activeLibraryId}
         folderCoverStacked={folderCoverStacked}
         folderEnterTransition={folderEnterTransition}
         folderLayoutMode={folderLayoutMode}

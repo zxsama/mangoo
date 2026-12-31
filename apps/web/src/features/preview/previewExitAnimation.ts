@@ -144,6 +144,17 @@ export const PREVIEW_EXIT_LANDING_FADE_MS = 75;
 export const PREVIEW_EXIT_SHRINK_EASING = "cubic-bezier(0.2, 0.9, 0.24, 1)";
 export const PREVIEW_EXIT_FALLBACK_DELAY_MS = 24;
 export const PREVIEW_EXIT_FALLBACK_DURATION_MS = 230;
+export const PREVIEW_DISMISS_DURATION_MS = 240;
+export const PREVIEW_DISMISS_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
+
+const activeExitCleanups = new Set<() => void>();
+
+export function cancelActivePreviewExitAnimations(): void {
+  for (const cleanup of [...activeExitCleanups]) {
+    cleanup();
+  }
+  activeExitCleanups.clear();
+}
 
 function toExitRect(rect: DOMRect): ExitRect {
   return {
@@ -445,7 +456,10 @@ export function startPreviewExitShrinkAnimation(
     activeAnimations = [];
     releaseLandingTile();
     ghost.remove();
+    activeExitCleanups.delete(cleanup);
   };
+
+  activeExitCleanups.add(cleanup);
 
   const runAnimation = (initialTarget: GridThumbnailTarget | null) => {
     if (cancelled) return;
@@ -582,5 +596,101 @@ export function startPreviewExitShrinkAnimation(
   };
 
   frameId = window.requestAnimationFrame(pollTarget);
+  return cleanup;
+}
+
+export function capturePreviewDismissSnapshot(
+  mediaId: number,
+  transform?: PreviewImageTransform
+): PreviewExitSnapshot | null {
+  return capturePreviewExitSnapshot(mediaId, transform);
+}
+
+export function startPreviewDismissAnimation(
+  snapshot: PreviewExitSnapshot
+): () => void {
+  if (
+    typeof document === "undefined" ||
+    typeof window === "undefined" ||
+    (typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+  ) {
+    return () => undefined;
+  }
+
+  const ghost = document.createElement("div");
+  ghost.className = "preview-exit-ghost";
+  ghost.setAttribute("aria-hidden", "true");
+  ghost.dataset.previewExitMediaId = String(snapshot.mediaId);
+  ghost.dataset.previewDismiss = "true";
+  ghost.style.left = `${snapshot.fromRect.left}px`;
+  ghost.style.top = `${snapshot.fromRect.top}px`;
+  ghost.style.width = `${snapshot.fromRect.width}px`;
+  ghost.style.height = `${snapshot.fromRect.height}px`;
+
+  if (snapshot.canvas) {
+    snapshot.canvas.className = "preview-exit-ghost-media";
+    ghost.appendChild(snapshot.canvas);
+  } else if (snapshot.imageSrc) {
+    const img = document.createElement("img");
+    img.className = "preview-exit-ghost-media";
+    img.alt = "";
+    img.decoding = "sync";
+    img.src = snapshot.imageSrc;
+    ghost.appendChild(img);
+  }
+
+  document.body.appendChild(ghost);
+
+  let cancelled = false;
+  let fallbackTimer: number | null = null;
+  let animation: Animation | null = null;
+
+  const cleanup = () => {
+    if (cancelled) return;
+    cancelled = true;
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (animation) {
+      try {
+        animation.cancel();
+      } catch {
+        // Ignore cancellation errors on detached animations.
+      }
+      animation = null;
+    }
+    ghost.remove();
+    activeExitCleanups.delete(cleanup);
+  };
+
+  activeExitCleanups.add(cleanup);
+
+  if (typeof ghost.animate !== "function") {
+    cleanup();
+    return cleanup;
+  }
+
+  animation = ghost.animate(
+    [
+      {
+        transform: "translate3d(0px, 0px, 0) scale(1)",
+        opacity: 1
+      },
+      {
+        transform: "translate3d(0px, 14px, 0) scale(0.94)",
+        opacity: 0
+      }
+    ],
+    {
+      duration: PREVIEW_DISMISS_DURATION_MS,
+      easing: PREVIEW_DISMISS_EASING,
+      fill: "forwards"
+    }
+  );
+  animation.onfinish = cleanup;
+  animation.oncancel = cleanup;
+  fallbackTimer = window.setTimeout(cleanup, PREVIEW_DISMISS_DURATION_MS + 120);
   return cleanup;
 }

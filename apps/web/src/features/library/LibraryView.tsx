@@ -62,6 +62,7 @@ export interface RecursiveSubfolderCommand {
 }
 
 interface LibraryViewProps {
+  activeLibraryId?: string | null;
   folderCoverStacked?: boolean;
   folderEnterTransition?: MediaGridFolderEnterTransition | null;
   folderLayoutMode?: FolderLayoutMode;
@@ -123,6 +124,7 @@ interface LibraryViewProps {
 }
 
 export function LibraryView({
+  activeLibraryId = null,
   folderCoverStacked = DEFAULT_FOLDER_COVER_STACKED,
   folderEnterTransition = null,
   folderLayoutMode = DEFAULT_FOLDER_LAYOUT_MODE,
@@ -170,6 +172,7 @@ export function LibraryView({
   return (
     <>
       <LibraryCenterPane
+        activeLibraryId={activeLibraryId}
         folderCoverStacked={folderCoverStacked}
         folderEnterTransition={folderEnterTransition}
         folderLayoutMode={folderLayoutMode}
@@ -220,6 +223,7 @@ export function LibraryView({
 }
 
 export function LibraryCenterPane({
+  activeLibraryId = null,
   folderCoverStacked = DEFAULT_FOLDER_COVER_STACKED,
   folderEnterTransition = null,
   folderLayoutMode = DEFAULT_FOLDER_LAYOUT_MODE,
@@ -293,11 +297,13 @@ export function LibraryCenterPane({
     [library.debouncedSearchQuery, library.searchActive, library.searchState]
   );
   const mediaScrollKey = library.searchActive
-    ? `search:${layoutMode}:${library.selectedRootId ?? "root"}:${library.selectedFolderId ?? "folder"}:${filterTransitionKey}`
+    ? `search:${activeLibraryId ?? "lib"}:${layoutMode}:${library.selectedRootId ?? "root"}:${library.selectedFolderId ?? "folder"}:${library.showChildFolderContents ? "desc" : "direct"}:${filterTransitionKey}`
     : mediaScrollPositionKey(
+        activeLibraryId,
         layoutMode,
         library.selectedRootId,
-        library.selectedFolderId
+        library.selectedFolderId,
+        library.showChildFolderContents
       );
   const [subfolderStripCollapsed, setSubfolderStripCollapsed] = useState<boolean>(() =>
     readStoredSubfolderStripCollapsed()
@@ -1160,6 +1166,7 @@ export function LibraryCenterPane({
   const presentedSnapshotRef = useRef<PresentedGridSnapshot>(liveSnapshot);
   const liveSnapshotRef = useRef<PresentedGridSnapshot>(liveSnapshot);
   liveSnapshotRef.current = liveSnapshot;
+  const wasPreviewOpenRef = useRef(previewOpen);
   const incomingReadyRef = useRef(incomingReady);
   incomingReadyRef.current = incomingReady;
 
@@ -1231,6 +1238,9 @@ export function LibraryCenterPane({
       return;
     }
 
+    const cameFromPreview = previewOpen || wasPreviewOpenRef.current;
+    wasPreviewOpenRef.current = previewOpen;
+
     if (
       (viewKeyChanged || library.switching) &&
       (viewTransitionState.phase === "idle" || viewTransitionState.phase === "entering")
@@ -1250,8 +1260,9 @@ export function LibraryCenterPane({
           : "view-switch";
       const nextScope: MediaGridViewTransitionScope =
         source === "folder-cover" ? "all" : pendingTransitionScope;
-      const hasOutgoingVisible =
-        nextScope === "content"
+      const hasOutgoingVisible = cameFromPreview
+        ? false
+        : nextScope === "content"
           ? snapshotHasVisibleMediaContent(presentedSnapshotRef.current)
           : snapshotHasVisibleContent(presentedSnapshotRef.current);
 
@@ -1306,6 +1317,7 @@ export function LibraryCenterPane({
     incomingReady,
     library.switching,
     pendingTransitionScope,
+    previewOpen,
     scopeGraceVersion,
     viewKeyChanged,
     viewTransitionKey,
@@ -1756,11 +1768,13 @@ export function LibraryInspectorPane({
 }
 
 function mediaScrollPositionKey(
+  activeLibraryId: string | null | undefined,
   layoutMode: LibraryLayoutMode,
   rootId: number | null,
-  folderId: number | null
+  folderId: number | null,
+  showChildFolderContents: boolean
 ): string {
-  return `${layoutMode}:${rootId ?? "root"}:${folderId ?? "folder"}`;
+  return `${activeLibraryId ?? "lib"}:${layoutMode}:${rootId ?? "root"}:${folderId ?? "folder"}:${showChildFolderContents ? "desc" : "direct"}`;
 }
 
 function readStoredSubfolderStripCollapsed(): boolean {

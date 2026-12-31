@@ -39,6 +39,16 @@ function sourceMatch(source, pattern) {
   return source.match(pattern)?.[0] ?? "";
 }
 
+function matchingNodes(file, source, matches) {
+  const nodes = [];
+  function visit(node) {
+    if (matches(node)) nodes.push(node);
+    ts.forEachChild(node, visit);
+  }
+  visit(ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true));
+  return nodes;
+}
+
 function stripSourceCommentsAndStrings(source) {
   let output = "";
   let quote = null;
@@ -177,29 +187,24 @@ for (const retiredPath of retiredPresentationPaths) {
     fail(`legacy Tasks/Recent presentation must stay retired: ${retiredPath}`);
   }
 }
-const refreshCurrentScanViewBlock = sourceMatch(
-  useLibraryData,
-  /const\s+refreshCurrentScanView\s*=\s*useCallback\([\s\S]*?\n\s*\]\);\n\n\s*const\s+loadLibrary/
+const libraryCallbacks = new Map(
+  matchingNodes("useLibraryData.ts", useLibraryData, (node) =>
+    ts.isVariableDeclaration(node) && node.initializer && ts.isCallExpression(node.initializer) &&
+    node.initializer.expression.getText() === "useCallback"
+  ).map(node => [node.name.getText(), node.initializer.arguments])
 );
-const reloadCurrentMediaBlock = sourceMatch(
-  useLibraryData,
-  /const\s+reloadCurrentMedia\s*=\s*useCallback\([\s\S]*?\n\s*\]\s*\);\n\n\s*const\s+recoverRemovedFolder/
-);
-const loadLibraryBlock = sourceMatch(
-  useLibraryData,
-  /const\s+loadLibrary\s*=\s*useCallback\([\s\S]*?\n\s*\]\);/
-);
-const loadLibraryDependenciesBlock =
-  useLibraryData.match(/const\s+loadLibrary\s*=\s*useCallback\([\s\S]*?\},\s*(\[[^\]]*\])\);/)?.[1] ??
-  "";
+const callbackBody = name => libraryCallbacks.get(name)?.[0]?.getText() ?? "";
+const callbackDependencies = name => libraryCallbacks.get(name)?.[1]?.getText() ?? "";
+const refreshCurrentScanViewBlock = callbackBody("refreshCurrentScanView");
+const reloadCurrentMediaBlock = callbackBody("reloadCurrentMedia");
+const loadLibraryBlock = callbackBody("loadLibrary");
+const loadLibraryDependenciesBlock = callbackDependencies("loadLibrary");
 const scanRefreshEffectBlock = sourceMatch(
   useLibraryData,
   /useEffect\(\(\)\s*=>\s*\{\s*if\s*\(\s*!scanActiveRootTask[\s\S]*?\},\s*\[refreshCurrentScanView,\s*scanActiveRootTask,\s*scanRefreshFailures,\s*scanRefreshInterval\]\);/
 );
-const requestThumbnailStatesBlock = sourceMatch(
-  useLibraryData,
-  /const\s+requestThumbnailStates\s*=\s*useCallback\(\([\s\S]*?\n\s*\]\);/
-);
+const requestThumbnailStatesBlock = callbackBody("requestThumbnailStates");
+const scheduleThumbnailScopeBlock = callbackBody("scheduleThumbnailPriorityScopeSync");
 const selectedRootHandlerBlock = sourceMatch(
   useLibraryData,
   /setSelectedRootId:\s*\(rootId:\s*number\)\s*=>\s*\{[\s\S]*?\n\s*\},\n\s*setSelectedFolder:/
@@ -208,10 +213,8 @@ const selectedFolderHandlerBlock = sourceMatch(
   useLibraryData,
   /setSelectedFolder:\s*\(folder:\s*FolderRecord\)\s*=>\s*\{[\s\S]*?\n\s*\},\n\s*setSelectedMediaId:/
 );
-const selectLibraryFolderBlock = sourceMatch(
-  useLibraryData,
-  /const\s+selectLibraryFolder\s*=\s*useCallback\([\s\S]*?\n\s*\]\s*\);\n\n\s*const\s+navigateFolderHistory/
-);
+const selectLibraryFolderBlock = callbackBody("selectLibraryFolder");
+const prepareNavigationBlock = callbackBody("prepareNavigationMediaReload");
 const initialLoadEffectBlock = sourceMatch(
   useLibraryData,
   /useEffect\(\(\)\s*=>\s*\{\s*void\s+loadLibrary\(\);\s*\},\s*\[loadLibrary\]\);/
@@ -858,13 +861,18 @@ if (!/interface\s+CoreRequestOptions[\s\S]*?signal\?:\s*AbortSignal/.test(coreCl
 if (
   !/export\s+type\s+CoreRequestPriority/.test(coreClient) ||
   !/requestPriority\?:\s*CoreRequestPriority/.test(coreClient) ||
-  !/MAX_CORE_REQUESTS\s*=\s*12/.test(coreClient) ||
-  !/MAX_CORE_INTERACTIVE_REQUESTS/.test(coreClient) ||
-  !/activeCoreInteractiveRequests/.test(coreClient) ||
+  !/MAX_CORE_REQUESTS\s*=\s*4;/.test(coreClient) ||
+  !/MAX_CORE_INTERACTIVE_REQUESTS\s*=\s*4;/.test(coreClient) ||
+  !/MAX_CORE_METADATA_REQUESTS\s*=\s*2;/.test(coreClient) ||
+  !/activeCoreRequests - activeCoreInteractiveRequests - activeCoreMetadataRequests/.test(coreClient) ||
+  !/return activeCoreInteractiveRequests < MAX_CORE_INTERACTIVE_REQUESTS;/.test(coreClient) ||
+  !/return activeCoreMetadataRequests < MAX_CORE_METADATA_REQUESTS;/.test(coreClient) ||
+  !/return activeCoreResourceRequests\(\) < MAX_CORE_REQUESTS;/.test(coreClient) ||
+  !/coreRequestQueue\.findIndex\(\(candidate\) =>\s*canStartCoreRequest\(candidate\.priority\)/.test(coreClient) ||
   !/scheduleCoreRequest/.test(coreClient) ||
   !/coreRequestPriorityRank/.test(coreClient)
 ) {
-  fail("core-client must globally schedule Core fetches with reserved navigation/interactive slots");
+  fail("core-client must schedule independent interactive, metadata and resource slots without blocking unrelated queues");
 }
 if (
   !/async\s+function\s+request[\s\S]*?return\s+scheduleCoreRequest\([\s\S]*?fetchWithTimeout(?:<T>)?\([\s\S]*?readJson\(response\)/.test(coreClient) ||
@@ -1032,7 +1040,8 @@ if (!/function\s+OriginalFallbackThumbnail[\s\S]*?if\s*\(\s*error\s*\)[\s\S]*?ti
 if (/function\s+ReadyThumbnail[\s\S]*?return\s+preloadImageObjectUrl\(objectUrl\);/.test(mediaGrid)) {
   fail("ReadyThumbnail must mount the generated thumbnail image as soon as the blob URL is available");
 }
-if (/\bfreshThumbnailStatesByMediaId\b/.test(requestThumbnailStatesBlock.match(/\[[\s\S]*?\]\);$/)?.[0] ?? "")) {
+if (!callbackDependencies("requestThumbnailStates") ||
+    /\bfreshThumbnailStatesByMediaId\b/.test(callbackDependencies("requestThumbnailStates"))) {
   fail("requestThumbnailStates must stay stable while thumbnail state updates stream in");
 }
 if (!/\.virtual-grid\s*\{[\s\S]*?overflow-x:\s*hidden;[\s\S]*?overflow-y:\s*auto;/.test(read("apps/web/src/styles.css"))) {
@@ -1163,11 +1172,13 @@ if (
   fail("useLibraryData thumbnail priority sync must abort obsolete scope requests and use interactive priority");
 }
 if (
-  !/if\s*\(\s*priority\s*===\s*"selected"\s*\|\|\s*priority\s*===\s*"visible"\s*\)\s*\{[\s\S]*?flushThumbnailPriorityScopeSync\(\)/.test(
-    useLibraryData
-  )
+  !/const queueCoalescedLeadingFlush\b[\s\S]*?queueMicrotask\(\(\) => \{[\s\S]*?flushThumbnailPriorityScopeSync\(\)/.test(scheduleThumbnailScopeBlock) ||
+  !/if \(priority === "selected"\)[\s\S]*?if \(hasChangedNonEmptySelection\) \{\s*queueCoalescedLeadingFlush\("selected"\)/.test(scheduleThumbnailScopeBlock) ||
+  !/if \(priority === "visible"\)[\s\S]*?thumbnailPriorityScopeSyncTrailingPendingRef\.current = true;\s*return;\s*\}\s*queueCoalescedLeadingFlush\("visible"\)/.test(scheduleThumbnailScopeBlock) ||
+  !/if \(!thumbnailPriorityScopeSyncTrailingPendingRef\.current\)[\s\S]*?flushThumbnailPriorityScopeSync\(\)[\s\S]*?THUMBNAIL_SCOPE_SYNC_DEBOUNCE_MS/.test(scheduleThumbnailScopeBlock) ||
+  /queueCoalescedLeadingFlush\("ahead"\)/.test(scheduleThumbnailScopeBlock)
 ) {
-  fail("useLibraryData must flush selected/visible thumbnail scope changes immediately");
+  fail("useLibraryData must flush new selections and leading visible scopes in a microtask, coalescing trailing changes");
 }
 if (
   !/resolveMediaGeometryStrategy\s*\(\s*\{[\s\S]*?itemCount:\s*mediaItemCount[\s\S]*?layoutMode/.test(
@@ -1221,18 +1232,35 @@ if (
 ) {
   fail("MediaGrid scroll restoration must not force the same folder back to top while a deep scroll is in progress");
 }
-if (!/FOLDER_COVER_MEDIA_LIMIT\s*=\s*1/.test(read("apps/web/src/features/library/useFolderCovers.ts"))) {
-  fail("Folder covers must request only the first preview image for the vertical cover card");
-}
-if (!/sort:\s*"name_asc"/.test(read("apps/web/src/features/library/useFolderCovers.ts"))) {
-  fail("Folder covers must use the first media item by Name A-Z, not the newest media item");
-}
+const folderCovers = read("apps/web/src/features/library/useFolderCovers.ts");
+const coverProbes = matchingNodes("useFolderCovers.ts", folderCovers, node =>
+  ts.isCallExpression(node) && node.expression.getText() === "client.listMedia"
+);
+const probeLimits = ["IMAGE", "VIDEO", "FALLBACK"].map(kind => "FOLDER_COVER_" + kind + "_CANDIDATE_LIMIT");
 if (
-  !/listMedia\(\{[\s\S]*?sort:\s*"name_asc"[\s\S]*?\},\s*\{[\s\S]*?requestPriority:\s*"resource"/.test(
-    read("apps/web/src/features/library/useFolderCovers.ts")
-  )
+  coverProbes.length !== probeLimits.length ||
+  !/FOLDER_COVER_IMAGE_CANDIDATE_LIMIT = 8;/.test(folderCovers) ||
+  !/FOLDER_COVER_VIDEO_CANDIDATE_LIMIT = 8;/.test(folderCovers) ||
+  !/FOLDER_COVER_FALLBACK_CANDIDATE_LIMIT = 12;/.test(folderCovers) ||
+  !/FOLDER_COVER_IMAGE_MAX_PAGES = 2;/.test(folderCovers) ||
+  !/page < FOLDER_COVER_IMAGE_MAX_PAGES/.test(folderCovers) ||
+  !/coverCandidateRank\(bestSoFar\) <= 1\) \{\s*break;/.test(folderCovers) ||
+  !/FOLDER_COVER_MAX_STORED_CANDIDATES = 4;/.test(folderCovers) ||
+  !/rankFolderCoverCandidates\(combined, FOLDER_COVER_MAX_STORED_CANDIDATES\)/.test(folderCovers) ||
+  !/const coverMediaItem = coverMedia\[safeCandidateIndex\] \?\? null/.test(subfolderStrip)
 ) {
-  fail("Folder cover metadata requests must not use navigation priority");
+  fail("Folder covers must stop at a usable image, bound fallback candidates and display one ranked item at a time");
+}
+for (const [index, probe] of coverProbes.entries()) {
+  const [params, options] = probe.arguments.map(arg => arg.getText());
+  if (!params?.includes("limit: " + probeLimits[index]) || !/sort:\s*"name_asc"/.test(params) ||
+      (index === 0 && !/kind:\s*"image"/.test(params)) || (index === 1 && !/kind:\s*"video"/.test(params)) ||
+      !/folderId:\s*folder\.id/.test(params) || !/rootId:\s*folder\.rootId/.test(params)) {
+    fail("Each folder cover probe must fetch bounded, name-ordered candidates for its own folder and root");
+  }
+  if (!/requestPriority:\s*"resource"/.test(options) || !/signal:\s*controller\.signal/.test(options)) {
+    fail("Every folder cover metadata probe must be abortable and use resource priority");
+  }
 }
 if (!/onVisibleFolderIndexesChange/.test(mediaGrid) || !/folderCoverPriorityIndexes/.test(libraryView)) {
   fail("Folder cover loading must follow the virtualized visible/ahead folder window instead of the full folder list");
@@ -1240,57 +1268,64 @@ if (!/onVisibleFolderIndexesChange/.test(mediaGrid) || !/folderCoverPriorityInde
 if (/visibleSubfolderEntries\.slice\(0,\s*48\)/.test(libraryView)) {
   fail("Folder cover loading must not fall back to the first 48 folders before MediaGrid reports the visible folder window");
 }
-if (/Promise\.all/.test(read("apps/web/src/features/library/useFolderCovers.ts"))) {
+if (/Promise\.all/.test(folderCovers)) {
   fail("Folder covers must disclose each cover as it resolves; waiting for a full batch blocks visible cover refresh");
 }
-if (!/inFlightFolderIds/.test(read("apps/web/src/features/library/useFolderCovers.ts"))) {
+if (
+  !/sharedInFlightByFolderId\.get\(folder\.id\)[\s\S]*?existingInFlight\.consumers\.add\(consumerToken\)[\s\S]*?continue;/.test(folderCovers) ||
+  !/sharedInFlightByFolderId\.set\(folder\.id, inFlightEntry\)/.test(folderCovers) ||
+  !/if \(sharedInFlightByFolderId\.get\(folder\.id\) === inFlightEntry\) \{\s*sharedInFlightByFolderId\.delete\(folder\.id\)/.test(folderCovers)
+) {
   fail("Folder cover loading must track in-flight folder requests to avoid duplicate visible-window fetches");
 }
 if (
-  !/FOLDER_COVER_CONCURRENT_FETCH_LIMIT/.test(read("apps/web/src/features/library/useFolderCovers.ts")) ||
-  !/AbortController/.test(read("apps/web/src/features/library/useFolderCovers.ts")) ||
-  !/client\.listMedia\([\s\S]*?\{[\s\S]*?signal:\s*controller\.signal[\s\S]*?\}/.test(
-    read("apps/web/src/features/library/useFolderCovers.ts")
-  )
+  !/FOLDER_COVER_CONCURRENT_FETCH_LIMIT = 3;/.test(folderCovers) ||
+  !/FOLDER_COVER_CONCURRENT_FETCH_LIMIT - sharedInFlightByFolderId\.size/.test(folderCovers) ||
+  !/fetchableMissingFolders\.slice\(0, availableSlots\)/.test(folderCovers) ||
+  !/new AbortController\(\)/.test(folderCovers) ||
+  !/if \(entry\.consumers\.size === 0\) \{\s*entry\.controller\.abort\(\)/.test(folderCovers)
 ) {
   fail("Folder cover probes must be bounded and abortable so they cannot starve visible media windows");
 }
 if (
-  !/export function useFolderCovers\(\s*folders:\s*FolderRecord\[\],\s*options:\s*\{\s*disabled\?:\s*boolean;\s*activeScan\?:\s*boolean;\s*revision\?:\s*number\s*\}\s*=\s*\{\}\s*\)/.test(
-    read("apps/web/src/features/library/useFolderCovers.ts")
-  ) ||
-  !/if\s*\(\s*disabled\s*\)\s*\{[\s\S]*?abortAllControllers\(inFlightControllersByFolderId\.current\)/.test(
-    read("apps/web/src/features/library/useFolderCovers.ts")
-  ) ||
+  !/export function useFolderCovers\(\s*folders:\s*FolderRecord\[\],\s*options:\s*\{\s*disabled\?:\s*boolean;\s*activeScan\?:\s*boolean;\s*revision\?:\s*number\s*\}\s*=\s*\{\}\s*\)/.test(folderCovers) ||
+  !/if \(disabled\) \{\s*releaseConsumerFromInFlight\(consumerToken\);\s*return;/.test(folderCovers) ||
+  !/releaseConsumerFromInFlight\(consumerToken, targetFolderIds\)/.test(folderCovers) ||
+  !/meta\.fetchedDuringScan &&\s*!activeScan &&[\s\S]*?meta\.revision !== revision/.test(folderCovers) ||
+  !/needsRefresh = fileCountChanged \|\| scanSettled/.test(folderCovers) ||
   !/const foldersCollapsed = library\.searchActive \? !showSearchFolders : subfolderStripCollapsed;/.test(libraryView) ||
-  !/useFolderCovers\(folderCoverPriorityFolders,\s*\{\s*disabled:\s*foldersCollapsed\s*\|\|\s*library\.loading\s*\|\|\s*library\.countingFiles,\s*activeScan:\s*library\.scanActive,\s*revision:\s*library\.folderCoverRevision\s*\}\)/.test(
+  !/useFolderCovers\(folderCoverPriorityFolders,\s*\{\s*disabled:\s*foldersCollapsed,\s*activeScan:\s*library\.scanActive,\s*revision:\s*library\.folderCoverRevision\s*\}\)/.test(
     libraryView
   )
 ) {
-  fail("Folder covers must pause for collapsed folders and pending inventory, keep loading during pagination and refresh on completed changes");
+  fail("Folder covers must release collapsed or offscreen consumers, stay available during inventory and refresh after scan changes");
 }
 if (/disabled:\s*library\.loading\s*\|\|\s*library\.loadingMoreMedia/.test(libraryView)) {
   fail("Folder cover loading must continue while media load-more is running");
 }
 if (
-  !/thumbnail\.state === "ready"[\s\S]*?requestThumbnailBlob/.test(subfolderStrip) ||
-  !/mediaPreviewKind\(coverMediaItem\) !== "original-image"\) return null/.test(subfolderStrip) ||
+  !/const canTryOriginalFallback =\s*mediaPreviewKind\(coverMediaItem\) === "original-image" &&\s*isBrowserRenderableImageExtension\(coverMediaItem\.ext\) &&\s*coverMediaItem\.size <= 16 \* 1024 \* 1024;/.test(subfolderStrip) ||
+  !/if \(!canTryOriginalFallback\) \{[\s\S]*?setCandidateIndex\([\s\S]*?return null;\s*\}\s*return requestOriginalPreviewBlob/.test(subfolderStrip) ||
+  !/if \(!canTryOriginalFallback\) \{\s*return null;\s*\}\s*return requestOriginalPreviewBlob/.test(subfolderStrip) ||
   !/if \(\(!src \|\| failed\) && coverMediaItem\)[\s\S]*?previewPlaceholderDataUrl[\s\S]*?<FileFormatArtwork/.test(subfolderStrip)
 ) {
   fail("Folder covers must prefer ready content, restrict original fallback to supported images, then show embedded placeholder or bundled file artwork");
 }
-if (!/requestThumbnailBlob/.test(subfolderStrip) || !/requestOriginalPreviewBlob/.test(subfolderStrip)) {
-  fail("Folder cover cards must load a real image blob, falling back from thumbnail to original preview when needed");
-}
-if (/requestThumbnailBlob\(\s*coverMediaItem\.id,\s*null/.test(subfolderStrip)) {
-  fail("Subfolder covers must not request thumbnail blobs before live ready thumbnail metadata is available");
-}
 if (
-  !/FolderCoverPreview[\s\S]*?requestThumbnailBlob\([\s\S]*?resourcePriority:\s*"visible"[\s\S]*?requestOriginalPreviewBlob\([\s\S]*?resourcePriority:\s*"visible"/.test(
-    subfolderStrip
-  )
+  !/const contentVersion =\s*coverMediaItem\.customThumbnailVersion \?\? coverMediaItem\.contentVersion/.test(subfolderStrip) ||
+  !/coverMediaItem\.thumbnailState === "ready" &&\s*contentVersion &&\s*repairRetryCountRef\.current === 0\s*\) \{\s*try \{\s*return await requestThumbnailBlob\(coverMediaItem\.id, null, \{\s*contentVersion,[\s\S]*?return fetchViaThumbnailState\(\);/.test(subfolderStrip) ||
+  !/await requestThumbnailState\(coverMediaItem, "visible"[\s\S]*?thumbnail\.state === "ready" && thumbnail\.updatedAt !== null[\s\S]*?requestThumbnailBlob\(coverMediaItem\.id, thumbnail\.updatedAt,/.test(subfolderStrip) ||
+  !/thumbnail\.state === "pending" \|\| thumbnail\.state === "queued"\) \{\s*schedulePendingRetry\(\);\s*return null;/.test(subfolderStrip)
 ) {
-  fail("Folder cover image requests must use visible priority because visible folder covers are part of the current viewport");
+  fail("Cover blobs require ready, versioned media or live ready metadata, with a live recheck after a failed direct read");
+}
+const coverBlobRequests = matchingNodes("SubfolderStrip.tsx", subfolderStrip, node =>
+  ts.isCallExpression(node) && ["requestThumbnailBlob", "requestOriginalPreviewBlob"].includes(node.expression.getText())
+);
+if (coverBlobRequests.length !== 4 || coverBlobRequests.some(call =>
+  !/resourcePriority:\s*"visible",\s*signal:\s*controller\.signal/.test(call.arguments.at(-1)?.getText())
+)) {
+  fail("Each folder cover image request must use visible priority and stop when its cover leaves the viewport");
 }
 if (
   !/visibleFolderIndexes/.test(mediaGrid) ||
@@ -1394,11 +1429,12 @@ if (
   fail("useLibraryData must not abort and restart identical in-flight thumbnail priority requests on every repoll");
 }
 if (
-  !/VISIBLE_THUMBNAIL_REPOLL_MS\s*=\s*150/.test(mediaGrid) ||
-  !/AHEAD_THUMBNAIL_REPOLL_MS\s*=\s*1000/.test(mediaGrid) ||
-  !/hasVisiblePending\s*\?\s*VISIBLE_THUMBNAIL_REPOLL_MS\s*:\s*AHEAD_THUMBNAIL_REPOLL_MS/.test(mediaGrid)
+  !/VISIBLE_THUMBNAIL_REPOLL_MS\s*=\s*350;/.test(mediaGrid) ||
+  !/AHEAD_THUMBNAIL_REPOLL_MS\s*=\s*1000;/.test(mediaGrid) ||
+  !/const baseDelayMs = hasVisiblePending\s*\?\s*VISIBLE_THUMBNAIL_REPOLL_MS\s*:\s*AHEAD_THUMBNAIL_REPOLL_MS/.test(mediaGrid) ||
+  !/if \(hasVisiblePending\)[\s\S]*?onRequestThumbnailStates\(visiblePriorityMediaIds, "visible"\);\s*\}\s*\} else if \(hasAheadPending\) \{\s*onRequestThumbnailStates\(aheadPriorityMediaIds, "ahead"\)/.test(mediaGrid)
 ) {
-  fail("MediaGrid must repoll visible thumbnails faster than ahead thumbnails without promoting ahead noise");
+  fail("MediaGrid must start visible repolls sooner and keep ahead requests out of foreground polling");
 }
 if (
   /visiblePriorityMediaIds,\s*\n\s*visiblePriorityMediaKey/.test(mediaGrid) ||
@@ -1419,10 +1455,11 @@ if (!/const\s+visibleMedia\s*=\s*useMemo/.test(mediaGrid) || !/const\s+aheadMedi
   fail("MediaGrid must derive distinct visible and ahead media scopes");
 }
 if (
-  !/VISIBLE_THUMBNAIL_REPOLL_MS|FOREGROUND_THUMBNAIL_REPOLL_MS/.test(mediaGrid) ||
-  /1500/.test(mediaGrid)
+  !/window\.setTimeout\(poll, hasVisiblePending \? Math\.round\(baseDelayMs \* 0\.6\) : baseDelayMs\)/.test(mediaGrid) ||
+  !/const nextDelayMs = hasVisiblePending\s*\? Math\.min\(1500, Math\.round\(baseDelayMs \* Math\.pow\(1\.4, Math\.min\(attempt, 4\)\)\)\)\s*: baseDelayMs;\s*timer = window\.setTimeout\(poll, nextDelayMs\);/.test(mediaGrid) ||
+  !/return \(\) => window\.clearTimeout\(timer\)/.test(mediaGrid)
 ) {
-  fail("MediaGrid foreground thumbnail repoll must be explicit and much faster than 1500ms");
+  fail("MediaGrid must poll visible thumbnails promptly, cap backoff at 1500ms and cancel the pending timer on cleanup");
 }
 
 for (const value of ["listRoots", "listFolderChildren", "listMedia", "addRoot", "listTasks", "enqueueScan"]) {
@@ -1521,8 +1558,9 @@ if (
   !/<TreeFileCount library=\{library\} selected=\{selected\} stored=\{root\.fileCount \?\? root\.mediaCount\}/.test(librarySidebar) ||
   !/<TreeFileCount library=\{library\} selected=\{selected\} stored=\{folder\.fileCount \?\? folder\.mediaCount\}/.test(librarySidebar) ||
   !/selected && library\.showChildFolderContents && library\.inventoryCount != null\s*\? Math\.max\(stored, library\.inventoryCount\)\s*: stored/.test(librarySidebar) ||
-  !/count\.toLocaleString\(\)/.test(librarySidebar) ||
-  !/className="tree-media-count"/.test(librarySidebar)
+  !/const treeCountNumberFormatter = new Intl\.NumberFormat\(\)/.test(librarySidebar) ||
+  !/const label = treeCountNumberFormatter\.format\(count\);[\s\S]*?className="tree-media-count"\s*>\s*\{label\}/.test(librarySidebar) ||
+  !/resolveTreeFileCountSpinnerState\(\{[\s\S]*?countingFiles: library\.countingFiles,[\s\S]*?pending\s*\}\)/.test(librarySidebar)
 ) {
   fail("LibrarySidebar must render Core-provided recursive file counts with legacy fallback for root and folder rows");
 }
@@ -1684,9 +1722,8 @@ if (
   fail("useLibraryData must reload current folder media while scanning");
 }
 if (
-  !/refreshCurrentScanView\s*=\s*useCallback[\s\S]*?loadFolderChildren\((?:selectedFolderId|selectionToken\.folderId|selectionToken\.folderId\s*\?\?\s*resolvedFolderId|folderId),\s*\{\s*force:\s*true,\s*retainCount:\s*folderChildrenByParentRef\.current\[folderId\]\?\.length\s*\}\)[\s\S]*?reloadCurrentMedia\(\{[\s\S]*?folderId:\s*(?:selectedFolderId|selectionToken\.folderId|selectionToken\.folderId\s*\?\?\s*resolvedFolderId|folderId)[\s\S]*?incremental:\s*true/.test(
-    useLibraryData
-  )
+  !/const existingCount = folderChildrenByParentRef\.current\[folderId\]\?\.length;\s*await loadFolderChildren\(folderId, \{\s*force: true,\s*retainCount: existingCount !== undefined \? Math\.min\(existingCount, 2000\) : undefined/.test(refreshCurrentScanViewBlock) ||
+  !/reloadCurrentMedia\(\{\s*rootId: selectionToken\.rootId,\s*folderId: selectionToken\.folderId \?\? resolvedFolderId,\s*scanRefreshSelectionToken: selectionToken,\s*incremental: true/.test(refreshCurrentScanViewBlock)
 ) {
   fail("useLibraryData must incrementally refresh current folder media and retain loaded child pages when refreshing during scan");
 }
@@ -1718,11 +1755,15 @@ if (
 ) {
   fail("useLibraryData scan refresh loop must prevent overlapping refreshes with an in-flight guard");
 }
-if (/expandedFolderIds/.test(refreshCurrentScanViewBlock)) {
-  fail("useLibraryData scan refresh must not fan out across expanded folders");
+if (
+  refreshCurrentScanViewBlock.match(/\bexpandedFolderIds(?:Ref)?\b/g)?.length !== 1 ||
+  !/root\.rootFolderId !== folderId &&\s*expandedFolderIdsRef\.current\.has\(root\.rootFolderId\)[\s\S]*?await loadFolderChildren\(root\.rootFolderId,[\s\S]*?Math\.min\(rootExistingCount, 2000\)/.test(refreshCurrentScanViewBlock) ||
+  refreshCurrentScanViewBlock.match(/loadFolderChildren\(/g)?.length !== 2
+) {
+  fail("Scan refresh must limit child page refreshes to the selected folder and its expanded root");
 }
 if (
-  !/const\s+recoverRemovedFolder\s*=\s*useCallback[\s\S]*?if\s*\(!isCurrentScanRefreshSelection\(token\)\)\s*return;[\s\S]*?selectFolder\(folderId\)/.test(useLibraryData) ||
+  !/if\s*\(!isCurrentScanRefreshSelection\(token\)\)\s*return;[\s\S]*?selectFolder\(folderId\)/.test(callbackBody("recoverRemovedFolder")) ||
   !/cause\.status\s*===\s*404[\s\S]*?recoverRemovedFolder\(selectionToken, folderId, root\.rootFolderId\)/.test(refreshCurrentScanViewBlock)
 ) {
   fail("Selected folder removal must recover on a confirmed 404 and respect intervening navigation");
@@ -1747,18 +1788,18 @@ if (/void\s+loadTasks\(\);/.test(useLibraryData) || !/loadTasksSafely/.test(useL
   fail("useLibraryData fire-and-forget task refreshes must use the reporting-safe wrapper");
 }
 if (
-  !/const\s+prepareNavigationMediaReload\s*=\s*useCallback\(\(\)\s*=>\s*\{[\s\S]*?scanRefreshSelectionVersionRef\.current\s*\+=\s*1[\s\S]*?setScanRefreshFailures\(0\)/.test(
-    useLibraryData
-  ) ||
-  !/setLoadingMoreMedia\(false\)/.test(useLibraryData) ||
-  !/flushThumbnailPriorityScopeSync\(\)/.test(useLibraryData) ||
+  !/scanRefreshSelectionVersionRef\.current\s*\+=\s*1[\s\S]*?setScanRefreshFailures\(0\)/.test(prepareNavigationBlock) ||
+  !/setLoadingMoreMedia\(false\)/.test(prepareNavigationBlock) ||
+  !/thumbnailPriorityScopeSyncControllerRef\.current\?\.abort\(\)/.test(prepareNavigationBlock) ||
+  !/thumbnailPriorityScopeMicrotaskQueuedRef\.current = false/.test(prepareNavigationBlock) ||
+  !/thumbnailPriorityScopeRef\.current = emptyThumbnailPriorityScope\(\);\s*thumbnailPriorityScopeSyncKeyRef\.current = null/.test(prepareNavigationBlock) ||
   !/prepareNavigationMediaReload\(\)/.test(selectLibraryFolderBlock) ||
   !/selectLibraryFolder\(\{\s*rootId,\s*folderId:\s*rootFolderId\s*\}\)/.test(selectedRootHandlerBlock) ||
   !/selectLibraryFolder\(\{\s*rootId:\s*folder\.rootId,\s*folderId:\s*folder\.id,\s*hasChildren:\s*folder\.hasChildren\s*\}\)/.test(
     selectedFolderHandlerBlock
   )
 ) {
-  fail("useLibraryData navigation changes must clear load-more state, flush thumbnail scope sync, and reset scan refresh failures");
+  fail("useLibraryData navigation changes must clear load-more state, retire stale thumbnail scope sync and reset scan refresh failures");
 }
 if (
   !/scanRefreshActiveRootIdRef\s*=\s*useRef<number\s*\|\s*null>\(null\)/.test(useLibraryData) ||
@@ -1777,8 +1818,10 @@ if (
   !/createScanRefreshSelectionToken\s*=\s*useCallback\(\(\)\s*:\s*ScanRefreshSelectionToken\s*\|\s*null/.test(useLibraryData) ||
   !/isCurrentScanRefreshSelection\s*=\s*useCallback\(\s*\(\s*token:\s*ScanRefreshSelectionToken\s*\)/.test(useLibraryData) ||
   !/scanRefreshSelectionToken\?:\s*ScanRefreshSelectionToken/.test(useLibraryData) ||
-  !/if\s*\(\s*scanRefreshSelectionToken\s*&&\s*!isCurrentScanRefreshSelection\(scanRefreshSelectionToken\)\s*\)\s*\{\s*return;?\s*\}/.test(useLibraryData) ||
-  !/if\s*\(\s*requestGeneration\s*!==\s*mediaPageGeneration\.current\s*\|\|\s*\(\s*scanRefreshSelectionToken\s*&&\s*!isCurrentScanRefreshSelection\(scanRefreshSelectionToken\)\s*\)\s*\)/.test(useLibraryData) ||
+  !/if\s*\(\s*scanRefreshSelectionToken\s*&&\s*!isCurrentScanRefreshSelection\(scanRefreshSelectionToken\)\s*\)\s*\{\s*return;?\s*\}/.test(reloadCurrentMediaBlock) ||
+  !/if\s*\(\s*requestGeneration\s*!==\s*mediaPageGeneration\.current\s*\|\|\s*\(\s*scanRefreshSelectionToken\s*&&\s*!isCurrentScanRefreshSelection\(scanRefreshSelectionToken\)\s*\)\s*\)/.test(reloadCurrentMediaBlock) ||
+  !/generation === mediaPageGeneration\.current && refresh === mediaRefreshGeneration\.current &&\s*rootId === selectedRootIdRef\.current &&\s*\(!scanRefreshSelectionToken \|\| isCurrentScanRefreshSelection\(scanRefreshSelectionToken\)\)/.test(reloadCurrentMediaBlock) ||
+  !/const first = await loadMediaPage\([^\n]*\);\s*if \(!isCurrent\(\)\) return;[\s\S]*?const visible = [\s\S]*?await loadMediaPage[\s\S]*?if \(!isCurrent\(\)\) return;\s*let slots = applyMediaWindowSlots/.test(reloadCurrentMediaBlock) ||
   !/const\s+selectionToken\s*=\s*createScanRefreshSelectionToken\(\)/.test(refreshCurrentScanViewBlock) ||
   !/if\s*\(\s*!selectionToken\s*\|\|\s*!isCurrentScanRefreshSelection\(selectionToken\)\s*\)\s*\{\s*return;?\s*\}/.test(refreshCurrentScanViewBlock) ||
   !/reloadCurrentMedia\(\{[\s\S]*?scanRefreshSelectionToken:\s*selectionToken/.test(refreshCurrentScanViewBlock) ||
@@ -2697,11 +2740,12 @@ for (const filePath of walk(webSrc)) {
     fail(`web must not consume retired thumbnailCacheKey runtime truth: ${relative}`);
   }
 
-  for (const name of duplicateCoreContractNames) {
-    const declarationPattern = new RegExp(`\\b(?:export\\s+)?(?:interface|type|class)\\s+${name}\\b`);
-    if (declarationPattern.test(contents)) {
-      fail(`web must not declare duplicate Core API contract ${name}: ${relative}`);
-    }
+  const declarations = matchingNodes(filePath, contents, node =>
+    (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || ts.isClassLike(node)) &&
+    node.name && duplicateCoreContractNames.includes(node.name.text)
+  );
+  for (const declaration of declarations) {
+    fail(`web must not declare duplicate Core API contract ${declaration.name.text}: ${relative}`);
   }
 }
 

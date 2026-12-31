@@ -169,7 +169,7 @@ export function useShortcuts({
         }
       }
 
-      if (!previewOpen && matchShortcut(event, bindings, "navigateFolderBack")) {
+      if (matchShortcut(event, bindings, "navigateFolderBack")) {
         if (library.canNavigateFolderBack) {
           event.preventDefault();
           library.navigateFolderBack();
@@ -177,7 +177,7 @@ export function useShortcuts({
         return;
       }
 
-      if (!previewOpen && matchShortcut(event, bindings, "navigateFolderForward")) {
+      if (matchShortcut(event, bindings, "navigateFolderForward")) {
         if (library.canNavigateFolderForward) {
           event.preventDefault();
           library.navigateFolderForward();

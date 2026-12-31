@@ -1,6 +1,21 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from "react";
 import { libraryItemPath, type PathTarget } from "./libraryPath";
 import { buildFolderParentMap, isFolderDescendantOf } from "../features/file-ops/libraryDragDrop";
+import {
+  cloneNavigationSearchState,
+  createEmptyNavigationHistory,
+  emptyNavigationSearchState,
+  initializeNavigationHistory,
+  isNavigationSearchActive,
+  navigationSearchKey,
+  normalizeHistoryEntry,
+  pruneNavigationHistory,
+  pushNavigationHistory,
+  stepNavigationHistory,
+  updateCurrentNavigationEntry,
+  type NavigationHistoryEntry,
+  type NavigationHistoryState
+} from "./navigationHistory";
 import type {
   ActiveLibraryResponse,
   AddRootExclusionRequest,
@@ -267,6 +282,7 @@ export interface LibraryState {
   setSelectedFolderInfo: (folder: FolderRecord | null) => void;
   navigateFolderBack: () => void;
   navigateFolderForward: () => void;
+  recordPreviewHistory: (previewOpen: boolean, mediaId: number | null) => void;
   toggleShowChildFolderContents: () => void;
   setSelectedMediaId: (mediaId: number | null) => void;
   toggleFolderExpanded: (folderId: number) => void;
@@ -354,11 +370,6 @@ type FolderNavigationEntry = {
   hasChildren?: boolean;
 };
 
-type FolderNavigationHistory = {
-  entries: FolderNavigationEntry[];
-  index: number;
-};
-
 type ThumbnailPriorityScope = {
   selected: number[];
   visible: number[];
@@ -380,6 +391,15 @@ type UseLibraryDataOptions = {
   // thumbnails are written to the DB at all ("cacheOnly" skips persistence).
   // Default "renderedOnly": only thumbnails actually rendered on screen persist.
   thumbnailGenerationMode?: ThumbnailGenerationMode;
+  onBeforeDirectorySwitch?: (target: {
+    rootId: number;
+    folderId: number | null;
+    sameDirectory: boolean;
+  }) => void;
+  onHistoryNavigate?: (
+    entry: NavigationHistoryEntry,
+    meta: { sameDirectory: boolean }
+  ) => void;
 };
 
 export function useLibraryData(
@@ -565,15 +585,21 @@ export function useLibraryData(
   const [selectedFolderId, selectFolder] = useState<number | null>(null);
   const [selectedFolderInfo, setSelectedFolderInfoState] = useState<FolderRecord | null>(null);
   const [selectedMediaId, selectMedia] = useState<number | null>(null);
-  const [folderNavigationHistory, setFolderNavigationHistory] = useState<FolderNavigationHistory>({
-    entries: [],
-    index: -1
-  });
+  const [folderNavigationHistory, setFolderNavigationHistory] = useState<NavigationHistoryState>(
+    () => createEmptyNavigationHistory()
+  );
   const selectedRootIdRef = useRef<number | null>(selectedRootId);
   const selectedFolderIdRef = useRef<number | null>(selectedFolderId);
   const selectedMediaIdRef = useRef<number | null>(selectedMediaId);
   const selectedMediaSnapshotRef = useRef<MediaRecord | null>(null);
-  const folderNavigationHistoryRef = useRef<FolderNavigationHistory>(folderNavigationHistory);
+  const folderNavigationHistoryRef = useRef<NavigationHistoryState>(folderNavigationHistory);
+  const navigationVersionRef = useRef(0);
+  const previewOpenHistoryRef = useRef(false);
+  const restoringHistoryRef = useRef(false);
+  const onBeforeDirectorySwitchRef = useRef(options.onBeforeDirectorySwitch);
+  onBeforeDirectorySwitchRef.current = options.onBeforeDirectorySwitch;
+  const onHistoryNavigateRef = useRef(options.onHistoryNavigate);
+  onHistoryNavigateRef.current = options.onHistoryNavigate;
   const thumbnailPriorityScopeRef = useRef<ThumbnailPriorityScope>(emptyThumbnailPriorityScope());
   const extraVisibleThumbnailIdsRef = useRef<number[]>([]);
   // file id -> last time it was in the visible/ahead scope (ms). Drives the
@@ -800,7 +826,6 @@ export function useLibraryData(
   selectedRootIdRef.current = selectedRootId;
   selectedFolderIdRef.current = selectedFolderId;
   selectedMediaIdRef.current = selectedMediaId;
-  folderNavigationHistoryRef.current = folderNavigationHistory;
   // The active generation mode, read by the thumbnail-persist scheduler (which
   // runs outside React render). "cacheOnly" never persists; "renderedOnly" and
   // "allPersist" persist thumbnails that reached the ready state.
@@ -2295,63 +2320,106 @@ export function useLibraryData(
     [client, libraryAdmission, loadFolderChildren, setFolderChildNextCursorByParent]
   );
 
-  const updateFolderNavigationHistory = useCallback(
-    (updater: (current: FolderNavigationHistory) => FolderNavigationHistory) => {
-      setFolderNavigationHistory((current) => {
-        const next = updater(current);
-        folderNavigationHistoryRef.current = next;
-        return next;
-      });
+  const canonicalizeFolderId = useCallback(
+    (
+      rootId: number,
+      folderId: number | null,
+      rootsList: readonly RootRecord[] = rootsRef.current
+    ): number | null => {
+      if (folderId !== null) return folderId;
+      const root = rootsList.find((item) => item.id === rootId);
+      return root?.rootFolderId ?? null;
     },
     []
   );
 
+  const commitFolderNavigationHistory = useCallback(
+    (updater: (current: NavigationHistoryState) => NavigationHistoryState) => {
+      const next = updater(folderNavigationHistoryRef.current);
+      if (next === folderNavigationHistoryRef.current) {
+        return next;
+      }
+      folderNavigationHistoryRef.current = next;
+      setFolderNavigationHistory(next);
+      return next;
+    },
+    []
+  );
+
+  const buildNavigationHistoryEntry = useCallback(
+    (
+      overrides: {
+        rootId: number;
+        folderId: number | null;
+        hasChildren?: boolean;
+        showChildFolderContents?: boolean;
+        search?: SearchState;
+        selectedMediaId?: number | null;
+        previewOpen?: boolean;
+      },
+      rootsList: readonly RootRecord[] = rootsRef.current
+    ): NavigationHistoryEntry =>
+      normalizeHistoryEntry(
+        {
+          rootId: overrides.rootId,
+          folderId: overrides.folderId,
+          hasChildren: overrides.hasChildren,
+          showChildFolderContents:
+            overrides.showChildFolderContents ?? showChildFolderContentsRef.current,
+          search: cloneNavigationSearchState(overrides.search ?? searchStateRef.current),
+          selectedMediaId:
+            overrides.selectedMediaId !== undefined
+              ? overrides.selectedMediaId
+              : selectedMediaIdRef.current,
+          previewOpen: overrides.previewOpen ?? previewOpenHistoryRef.current
+        },
+        rootsList
+      ),
+    []
+  );
+
   const initializeFolderNavigationHistory = useCallback(
-    (entry: FolderNavigationEntry | null) => {
+    (
+      entry: FolderNavigationEntry | null,
+      rootsList: readonly RootRecord[] = rootsRef.current
+    ) => {
       if (!entry) {
         return;
       }
-      updateFolderNavigationHistory((current) => {
-        if (current.index >= 0 && current.entries.length > 0) {
-          return current;
-        }
-        return { entries: [entry], index: 0 };
-      });
+      const normalized = buildNavigationHistoryEntry(
+        {
+          rootId: entry.rootId,
+          folderId: entry.folderId,
+          hasChildren: entry.hasChildren,
+          selectedMediaId: selectedMediaIdRef.current,
+          previewOpen: previewOpenHistoryRef.current
+        },
+        rootsList
+      );
+      commitFolderNavigationHistory((current) =>
+        initializeNavigationHistory(current, normalized)
+      );
     },
-    [updateFolderNavigationHistory]
+    [buildNavigationHistoryEntry, commitFolderNavigationHistory]
   );
 
   const pushFolderNavigationEntry = useCallback(
-    (entry: FolderNavigationEntry) => {
-      updateFolderNavigationHistory((current) => {
-        const activeEntry = current.entries[current.index];
-        if (sameFolderNavigationEntry(activeEntry, entry)) {
-          if (entry.hasChildren === undefined || activeEntry?.hasChildren === entry.hasChildren) {
-            return current;
-          }
-          const entries = [...current.entries];
-          entries[current.index] = entry;
-          return { entries, index: current.index };
-        }
-        const entries =
-          current.index >= 0 ? current.entries.slice(0, current.index + 1) : [];
-        entries.push(entry);
-        return { entries, index: entries.length - 1 };
-      });
+    (
+      entry: {
+        rootId: number;
+        folderId: number | null;
+        hasChildren?: boolean;
+        showChildFolderContents?: boolean;
+        search?: SearchState;
+        selectedMediaId?: number | null;
+        previewOpen?: boolean;
+      },
+      rootsList: readonly RootRecord[] = rootsRef.current
+    ) => {
+      const normalized = buildNavigationHistoryEntry(entry, rootsList);
+      commitFolderNavigationHistory((current) => pushNavigationHistory(current, normalized));
     },
-    [updateFolderNavigationHistory]
-  );
-
-  const setFolderNavigationIndex = useCallback(
-    (index: number) => {
-      updateFolderNavigationHistory((current) => {
-        if (index < 0 || index >= current.entries.length || index === current.index) {
-          return current;
-        }
-        return { ...current, index };
-      });
-    },
-    [updateFolderNavigationHistory]
+    [buildNavigationHistoryEntry, commitFolderNavigationHistory]
   );
 
   const readRootsSnapshot = useCallback(async () => {
@@ -2369,10 +2437,20 @@ export function useLibraryData(
   }, [client]);
 
   const loadRoots = useCallback(async (scope?: LibrarySelectionScope) => {
+    const navVersionAtStart = navigationVersionRef.current;
     scope?.signal?.throwIfAborted();
     const response = { items: await readRootsSnapshot() };
     scope?.signal?.throwIfAborted();
     replaceRoots(response.items);
+    if (navigationVersionRef.current !== navVersionAtStart) {
+      const currentRoot =
+        response.items.find((root) => root.id === selectedRootIdRef.current) ?? null;
+      return {
+        roots: response.items,
+        selectedRoot: currentRoot,
+        selectedFolderId: selectedFolderIdRef.current
+      };
+    }
     const requestedRootId =
       scope && "rootId" in scope ? scope.rootId ?? null : selectedRootIdRef.current;
     const nextRoot = response.items.find((root) => root.id === requestedRootId) ?? response.items[0];
@@ -2384,7 +2462,8 @@ export function useLibraryData(
     selectedFolderIdRef.current = nextFolderId;
     selectFolder(nextFolderId);
     initializeFolderNavigationHistory(
-      nextRootId === null ? null : { rootId: nextRootId, folderId: nextFolderId }
+      nextRootId === null ? null : { rootId: nextRootId, folderId: nextFolderId },
+      response.items
     );
     return { roots: response.items, selectedRoot: nextRoot ?? null, selectedFolderId: nextFolderId };
   }, [readRootsSnapshot, initializeFolderNavigationHistory, replaceRoots]);
@@ -2935,7 +3014,7 @@ export function useLibraryData(
 
       const requestGeneration = ++mediaPageGeneration.current;
       retireStaleMediaPageRequests();
-      const rootId = scope?.rootId ?? selectedRootId;
+      const rootId = scope?.rootId ?? selectedRootIdRef.current;
       const setLoadingState = scope?.setLoadingState ?? false;
       if (setLoadingState) {
         setLoading(true);
@@ -2956,7 +3035,7 @@ export function useLibraryData(
         return;
       }
 
-      const root = roots.find((item) => item.id === rootId);
+      const root = rootsRef.current.find((item) => item.id === rootId);
       if (!root) {
         navigationPendingCommitRef.current = false;
         if (setLoadingState) {
@@ -2965,7 +3044,8 @@ export function useLibraryData(
         return;
       }
 
-      const folderId = scope && "folderId" in scope ? scope.folderId : selectedFolderId;
+      const folderId =
+        scope && "folderId" in scope ? scope.folderId : selectedFolderIdRef.current;
       const includeDescendants =
         scope?.includeDescendants ?? showChildFolderContentsRef.current;
       const folderFilter = folderId !== null && folderId !== undefined ? folderId : undefined;
@@ -3007,10 +3087,7 @@ export function useLibraryData(
       isCurrentScanRefreshSelection,
       loadMediaPage,
       loadMediaWindow,
-      retireStaleMediaPageRequests,
-      roots,
-      selectedFolderId,
-      selectedRootId
+      retireStaleMediaPageRequests
     ]
   );
 
@@ -3041,15 +3118,38 @@ export function useLibraryData(
     selectedFolderIdRef.current = folderId;
     selectFolder(folderId);
     setExpandedFolderIds((current) => new Set([...current].filter((id) => !missing.has(id))));
-    updateFolderNavigationHistory((current) => {
-      const entries = current.entries.slice(0, current.index + 1)
-        .filter((entry) => entry.folderId === null || !missing.has(entry.folderId));
-      const target = { rootId: token.rootId, folderId };
-      if (!sameFolderNavigationEntry(entries.at(-1), target)) entries.push(target);
-      return { entries, index: entries.length - 1 };
+    commitFolderNavigationHistory((current) => {
+      const pruned = pruneNavigationHistory(
+        current,
+        (entry) => entry.folderId === null || !missing.has(entry.folderId)
+      );
+      const active = pruned.index >= 0 ? pruned.entries[pruned.index] : undefined;
+      if (active && active.rootId === token.rootId && active.folderId === folderId) {
+        return pruned;
+      }
+      const fallback = buildNavigationHistoryEntry({
+        rootId: token.rootId,
+        folderId,
+        selectedMediaId: null,
+        previewOpen: false
+      });
+      if (pruned.entries.length === 0) {
+        return { entries: [fallback], index: 0 };
+      }
+      const entries = [...pruned.entries];
+      const insertAt = Math.min(Math.max(0, pruned.index + 1), entries.length);
+      entries.splice(insertAt, 0, fallback);
+      return { entries, index: insertAt };
     });
     await reloadCurrentMedia({ rootId: token.rootId, folderId, setLoadingState: true, selectFirst: false });
-  }, [isCurrentScanRefreshSelection, loadFolderChildren, reloadCurrentMedia, revealFolderPath, updateFolderNavigationHistory]);
+  }, [
+    buildNavigationHistoryEntry,
+    commitFolderNavigationHistory,
+    isCurrentScanRefreshSelection,
+    loadFolderChildren,
+    reloadCurrentMedia,
+    revealFolderPath
+  ]);
 
   const refreshCurrentScanView = useCallback(async () => {
     const reportingAttempt = createReportingAttempt();
@@ -3232,6 +3332,7 @@ export function useLibraryData(
       return;
     }
     const reportingAttempt = createReportingAttempt();
+    const navVersionAtStart = navigationVersionRef.current;
     const requestGeneration = ++mediaPageGeneration.current;
     retireStaleMediaPageRequests();
     abortStaleFolderRequests();
@@ -3240,7 +3341,13 @@ export function useLibraryData(
     setLoading(true);
     try {
       const result = await loadRoots(scope);
-      if (scope?.signal?.aborted || requestGeneration !== mediaPageGeneration.current) return;
+      if (
+        scope?.signal?.aborted ||
+        requestGeneration !== mediaPageGeneration.current ||
+        navigationVersionRef.current !== navVersionAtStart
+      ) {
+        return;
+      }
       const root =
         result.roots.find((item) => item.id === selectedRootIdRef.current) ?? result.selectedRoot;
       const folderId = result.selectedFolderId ?? root?.rootFolderId ?? null;
@@ -3255,7 +3362,13 @@ export function useLibraryData(
           force: Boolean(scope?.signal),
           signal: scope?.signal
         });
-        if (scope?.signal?.aborted || requestGeneration !== mediaPageGeneration.current) return;
+        if (
+          scope?.signal?.aborted ||
+          requestGeneration !== mediaPageGeneration.current ||
+          navigationVersionRef.current !== navVersionAtStart
+        ) {
+          return;
+        }
       } else {
         setFolderChildrenByParent({});
         setFolderDescendantsByParent({});
@@ -3386,13 +3499,29 @@ export function useLibraryData(
         },
         selectMedia: () => {
           setSelectedFolderInfoState(null);
+          selectedMediaIdRef.current = request.fileId;
           selectMedia(request.fileId);
+          pushFolderNavigationEntry({
+            rootId: request.rootId,
+            folderId: request.folderId,
+            showChildFolderContents: includeDescendants,
+            search: emptyNavigationSearchState(searchStateRef.current.sort),
+            selectedMediaId: request.fileId,
+            previewOpen: previewOpenHistoryRef.current
+          });
         }
       }, signal);
     } catch {
       return false;
     }
-  }, [client, loadLibrary, loadMediaWindow, options.activeLibraryId, revealFolderPath]);
+  }, [
+    client,
+    loadLibrary,
+    loadMediaWindow,
+    options.activeLibraryId,
+    pushFolderNavigationEntry,
+    revealFolderPath
+  ]);
 
   useEffect(() => {
     let generation = 0;
@@ -3478,10 +3607,17 @@ export function useLibraryData(
         setMediaTotalCount(0);
         setMediaSlots(emptySlots);
         setLoadedMediaRanges([]);
+        setMediaNextCursor(null);
         mediaCursorByStartIndexRef.current.clear();
         loadedMediaPageKeys.current.clear();
         selectedRootIdRef.current = null;
         selectedFolderIdRef.current = null;
+        selectedMediaIdRef.current = null;
+        navigationVersionRef.current += 1;
+        previewOpenHistoryRef.current = false;
+        const emptyHistory = createEmptyNavigationHistory();
+        folderNavigationHistoryRef.current = emptyHistory;
+        setFolderNavigationHistory(emptyHistory);
         selectRoot(null);
         selectFolder(null);
         replaceRoots([]);
@@ -3568,10 +3704,20 @@ export function useLibraryData(
       return;
     }
     const handle = window.setTimeout(() => {
+      debouncedQRef.current = searchState.q;
       setDebouncedQ(searchState.q);
+      if (!restoringHistoryRef.current && selectedRootIdRef.current !== null) {
+        pushFolderNavigationEntry({
+          rootId: selectedRootIdRef.current,
+          folderId: selectedFolderIdRef.current,
+          search: { ...searchStateRef.current, q: searchState.q },
+          selectedMediaId: selectedMediaIdRef.current,
+          previewOpen: previewOpenHistoryRef.current
+        });
+      }
     }, SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(handle);
-  }, [searchState.q, debouncedQ]);
+  }, [searchState.q, debouncedQ, pushFolderNavigationEntry]);
 
   useEffect(() => {
     storeShowChildFolderContents(showChildFolderContents);
@@ -4785,52 +4931,136 @@ export function useLibraryData(
   prepareNavigationMediaReloadRef.current = prepareNavigationMediaReload;
 
   const selectLibraryFolder = useCallback(
-    (entry: FolderNavigationEntry, options?: { recordHistory?: boolean }) => {
+    (
+      entry: FolderNavigationEntry,
+      selectOptions?: {
+        recordHistory?: boolean;
+        fromHistory?: boolean;
+        restoreSearch?: SearchState;
+        restoreShowChildFolderContents?: boolean;
+        restoreSelectedMediaId?: number | null;
+        restorePreviewOpen?: boolean;
+        revealInSidebar?: boolean;
+        onFolderMissing?: () => void;
+      }
+    ) => {
+      const canonicalFolderId = canonicalizeFolderId(entry.rootId, entry.folderId);
+      entry = { ...entry, folderId: canonicalFolderId };
+      const currentCanonicalFolderId =
+        selectedRootIdRef.current === null
+          ? null
+          : canonicalizeFolderId(selectedRootIdRef.current, selectedFolderIdRef.current);
+      const sameDirectory =
+        entry.rootId === selectedRootIdRef.current &&
+        canonicalFolderId === currentCanonicalFolderId;
+      if (!selectOptions?.fromHistory) {
+        onBeforeDirectorySwitchRef.current?.({
+          rootId: entry.rootId,
+          folderId: canonicalFolderId,
+          sameDirectory
+        });
+      }
       const hadActiveSearch =
         searchActiveRef.current || searchStateRef.current.q.trim() !== "";
-      if (
-        entry.rootId === selectedRootIdRef.current &&
-        entry.folderId === selectedFolderIdRef.current &&
-        !hadActiveSearch
-      ) {
+      const hasSearchRestore = selectOptions?.restoreSearch !== undefined;
+      const searchChanged = hasSearchRestore
+        ? navigationSearchKey(selectOptions!.restoreSearch!) !==
+          navigationSearchKey(searchStateRef.current)
+        : hadActiveSearch;
+      const nextShowChild =
+        selectOptions?.restoreShowChildFolderContents !== undefined
+          ? selectOptions.restoreShowChildFolderContents
+          : showChildFolderContentsRef.current;
+      const showChildChanged = nextShowChild !== showChildFolderContentsRef.current;
+      if (sameDirectory && !searchChanged && !showChildChanged) {
         setSelectedFolderInfoState(null);
-        selectMedia(null);
+        if (selectOptions?.fromHistory) {
+          const restoredMediaId = selectOptions.restoreSelectedMediaId ?? null;
+          selectedMediaIdRef.current = restoredMediaId;
+          selectMedia(restoredMediaId);
+          previewOpenHistoryRef.current = Boolean(selectOptions.restorePreviewOpen);
+        } else {
+          selectedMediaIdRef.current = null;
+          selectMedia(null);
+          previewOpenHistoryRef.current = false;
+        }
         return;
       }
-      if (hadActiveSearch) {
+      if (hasSearchRestore) {
+        const nextSearchState = cloneNavigationSearchState(selectOptions!.restoreSearch!);
+        const searchWillChange =
+          nextSearchState.q !== searchStateRef.current.q ||
+          nextSearchState.q !== debouncedQRef.current ||
+          JSON.stringify(nextSearchState) !== JSON.stringify(searchStateRef.current);
+        if (searchWillChange) {
+          skipNextFilterReloadRef.current = true;
+        }
+        searchStateRef.current = nextSearchState;
+        debouncedQRef.current = nextSearchState.q;
+        searchActiveRef.current = isNavigationSearchActive(nextSearchState);
+        setSearchState(nextSearchState);
+        setDebouncedQ(nextSearchState.q);
+      } else if (hadActiveSearch) {
         if (searchActiveRef.current) {
           skipNextFilterReloadRef.current = true;
         }
-        const nextSearchState: SearchState = {
-          q: "",
-          minRating: undefined,
-          favorite: undefined,
-          tagIds: [],
-          sort: searchStateRef.current.sort
-        };
+        const nextSearchState: SearchState = emptyNavigationSearchState(searchStateRef.current.sort);
         searchStateRef.current = nextSearchState;
         debouncedQRef.current = "";
         searchActiveRef.current = false;
         setSearchState(nextSearchState);
         setDebouncedQ("");
       }
+      if (showChildChanged) {
+        showChildFolderContentsRef.current = nextShowChild;
+        setShowChildFolderContents(nextShowChild);
+      }
       const reportingAttempt = createReportingAttempt();
-      const recordHistory = options?.recordHistory ?? true;
+      const recordHistory = selectOptions?.recordHistory ?? true;
+      navigationVersionRef.current += 1;
       prepareNavigationMediaReload();
       selectedRootIdRef.current = entry.rootId;
-      selectedFolderIdRef.current = entry.folderId;
+      selectedFolderIdRef.current = canonicalFolderId;
       selectRoot(entry.rootId);
-      selectFolder(entry.folderId);
-      selectMedia(null);
+      selectFolder(canonicalFolderId);
+      const nextMediaId = selectOptions?.fromHistory
+        ? (selectOptions.restoreSelectedMediaId ?? null)
+        : null;
+      selectedMediaIdRef.current = nextMediaId;
+      selectMedia(nextMediaId);
+      if (selectOptions?.fromHistory) {
+        previewOpenHistoryRef.current = Boolean(selectOptions.restorePreviewOpen);
+      } else {
+        previewOpenHistoryRef.current = false;
+      }
       if (recordHistory) {
-        pushFolderNavigationEntry(entry);
+        pushFolderNavigationEntry({
+          rootId: entry.rootId,
+          folderId: canonicalFolderId,
+          hasChildren: entry.hasChildren,
+          showChildFolderContents: nextShowChild,
+          search: searchStateRef.current,
+          selectedMediaId: nextMediaId,
+          previewOpen: false
+        });
       }
       if (entry.folderId !== null) {
         setExpandedFolderIds((current) =>
           reconcileFolderExpansionForSelection(current, entry.folderId as number, entry.hasChildren)
         );
+        if (selectOptions?.revealInSidebar) {
+          void revealFolderPath(entry.folderId).catch(() => undefined);
+        }
         if (entry.hasChildren !== false) {
           void loadFolderChildren(entry.folderId).catch((cause) => {
+            if (
+              selectOptions?.onFolderMissing &&
+              cause instanceof CoreApiError &&
+              cause.status === 404
+            ) {
+              selectOptions.onFolderMissing();
+              return;
+            }
             reportLibraryFailure(
               cause,
               "folder-load",
@@ -4843,34 +5073,104 @@ export function useLibraryData(
       }
       void reloadCurrentMedia({
         rootId: entry.rootId,
-        folderId: entry.folderId,
-        includeDescendants: showChildFolderContentsRef.current,
+        folderId: canonicalFolderId,
+        includeDescendants: nextShowChild,
         setLoadingState: true,
         selectFirst: false
       }).catch(() => undefined);
     },
     [
+      canonicalizeFolderId,
       loadFolderChildren,
       createReportingAttempt,
       prepareNavigationMediaReload,
       pushFolderNavigationEntry,
       reportLibraryFailure,
-      reloadCurrentMedia
+      reloadCurrentMedia,
+      revealFolderPath
     ]
   );
 
   const navigateFolderHistory = useCallback(
     (direction: -1 | 1) => {
-      const history = folderNavigationHistoryRef.current;
-      const nextIndex = history.index + direction;
-      const entry = history.entries[nextIndex];
-      if (!entry) {
+      const maxAttempts = folderNavigationHistoryRef.current.entries.length + 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const stepped = stepNavigationHistory(folderNavigationHistoryRef.current, direction);
+        if (!stepped) {
+          return;
+        }
+        const target = stepped.entry;
+        const rootStillExists = rootsRef.current.some((root) => root.id === target.rootId);
+        if (!rootStillExists) {
+          commitFolderNavigationHistory((current) =>
+            pruneNavigationHistory(current, (entry) => entry.rootId !== target.rootId)
+          );
+          continue;
+        }
+        const targetCanonicalFolderId = canonicalizeFolderId(target.rootId, target.folderId);
+        const currentCanonicalFolderId =
+          selectedRootIdRef.current === null
+            ? null
+            : canonicalizeFolderId(selectedRootIdRef.current, selectedFolderIdRef.current);
+        const sameDirectory =
+          target.rootId === selectedRootIdRef.current &&
+          targetCanonicalFolderId === currentCanonicalFolderId;
+        folderNavigationHistoryRef.current = stepped.history;
+        setFolderNavigationHistory(stepped.history);
+        restoringHistoryRef.current = true;
+        try {
+          selectLibraryFolder(
+            {
+              rootId: target.rootId,
+              folderId: target.folderId,
+              hasChildren: target.hasChildren
+            },
+            {
+              recordHistory: false,
+              fromHistory: true,
+              restoreSearch: target.search,
+              restoreShowChildFolderContents: target.showChildFolderContents,
+              restoreSelectedMediaId: target.selectedMediaId,
+              restorePreviewOpen: target.previewOpen,
+              revealInSidebar: true,
+              onFolderMissing: () => {
+                if (target.folderId === null) return;
+                const missingFolderId = target.folderId;
+                commitFolderNavigationHistory((current) =>
+                  pruneNavigationHistory(current, (entry) => entry.folderId !== missingFolderId)
+                );
+                navigateFolderHistory(direction);
+              }
+            }
+          );
+          onHistoryNavigateRef.current?.(target, { sameDirectory });
+        } finally {
+          restoringHistoryRef.current = false;
+        }
         return;
       }
-      setFolderNavigationIndex(nextIndex);
-      selectLibraryFolder(entry, { recordHistory: false });
     },
-    [selectLibraryFolder, setFolderNavigationIndex]
+    [canonicalizeFolderId, commitFolderNavigationHistory, selectLibraryFolder]
+  );
+
+  const recordPreviewHistory = useCallback(
+    (previewOpen: boolean, mediaId: number | null) => {
+      previewOpenHistoryRef.current = previewOpen;
+      if (restoringHistoryRef.current) {
+        return;
+      }
+      const rootId = selectedRootIdRef.current;
+      if (rootId === null) {
+        return;
+      }
+      pushFolderNavigationEntry({
+        rootId,
+        folderId: selectedFolderIdRef.current,
+        selectedMediaId: mediaId,
+        previewOpen
+      });
+    },
+    [pushFolderNavigationEntry]
   );
 
   const addRoot = useCallback(
@@ -4895,6 +5195,14 @@ export function useLibraryData(
           setFolderChildNextCursorByParent({});
         }
         await loadLibrary(response.rootId ? { rootId: response.rootId, folderId: null } : undefined);
+        if (response.rootId) {
+          pushFolderNavigationEntry({
+            rootId: response.rootId,
+            folderId: canonicalizeFolderId(response.rootId, null),
+            selectedMediaId: null,
+            previewOpen: false
+          });
+        }
       } catch (cause) {
         void reportLibraryFailure(
           cause,
@@ -4907,7 +5215,14 @@ export function useLibraryData(
         setAddingRoot(false);
       }
     },
-    [client, createReportingAttempt, loadLibrary, reportLibraryFailure]
+    [
+      canonicalizeFolderId,
+      client,
+      createReportingAttempt,
+      loadLibrary,
+      pushFolderNavigationEntry,
+      reportLibraryFailure
+    ]
   );
 
   const loadMoreMedia = useCallback(async () => {
@@ -4952,6 +5267,9 @@ export function useLibraryData(
       // inside one cannot safely drive the redirect below.
       const { nextRoots, survivingRoots } = prepareRootRemoval(rootsRef.current, rootId);
       replaceRoots(nextRoots);
+      commitFolderNavigationHistory((current) =>
+        pruneNavigationHistory(current, (entry) => entry.rootId !== rootId)
+      );
 
       // If the inspector was highlighting a folder from the removed root, clear
       // it (its cover fetch would reference a now-removed root) — independent of
@@ -4980,6 +5298,12 @@ export function useLibraryData(
         clearDisplayedMediaState();
         selectedRootIdRef.current = null;
         selectedFolderIdRef.current = null;
+        selectedMediaIdRef.current = null;
+        navigationVersionRef.current += 1;
+        previewOpenHistoryRef.current = false;
+        const emptyHistory = createEmptyNavigationHistory();
+        folderNavigationHistoryRef.current = emptyHistory;
+        setFolderNavigationHistory(emptyHistory);
         selectRoot(null);
         selectFolder(null);
       }
@@ -5014,6 +5338,7 @@ export function useLibraryData(
     },
     [
       client,
+      commitFolderNavigationHistory,
       createReportingAttempt,
       prepareNavigationMediaReload,
       refreshRootsList,
@@ -5087,6 +5412,21 @@ export function useLibraryData(
       const targetRoot = rootsRef.current.find((item) => item.id === rootId) ?? null;
       const rootFolderId = targetRoot?.rootFolderId ?? null;
       const activeFolderIdNow = selectedFolderIdRef.current;
+      const parentMapBeforeInvalidation =
+        input.folderId != null ? buildFolderParentMap(folderChildrenByParentRef.current) : null;
+      if (input.folderId != null && parentMapBeforeInvalidation) {
+        const excludedFolderId = input.folderId;
+        commitFolderNavigationHistory((current) =>
+          pruneNavigationHistory(
+            current,
+            (entry) =>
+              entry.rootId !== rootId ||
+              entry.folderId === null ||
+              (entry.folderId !== excludedFolderId &&
+                !isFolderDescendantOf(entry.folderId, excludedFolderId, parentMapBeforeInvalidation))
+          )
+        );
+      }
       let shouldRedirectToRoot = false;
       if (
         selectedRootIdRef.current === rootId &&
@@ -5094,9 +5434,8 @@ export function useLibraryData(
         rootFolderId !== null &&
         activeFolderIdNow !== rootFolderId
       ) {
-        if (input.folderId != null) {
-          const parentMap = buildFolderParentMap(folderChildrenByParentRef.current);
-          if (isFolderDescendantOf(activeFolderIdNow, input.folderId, parentMap)) {
+        if (input.folderId != null && parentMapBeforeInvalidation) {
+          if (isFolderDescendantOf(activeFolderIdNow, input.folderId, parentMapBeforeInvalidation)) {
             shouldRedirectToRoot = true;
           }
         }
@@ -5189,6 +5528,7 @@ export function useLibraryData(
     },
     [
       client,
+      commitFolderNavigationHistory,
       loadFolderChildren,
       refreshRootsList,
       reloadCurrentMedia,
@@ -5232,9 +5572,27 @@ export function useLibraryData(
     setSearchState((current) => (current.q === q ? current : { ...current, q }));
   }, []);
 
-  const applyFilters = useCallback((filters: LibraryFilters) => {
-    setSearchState(current => ({ ...filters, q: current.q, sort: current.sort }));
-  }, []);
+  const applyFilters = useCallback(
+    (filters: LibraryFilters) => {
+      const next: SearchState = {
+        ...filters,
+        q: searchStateRef.current.q,
+        sort: searchStateRef.current.sort
+      };
+      searchStateRef.current = next;
+      setSearchState(next);
+      if (!restoringHistoryRef.current && selectedRootIdRef.current !== null) {
+        pushFolderNavigationEntry({
+          rootId: selectedRootIdRef.current,
+          folderId: selectedFolderIdRef.current,
+          search: next,
+          selectedMediaId: selectedMediaIdRef.current,
+          previewOpen: previewOpenHistoryRef.current
+        });
+      }
+    },
+    [pushFolderNavigationEntry]
+  );
 
   const setSort = useCallback((sort: LibrarySort) => {
     setSearchState((current) => (current.sort === sort ? current : { ...current, sort }));
@@ -6132,6 +6490,15 @@ export function useLibraryData(
         folderDetailsCacheRef.current.clear();
         folderDetailsFetchedAtRef.current.clear();
         setFolderDetailsRefreshVersion((value) => value + 1);
+        if (folderIds.length > 0) {
+          const deletedFolderSet = new Set(folderIds);
+          commitFolderNavigationHistory((current) =>
+            pruneNavigationHistory(
+              current,
+              (entry) => entry.folderId === null || !deletedFolderSet.has(entry.folderId)
+            )
+          );
+        }
         await loadLibrary();
         return { ok: true, operations: response.operations };
       } catch (cause) {
@@ -6147,6 +6514,7 @@ export function useLibraryData(
     },
     [
       client,
+      commitFolderNavigationHistory,
       folderChildrenByParent,
       folderDescendantsByParent,
       loadLibrary,
@@ -6520,7 +6888,7 @@ export function useLibraryData(
     moveItems,
     deleteItems,
     setSelectedRootId: (rootId: number) => {
-      const root = roots.find((item) => item.id === rootId);
+      const root = rootsRef.current.find((item) => item.id === rootId);
       const rootFolderId = root?.rootFolderId ?? null;
       selectLibraryFolder({ rootId, folderId: rootFolderId });
     },
@@ -6533,14 +6901,25 @@ export function useLibraryData(
     },
     setSelectedFolderInfo: (folder: FolderRecord | null) => {
       setSelectedFolderInfoState(folder);
+      selectedMediaIdRef.current = null;
       selectMedia(null);
     },
     navigateFolderBack: () => navigateFolderHistory(-1),
     navigateFolderForward: () => navigateFolderHistory(1),
+    recordPreviewHistory,
     toggleShowChildFolderContents: () => {
       const nextShowChildFolderContents = !showChildFolderContentsRef.current;
       showChildFolderContentsRef.current = nextShowChildFolderContents;
       setShowChildFolderContents(nextShowChildFolderContents);
+      if (selectedRootIdRef.current !== null) {
+        pushFolderNavigationEntry({
+          rootId: selectedRootIdRef.current,
+          folderId: selectedFolderIdRef.current,
+          showChildFolderContents: nextShowChildFolderContents,
+          selectedMediaId: selectedMediaIdRef.current,
+          previewOpen: previewOpenHistoryRef.current
+        });
+      }
       prepareNavigationMediaReload({ preserveFolders: true });
       void reloadCurrentMedia({
         rootId: selectedRootIdRef.current ?? undefined,
@@ -6554,7 +6933,13 @@ export function useLibraryData(
       if (mediaId !== null) {
         setSelectedFolderInfoState(null);
       }
+      selectedMediaIdRef.current = mediaId;
       selectMedia(mediaId);
+      if (!restoringHistoryRef.current) {
+        commitFolderNavigationHistory((current) =>
+          updateCurrentNavigationEntry(current, { selectedMediaId: mediaId })
+        );
+      }
     },
     requestThumbnailStates,
     setExtraVisibleThumbnailIds,
@@ -6639,13 +7024,6 @@ function appendUniqueMedia(current: MediaRecord[], incoming: MediaRecord[]): Med
     }
   }
   return changed ? next : current;
-}
-
-function sameFolderNavigationEntry(
-  left: FolderNavigationEntry | undefined,
-  right: FolderNavigationEntry
-): boolean {
-  return Boolean(left && left.rootId === right.rootId && left.folderId === right.folderId);
 }
 
 function yieldToBrowser(): Promise<void> {
