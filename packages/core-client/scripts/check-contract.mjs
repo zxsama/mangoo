@@ -1159,7 +1159,7 @@ if (!/InteractiveFolderScanTaskRequest/.test(client)) {
 }
 
 if (
-  !/enqueueInteractiveFolderScan:\s*\(\s*folderId:\s*number,\s*options:\s*CoreRequestOptions\s*=\s*\{\}\s*\)\s*=>\s*request<AcceptedRootResponse>\("\/tasks\/interactive-folder-scan",\s*\{[\s\S]*?method:\s*"POST",[\s\S]*?requestPriority:\s*options\.requestPriority\s*\?\?\s*"background",[\s\S]*?body:\s*JSON\.stringify\([\s\S]*folderId[\s\S]*InteractiveFolderScanTaskRequest[\s\S]*\),[\s\S]*?signal:\s*options\.signal\s*\}\)/.test(
+  !/enqueueInteractiveFolderScan:\s*\(\s*folderId:\s*number,\s*options:\s*CoreRequestOptions\s*=\s*\{\}\s*\)\s*=>\s*request<AcceptedRootResponse>\("\/tasks\/interactive-folder-scan",\s*\{[\s\S]*?method:\s*"POST",[\s\S]*?requestPriority:\s*options\.requestPriority\s*\?\?\s*"interactive",[\s\S]*?body:\s*JSON\.stringify\([\s\S]*folderId[\s\S]*InteractiveFolderScanTaskRequest[\s\S]*\),[\s\S]*?signal:\s*options\.signal\s*\}\)/.test(
     client
   )
 ) {

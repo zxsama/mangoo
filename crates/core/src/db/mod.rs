@@ -3281,7 +3281,20 @@ impl Database {
             )
             .optional()?
         {
+            let mut appended = NotificationCommitOutcome::NONE;
+            if origin == NotificationOrigin::User
+                && task_notification_origin_in_transaction(&transaction, existing_id).as_deref()
+                    != Some(origin.as_str())
+            {
+                appended = self.publish_task_notification_in_transaction(
+                    &transaction,
+                    existing_id,
+                    Some(origin),
+                    notification_outbox::PublishMode::Phase,
+                )?;
+            }
             transaction.commit()?;
+            self.publish_task_notification_after_commit(appended);
             return Ok(existing_id);
         }
         if has_folder_column {
@@ -26602,6 +26615,40 @@ mod tests {
             .expect("thumbnail exclusion")
             .is_none());
         assert!(task_notification_descriptor("future_non_thumbnail_kind").is_err());
+    }
+
+    #[test]
+    fn manual_scan_promotes_a_pending_recovery_notification_once() {
+        let database = migrated_database();
+        let (root_id, _) = seed_media_page_fixture(&database);
+        let task_id = database
+            .create_root_scan_task_with_origin(root_id, NotificationOrigin::Recovery)
+            .unwrap();
+        let operation = || {
+            database
+                .notification_heads_for_test()
+                .unwrap()
+                .into_iter()
+                .find(|item| item.task_id == Some(task_id))
+                .unwrap()
+        };
+        let initial = operation();
+        assert_eq!(initial.origin, "recovery");
+        for origin in [
+            NotificationOrigin::User,
+            NotificationOrigin::User,
+            NotificationOrigin::Background,
+        ] {
+            assert_eq!(
+                database
+                    .create_or_reuse_pending_root_scan_task_with_origin(root_id, origin)
+                    .unwrap(),
+                task_id
+            );
+            let current = operation();
+            assert_eq!(current.origin, "user");
+            assert_eq!(current.revision, initial.revision + 1);
+        }
     }
 
     #[test]

@@ -437,7 +437,7 @@ describe("createCoreClient", () => {
     await Promise.all([...blockers, roots]);
   });
 
-  test("thumbnail priority scope sync uses reserved interactive slots", async () => {
+  test("thumbnail priority sync and folder scans use reserved interactive slots", async () => {
     const requests = mockDeferredFetch();
     const resourcesClient = createCoreClient({ baseUrl: BASE_URL, sessionToken: "secret" });
     const controlClient = createCoreClient({ baseUrl: BASE_URL, sessionToken: "secret" });
@@ -458,14 +458,18 @@ describe("createCoreClient", () => {
     await waitForRequestCount(requests, CORE_RESOURCE_SLOT_COUNT + 1);
     assert.equal(requestPath(requests[CORE_RESOURCE_SLOT_COUNT]), "/api/tasks/thumbnail-priority-scope");
 
+    const scan = controlClient.enqueueInteractiveFolderScan(42);
+    await waitForRequestCount(requests, CORE_RESOURCE_SLOT_COUNT + 2);
+    assert.equal(requestPath(requests[CORE_RESOURCE_SLOT_COUNT + 1]), "/api/tasks/interactive-folder-scan");
+
     for (const request of requests) {
       request.resolveJson(
-        requestPath(request) === "/api/tasks/thumbnail-priority-scope"
+        requestPath(request).startsWith("/api/tasks/")
           ? { taskId: 1 }
           : "thumbnail bytes"
       );
     }
-    await Promise.all([...blockers, scopeSync]);
+    await Promise.all([...blockers, scopeSync, scan]);
   });
 
   test("queued requests honor abort signals before consuming a fetch slot", async () => {

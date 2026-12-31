@@ -416,7 +416,7 @@ function functionBody(name) {
   // `async` stays optional because the pure resolvers (`resolve_preview_plan`)
   // are plain sync fns.
   const match = routesRs.match(
-    new RegExp(`^(?:pub(?:\\(crate\\))? )?(?:async )?fn ${name}\\([^]*?\\n}\\n`, "m")
+    new RegExp(`^(?:pub(?:\\((?:crate|super)\\))? )?(?:async )?fn ${name}(?:<[^>\\n]+>)?\\([^]*?\\n}\\n`, "m")
   );
   return match?.[0] ?? "";
 }
@@ -457,7 +457,13 @@ const addRootBody = functionBody("add_root");
 if (addRootBody.includes("scan_root")) {
   fail("POST /api/roots must enqueue root scans instead of scanning inline");
 }
-for (const value of ["create_root_scan_task", "enqueue_task", "task_id: Some", "scan: None"]) {
+const userScanSteps = [
+  "create_or_reuse_pending_root_scan_task_with_origin(",
+  "NotificationOrigin::User",
+  "current_task_attempt_generation(task_id)",
+  "enqueue_task(&state, task_id, attempt_generation).await"
+];
+for (const value of [...userScanSteps, "task_id: Some", "scan: None"]) {
   if (!addRootBody.includes(value)) {
     fail(`POST /api/roots queued response missing ${value}`);
   }
@@ -507,7 +513,7 @@ if (openApi.includes("scans inline")) {
 }
 
 const enqueueScanBody = functionBody("enqueue_scan");
-for (const value of ["Json(payload): Json<ScanTaskRequest>", "get_root", "create_root_scan_task", "enqueue_task"]) {
+for (const value of ["Json(payload): Json<ScanTaskRequest>", "get_root", ...userScanSteps]) {
   if (!enqueueScanBody.includes(value)) {
     fail(`POST /api/tasks/scan implementation missing ${value}`);
   }
@@ -623,14 +629,14 @@ for (const name of ["get_thumbnail_cache_stats"]) {
     fail(`${name} must bound statistics per runtime, keep one blocking read in flight, and invalidate after clearing thumbnails`);
   }
 }
-for (const name of ["enqueue_thumbnail_cache", "clear_thumbnail_cache"]) {
-  const body = functionBody(name);
-  // Either offload helper is acceptable (both use spawn_blocking).
-  // enqueue_thumbnail_cache uses the dedicated-connection variant so its bulk
-  // 256-4096-row task insert can't head-of-line block the per-scroll
-  // priority-scope write on the shared write mutex.
-  if (!body.includes("run_shared_database") && !body.includes("run_dedicated_or_shared_database")) {
-    fail(`${name} route must offload shared database writes from the async handler`);
+for (const [name, helper, method] of [
+  ["enqueue_thumbnail_cache", "run_background_database", "write_background"],
+  ["clear_thumbnail_cache", "run_shared_database", "write"]
+]) {
+  const writer = functionBody(helper);
+  if (!functionBody(name).includes(`${helper}(`) || !writer.includes(".writer()") ||
+      !writer.includes(`.${method}(`)) {
+    fail(`${name} must offload writes to DbWriter.${method} through ${helper}`);
   }
 }
 for (const [name, action] of [
@@ -741,9 +747,14 @@ if (previewOperation.includes('"202"')) {
   fail("OpenAPI GET /media/{fileId}/preview must describe original bytes, not queued placeholder work");
 }
 const previewBody = functionBody("get_preview");
+const openPreviewBody = functionBody("open_preview_source_file");
+if (!openPreviewBody.includes("tokio::fs::File::open(source_path).await") ||
+    !openPreviewBody.includes("metadata.is_file()")) {
+  fail("Preview source helper must asynchronously open a regular file");
+}
 for (const value of [
   "resolve_file_source_path",
-  "tokio::fs::File::open",
+  "open_preview_source_file(&source_path).await",
   "Body::from_stream",
   "CONTENT_TYPE",
   "preview_content_type"
