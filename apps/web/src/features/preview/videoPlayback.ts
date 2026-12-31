@@ -20,7 +20,59 @@ export type VideoAutoplayResult = "playing" | "playing-muted" | "blocked" | "fai
 
 interface AutoplayVideo {
   muted: boolean;
+  volume?: number;
   play: () => Promise<void>;
+}
+
+export interface PreferredVideoAudio {
+  muted: boolean;
+  volume: number;
+}
+
+const PREFERRED_VIDEO_AUDIO_STORAGE_KEY = "mangoo.preview.video-audio";
+let preferredVideoAudioCache: PreferredVideoAudio | null = null;
+
+export function readPreferredVideoAudio(): PreferredVideoAudio {
+  if (preferredVideoAudioCache) {
+    return preferredVideoAudioCache;
+  }
+  const fallback: PreferredVideoAudio = { muted: false, volume: 1 };
+  if (typeof window === "undefined") {
+    return fallback;
+  }
+  try {
+    const raw = window.localStorage.getItem(PREFERRED_VIDEO_AUDIO_STORAGE_KEY);
+    if (!raw) {
+      preferredVideoAudioCache = fallback;
+      return fallback;
+    }
+    const parsed = JSON.parse(raw) as Partial<PreferredVideoAudio> | null;
+    preferredVideoAudioCache = {
+      muted: parsed?.muted === true,
+      volume: normalizeVolume(typeof parsed?.volume === "number" ? parsed.volume : 1)
+    };
+    return preferredVideoAudioCache;
+  } catch {
+    preferredVideoAudioCache = fallback;
+    return fallback;
+  }
+}
+
+export function writePreferredVideoAudio(patch: Partial<PreferredVideoAudio>): PreferredVideoAudio {
+  const current = readPreferredVideoAudio();
+  const next: PreferredVideoAudio = {
+    muted: typeof patch.muted === "boolean" ? patch.muted : current.muted,
+    volume: typeof patch.volume === "number" ? normalizeVolume(patch.volume) : current.volume
+  };
+  preferredVideoAudioCache = next;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(PREFERRED_VIDEO_AUDIO_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota / security errors.
+    }
+  }
+  return next;
 }
 
 export const EMPTY_VIDEO_PLAYBACK_SNAPSHOT: VideoPlaybackSnapshot = {
@@ -94,7 +146,23 @@ export function isAutoplayPolicyError(error: unknown): boolean {
     : typeof error === "object" && error !== null && "name" in error && error.name === "NotAllowedError";
 }
 
-export async function attemptVideoAutoplay(video: AutoplayVideo): Promise<VideoAutoplayResult> {
+export async function attemptVideoAutoplay(
+  video: AutoplayVideo,
+  options: { preferredMuted?: boolean; preferredVolume?: number } = {}
+): Promise<VideoAutoplayResult> {
+  if (typeof options.preferredVolume === "number" && typeof video.volume === "number") {
+    video.volume = normalizeVolume(options.preferredVolume);
+  }
+  if (options.preferredMuted) {
+    video.muted = true;
+    try {
+      await video.play();
+      return "playing";
+    } catch (error) {
+      return isAutoplayPolicyError(error) ? "blocked" : "failed";
+    }
+  }
+
   video.muted = false;
   try {
     await video.play();

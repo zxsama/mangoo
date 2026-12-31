@@ -60,6 +60,10 @@ function pointer(element: HTMLElement, type: string, x?: number, y?: number, poi
   trace(type, { x: x ?? box.left + box.width / 2, y: y ?? box.top + box.height / 2, pointerType, bounds: box.toJSON() });
   element.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType, clientX: x ?? box.left + box.width / 2, clientY: y ?? box.top + box.height / 2 }));
 }
+function scrubTo(shell: HTMLElement, ratio: number) {
+  const bounds = shell.getBoundingClientRect();
+  pointer(shell, "pointermove", bounds.left + bounds.width * ratio);
+}
 async function waitFor(check: () => boolean, message: string, timeout = 2200) {
   const end = performance.now() + timeout;
   while (!check() && performance.now() < end) await act(async () => { await delay(30); });
@@ -91,20 +95,19 @@ function assertIndicator(shell: HTMLElement, ratio: number, label: string) {
 // Keep the real mounted player/transport, but deliberately delay seek completion
 // so presentation must not accidentally depend on a fast local decoder.
 async function delayedSeek(shell: HTMLElement, player: HTMLVideoElement, mode: string) {
-  const bounds = shell.getBoundingClientRect();
   let decodedTime = player.currentTime, seeking = false;
   const targets: number[] = [];
   Object.defineProperty(player, "currentTime", { configurable: true, get: () => decodedTime,
     set: (target: number) => { targets.push(target); seeking = true; } });
   Object.defineProperty(player, "seeking", { configurable: true, get: () => seeking });
   try {
-    await act(async () => pointer(shell, "pointermove", bounds.left + bounds.width * 0.85));
+    await act(async () => scrubTo(shell, 0.85));
     assertIndicator(shell, 0.85, `${mode}: before decoded frame`);
     await waitFor(() => targets.length === 1, "one initial seek submitted");
     await act(async () => {
-      pointer(shell, "pointermove", bounds.left + bounds.width * 0.1);
-      pointer(shell, "pointermove", bounds.left + bounds.width * 0.75);
-      pointer(shell, "pointermove", bounds.left + bounds.width * 0.5);
+      scrubTo(shell, 0.1);
+      scrubTo(shell, 0.75);
+      scrubTo(shell, 0.5);
       player.dispatchEvent(new Event("timeupdate"));
       player.dispatchEvent(new Event("seeked"));
     });
@@ -170,7 +173,7 @@ async function run() {
       ensure(player.currentTime > before && player.currentTime < before + 1, `${mode}: vertical does not seek`);
       await delayedSeek(shell, player, mode);
       if (mode === "adaptive") await act(async () => player.dispatchEvent(new Event("loadeddata")));
-      await act(async () => { pointer(shell, "pointermove", bounds.left + bounds.width * 0.85); pointer(shell, "pointermove", bounds.left + bounds.width * 0.1); pointer(shell, "pointermove", bounds.left + bounds.width * 0.5); });
+      await act(async () => { scrubTo(shell, 0.85); scrubTo(shell, 0.1); scrubTo(shell, 0.5); });
       await waitFor(() => player.currentTime >= 5.8 && player.currentTime < 7 && !player.paused, `${mode}: latest middle seek and resume`);
       const resumed = player.currentTime;
       await act(async () => { await delay(180); });
@@ -178,7 +181,7 @@ async function run() {
       if (mode === "grid") {
         Object.defineProperty(player, "readyState", { configurable: true, value: 0 });
         Object.defineProperty(player, "duration", { configurable: true, value: Number.NaN });
-        await act(async () => pointer(shell, "pointermove", bounds.left + bounds.width * 0.7));
+        await act(async () => scrubTo(shell, 0.7));
         ensure(Math.abs(new DOMMatrix(getComputedStyle(shell.querySelector(".video-hover-progress > span")!).transform).a - 0.7) < 0.001, "progress geometry does not wait for metadata");
         ensure(shell.querySelector(".video-hover-time")!.textContent === "0:00 / 0:00", "unknown duration does not invent a time");
         await act(async () => { await delay(160); });
@@ -189,19 +192,19 @@ async function run() {
         for (const duration of [Number.NaN, 0, Number.POSITIVE_INFINITY]) {
           // Give the next horizontal move a distinct previous x even after
           // the pre-metadata case ended at the same target.
-          await act(async () => pointer(shell, "pointermove", bounds.left + bounds.width * 0.5));
+          await act(async () => scrubTo(shell, 0.5));
           await waitFor(() => !player.paused, "known duration reset resumes");
           Object.defineProperty(player, "duration", { configurable: true, value: duration });
-          await act(async () => pointer(shell, "pointermove", bounds.left + bounds.width * 0.7));
+          await act(async () => scrubTo(shell, 0.7));
           await waitFor(() => !player.paused, "unknown duration does not block stationary playback");
           Reflect.deleteProperty(player, "duration");
-          await act(async () => pointer(shell, "pointermove", bounds.left + bounds.width * 0.5));
+          await act(async () => scrubTo(shell, 0.5));
           await waitFor(() => !player.paused && player.currentTime > 5.8 && player.currentTime < 7, "known duration seek resumes");
         }
       }
-      await act(async () => pointer(shell, "pointermove", bounds.left + 0.1));
+      await act(async () => scrubTo(shell, 0.001));
       await waitFor(() => player.currentTime < 1 && !player.paused, `${mode}: left edge`);
-      await act(async () => pointer(shell, "pointermove", bounds.right - 0.1));
+      await act(async () => scrubTo(shell, 0.999));
       await waitFor(() => player.currentTime > 10.5 || player.currentTime < 0.5, `${mode}: right edge/loop`);
       ensure(getComputedStyle(shell.querySelector(".video-hover-progress")!).height === "2px", `${mode}: 2px rail`);
       ensure(getComputedStyle(shell.querySelector(".video-hover")!).pointerEvents === "none", `${mode}: passive overlay`);

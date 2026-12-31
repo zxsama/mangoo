@@ -11,7 +11,7 @@ import {
 import { flushSync } from "react-dom";
 import type { MediaRecord } from "@mangoo/core-client";
 
-import { Pause, Play, Volume2, VolumeX } from "../../design/icons";
+import { ExitFullscreen, Fullscreen, Pause, Play, Volume2, VolumeX } from "../../design/icons";
 import {
   mediaPreviewContentSignature,
   mediaThumbnailContentSignature,
@@ -26,7 +26,10 @@ import {
   attemptVideoAutoplay,
   clampSeekTime,
   formatMediaTime,
-  playbackProgress
+  isAutoplayPolicyError,
+  playbackProgress,
+  readPreferredVideoAudio,
+  writePreferredVideoAudio
 } from "./videoPlayback";
 import {
   readSessionVideoPosition,
@@ -43,11 +46,14 @@ export interface StageVideoSurfaceProps {
   viewportRef: RefObject<HTMLDivElement | null>;
   active: boolean;
   playbackActive: boolean;
+  audioFocused?: boolean;
+  fullscreen?: boolean;
   showControls: boolean;
   classPrefix: "manga-scroll" | "double-page";
   onMeasure: (size: { naturalWidth: number; naturalHeight: number }) => void;
   onFirstPaint?: () => void;
   onFailed?: () => void;
+  onToggleFullscreen?: (media: MediaRecord) => void;
 }
 
 export function StageVideoSurface({
@@ -55,11 +61,14 @@ export function StageVideoSurface({
   viewportRef,
   active,
   playbackActive,
+  audioFocused = true,
+  fullscreen = false,
   showControls,
   classPrefix,
   onMeasure,
   onFirstPaint,
-  onFailed
+  onFailed,
+  onToggleFullscreen
 }: StageVideoSurfaceProps) {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -79,9 +88,12 @@ export function StageVideoSurface({
 
   const playbackActiveRef = useRef(playbackActive);
   playbackActiveRef.current = playbackActive;
+  const audioFocusedRef = useRef(audioFocused);
+  audioFocusedRef.current = audioFocused;
   const isVisibleRef = useRef(classPrefix === "double-page");
   const userPausedRef = useRef(false);
-  const userMutedRef = useRef(false);
+  const userMutedRef = useRef(readPreferredVideoAudio().muted);
+  const unmutingProgrammaticallyRef = useRef(false);
   const programmaticPauseRef = useRef(false);
   const autoplayInFlightRef = useRef(false);
   const requestSeqRef = useRef(0);
@@ -98,7 +110,7 @@ export function StageVideoSurface({
   const [frameReady, setFrameReady] = useState(false);
   const [failed, setFailed] = useState(false);
   const [playing, setPlaying] = useState(false);
-  const [muted, setMuted] = useState(false);
+  const [muted, setMuted] = useState(() => readPreferredVideoAudio().muted || !audioFocused);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [scrubFraction, setScrubFraction] = useState<number | null>(null);
@@ -213,12 +225,29 @@ export function StageVideoSurface({
     if (userPausedRef.current || autoplayInFlightRef.current || !video.getAttribute("src") || video.readyState < 2) {
       return;
     }
+    const preferredAudio = readPreferredVideoAudio();
+    const shouldMute = userMutedRef.current || preferredAudio.muted || !audioFocusedRef.current;
+    video.volume = preferredAudio.volume;
     if (!video.paused && !video.ended) {
-      if (!userMutedRef.current && video.muted) {
+      if (shouldMute) {
+        if (!video.muted) {
+          video.muted = true;
+          syncControlSnapshot(video);
+        }
+        return;
+      }
+      if (video.muted) {
+        unmutingProgrammaticallyRef.current = true;
         video.muted = false;
+        window.queueMicrotask(() => {
+          unmutingProgrammaticallyRef.current = false;
+        });
         if (video.paused) {
           autoplayInFlightRef.current = true;
-          void attemptVideoAutoplay(video).finally(() => {
+          void attemptVideoAutoplay(video, {
+            preferredMuted: false,
+            preferredVolume: preferredAudio.volume
+          }).finally(() => {
             autoplayInFlightRef.current = false;
             syncControlSnapshot(videoRef.current);
           });
@@ -229,9 +258,10 @@ export function StageVideoSurface({
       return;
     }
     autoplayInFlightRef.current = true;
-    const playPromise = userMutedRef.current
-      ? ((video.muted = true), video.play().catch(() => undefined))
-      : attemptVideoAutoplay(video);
+    const playPromise = attemptVideoAutoplay(video, {
+      preferredMuted: shouldMute,
+      preferredVolume: preferredAudio.volume
+    });
     void playPromise.finally(() => {
       autoplayInFlightRef.current = false;
       const currentVideo = videoRef.current;
@@ -607,7 +637,7 @@ export function StageVideoSurface({
       return;
     }
     syncAutoplay();
-  }, [pauseProgrammatically, playbackActive, src, syncAutoplay]);
+  }, [audioFocused, pauseProgrammatically, playbackActive, src, syncAutoplay]);
 
   const togglePlayback = useCallback(() => {
     const video = videoRef.current;
@@ -615,11 +645,14 @@ export function StageVideoSurface({
     if (video.paused || video.ended) {
       userPausedRef.current = false;
       programmaticPauseRef.current = false;
-      video.muted = userMutedRef.current;
-      void video.play().catch(() => {
-        video.muted = true;
-        userMutedRef.current = true;
-        void video.play().catch(() => undefined);
+      const preferredAudio = readPreferredVideoAudio();
+      video.volume = preferredAudio.volume;
+      video.muted = userMutedRef.current || preferredAudio.muted;
+      void video.play().catch((error) => {
+        if (isAutoplayPolicyError(error)) {
+          video.muted = true;
+          void video.play().catch(() => undefined);
+        }
       });
     } else {
       userPausedRef.current = true;
@@ -634,6 +667,12 @@ export function StageVideoSurface({
     const nextMuted = !video.muted;
     userMutedRef.current = nextMuted;
     video.muted = nextMuted;
+    if (!nextMuted && video.volume === 0) {
+      video.volume = 1;
+      writePreferredVideoAudio({ muted: false, volume: 1 });
+    } else {
+      writePreferredVideoAudio({ muted: nextMuted });
+    }
     setMuted(nextMuted);
   }, []);
 
@@ -852,6 +891,14 @@ export function StageVideoSurface({
             programmaticPauseRef.current = false;
             return;
           }
+          if (unmutingProgrammaticallyRef.current) {
+            unmutingProgrammaticallyRef.current = false;
+            const pausedVideo = event.currentTarget;
+            pausedVideo.muted = true;
+            void pausedVideo.play().catch(() => undefined);
+            syncControlSnapshot(pausedVideo);
+            return;
+          }
           if (!event.currentTarget.ended) {
             userPausedRef.current = true;
           }
@@ -924,6 +971,23 @@ export function StageVideoSurface({
           >
             {muted ? <VolumeX size={13} strokeWidth={2} /> : <Volume2 size={13} strokeWidth={2} />}
           </button>
+          {onToggleFullscreen ? (
+            <button
+              aria-label={fullscreen ? "退出全屏" : "全屏播放"}
+              aria-pressed={fullscreen}
+              className="stage-video-control-button"
+              data-interactive-pointer-target="true"
+              data-shortcut-action="videoToggleFullscreen"
+              onClick={() => {
+                saveSessionPosition();
+                onToggleFullscreen(mediaRef.current);
+              }}
+              title={fullscreen ? "退出全屏" : "全屏播放"}
+              type="button"
+            >
+              {fullscreen ? <ExitFullscreen size={13} /> : <Fullscreen size={13} />}
+            </button>
+          ) : null}
         </div>
       ) : null}
     </div>

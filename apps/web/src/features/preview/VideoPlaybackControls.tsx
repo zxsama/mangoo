@@ -7,7 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent
 } from "react";
 import type { MediaRecord } from "@mangoo/core-client";
-import { Pause, Play, Volume2, VolumeX } from "../../design/icons";
+import { ExitFullscreen, Fullscreen, Pause, Play, Volume2, VolumeX } from "../../design/icons";
 import {
   AnimationFramesGlyph,
   VideoLoopOffGlyph,
@@ -70,11 +70,13 @@ interface HoverPreviewState {
 export function VideoPlaybackControls({
   disabled,
   frameStepperOpen = false,
+  fullscreen = false,
   media,
   onSeek,
   onSeekEnd,
   onSeekStart,
   onToggleFrameStepper,
+  onToggleFullscreen,
   onToggleLoop,
   onToggleMuted,
   onTogglePlayback,
@@ -83,11 +85,13 @@ export function VideoPlaybackControls({
 }: {
   disabled: boolean;
   frameStepperOpen?: boolean;
+  fullscreen?: boolean;
   media?: Pick<MediaRecord, "id" | "ext"> | null;
   onSeek: (time: number, options?: { commit?: boolean }) => void;
   onSeekEnd?: (time: number) => void;
   onSeekStart?: () => void;
   onToggleFrameStepper?: () => void;
+  onToggleFullscreen?: () => void;
   onToggleLoop?: () => void;
   onToggleMuted: () => void;
   onTogglePlayback: () => void;
@@ -662,6 +666,26 @@ export function VideoPlaybackControls({
           variant="clear"
         >
           <AnimationFramesGlyph aria-hidden="true" size={16} />
+        </LiquidGlassButton>
+      ) : null}
+      {onToggleFullscreen ? (
+        <LiquidGlassButton
+          active={fullscreen}
+          aria-label={fullscreen ? "退出全屏" : "全屏播放"}
+          aria-pressed={fullscreen}
+          className="titlebar-icon-button video-playback-button"
+          data-shortcut-action="videoToggleFullscreen"
+          disabled={disabled}
+          onClick={onToggleFullscreen}
+          title={fullscreen ? "退出全屏" : "全屏播放"}
+          tone="control"
+          variant="clear"
+        >
+          {fullscreen ? (
+            <ExitFullscreen aria-hidden="true" size={15} />
+          ) : (
+            <Fullscreen aria-hidden="true" size={15} />
+          )}
         </LiquidGlassButton>
       ) : null}
       {state.autoplayBlocked ? (
