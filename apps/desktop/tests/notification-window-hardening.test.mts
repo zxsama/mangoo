@@ -494,6 +494,36 @@ test("preload exposes openExternalUrl on privileged shell bridge and non-client 
   assert.equal((main.listeners.get("mangoo:window-nc-pointer-down") ?? new Set()).size, 0);
 });
 
+test("window controls forward fullscreen state and navigation events until unsubscribed", async () => {
+  const main = evaluatePreload("main");
+  const controls = main.bridge.windowControls as {
+    isFullScreen(): Promise<boolean>;
+    setFullScreen(fullscreen: boolean): Promise<boolean>;
+    onFullScreenChange(cb: (state: boolean) => void): () => void;
+    onNavigateHistory(cb: (direction: "back" | "forward") => void): () => void;
+  };
+  await controls.isFullScreen();
+  await controls.setFullScreen(false);
+  assert.deepEqual(main.calls, [["mangoo:window-is-fullscreen"], ["mangoo:window-set-fullscreen", false]]);
+  for (const [channel] of main.calls) {
+    assert.equal(permissionsModule.canAccessDesktopIpc("main", channel), true);
+    assert.equal(permissionsModule.canAccessDesktopIpc(null, channel), false);
+  }
+  const events: unknown[] = [];
+  const unsubscribe = [
+    controls.onFullScreenChange(state => events.push(state)),
+    controls.onNavigateHistory(direction => events.push(direction))
+  ];
+  function emit() {
+    for (const listener of main.listeners.get("mangoo:window-fullscreen-changed") ?? []) listener({}, false);
+    for (const listener of main.listeners.get("mangoo:window-navigate-history") ?? []) listener({}, "back");
+  }
+  emit();
+  for (const stop of unsubscribe) stop();
+  emit();
+  assert.deepEqual(events, [false, "back"]);
+});
+
 test("restricted preload routes only narrow notification plugin IPC and buffers plugin-window intent", async () => {
   const notifications = evaluatePreload("notifications");
   const list = notifications.bridge.listNotificationPluginEntries as () => Promise<unknown>;

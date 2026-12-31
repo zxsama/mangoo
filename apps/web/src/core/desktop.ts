@@ -84,6 +84,10 @@ export interface DesktopWindowControls {
   maximize: () => Promise<boolean>;
   close: () => Promise<void>;
   isMaximized: () => Promise<boolean>;
+  isFullScreen?: () => Promise<boolean>;
+  setFullScreen?: (fullscreen?: boolean) => Promise<boolean>;
+  onFullScreenChange?: (cb: (isFullScreen: boolean) => void) => () => void;
+  onNavigateHistory?: (cb: (direction: "back" | "forward") => void) => () => void;
   beginDrag: (payload: {
     clientX: number;
     screenX: number;

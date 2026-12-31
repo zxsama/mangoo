@@ -655,8 +655,16 @@ for (const value of ["MANGOO_CORE_EXTERNAL", "findCargoCommand", "cargo", "build
     fail(`dev runner must build internal Core before Electron startup: ${value}`);
   }
 }
-if (!devRunner.includes('run(findCargoCommand(), ["build", "-p", "mangoo-core", ...(releaseCore ? ["--release"] : [])])')) {
-  fail("dev runner must use cargo build -p mangoo-core instead of leaving Core build to Electron startup");
+const internalBuild = devRunner.indexOf('if (process.env.MANGOO_CORE_EXTERNAL !== "1")');
+const coreStartupTask = devRunner.indexOf("startupTasks.push(", internalBuild);
+const coreBuild = devRunner.indexOf(
+  'await runAsync(findCargoCommand(), ["build", "-p", "mangoo-core", ...(releaseCore ? ["--release"] : [])], { env: rustEnv })'
+);
+const buildsReady = devRunner.indexOf("await Promise.all(startupTasks)");
+const electronStart = devRunner.indexOf("spawnChild(electronCommand(), electronArgs)");
+if (!(internalBuild >= 0 && coreStartupTask > internalBuild && coreBuild > coreStartupTask &&
+      buildsReady > coreBuild && electronStart > buildsReady)) {
+  fail("dev runner must await the internal cargo build -p mangoo-core startup task before launching Electron");
 }
 if (!/build-bundled-plugins\.mjs"\s*,\s*"--release-profile"/.test(prodRunner)) {
   fail("local production runner must build optimized Providers without invoking formal release credential validation");

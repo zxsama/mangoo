@@ -24,6 +24,8 @@ const COMMON_WINDOW_CHANNELS = new Set([
   "mangoo:window-maximize",
   "mangoo:window-close",
   "mangoo:window-is-maximized",
+  "mangoo:window-is-fullscreen",
+  "mangoo:window-set-fullscreen",
   "mangoo:window-get-bounds",
   "mangoo:window-set-position",
   "mangoo:window-begin-drag",

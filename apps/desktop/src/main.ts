@@ -253,6 +253,7 @@ const CHROMIUM_OVERLAY_SCROLLBAR_FEATURES = [
 ].join(",");
 
 app.commandLine.appendSwitch("enable-features", CHROMIUM_OVERLAY_SCROLLBAR_FEATURES);
+app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 if (process.platform === "win32") {
   app.commandLine.appendSwitch("disable-direct-composition-video-overlays");
 }
@@ -599,6 +600,46 @@ ipcMain.handle("mangoo:window-close", (event) => {
 ipcMain.handle("mangoo:window-is-maximized", (event) => {
   requireDesktopIpcAccess(event, "mangoo:window-is-maximized");
   return windowForIpcEvent(event)?.isMaximized() ?? false;
+});
+
+ipcMain.handle("mangoo:window-is-fullscreen", (event) => {
+  requireDesktopIpcAccess(event, "mangoo:window-is-fullscreen");
+  return windowForIpcEvent(event)?.isFullScreen() ?? false;
+});
+
+ipcMain.handle("mangoo:window-set-fullscreen", async (event, fullscreen?: boolean) => {
+  requireDesktopIpcAccess(event, "mangoo:window-set-fullscreen");
+  const window = windowForIpcEvent(event);
+  if (!window || window.isDestroyed()) return false;
+  const target = typeof fullscreen === "boolean" ? fullscreen : !window.isFullScreen();
+  if (window.isFullScreen() === target) {
+    return target;
+  }
+  infiniteDesktop?.returnToCanvas();
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (target) {
+        window.removeListener("enter-full-screen", finish);
+      } else {
+        window.removeListener("leave-full-screen", finish);
+      }
+      window.removeListener("closed", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, 900);
+    if (target) {
+      window.once("enter-full-screen", finish);
+    } else {
+      window.once("leave-full-screen", finish);
+    }
+    window.once("closed", finish);
+    window.setFullScreen(target);
+  });
+  return !window.isDestroyed() && window.isFullScreen();
 });
 
 ipcMain.handle("mangoo:window-get-bounds", (event) => {
@@ -1417,6 +1458,25 @@ async function createWindow(): Promise<void> {
   });
   window.on("maximize", () => refreshWindowComposition(window));
   window.on("unmaximize", () => refreshWindowComposition(window));
+  window.on("enter-full-screen", () => {
+    if (!window.isDestroyed()) {
+      window.webContents.send("mangoo:window-fullscreen-changed", true);
+    }
+  });
+  window.on("leave-full-screen", () => {
+    if (!window.isDestroyed()) {
+      refreshWindowComposition(window);
+      window.webContents.send("mangoo:window-fullscreen-changed", false);
+    }
+  });
+  window.on("app-command", (_event, command) => {
+    if (window.isDestroyed()) return;
+    if (command === "browser-backward") {
+      window.webContents.send("mangoo:window-navigate-history", "back");
+    } else if (command === "browser-forward") {
+      window.webContents.send("mangoo:window-navigate-history", "forward");
+    }
+  });
   window.on("blur", () => {
     if (activeWindowDrag?.windowId === window.id) {
       activeWindowDrag = null;
