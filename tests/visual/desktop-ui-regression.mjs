@@ -55,7 +55,10 @@ function isPreviewApiResponse(item) {
 }
 
 function isThumbnailBlobResponse(item) {
-  return item.url.includes("/thumbnail/blob");
+  const url = new URL(item.url);
+  return item.status === 200 &&
+    (url.pathname.endsWith("/thumbnail/blob") || url.pathname === "/api/thumbnails/blobs") &&
+    url.searchParams.get("target") === "grid_320";
 }
 
 const desktopMainSource = await readFile(
@@ -1084,7 +1087,9 @@ async function captureOverlaySurfaceOutlineEvidence(client, baselineDimensions) 
             targetRect: rect(target),
             style: style ? {
               backgroundClip: style.backgroundClip,
+              backgroundOrigin: style.backgroundOrigin,
               backgroundImage: style.backgroundImage,
+              borders: [style.borderTop, style.borderRight, style.borderBottom, style.borderLeft],
               borderTopColor: style.borderTopColor,
               borderTopStyle: style.borderTopStyle,
               borderTopWidth: style.borderTopWidth,
@@ -1132,9 +1137,13 @@ async function captureOverlaySurfaceOutlineEvidence(client, baselineDimensions) 
   const topologyPassed =
     production.style?.borderTopWidth === "1px" &&
     production.style?.borderTopStyle === "solid" &&
-    production.style?.borderTopColor === "rgba(255, 255, 255, 0.3)" &&
+    production.style?.borders.every(border => border === "1px solid " + reference.style?.borderTopColor) &&
+    production.style?.borderRadius === reference.style?.borderRadius &&
     production.style?.backgroundClip === "border-box" &&
+    production.style?.backgroundOrigin === "border-box" &&
+    production.style?.backgroundImage === reference.style?.backgroundImage &&
     String(production.style?.backgroundImage ?? "").startsWith("linear-gradient(108deg") &&
+    production.style?.boxShadow === "none" &&
     production.after?.borderTopWidth === "0px" &&
     production.after?.boxShadow === "none";
   const pixelPassed =
@@ -1649,6 +1658,10 @@ async function waitForRealTitlebarPopupEdgeSettled(client, surfaceSelector, expe
         await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const second = read();
         const style = getComputedStyle(surface);
+        const activeTransitions = surface.getAnimations({ subtree: true }).filter(animation =>
+          (animation.pending || animation.playState === "running") &&
+          Number.isFinite(animation.effect?.getComputedTiming().endTime)
+        ).length;
         const filter = document.querySelector('filter[data-overlay-regional-blur-target="app-root"]');
         const gaussian = filter?.querySelector('feGaussianBlur[in="SourceGraphic"]') ?? null;
         const graphMatches = ${expected} === 0
@@ -1664,11 +1677,14 @@ async function waitForRealTitlebarPopupEdgeSettled(client, surfaceSelector, expe
         return {
           ok: surface.getAttribute('data-overlay-state') === 'open' &&
             style.transform === 'none' &&
+            style.opacity === '1' && activeTransitions === 0 &&
             style.visibility === 'visible' &&
             JSON.stringify(first) === JSON.stringify(second) &&
             first[2] > 0 && first[3] > 0 && graphMatches,
           state: surface.getAttribute('data-overlay-state'),
           transform: style.transform,
+          opacity: style.opacity,
+          activeTransitions,
           visibility: style.visibility,
           first,
           second,
@@ -1956,13 +1972,16 @@ function popupEdgeControlPasses(edges) {
 async function captureRealTitlebarPopupEdgeCase(client, popupCase, configuredSigma) {
   let mutationActive = false;
   let cleanup = null;
-  await setRendererDialogBlurOverride(client, 0);
+  await setRendererDialogBlurOverride(client, configuredSigma);
   const diagnostic = await installRealTitlebarPopupDiagnostic(client);
   try {
     await client.send("Page.bringToFront");
     await pressKey(client, "Escape", "Escape", 27);
     await clickSelector(client, popupCase.triggerSelector);
-    await waitForRealTitlebarPopupEdgeSettled(client, popupCase.surfaceSelector, 0);
+    // Both zero controls must follow the same filtered-to-unfiltered compositor transition.
+    await mouse(client, "mouseMoved", { x: 0, y: 0 });
+    await waitForRealTitlebarPopupEdgeSettled(client, popupCase.surfaceSelector, configuredSigma);
+    await setRendererDialogBlurOverride(client, 0);
 
     const zeroBefore = await captureRealTitlebarPopupEdgeFrame(
       client,
@@ -2874,6 +2893,20 @@ async function clickSelector(client, selector, xRatio = 0.5, yRatio = 0.5) {
   return point;
 }
 
+async function revealControl(client, selector) {
+  await waitFor(client, `(async () => {
+    const control = document.querySelector(${JSON.stringify(selector)});
+    if (!control) return false;
+    control.scrollIntoView({ block: "center", behavior: "instant" });
+    const before = control.getBoundingClientRect();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const rect = control.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    return rect.width > 0 && rect.height > 0 && rect.top === before.top && rect.left === before.left &&
+      control.contains(hit);
+  })()`, 5000, `visible and stable control ${selector}`);
+}
+
 async function titlebarCenterBlankPoint(client) {
   const point = await evaluate(
     client,
@@ -3134,10 +3167,19 @@ async function compactPopoverDismissalEvidence(client) {
 
   await pressKey(client, "Escape", "Escape", 27);
   await waitForCompactPopoverState(client, null);
+  const sortDismissed = await evaluate(client, compactPopoverEvidenceExpression());
+  // Keyboard focus can return to the trigger and open its own passive tooltip.
+  if (sortDismissed.count === 0 && sortDismissed.regional.tooltipOnly) {
+    await pressKey(client, "Escape", "Escape", 27);
+    await waitFor(client, "!document.getElementById('mangoo-global-tooltip')", 3000, "sort tooltip dismissed");
+  }
   steps.push({
     action: "escape-closes-sort",
     expected: null,
-    evidence: await evaluate(client, compactPopoverEvidenceExpression())
+    afterEscape: sortDismissed,
+    evidence: sortDismissed.regional.tooltipOnly
+      ? await evaluate(client, compactPopoverEvidenceExpression())
+      : sortDismissed
   });
 
   await clickSelector(client, `[data-compact-popover-trigger="notifications"]`);
@@ -3339,6 +3381,21 @@ async function notificationPopoverFixtureEvidence(client) {
     return evaluate(fixtureClient, compactPopoverEvidenceExpression());
   }
 
+  async function startMeasurement() {
+    // Opening and relocating the popup can still update its blur geometry.
+    // Require one quiet observation window before injecting any pointer writes.
+    return waitFor(fixtureClient, `(async () => {
+      const fixture = window.notificationPopoverFixture;
+      const before = fixture.getMetrics();
+      await new Promise(resolve => setTimeout(resolve, 180));
+      const after = fixture.getMetrics();
+      if (before.anchorId !== after.anchorId || before.anchorRectCalls !== after.anchorRectCalls ||
+          before.popoverRectCalls !== after.popoverRectCalls) return false;
+      fixture.resetMeasurements();
+      return fixture.getMetrics();
+    })()`, 5000, "idle notification anchor and popover geometry");
+  }
+
   try {
     const full = await navigate("full");
     const fullRendererScreenshot = await rendererScreenshot(
@@ -3346,14 +3403,7 @@ async function notificationPopoverFixtureEvidence(client) {
       "ui-notification-compact-fixture-full.png"
     );
 
-    await evaluate(
-      fixtureClient,
-      `window.notificationPopoverFixture.resetMeasurements()`
-    );
-    const pointerChurnBefore = await evaluate(
-      fixtureClient,
-      `window.notificationPopoverFixture.getMetrics()`
-    );
+    const pointerChurnBefore = await startMeasurement();
     await evaluate(
       fixtureClient,
       `window.notificationPopoverFixture.churnPointerStyles(500)`
@@ -3389,14 +3439,7 @@ async function notificationPopoverFixtureEvidence(client) {
     );
     const relocated = await evaluate(fixtureClient, compactPopoverEvidenceExpression());
 
-    await evaluate(
-      fixtureClient,
-      `window.notificationPopoverFixture.resetMeasurements()`
-    );
-    const detachedChurnBefore = await evaluate(
-      fixtureClient,
-      `window.notificationPopoverFixture.getMetrics()`
-    );
+    const detachedChurnBefore = await startMeasurement();
     await evaluate(
       fixtureClient,
       `window.notificationPopoverFixture.churnDetachedPointerStyles(500)`
@@ -3712,6 +3755,7 @@ async function notificationWindowFixtureEvidence(client) {
       "ui-notification-window-fixture-status.png"
     );
 
+    await revealControl(fixtureClient, ".notification-thumbnail-failure-action");
     await clickSelector(fixtureClient, ".notification-thumbnail-failure-action");
     await waitFor(
       fixtureClient,
@@ -4239,16 +4283,14 @@ async function controlledSolidFallbackEvidence(fixtureClient) {
     const styles = await evaluate(
       fixtureClient,
       `(() => {
+        const colorProbe = new OffscreenCanvas(1, 1).getContext("2d", { willReadFrequently: true });
         const parseColor = (value) => {
-          const match = String(value ?? "").match(/rgba?\\(([^)]+)\\)/i);
-          if (!match) return { red: 0, green: 0, blue: 0, alpha: 0 };
-          const parts = match[1].split(",").map((part) => Number(part.trim()));
-          return {
-            red: parts[0] ?? 0,
-            green: parts[1] ?? 0,
-            blue: parts[2] ?? 0,
-            alpha: parts.length >= 4 ? parts[3] : 1
-          };
+          if (!value || !CSS.supports("color", value)) return { red: 0, green: 0, blue: 0, alpha: 0 };
+          colorProbe.clearRect(0, 0, 1, 1);
+          colorProbe.fillStyle = value;
+          colorProbe.fillRect(0, 0, 1, 1);
+          const [red, green, blue, alpha] = colorProbe.getImageData(0, 0, 1, 1).data;
+          return { red, green, blue, alpha: alpha / 255 };
         };
         const composite = (foreground, background) => ({
           red: foreground.red * foreground.alpha + background.red * (1 - foreground.alpha),
@@ -4362,11 +4404,13 @@ async function settingsAppearanceMatrix(settingsClient, mainClient) {
   const groups = {
     side: ["side-opacity", "side-stroke-opacity"],
     center: ["center-opacity", "center-stroke-opacity"],
+    menu: ["menu-opacity", "menu-stroke-opacity"],
     dialog: ["dialog-blur", "dialog-saturation", "dialog-opacity", "dialog-backdrop-dim"]
   };
   const groupVariables = {
     side: ["--glass-side-fill", "--glass-side-stroke"],
     center: ["--glass-center-fill", "--glass-center-stroke"],
+    menu: ["--glass-menu-fill", "--glass-menu-stroke"],
     dialog: ["--glass-dialog-blur", "--glass-dialog-saturation", "--glass-dialog-fill", "--dialog-backdrop-dim"]
   };
   const sliderVariables = {
@@ -4374,10 +4418,20 @@ async function settingsAppearanceMatrix(settingsClient, mainClient) {
     "side-stroke-opacity": "--glass-side-stroke",
     "center-opacity": "--glass-center-fill",
     "center-stroke-opacity": "--glass-center-stroke",
+    "menu-opacity": "--glass-menu-fill",
+    "menu-stroke-opacity": "--glass-menu-stroke",
     "dialog-blur": "--glass-dialog-blur",
     "dialog-saturation": "--glass-dialog-saturation",
     "dialog-opacity": "--glass-dialog-fill",
     "dialog-backdrop-dim": "--dialog-backdrop-dim"
+  };
+  const menuSurfaces = ["dialog.popover", "dialog.nested", "dialog.context"];
+  const overlayExpectation = (surfaces, mapping, effect) => {
+    const targets = surfaces.flatMap(surface => [
+      `${surface}.mapped.${mapping}`,
+      `${surface}.effects.${effect}`
+    ]);
+    return { required: targets, allowed: targets, stableGroups: ["side", "center", "shared", "unaffected"] };
   };
   const expectations = {
     "side-opacity": {
@@ -4442,11 +4496,9 @@ async function settingsAppearanceMatrix(settingsClient, mainClient) {
       ],
       stableGroups: ["side", "shared", "unaffected"]
     },
-    "dialog-opacity": {
-      required: ["dialog.popover", "dialog.nested", "dialog.context", "dialog.modal"],
-      allowed: ["dialog.popover", "dialog.nested", "dialog.context", "dialog.modal"],
-      stableGroups: ["side", "center", "shared", "unaffected"]
-    },
+    "menu-opacity": overlayExpectation(menuSurfaces, "glassFill", "backgroundImage"),
+    "menu-stroke-opacity": overlayExpectation(menuSurfaces, "glassBorderCurrent", "borderTopColor"),
+    "dialog-opacity": overlayExpectation(["dialog.modal"], "glassFill", "backgroundImage"),
     "dialog-backdrop-dim": {
       required: ["dialog.modal.effects.boxShadow"],
       allowed: ["dialog.modal.effects.boxShadow"],
@@ -4657,24 +4709,27 @@ async function settingsAppearanceMatrix(settingsClient, mainClient) {
     // before testing that their fill survives center-material adjustments.
     const selectedAccent = await evaluate(appearanceClient, `(() => {
       const root = document.documentElement;
-      const previous = root.style.getPropertyValue("--accent-muted");
-      const priority = root.style.getPropertyPriority("--accent-muted");
+      const previous = root.style.getPropertyValue("--accent-rgb");
+      const priority = root.style.getPropertyPriority("--accent-rgb");
       const reference = document.createElement("span");
       reference.hidden = true;
       reference.style.backgroundColor = "var(--accent-muted)";
+      reference.style.color = "var(--interactive-active)";
       root.append(reference);
       const read = () => ({
-        expected: getComputedStyle(reference).backgroundColor,
+        expectedMenu: getComputedStyle(reference).backgroundColor,
+        expectedTab: getComputedStyle(reference).color,
         menu: getComputedStyle(document.querySelector('[data-appearance-surface="selected-fill"]')).backgroundColor,
         tab: getComputedStyle(document.querySelector(".notification-window-tab.active")).backgroundColor
       });
       try {
         const before = read();
-        root.style.setProperty("--accent-muted", before.expected === "rgb(19, 45, 71)" ? "#dd7722" : "#132d47");
+        const channels = getComputedStyle(root).getPropertyValue("--accent-rgb").trim();
+        root.style.setProperty("--accent-rgb", channels === "19 45 71" ? "221 119 34" : "19 45 71");
         return { before, changed: read() };
       } finally {
-        if (previous) root.style.setProperty("--accent-muted", previous, priority);
-        else root.style.removeProperty("--accent-muted");
+        if (previous) root.style.setProperty("--accent-rgb", previous, priority);
+        else root.style.removeProperty("--accent-rgb");
         reference.remove();
       }
     })()`);
@@ -5008,6 +5063,8 @@ function settingsParameterRowGeometry() {
   return { width: window.innerWidth, rows: rows.length, invalid };
 }
 
+const radiusPairs = [[0, 16], [8, 0], [16, 8], [20, 16]];
+
 async function settingsInterfaceStyleEvidence(client) {
   const materialBefore = await glassMaterialEvidence(client);
   await clickSelector(client, `[data-titlebar-control="open-settings"]`);
@@ -5043,77 +5100,47 @@ async function settingsInterfaceStyleEvidence(client) {
     );
     const screenshotPath = await screenshot(settingsClient, "ui-settings-interface-style.png");
     const evidenceBefore = await evaluate(settingsClient, settingsInterfaceStyleEvidenceExpression());
-    const radiusSliderState = await evaluate(
-      settingsClient,
-      `(() => {
-        const input = document.querySelector("#panel-control-corner-radius");
-        return input instanceof HTMLInputElement
-          ? { present: true, value: input.value }
-          : { present: false, value: null };
-      })()`
-    );
-    const radiusSamples = {};
-    if (radiusSliderState.present) {
-      for (const radius of [0, 8, 16]) {
-        await evaluate(
-          settingsClient,
-          `(() => {
-            const input = document.querySelector("#panel-control-corner-radius");
-            if (!(input instanceof HTMLInputElement)) return false;
-            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-            setter?.call(input, ${JSON.stringify(String(radius))});
-            input.dispatchEvent(new Event("input", { bubbles: true }));
-            input.dispatchEvent(new Event("change", { bubbles: true }));
-            return true;
-          })()`
-        );
-        await waitFor(
-          settingsClient,
-          `(() => {
+    const setRadius = async (kind, radius) => {
+      const id = `${kind}-corner-radius`;
+      await evaluate(settingsClient, `(() => {
+        const input = document.getElementById(${JSON.stringify(id)});
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        setter.call(input, ${JSON.stringify(String(radius))});
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+      await waitFor(settingsClient,
+        `getComputedStyle(document.documentElement).getPropertyValue("--radius-${kind}").trim() === "${radius}px"`,
+        5000, `Settings ${kind} radius ${radius}px`);
+    };
+    const radiusSamples = [];
+    const initialPanel = evidenceBefore.sliders["panel-corner-radius"];
+    const initialControl = evidenceBefore.sliders["control-corner-radius"];
+    if (initialPanel.present && initialControl.present) {
+      try {
+        for (const [panel, control] of radiusPairs) {
+          await setRadius("panel", panel);
+          await setRadius("control", control);
+          const sample = await waitFor(settingsClient, `(() => {
             const root = getComputedStyle(document.documentElement);
-            const panel = document.querySelector('[data-section="appearance"] .settings-control-rows');
-            const control = document.querySelector('[data-section="appearance"] .liquid-glass-button');
-            return root.getPropertyValue("--radius-panel").trim() === ${JSON.stringify(`${radius}px`)} &&
-              root.getPropertyValue("--radius-control").trim() === ${JSON.stringify(`${radius}px`)} &&
-              panel && getComputedStyle(panel).borderRadius === ${JSON.stringify(`${radius}px`)} &&
-              control && getComputedStyle(control).borderRadius === ${JSON.stringify(`${radius}px`)};
-          })()`,
-          5000,
-          `Settings combined radius consumer sample ${radius}px`
-        );
-        radiusSamples[String(radius)] = await evaluate(
-          settingsClient,
-          `(() => {
-            const root = getComputedStyle(document.documentElement);
-            const panel = document.querySelector('[data-section="appearance"] .settings-control-rows');
-            const control = document.querySelector('[data-section="appearance"] .liquid-glass-button');
+            const sheet = document.querySelector('[data-section="appearance"] .host-settings-sheet');
+            const button = document.querySelector('[data-section="appearance"] .liquid-glass-button');
+            if (!sheet || !button) return false;
+            const panelBorderRadius = getComputedStyle(sheet).borderRadius;
+            const controlBorderRadius = getComputedStyle(button).borderRadius;
+            if (panelBorderRadius !== "${panel}px" || controlBorderRadius !== "${control}px") return false;
             return {
               panelVariable: root.getPropertyValue("--radius-panel").trim(),
               controlVariable: root.getPropertyValue("--radius-control").trim(),
-              panelBorderRadius: panel ? getComputedStyle(panel).borderRadius : null,
-              controlBorderRadius: control ? getComputedStyle(control).borderRadius : null
+              panelBorderRadius, controlBorderRadius
             };
-          })()`
-        );
+          })()`, 5000, `independent panel and control radii ${panel}px / ${control}px`);
+          radiusSamples.push(sample);
+        }
+      } finally {
+        await setRadius("panel", initialPanel.value);
+        await setRadius("control", initialControl.value);
       }
-      await evaluate(
-        settingsClient,
-        `(() => {
-          const input = document.querySelector("#panel-control-corner-radius");
-          if (!(input instanceof HTMLInputElement)) return false;
-          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-          setter?.call(input, ${JSON.stringify(radiusSliderState.value)});
-          input.dispatchEvent(new Event("input", { bubbles: true }));
-          input.dispatchEvent(new Event("change", { bubbles: true }));
-          return true;
-        })()`
-      );
-      await waitFor(
-        settingsClient,
-        `getComputedStyle(document.documentElement).getPropertyValue("--radius-panel").trim() === ${JSON.stringify(`${radiusSliderState.value}px`)}`,
-        5000,
-        "Settings combined radius restoration"
-      );
     }
     await settingsClient.send("Page.bringToFront");
     await waitFor(
@@ -5122,15 +5149,11 @@ async function settingsInterfaceStyleEvidence(client) {
       5000,
       "Settings window focus before pointer probe"
     );
-    await evaluate(settingsClient, `(async () => {
+    await evaluate(settingsClient, `(() => {
       const section = document.querySelector("#side-opacity").closest("details");
       if (section && !section.open) section.querySelector("summary").click();
-      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
-      await frame();
-      document.querySelector("#side-opacity").scrollIntoView({ block: "center", behavior: "instant" });
-      await frame();
-      await frame();
     })()`);
+    await revealControl(settingsClient, '[data-settings-slider-control="side-opacity"]');
     const pointSettingsSlider = await moveToSelector(
       settingsClient,
       '[data-settings-slider-control="side-opacity"]',
@@ -5153,7 +5176,20 @@ async function settingsInterfaceStyleEvidence(client) {
       })()`,
       5000,
       "Settings slider production pointer driver"
-    );
+    ).catch(async (error) => {
+      const actual = await evaluate(settingsClient, `(() => {
+        const element = document.querySelector('[data-settings-slider-control="side-opacity"]');
+        if (!element) return null;
+        const style = getComputedStyle(element);
+        return {
+          rect: element.getBoundingClientRect().toJSON(),
+          focused: document.hasFocus(),
+          target: element.dataset.interactivePointerTarget,
+          pointer: ["x", "y", "opacity"].map(key => style.getPropertyValue("--interactive-pointer-" + key))
+        };
+      })()`);
+      throw new Error(`${error.message}, point=${JSON.stringify(pointSettingsSlider)}, actual=${JSON.stringify(actual)}`);
+    });
     const hoveredSlider = await evaluate(settingsClient, `(() => {
       const input = document.querySelector('#side-opacity');
       const capsule = input.closest('.settings-style-slider-control');
@@ -5897,8 +5933,10 @@ function settingsInterfaceStyleEvidenceExpression() {
     const section = document.querySelector('.settings-dialog-content [data-section="appearance"]');
     const rangeIds = [
       "window-corner-radius",
-      "panel-control-corner-radius",
+      "panel-corner-radius",
+      "control-corner-radius",
       "content-corner-radius",
+      "compact-corner-radius",
       "side-opacity",
       "side-stroke-opacity",
       "center-opacity",
@@ -5910,6 +5948,8 @@ function settingsInterfaceStyleEvidenceExpression() {
       "pointer-response-radius",
       "pointer-sensing-distance",
       "pointer-falloff",
+      "menu-opacity",
+      "menu-stroke-opacity",
       "dialog-blur",
       "dialog-saturation",
       "dialog-opacity",
@@ -5951,8 +5991,11 @@ function settingsInterfaceStyleEvidenceExpression() {
       windowCornerRadius: getComputedStyle(document.documentElement)
         .getPropertyValue("--radius-window")
         .trim(),
-      panelControlCornerRadius: getComputedStyle(document.documentElement)
+      panelCornerRadius: getComputedStyle(document.documentElement)
         .getPropertyValue("--radius-panel")
+        .trim(),
+      controlCornerRadius: getComputedStyle(document.documentElement)
+        .getPropertyValue("--radius-control")
         .trim(),
       sideFill: getComputedStyle(document.documentElement)
         .getPropertyValue("--glass-side-fill")
@@ -6003,6 +6046,8 @@ function glassMaterialEvidenceExpression() {
         surfaceWebkitBackdropFilter: style?.webkitBackdropFilter ?? null,
         backdropFilter: backdropStyle?.backdropFilter ?? null,
         webkitBackdropFilter: backdropStyle?.webkitBackdropFilter ?? null,
+        backdropFill: backdropStyle?.backgroundColor ?? null,
+        glassFill: style?.getPropertyValue("--glass-fill").trim() ?? null,
         glassBlurCurrent: style?.getPropertyValue("--glass-blur-current").trim() ?? null,
         pointerOpacity: style?.getPropertyValue("--glass-pointer-opacity").trim() ?? null,
         edgeHighlightBrightness: root.getPropertyValue("--glass-edge-highlight-brightness").trim()
@@ -6022,6 +6067,7 @@ function glassMaterialEvidenceExpression() {
         shell: getComputedStyle(document.querySelector(".app-shell")).backdropFilter
       },
       variables: {
+        sideFill: root.getPropertyValue("--glass-side-fill").trim(),
         sideBlur: root.getPropertyValue("--glass-side-blur").trim(),
         centerBlur: root.getPropertyValue("--glass-center-blur").trim(),
         dialogBlur: root.getPropertyValue("--glass-dialog-blur").trim(),
@@ -6144,10 +6190,10 @@ function titlebarAllButtonsEvidenceExpression() {
   })()`;
 }
 
-function notificationButtonStyleEvidenceExpression() {
+function notificationButtonStyleEvidenceExpression(centerSelector) {
   return `(() => {
     const notification = document.querySelector('[data-titlebar-control="notifications"]');
-    const center = document.querySelector('.shell-titlebar-center .titlebar-icon-button');
+    const center = document.querySelector(${JSON.stringify(centerSelector)});
     const inspect = (element) => {
       if (!element) return null;
       const style = getComputedStyle(element);
@@ -6205,6 +6251,15 @@ function compactPopoverEvidenceExpression() {
     const regionalFilter = document.querySelector('filter[data-overlay-regional-blur-target="app-root"]');
     const regionalGaussian = regionalFilter?.querySelector('feGaussianBlur[in="SourceGraphic"]') ?? null;
     const regionalSaturation = regionalFilter?.querySelector('feColorMatrix[in="blurred"][type="saturate"]') ?? null;
+    const tooltip = document.getElementById("mangoo-global-tooltip");
+    const rootRect = document.getElementById("root")?.getBoundingClientRect();
+    const masks = regionalFilter?.querySelectorAll('[data-overlay-regional-mask-primitive="true"]');
+    const tooltipOnly = Boolean(tooltip && rootRect && masks?.length === 1 &&
+      getComputedStyle(tooltip).visibility === "visible" &&
+      Math.abs(Number(masks[0].getAttribute("x")) + rootRect.left - tooltip.offsetLeft) <= 1 &&
+      Math.abs(Number(masks[0].getAttribute("y")) + rootRect.top - tooltip.offsetTop) <= 1 &&
+      Math.abs(Number(masks[0].getAttribute("width")) - tooltip.offsetWidth) <= 1 &&
+      Math.abs(Number(masks[0].getAttribute("height")) - tooltip.offsetHeight) <= 1);
     const roots = [...document.querySelectorAll("#notifications-root, #filter-root, #sort-root")].map((element) => {
       const style = getComputedStyle(element);
       const backdrop = element.querySelector(".liquid-glass-backdrop");
@@ -6308,6 +6363,7 @@ function compactPopoverEvidenceExpression() {
       roots,
       regional: {
         present: Boolean(regionalFilter),
+        tooltipOnly,
         active: document.querySelector('#root')?.getAttribute('data-overlay-regional-blur') === 'active',
         blur: regionalGaussian?.getAttribute('stdDeviation') ?? 'none',
         saturation: regionalSaturation?.getAttribute('values') ?? 'none',
@@ -6849,9 +6905,11 @@ try {
   const settingsInterfaceStyle = await settingsInterfaceStyleEvidence(client);
   const pluginsSecondaryWindow = await pluginsSecondaryWindowEvidence(client);
   const notificationsSecondaryWindow = await notificationsSecondaryWindowEvidence(client);
+  await moveToSelector(client, titlebarToolSelector, 0.5, 0.5);
+  await moveToSelector(client, '[data-titlebar-control="notifications"]', 0.5, 0.5);
   const notificationButtonStyle = await evaluate(
     client,
-    notificationButtonStyleEvidenceExpression()
+    notificationButtonStyleEvidenceExpression(titlebarToolSelector)
   );
   const compactPopovers = await compactPopoverDismissalEvidence(client);
   const notificationFixture = await notificationPopoverFixtureEvidence(client);
@@ -7355,7 +7413,9 @@ try {
     summary.evidence.settingsInterfaceStyle.rangeSliderCount < 22 ||
     summary.evidence.settingsInterfaceStyle.colorPickerCount < 2 ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["window-corner-radius"]?.present ||
-    !summary.evidence.settingsInterfaceStyle.sliders?.["panel-control-corner-radius"]?.present ||
+    !summary.evidence.settingsInterfaceStyle.sliders?.["panel-corner-radius"]?.present ||
+    !summary.evidence.settingsInterfaceStyle.sliders?.["control-corner-radius"]?.present ||
+    !summary.evidence.settingsInterfaceStyle.sliders?.["compact-corner-radius"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["content-corner-radius"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["side-opacity"]?.present ||
     !summary.evidence.settingsInterfaceStyle.colors?.["side-overlay-color"]?.present ||
@@ -7370,12 +7430,16 @@ try {
     !summary.evidence.settingsInterfaceStyle.sliders?.["pointer-response-radius"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["pointer-sensing-distance"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["pointer-falloff"]?.present ||
+    !summary.evidence.settingsInterfaceStyle.sliders?.["menu-opacity"]?.present ||
+    !summary.evidence.settingsInterfaceStyle.sliders?.["menu-stroke-opacity"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["dialog-blur"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["dialog-saturation"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["dialog-opacity"]?.present ||
     !summary.evidence.settingsInterfaceStyle.sliders?.["dialog-backdrop-dim"]?.present ||
     summary.evidence.settingsInterfaceStyle.sliders?.["window-corner-radius"]?.type !== "range" ||
-    summary.evidence.settingsInterfaceStyle.sliders?.["panel-control-corner-radius"]?.type !== "range" ||
+    summary.evidence.settingsInterfaceStyle.sliders?.["panel-corner-radius"]?.type !== "range" ||
+    summary.evidence.settingsInterfaceStyle.sliders?.["control-corner-radius"]?.type !== "range" ||
+    summary.evidence.settingsInterfaceStyle.sliders?.["compact-corner-radius"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["content-corner-radius"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["side-opacity"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.colors?.["side-overlay-color"]?.popup !== "dialog" ||
@@ -7390,6 +7454,8 @@ try {
     summary.evidence.settingsInterfaceStyle.sliders?.["pointer-response-radius"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["pointer-sensing-distance"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["pointer-falloff"]?.type !== "range" ||
+    summary.evidence.settingsInterfaceStyle.sliders?.["menu-opacity"]?.type !== "range" ||
+    summary.evidence.settingsInterfaceStyle.sliders?.["menu-stroke-opacity"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["dialog-blur"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["dialog-saturation"]?.type !== "range" ||
     summary.evidence.settingsInterfaceStyle.sliders?.["dialog-opacity"]?.type !== "range" ||
@@ -7397,16 +7463,15 @@ try {
   ) {
     hardFailures.push("Settings Interface style range sliders are missing or miswired");
   }
-  for (const radius of [0, 8, 16]) {
-    const expected = `${radius}px`;
-    const sample = summary.evidence.settingsInterfaceStyle.radiusSamples?.[String(radius)];
+  for (const [index, [panel, control]] of radiusPairs.entries()) {
+    const sample = summary.evidence.settingsInterfaceStyle.radiusSamples[index];
     if (
-      sample?.panelVariable !== expected ||
-      sample?.controlVariable !== expected ||
-      sample?.panelBorderRadius !== expected ||
-      sample?.controlBorderRadius !== expected
+      sample?.panelVariable !== `${panel}px` ||
+      sample?.controlVariable !== `${control}px` ||
+      sample?.panelBorderRadius !== `${panel}px` ||
+      sample?.controlBorderRadius !== `${control}px`
     ) {
-      hardFailures.push(`Settings combined radius did not reach panel/control consumers at ${expected}`);
+      hardFailures.push(`Settings did not apply independent panel and control radii ${panel}px / ${control}px`);
     }
   }
   if (!summary.evidence.settingsInterfaceStyle.resetButtonPresent) {
@@ -7500,7 +7565,7 @@ try {
     !surfaceOutlinePixels.screenshots?.["production-fill"] ||
     !surfaceOutlinePixels.screenshots?.["production-full"]
   ) {
-    hardFailures.push("100% popup frame does not match the historical same-element one-pixel border");
+    hardFailures.push("100% popup frame does not match the same-element one-pixel menu material reference");
   }
   const fallbackSurfaces = Object.values(solidFallback?.styles?.surfaces ?? {});
   const fallbackKeyboard = Object.values(solidFallback?.keyboard ?? {});
@@ -7611,17 +7676,20 @@ try {
     hardFailures.push("real 100% left/right titlebar popups did not prove exact four-edge regional mask containment and mutation sensitivity");
   }
   const selection = appearanceMatrix?.selectedAccent;
-  if (!selection || transparent(selection.before.expected) ||
-      selection.before.expected === selection.changed.expected ||
-      [selection.before, selection.changed].some(sample => sample.menu !== sample.expected || sample.tab !== sample.expected)) {
+  if (!selection ||
+      selection.before.expectedMenu === selection.changed.expectedMenu ||
+      selection.before.expectedTab === selection.changed.expectedTab ||
+      [selection.before, selection.changed].some(sample =>
+        transparent(sample.expectedMenu) || transparent(sample.expectedTab) ||
+        sample.menu !== sample.expectedMenu || sample.tab !== sample.expectedTab)) {
     hardFailures.push("Selected menu and notification tab did not follow the active accent fill");
   }
   for (const id of ["center-opacity"]) {
     const samples = appearanceMatrix?.matrix?.center?.[id]?.production;
     if (["min", "default", "max"].some(level => {
       const center = samples?.[level]?.center;
-      return !center || !selection || center.selectedFill.effects.backgroundColor !== selection.before.expected ||
-        center.selectedNotificationTab.effects.backgroundColor !== selection.before.expected;
+      return !center || !selection || center.selectedFill.effects.backgroundColor !== selection.before.expectedMenu ||
+        center.selectedNotificationTab.effects.backgroundColor !== selection.before.expectedTab;
     })) hardFailures.push(`Settings ${id} changed the accent fill on a selected menu item or notification tab`);
   }
   const stroke = appearanceMatrix?.matrix?.center?.["center-stroke-opacity"]?.production;
@@ -7669,18 +7737,26 @@ try {
   ) {
     hardFailures.push("Settings appearance matrix did not restore all production surface groups");
   }
+  const { materialBefore, materialAfter } = summary.evidence.settingsInterfaceStyle;
   for (const surfaceName of ["titlebarLeft", "titlebarRight", "sidebar", "inspector"]) {
-    const before = summary.evidence.settingsInterfaceStyle.materialBefore?.surfaces?.[surfaceName];
-    const after = summary.evidence.settingsInterfaceStyle.materialAfter?.surfaces?.[surfaceName];
+    const before = materialBefore?.surfaces?.[surfaceName];
+    const after = materialAfter?.surfaces?.[surfaceName];
     if (!before?.present || !after?.present) {
       hardFailures.push(`material blur evidence missing ${surfaceName}`);
       continue;
     }
-    if (!effectiveBlurFilter(before.backdropFilter) || !effectiveBlurFilter(after.backdropFilter)) {
-      hardFailures.push(`${surfaceName} does not use an effective backdrop blur`);
+    if (before.backdropFilter !== after.backdropFilter ||
+        [materialBefore, materialAfter].some(material => {
+          const surface = material.surfaces[surfaceName];
+          return !effectiveBlurFilter(surface.backdropFilter) ||
+            surface.glassBlurCurrent !== material.variables.sideBlur ||
+            !surface.backdropFilter.includes(`blur(${material.variables.sideBlur})`);
+        })) {
+      hardFailures.push(`${surfaceName} did not retain the configured side blur across opacity changes`);
     }
-    if (before.backdropFilter === after.backdropFilter) {
-      hardFailures.push(`${surfaceName} backdrop-filter did not change with blur slider`);
+    if (!before.backdropFill || !after.backdropFill || before.backdropFill === after.backdropFill ||
+        before.glassFill !== materialBefore.variables.sideFill || after.glassFill !== materialAfter.variables.sideFill) {
+      hardFailures.push(`${surfaceName} backdrop fill did not follow the side opacity slider`);
     }
   }
   const popoverSurface = summary.evidence.settingsInterfaceStyle.materialAfter?.surfaces?.popover;
@@ -7699,10 +7775,10 @@ try {
     hardFailures.push("floating popover does not use the regional frosted blur graph");
   }
   for (const value of Object.values(summary.evidence.settingsInterfaceStyle.materialAfter?.rootBackgrounds ?? {})) {
-    if (!transparent(value)) hardFailures.push("root backgrounds changed away from transparent after blur slider update");
+    if (!transparent(value)) hardFailures.push("root backgrounds changed away from transparent after side opacity update");
   }
   for (const value of Object.values(summary.evidence.settingsInterfaceStyle.materialAfter?.rootBackdropFilters ?? {})) {
-    if (!noBackdropFilter(value)) hardFailures.push("root/app-shell backdrop-filter appeared after blur slider update");
+    if (!noBackdropFilter(value)) hardFailures.push("root/app-shell backdrop-filter appeared after side opacity update");
   }
   if (
     !summary.evidence.notificationButtonStyle?.matchesCenter ||
@@ -7908,6 +7984,8 @@ try {
   const measurement = fixture?.measurement;
   if (
     !measurement ||
+    measurement.pointerChurnAfter.anchorRectCalls !== measurement.pointerChurnBefore.anchorRectCalls ||
+    measurement.detachedChurnAfter.anchorRectCalls !== measurement.detachedChurnBefore.anchorRectCalls ||
     measurement.pointerChurnAfter.popoverRectCalls !== measurement.pointerChurnBefore.popoverRectCalls ||
     measurement.detachedChurnAfter.popoverRectCalls !== measurement.detachedChurnBefore.popoverRectCalls ||
     measurement.detachedChurnAfter.detachedAnchorCount < 1

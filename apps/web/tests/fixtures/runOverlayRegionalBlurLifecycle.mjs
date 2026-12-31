@@ -256,6 +256,7 @@ async function main() {
         surfaceBorderWidth: surfaceStyle?.borderTopWidth ?? null,
         surfaceBorderStyle: surfaceStyle?.borderTopStyle ?? null,
         surfaceBorderColor: surfaceStyle?.borderTopColor ?? null,
+        menuStrokeColor: getComputedStyle(document.querySelector("#regional-menu-stroke")).color,
         surfaceAfterBorderWidth: surfaceAfterStyle?.borderTopWidth ?? null,
         surfaceAfterBoxShadow: surfaceAfterStyle?.boxShadow ?? null
       };

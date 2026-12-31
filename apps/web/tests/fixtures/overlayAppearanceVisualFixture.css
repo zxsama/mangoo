@@ -183,13 +183,13 @@ body[data-overlay-blur-sampling="true"] #appearance-blur-popover > .overlay-scro
 }
 
 .overlay-appearance-outline-reference {
-  border: 1px solid rgba(255, 255, 255, 0.3);
+  border: 1px solid var(--glass-menu-stroke);
   background: linear-gradient(
     108deg,
-    rgba(52, 56, 59, 0.2),
-    rgba(8, 12, 16, 0.38) 52%,
-    rgba(7, 11, 14, 0.48)
-  );
+    var(--glass-menu-pane-light) 0%,
+    var(--glass-menu-pane-mid) 52%,
+    var(--glass-menu-pane-end) 100%
+  ) border-box no-repeat;
 }
 
 body[data-overlay-outline-mode] .overlay-appearance-outline-backplate,

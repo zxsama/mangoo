@@ -356,14 +356,14 @@ function NotificationPopoverVisualFixture() {
     churnDetachedPointerStyles(count) {
       const detached = detachedAnchorsRef.current.at(-1);
       for (let index = 0; detached && index < count; index += 1) {
-        detached.style.setProperty("--glass-pointer-x", `${index % 100}%`);
+        detached.style.setProperty("--interactive-pointer-x", `${index % 100}px`);
       }
     },
     churnPointerStyles(count) {
       const current = anchorNodeRef.current;
       for (let index = 0; current && index < count; index += 1) {
-        current.style.setProperty("--glass-pointer-x", `${index % 100}%`);
-        current.style.setProperty("--glass-pointer-y", `${(index * 3) % 100}%`);
+        current.style.setProperty("--interactive-pointer-x", `${index % 100}px`);
+        current.style.setProperty("--interactive-pointer-y", `${(index * 3) % 100}px`);
       }
     },
     getMetrics() {

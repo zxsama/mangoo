@@ -24,6 +24,7 @@ interface RegionalBlurLifecycleResult {
     surfaceBackgroundImage: string | null;
     surfaceBackdropFilter: string;
     surfaceBorderColor: string | null;
+    menuStrokeColor: string;
     surfaceBorderStyle: string | null;
     surfaceBorderWidth: string | null;
   };
@@ -220,11 +221,12 @@ describe("mounted overlay regional blur lifecycle", () => {
     );
   });
 
-  it("paints the transparent cursor-glow border box and gradient on the same mounted surface", () => {
+  it("paints one shared menu stroke and the gradient on the same mounted surface", () => {
     assert.match(result.root.surfaceBackgroundImage ?? "", /linear-gradient\(108deg/);
     assert.equal(result.root.surfaceBorderWidth, "1px");
     assert.equal(result.root.surfaceBorderStyle, "solid");
-    assert.equal(result.root.surfaceBorderColor, "rgba(0, 0, 0, 0)");
+    assert.notEqual(result.root.menuStrokeColor, "rgba(0, 0, 0, 0)");
+    assert.equal(result.root.surfaceBorderColor, result.root.menuStrokeColor);
     assert.equal(result.root.surfaceAfterBorderWidth, "0px");
     assert.equal(result.root.surfaceAfterBoxShadow, "none");
   });

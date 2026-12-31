@@ -52,7 +52,10 @@ function RegionalBlurLifecycleFixture() {
         preferredWidth={280}
         rootId="library"
       >
-        <div style={{ height: 190, padding: 12 }}>Root popup content</div>
+        <div style={{ height: 190, padding: 12 }}>
+          Root popup content
+          <span hidden id="regional-menu-stroke" style={{ color: "var(--glass-menu-stroke)" }} />
+        </div>
       </AnchoredOverlay>
 
       <AnchoredOverlay
@@ -63,7 +66,7 @@ function RegionalBlurLifecycleFixture() {
         onDismiss={() => undefined}
         open={nestedOpen}
         parentId="regional-lifecycle-root"
-        placement="right-start"
+        placement="bottom-start"
         preferredWidth={200}
         rootId="library"
         surfaceRole="nested"
