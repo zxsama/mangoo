@@ -1361,7 +1361,7 @@ button:disabled {
 .tree-list {
   --tree-indent: 20px;
   --tree-caret-width: 12px;
-  margin-left: calc(-1 * var(--tree-caret-width));
+  --tree-icon-center: 14px;
   display: grid;
   gap: 10px;
   margin-top: 0;
@@ -1386,7 +1386,7 @@ button:disabled {
   align-items: center;
   height: 28px;
   min-height: 28px;
-  padding-left: calc(var(--tree-depth, 0) * var(--tree-indent) + var(--tree-caret-width));
+  padding-left: calc(var(--tree-depth, 0) * var(--tree-indent));
   background: transparent;
 }
 
@@ -1409,12 +1409,24 @@ button:disabled {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: calc(var(--tree-guide-depth) * var(--tree-indent) + var(--tree-caret-width) / 2);
+  left: calc(var(--tree-guide-depth) * var(--tree-indent) + var(--tree-icon-center));
   width: 1px;
   transform: translateX(-50%);
   background: currentColor;
   opacity: 0.24;
   pointer-events: none;
+}
+
+.tree-item[aria-expanded] > .tree-guides > .tree-guide[data-tree-guide-direct="true"]:not([data-tree-guide-last="true"]) {
+  background: linear-gradient(
+    to bottom,
+    currentColor 0,
+    currentColor calc(50% - 7px),
+    transparent calc(50% - 7px),
+    transparent calc(50% + 7px),
+    currentColor calc(50% + 7px),
+    currentColor 100%
+  );
 }
 
 .tree-guide[data-tree-guide-last="true"] {
@@ -1425,20 +1437,37 @@ button:disabled {
   position: absolute;
   top: calc(100% - 0.5px);
   left: 0;
-  width: calc(var(--tree-indent) + var(--tree-caret-width) / 2 - 3px);
+  width: calc(var(--tree-indent) - var(--tree-icon-center) + 3px);
   height: 1px;
   background: currentColor;
   content: "";
 }
 
+.tree-item[aria-expanded] > .tree-guides > .tree-guide[data-tree-guide-last="true"] {
+  bottom: calc(50% + 7px);
+}
+
 .tree-item[aria-expanded] > .tree-guides > .tree-guide[data-tree-guide-last="true"]::after {
-  width: calc(var(--tree-indent) - var(--tree-caret-width) / 2 - 3px);
+  width: 0;
+}
+
+.tree-branch:has(+ .tree-branch > .tree-item[aria-expanded]) > .tree-item[aria-expanded]:last-child
+  > .tree-guides > .tree-guide[data-tree-guide-direct="true"] {
+  bottom: calc(50% + 7px);
+  background: currentColor;
+}
+
+.tree-branch:first-child > .tree-item[aria-expanded] > .tree-guides > .tree-guide[data-tree-guide-direct="true"],
+.tree-branch:has(> .tree-item[aria-expanded]:last-child) + .tree-branch > .tree-item[aria-expanded]
+  > .tree-guides > .tree-guide[data-tree-guide-direct="true"] {
+  top: calc(50% + 7px);
+  background: currentColor;
 }
 
 .tree-page-row {
   position: relative;
   height: 28px;
-  padding-left: calc(var(--tree-depth, 1) * var(--tree-indent) + var(--tree-caret-width));
+  padding-left: calc(var(--tree-depth, 1) * var(--tree-indent));
 }
 
 .tree-item[data-tree-locate-highlight="true"] > .tree-label {
@@ -1551,7 +1580,7 @@ button:disabled {
 .tree-disclosure {
   position: absolute;
   top: 50%;
-  left: calc(var(--tree-depth, 0) * var(--tree-indent));
+  left: calc(var(--tree-depth, 0) * var(--tree-indent) - 12px);
   z-index: 2;
   display: grid;
   width: var(--tree-caret-width);

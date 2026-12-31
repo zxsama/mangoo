@@ -80,6 +80,7 @@ function row(id: number) { const node = document.querySelector<HTMLElement>(`.tr
 function toggle(id: number) { return row(id).querySelector<HTMLButtonElement>("button.tree-disclosure"); }
 async function expand(id: number) { check(toggle(id), `toggle ${id}`); toggle(id)!.click(); await delay(80); }
 function guides(id: number) { return [...row(id).querySelectorAll<HTMLElement>(".tree-guide")]; }
+const arrowClearance = 7;
 function checkGuideGroups(scale: number) {
   let groups = 0, segments = 0, maxCenterError = 0;
   for (const parent of document.querySelectorAll<HTMLElement>('.tree-item[aria-expanded="true"]')) {
@@ -89,29 +90,51 @@ function checkGuideGroups(scale: number) {
     groups++;
     const caret = parent.querySelector<HTMLElement>('.tree-disclosure')!.getBoundingClientRect();
     const glyph = parent.querySelector<SVGElement>('.tree-disclosure svg')!.getBoundingClientRect();
-    const center = caret.left + caret.width / 2;
-    check(Math.abs(glyph.left + glyph.width / 2 - center) < 0.03, `actual expand glyph is centered in its caret slot ${JSON.stringify({ parent: parent.dataset.folderId, caret: caret.toJSON(), glyph: glyph.toJSON(), padding: getComputedStyle(parent.querySelector('.tree-disclosure')!).padding })}`);
+    const caretCenter = caret.left + caret.width / 2;
+    check(Math.abs(glyph.left + glyph.width / 2 - caretCenter) < 0.03, "expand glyph is centered in its caret slot");
+    const icon = parent.querySelector<SVGElement>('.tree-label > [data-identity-icon]')!.getBoundingClientRect();
+    const center = icon.left + icon.width / 2;
     const owned = [...group.querySelectorAll<HTMLElement>('.tree-guide')].filter((guide) => guide.style.getPropertyValue('--tree-guide-depth') === parent.dataset.depth);
     const terminals = owned.filter((guide) => guide.dataset.treeGuideLast === 'true');
     check(terminals.length === 1, `one terminal bend per visible sibling group ${parent.dataset.folderId}`);
     check(children.at(-1)!.contains(terminals[0]), 'terminal belongs to final child or paging row');
     for (const guide of owned) {
       segments++;
-      const bounds = guide.getBoundingClientRect(), ownerRow = guide.closest<HTMLElement>('.tree-item, .tree-page-row')!.getBoundingClientRect();
+      const owner = guide.closest<HTMLElement>('.tree-item, .tree-page-row')!;
+      const bounds = guide.getBoundingClientRect(), ownerRow = owner.getBoundingClientRect();
       const error = Math.abs(bounds.left + bounds.width / 2 - center);
       maxCenterError = Math.max(maxCenterError, error);
-      check(error < 0.03, `guide stroke center aligns with parent caret: ${parent.dataset.folderId}, delta ${error}`);
+      check(error < 0.03, `guide aligns with parent folder icon: ${parent.dataset.folderId}, delta ${error}`);
       const bend = getComputedStyle(guide, '::after'), terminal = guide.dataset.treeGuideLast === 'true';
       check((bend.content !== 'none' && bend.content !== 'normal') === terminal, 'only terminal segments paint horizontal strokes');
       check((guide.dataset.treeGuideConnector === 'true') === terminal, 'intermediate and ancestor segments have no connector');
-      check(Math.abs(bounds.height - ownerRow.height * (terminal ? 0.5 : 1)) < 0.03, 'only terminal vertical stops at row midpoint');
       check(Math.abs(bounds.width - scale) < 0.03, 'guide remains one logical pixel');
+      if (guide.dataset.treeGuideDirect === "true" && owner.hasAttribute("aria-expanded")) {
+        const index = children.indexOf(owner);
+        const previous = children[index - 1], next = children[index + 1];
+        const above = previous && (!previous.hasAttribute("aria-expanded") ||
+          ownerRow.top - previous.getBoundingClientRect().bottom > 0.03);
+        const below = !terminal && (!next?.hasAttribute("aria-expanded") ||
+          next.getBoundingClientRect().top - ownerRow.bottom > 0.03);
+        const segment = ownerRow.height / 2 - arrowClearance * scale;
+        const expectedHeight = above && below ? ownerRow.height : above || below ? segment : 0;
+        check(Math.abs(bounds.height - expectedHeight) < 0.03, `unexpected guide length next to arrow at ${owner.dataset.folderId}`);
+        if (above) check(Math.abs(bounds.top - ownerRow.top) < 0.03, "upper guide reaches previous row");
+        if (below) check(Math.abs(bounds.bottom - ownerRow.bottom) < 0.03, "lower guide reaches next row");
+        if (above && below) {
+          const background = getComputedStyle(guide).backgroundImage;
+          check(background.includes("transparent") || background.includes("rgba(0, 0, 0, 0)"), "guide leaves the arrow clear");
+        }
+        if (terminal) check(parseFloat(bend.width) === 0, "last arrow needs no horizontal connector");
+        continue;
+      }
+      check(Math.abs(bounds.height - ownerRow.height * (terminal ? 0.5 : 1)) < 0.03, "uninterrupted guides reach the next row or terminal midpoint");
       if (terminal) {
         check(Math.abs(bounds.top + (parseFloat(bend.top) + parseFloat(bend.height) / 2) * scale - (ownerRow.top + ownerRow.height / 2)) < 0.03, 'terminal horizontal stroke centers at row midpoint');
-        const leaf = guide.closest<HTMLElement>('.tree-item')?.querySelector<HTMLElement>('.tree-disclosure--leaf + .tree-label');
+        const leaf = owner.querySelector<SVGElement>('.tree-disclosure--leaf + .tree-label > [data-identity-icon]');
         if (leaf) {
           const gap = (leaf.getBoundingClientRect().left - bounds.left) / scale - parseFloat(bend.width);
-          check(gap >= 3 && gap <= 4, `leaf connector stops just before the selectable label, gap ${gap}`);
+          check(Math.abs(gap - 2.5) < 0.03, `leaf connector stops before the folder icon, gap ${gap}`);
         }
       }
     }
@@ -132,6 +155,11 @@ async function run() {
     check(childRequests.every((id) => Number(id) === 1), "rendering does not probe each child");
     check(!toggle(3) && !row(3).hasAttribute("aria-expanded"), "known leaf has no toggle or expanded state");
     check(toggle(4), "unknown metadata remains expandable");
+    const firstArrow = toggle(2)!.getBoundingClientRect();
+    check(guides(2).at(-1)!.getBoundingClientRect().top > firstArrow.top + firstArrow.height / 2, "no short guide above the first arrow");
+    check([4, 5, 6].every((id) => toggle(id)?.checkVisibility()), "three consecutive sibling arrows are visible");
+    check(guides(5).at(-1)!.getBoundingClientRect().height === 0, "middle arrow has no short guide on either side");
+    checkGuideGroups(1);
     const preScan = document.querySelector('[data-root-id="2"]')!;
     const ring = preScan.querySelector(".tree-count-progress")?.getBoundingClientRect();
     check(ring && ring.width === ring.height && ring.width === 14 && !preScan.querySelector('[aria-label="0 files"]'), "pending count has a square progress ring");
@@ -220,7 +248,9 @@ async function run() {
 
     await expand(90); await expand(900);
     const last = guides(90).at(-1)!;
-    check(last.dataset.treeGuideLast === "true" && Math.abs(last.getBoundingClientRect().height - row(90).getBoundingClientRect().height / 2) < 0.1, "last child guide ends at row midpoint");
+    const lastArrow = toggle(90)!.getBoundingClientRect();
+    const lastGap = lastArrow.top + lastArrow.height / 2 - last.getBoundingClientRect().bottom;
+    check(last.dataset.treeGuideLast === "true" && Math.abs(lastGap - arrowClearance) < 0.1, "last expandable child guide stops above its arrow");
     check(guides(900).length === 1, "last root branch does not run through descendants");
     check(guides(901).at(-1)!.dataset.treeGuideLast === "true", "last nested sibling connector stops");
     const treeHost = document.querySelector<HTMLElement>('.library-sidebar')!.parentElement!;
