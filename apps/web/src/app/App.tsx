@@ -95,6 +95,7 @@ import {
   LibraryInspectorPane,
   type RecursiveSubfolderCommand
 } from "../features/library/LibraryView";
+import { useVideoFullscreen } from "../features/preview/useVideoFullscreen";
 import type { MediaGridFolderEnterTransition } from "../features/media-grid/MediaGrid";
 import {
   DEFAULT_FOLDER_COVER_STACKED,
@@ -1497,6 +1498,10 @@ export function App() {
   );
 
   const notebookActive = activeLibraryKind === "notes";
+  const videoFullscreen = useVideoFullscreen({
+    enabled: previewOpen && !notebookActive && !workspaceActive,
+    selectedMedia: library.selectedMedia
+  });
   const shellSidebarsHidden = notebookActive ? !notebookSidebarOpen : sidebarsHidden;
   useShortcuts({
     enabled: !notebookActive,
@@ -1505,13 +1510,16 @@ export function App() {
     fileOps,
     library,
     onClosePreview: handleClosePreview,
+    onExitVideoFullscreen: videoFullscreen.exit,
     onPreviewNext: handlePreviewNext,
     onPreviewPrevious: handlePreviewPrevious,
     onRecursiveSubfolderExpand: handleRecursiveSubfolderExpand,
     onDismissContextMenu: dismissContextMenuState,
     onToggleQuickSearch: toggleQuickSearch,
     onToggleSidebars: toggleSidebars,
-    previewOpen
+    onVideoToggleFullscreen: () => videoFullscreen.toggle(),
+    previewOpen,
+    videoFullscreen: videoFullscreen.active
   });
 
   const handleQuickSearchOpenFolder = useCallback(
@@ -2181,6 +2189,10 @@ export function App() {
             : IDENTITY_PREVIEW_IMAGE_TRANSFORM
         }
         suppressPreviewTransformAnimation={suppressPreviewTransformAnimation}
+        videoFullscreen={videoFullscreen.active}
+        videoFullscreenTargetMedia={videoFullscreen.targetMedia}
+        onToggleVideoFullscreen={videoFullscreen.toggle}
+        onExitVideoFullscreen={videoFullscreen.exit}
         renderPreviewPageOverlay={mangaTranslatorAvailable ? mangaTranslator.renderPageOverlay : undefined}
         previewOpen={previewOpen}
         recursiveSubfolderCommand={recursiveSubfolderCommand}
@@ -2292,6 +2304,7 @@ export function App() {
         layout="library"
         sidebarsHidden={workspaceActive || shellSidebarsHidden}
         inspectorHidden={workspaceActive || notebookActive}
+        videoFullscreen={videoFullscreen.active}
         titlebarLeft={workspaceActive || shellSidebarsHidden ? null : renderPrimaryTitlebarActions()}
         titlebarCenter={workspaceActive ? (
           <div className="host-workspace-titlebar">

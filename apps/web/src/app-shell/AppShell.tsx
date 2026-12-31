@@ -32,6 +32,7 @@ interface AppShellProps {
   layout: "library" | "simple";
   sidebarsHidden?: boolean;
   inspectorHidden?: boolean;
+  videoFullscreen?: boolean;
   titlebarLeft: ReactNode;
   titlebarCenter: ReactNode;
   titlebarRight: ReactNode;
@@ -45,6 +46,7 @@ export function AppShell({
   layout,
   sidebarsHidden = false,
   inspectorHidden = false,
+  videoFullscreen = false,
   titlebarLeft,
   titlebarCenter,
   titlebarRight,
@@ -180,6 +182,7 @@ export function AppShell({
       data-resizing={activeResizeSide ? "true" : undefined}
       data-sidebars-hidden={sidebarsHidden ? "true" : "false"}
       data-inspector-hidden={inspectorHidden || undefined}
+      data-video-fullscreen={videoFullscreen ? "true" : undefined}
       style={shellStyle}
     >
       <div className="shell-backdrop-canvas" aria-hidden="true" />

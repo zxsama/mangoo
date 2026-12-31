@@ -101,6 +101,10 @@ interface LibraryViewProps {
   previewPreservePosition?: boolean;
   previewImageTransform?: PreviewImageTransform;
   suppressPreviewTransformAnimation?: boolean;
+  videoFullscreen?: boolean;
+  videoFullscreenTargetMedia?: MediaRecord | null;
+  onToggleVideoFullscreen?: (targetMedia?: MediaRecord | null) => void;
+  onExitVideoFullscreen?: () => void;
   onPreviewMediaFrameReady?: (mediaId: number, contentVersion: string | null) => void;
   renderPreviewPageOverlay?: (media: MediaRecord) => ReactNode;
   onPreviewCommandChange: (commands: {
@@ -164,6 +168,10 @@ export function LibraryView({
   previewPreservePosition,
   previewImageTransform,
   suppressPreviewTransformAnimation,
+  videoFullscreen = false,
+  videoFullscreenTargetMedia = null,
+  onToggleVideoFullscreen,
+  onExitVideoFullscreen,
   renderPreviewPageOverlay,
   previewOpen,
   recursiveSubfolderCommand,
@@ -212,6 +220,10 @@ export function LibraryView({
         previewPreservePosition={previewPreservePosition}
         previewImageTransform={previewImageTransform}
         suppressPreviewTransformAnimation={suppressPreviewTransformAnimation}
+        videoFullscreen={videoFullscreen}
+        videoFullscreenTargetMedia={videoFullscreenTargetMedia}
+        onToggleVideoFullscreen={onToggleVideoFullscreen}
+        onExitVideoFullscreen={onExitVideoFullscreen}
         renderPreviewPageOverlay={renderPreviewPageOverlay}
         previewOpen={previewOpen}
         recursiveSubfolderCommand={recursiveSubfolderCommand}
@@ -258,6 +270,10 @@ export function LibraryCenterPane({
   previewPreservePosition,
   previewImageTransform,
   suppressPreviewTransformAnimation,
+  videoFullscreen = false,
+  videoFullscreenTargetMedia = null,
+  onToggleVideoFullscreen,
+  onExitVideoFullscreen,
   renderPreviewPageOverlay,
   previewOpen,
   recursiveSubfolderCommand,
@@ -1465,16 +1481,29 @@ export function LibraryCenterPane({
           active={!previewMedia && (library.loading || library.loadingMoreMedia)}
           label="Refreshing media"
         />
-        {previewMedia ? (
+        {previewMedia ? (() => {
+          const activePreviewMedia =
+            videoFullscreen &&
+            videoFullscreenTargetMedia &&
+            videoFullscreenTargetMedia.kind === "video"
+              ? videoFullscreenTargetMedia
+              : previewMedia;
+          const activePreviewReadingMode =
+            videoFullscreen &&
+            videoFullscreenTargetMedia &&
+            videoFullscreenTargetMedia.kind === "video"
+              ? "single"
+              : previewReadingMode;
+          return (
           <div className="central-preview-overlay">
             <CentralPreviewStage
-              selectedMedia={previewMedia}
+              selectedMedia={activePreviewMedia}
               scrubberSource={library}
               onSaveTextPreview={library.saveTextPreview}
               onSetCover={library.setCustomThumbnail}
-              thumbnail={library.thumbnailStatesByMediaId[previewMedia.id]}
+              thumbnail={library.thumbnailStatesByMediaId[activePreviewMedia.id]}
               videoFrameRate={
-                library.selectedMediaDetails?.fileId === previewMedia.id
+                library.selectedMediaDetails?.fileId === activePreviewMedia.id
                   ? library.selectedMediaDetails.videoInfo?.frameRate ?? null
                   : null
               }
@@ -1494,19 +1523,23 @@ export function LibraryCenterPane({
               onPreviewNext={onPreviewNext}
               onPreviewPrevious={onPreviewPrevious}
               initialViewState={previewViewState}
-              readingMode={previewReadingMode}
+              readingMode={activePreviewReadingMode}
               doublePageDirection={previewDoublePageDirection}
               doublePageCoverSolo={previewDoublePageCoverSolo}
               preservePosition={previewPreservePosition}
               imageTransform={previewImageTransform}
               suppressTransformAnimation={suppressPreviewTransformAnimation}
+              videoFullscreen={videoFullscreen}
+              onToggleVideoFullscreen={onToggleVideoFullscreen}
+              onExitVideoFullscreen={onExitVideoFullscreen}
               onMediaFrameReady={onPreviewMediaFrameReady}
               renderFilter={previewRenderFilter}
               renderPageOverlay={renderPreviewPageOverlay}
               onViewStateChange={onPreviewViewStateChange}
             />
           </div>
-        ) : null}
+          );
+        })() : null}
       </section>
     </section>
   );

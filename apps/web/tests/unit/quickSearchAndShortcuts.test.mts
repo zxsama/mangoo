@@ -59,8 +59,9 @@ describe("quick search, operational shortcuts, and Backspace close/return shortc
   });
 
   it("registers all operational shortcuts with zero default collisions and normalizes special keys", () => {
-    assert.equal(DEFAULT_SHORTCUT_ACTIONS.length, 26);
+    assert.equal(DEFAULT_SHORTCUT_ACTIONS.length, 27);
     assert.deepEqual(findShortcutConflicts(DEFAULT_SHORTCUT_BINDINGS), {});
+    assert.equal(DEFAULT_SHORTCUT_BINDINGS.videoToggleFullscreen, "F11");
 
     assert.equal(
       matchShortcut(keyEvent({ key: "d" }), DEFAULT_SHORTCUT_BINDINGS, "previewPreviousFrame"),

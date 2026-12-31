@@ -19,6 +19,7 @@ export type ShortcutActionId =
   | "videoTogglePlayback"
   | "videoToggleMute"
   | "videoToggleLoop"
+  | "videoToggleFullscreen"
   | "previewPreviousFrame"
   | "previewNextFrame"
   | "expandFolderRecursive"
@@ -62,6 +63,7 @@ export const DEFAULT_SHORTCUT_ACTIONS: ShortcutActionDefinition[] = [
   { id: "videoTogglePlayback", label: "Play or pause video / animation", defaultBinding: "Space" },
   { id: "videoToggleMute", label: "Toggle video mute", defaultBinding: "M" },
   { id: "videoToggleLoop", label: "Toggle video / animation loop", defaultBinding: "L" },
+  { id: "videoToggleFullscreen", label: "Toggle video fullscreen", defaultBinding: "F11" },
   { id: "previewPreviousFrame", label: "Previous frame", defaultBinding: "D" },
   { id: "previewNextFrame", label: "Next frame", defaultBinding: "F" },
   { id: "renameSelected", label: "Rename selected file", defaultBinding: "F2" },

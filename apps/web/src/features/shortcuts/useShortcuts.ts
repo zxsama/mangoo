@@ -15,6 +15,8 @@ export interface UseShortcutsOptions {
   library: LibraryState;
   fileOps: FileOpsController;
   previewOpen: boolean;
+  videoFullscreen?: boolean;
+  onExitVideoFullscreen?: () => void;
   onClosePreview: () => void;
   onPreviewNext?: () => void;
   onPreviewPrevious?: () => void;
@@ -26,6 +28,7 @@ export interface UseShortcutsOptions {
   onVideoTogglePlayback?: () => void;
   onVideoToggleMute?: () => void;
   onVideoToggleLoop?: () => void;
+  onVideoToggleFullscreen?: () => void;
   fileOperationRestoreFocusRef: MutableRefObject<HTMLElement | null>;
   onDismissContextMenu: () => void;
 }
@@ -64,6 +67,7 @@ export function useShortcuts({
   fileOps,
   library,
   onClosePreview,
+  onExitVideoFullscreen,
   onOpenSettings,
   onPreviewNext,
   onPreviewPrevious,
@@ -71,12 +75,14 @@ export function useShortcuts({
   onToggleQuickSearch,
   onToggleScrubberPinned,
   onToggleSidebars,
+  onVideoToggleFullscreen,
   onVideoToggleLoop,
   onVideoToggleMute,
   onVideoTogglePlayback,
   fileOperationRestoreFocusRef,
   onDismissContextMenu,
-  previewOpen
+  previewOpen,
+  videoFullscreen = false
 }: UseShortcutsOptions): void {
   const { bindings } = useShortcutBindings();
   const overlays = useOverlayStack();
@@ -120,6 +126,11 @@ export function useShortcuts({
         if (inlineRenameOpen) {
           event.preventDefault();
           fileOps.cancelRename();
+          return;
+        }
+        if (videoFullscreen && onExitVideoFullscreen) {
+          event.preventDefault();
+          onExitVideoFullscreen();
           return;
         }
         if (previewOpen) {
@@ -325,6 +336,20 @@ export function useShortcuts({
         return;
       }
 
+      if (matchShortcut(event, bindings, "videoToggleFullscreen")) {
+        if (previewOpen && (selected?.kind === "video" || videoFullscreen)) {
+          event.preventDefault();
+          if (onVideoToggleFullscreen) {
+            onVideoToggleFullscreen();
+          } else {
+            window.dispatchEvent(
+              new CustomEvent("mangoo:preview-video-action", { detail: { action: "toggle-fullscreen" } })
+            );
+          }
+        }
+        return;
+      }
+
       if (matchShortcut(event, bindings, "previewPreviousFrame")) {
         const hasAnimatedPreview = Boolean(document.querySelector("canvas.preview-animated-canvas"));
         if (previewOpen && (selected?.kind === "video" || hasAnimatedPreview)) {
@@ -446,6 +471,7 @@ export function useShortcuts({
     fileOps,
     library,
     onClosePreview,
+    onExitVideoFullscreen,
     onOpenSettings,
     onPreviewNext,
     onPreviewPrevious,
@@ -454,11 +480,13 @@ export function useShortcuts({
     onToggleQuickSearch,
     onToggleScrubberPinned,
     onToggleSidebars,
+    onVideoToggleFullscreen,
     onVideoToggleLoop,
     onVideoToggleMute,
     onVideoTogglePlayback,
     overlays,
-    previewOpen
+    previewOpen,
+    videoFullscreen
   ]);
 }
 
