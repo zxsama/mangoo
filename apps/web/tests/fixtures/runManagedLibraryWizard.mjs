@@ -279,16 +279,19 @@ try {
     await click('.managed-library-database-toggle');
     await check(`(() => {
       const toggle = document.querySelector('.managed-library-database-toggle');
-      const summary = toggle.querySelector('.managed-library-database-summary');
+      const heading = toggle.closest('.managed-library-database-heading');
+      const summary = heading.querySelector('.managed-library-database-summary');
+      const badge = heading.querySelector('.managed-library-importance-badge').getBoundingClientRect();
       const label = toggle.querySelector('.section-disclosure-label').getBoundingClientRect();
       const arrow = toggle.querySelector('.section-disclosure-chevron').getBoundingClientRect();
       const text = summary.getBoundingClientRect();
-      const row = toggle.getBoundingClientRect();
-      const section = toggle.parentElement.getBoundingClientRect();
+      const row = heading.getBoundingClientRect();
+      const section = heading.parentElement.getBoundingClientRect();
       const css = getComputedStyle(summary);
       const gap = label.left - arrow.right;
       return Math.abs(row.width - section.width) <= 1 && gap >= 0 && gap <= 6
-        && text.left > label.right && Math.abs(label.top - text.top) <= 1
+        && badge.left > label.right && text.left > badge.right
+        && Math.abs(label.top + label.height / 2 - text.top - text.height / 2) <= 1
         && summary.scrollWidth > summary.clientWidth && css.whiteSpace === 'nowrap'
         && css.textOverflow === 'ellipsis' && css.overflow === 'hidden'
         && getComputedStyle(toggle).borderTopWidth === '0px' && toggle.dataset.pointerGlow === 'off';

@@ -97,7 +97,7 @@ it("mounted Library switcher preserves safe registration and searchable appearan
       "Turning off the switch tells the host to disable inactive acrylic",
       "The thumbnail shortcut opens the generation modes and grouped statistics with one query",
       "Manual scrolling updates the active category and cancels offscreen shortcut capture without unmounting controls",
-      "Visible generation statistics refresh while the preceding Library category remains active",
+      "Visible generation statistics refresh while the preceding Database category remains active",
       "Resizing during a long anchor jump keeps the active heading in reading position",
       "Re-enabling Notebook restores its anchor without taking the reader away from Diagnostics",
       "Sidebar anchors align category headings while retaining the other settings sections",

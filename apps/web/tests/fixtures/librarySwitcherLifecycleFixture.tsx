@@ -2042,17 +2042,18 @@ async function runSettingsRegistryScenario(): Promise<string[]> {
     const general = await findElement("#settings-general", scroller);
     const nav = await findElement(".settings-layout-nav");
     const sections = Array.from(scroller.querySelectorAll<HTMLElement>(".host-settings-category"));
-    const navTargets = Array.from(nav.querySelectorAll("button"), button => button.getAttribute("aria-controls"));
+    const navTargets = Array.from(nav.querySelectorAll(".settings-layout-nav-item"), button => button.getAttribute("aria-controls"));
     const currentCategory = () => document.querySelector('.settings-layout-nav [aria-current]')?.textContent;
     const atAnchor = (section: HTMLElement) => Math.abs(section.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12) < 2;
-    check(currentCategory() === "常用" && navTargets.length === 6 && sections.map(section => section.id).join() === navTargets.join() && thumbnailStatsReads === 0,
+    const expectedSections = ['general', 'libraries', 'database', 'thumbnails', 'appearance', 'shortcuts', 'diagnostics'].map(id => 'settings-' + id);
+    check(currentCategory() === "常用" && navTargets.join() === expectedSections.join() && sections.map(section => section.id).join() === navTargets.join() && thumbnailStatsReads === 0,
       "Opening Settings mounts all available categories in navigation order without querying thumbnail statistics");
     const acrylic = await findElement('input[role="switch"][aria-label="失焦时保留背景磨砂"]', general) as HTMLInputElement;
     check(acrylic.checked && !acrylic.disabled, "Settings shows the enabled host acrylic preference");
     await requestNativeClick(await findElement('label[for="keep-acrylic-when-inactive"]', general));
     await waitFor(() => !acrylic.checked && !acrylic.disabled, "turning off inactive acrylic");
     check(!keepAcrylic, "Turning off the switch tells the host to disable inactive acrylic");
-    await requestNativeClick(await findButton("查看生成状况", general));
+    await requestNativeClick(await findButton("缩略图库管理", general));
     const thumbnails = await findElement("#settings-thumbnails", scroller);
     await waitFor(() => currentCategory() === "缩略图" && atAnchor(thumbnails) && thumbnailStatsReads > 0, "opening thumbnail statistics");
     check(thumbnailStatsReads === 1 && thumbnails.querySelectorAll(".settings-stat-grid dt").length === 5 && thumbnails.querySelectorAll('[role="radiogroup"] [role="radio"]').length === 3,
@@ -2071,9 +2072,9 @@ async function runSettingsRegistryScenario(): Promise<string[]> {
     const readsBeforeOverlap = thumbnailStatsReads;
     scroller.scrollTop += thumbnails.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 64;
     const statsGroup = await findElement(".host-settings-cache", thumbnails);
-    await waitFor(() => currentCategory() === "资源库" && thumbnailStatsReads > readsBeforeOverlap, "statistics visible below the active Library heading");
+    await waitFor(() => currentCategory() === "数据库与备份" && thumbnailStatsReads > readsBeforeOverlap, "statistics visible below the active Database heading");
     check(statsGroup.getBoundingClientRect().top < scroller.getBoundingClientRect().bottom,
-      "Visible generation statistics refresh while the preceding Library category remains active");
+      "Visible generation statistics refresh while the preceding Database category remains active");
     toggleNotebook(true);
     const notebook = await findElement("#settings-notebook [data-notebook-settings]", scroller);
     await requestNativeClick(await findButton("笔记", nav));
