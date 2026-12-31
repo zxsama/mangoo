@@ -1226,6 +1226,8 @@ export function LibraryCenterPane({
     Boolean(snapshot.emptyContent);
 
   useLayoutEffect(() => {
+    const cameFromPreview = previewOpen || wasPreviewOpenRef.current;
+    wasPreviewOpenRef.current = previewOpen;
     if (bypassViewTransition) {
       pendingCoverOpenFolderIdRef.current = null;
       if (folderEnterTransition) {
@@ -1253,9 +1255,6 @@ export function LibraryCenterPane({
       );
       return;
     }
-
-    const cameFromPreview = previewOpen || wasPreviewOpenRef.current;
-    wasPreviewOpenRef.current = previewOpen;
 
     if (
       (viewKeyChanged || library.switching) &&

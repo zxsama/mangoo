@@ -196,6 +196,12 @@ describe("thumbnail card motion math", () => {
     assert.equal(samePose.insetX, 0);
     assert.equal(samePose.insetY, 0);
     assert.equal(samePose.radiusPx, 40);
+
+    const zoomed = { left: -4000, top: -2000, width: 10000, height: 5000 };
+    const listThumb = { left: 30, top: 40, width: 48, height: 48 };
+    const zoomedPose = computeCoverMorphPose(zoomed, listThumb, 4);
+    assert.ok(Math.abs(zoomed.height * zoomedPose.scale - listThumb.height) < 0.001);
+    assert.equal(zoomedPose.insetX, 2500);
   });
 
   test("computeNeighborSqueezeOffset supports wider, stronger parting push on double-click launch", () => {

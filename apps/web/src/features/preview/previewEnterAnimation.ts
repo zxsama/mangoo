@@ -1,3 +1,5 @@
+import { MOTION_EASE_SHEET, prefersReducedMotion } from "../../core/motion.ts";
+import { PAGE_SELECTOR, pageVisual, positionElement, rasterizeElement, sameImageBounds } from "./previewPageVisual.ts";
 import {
   computeCoverMorphPose,
   intersectExitRects,
@@ -202,13 +204,6 @@ function resolveLivePreviewTargetRect(snapshot: PreviewEnterSnapshot): ExitRect 
   if (viewportRect.width < 48 || viewportRect.height < 48) return null;
 
   const scopedSelectors = [
-    `.manga-scroll-page[data-preview-media-id="${snapshot.mediaId}"] .manga-scroll-page-media[data-media-ready="true"] .preview-canvas`,
-    `.manga-scroll-page[data-preview-media-id="${snapshot.mediaId}"] .manga-scroll-page-media[data-media-ready="true"] .preview-image:not(.preview-image-pending)`,
-    `.manga-scroll-page[data-preview-media-id="${snapshot.mediaId}"] .manga-scroll-page-media`,
-    `.double-page-slot[data-preview-media-id="${snapshot.mediaId}"] .preview-canvas`,
-    `.double-page-slot[data-preview-media-id="${snapshot.mediaId}"] .preview-image:not(.preview-image-pending)`,
-    `.double-page-slot[data-preview-media-id="${snapshot.mediaId}"] video`,
-    `.double-page-slot[data-preview-media-id="${snapshot.mediaId}"]`,
     `.central-preview-transform[data-preview-frame-ready="true"] .preview-canvas`,
     `.central-preview-transform[data-preview-frame-ready="true"] .preview-image:not(.preview-image-pending)`,
     `.central-preview-transform[data-preview-frame-ready="true"] video`
@@ -243,28 +238,21 @@ function isLiveSinglePreviewStillLoading(): boolean {
 export function capturePreviewEnterSnapshot(
   mediaId: number,
   preferredAspectRatio?: number,
-  preferredNaturalSize?: PreviewNaturalSize | null
+  preferredNaturalSize?: PreviewNaturalSize | null,
+  includeNeighbors = true
 ): PreviewEnterSnapshot | null {
-  if (typeof document === "undefined" || typeof window === "undefined") {
-    return null;
-  }
-  if (
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  ) {
-    return null;
-  }
+  if (typeof document === "undefined" || prefersReducedMotion()) return null;
 
   const grid = document.querySelector<HTMLElement>(".virtual-grid");
   const surface = document.querySelector<HTMLElement>(".grid-surface");
   if (!grid || !surface) return null;
 
-  const tile = grid.querySelector<HTMLElement>(`[data-media-id="${mediaId}"]`);
+  const tile = grid.querySelector<HTMLElement>(`.media-tile[data-media-id="${mediaId}"]`);
   if (!tile) return null;
 
   const thumb =
-    tile.querySelector<HTMLElement>(".tile-thumb-image") ??
-    tile.querySelector<HTMLElement>(".tile-thumb");
+    tile.querySelector<HTMLElement>(".tile-thumb") ??
+    tile.querySelector<HTMLElement>(".tile-thumb-image");
   if (!thumb) return null;
 
   const fromRect = toRect(thumb.getBoundingClientRect());
@@ -310,11 +298,11 @@ export function capturePreviewEnterSnapshot(
       ? preferredAspectRatio
       : naturalRatio;
   const thumbRadius = Number.parseFloat(
-    window.getComputedStyle(tile.querySelector<HTMLElement>(".tile-thumb") ?? thumb).borderRadius || "9"
+    window.getComputedStyle(thumb).borderTopLeftRadius || "9"
   );
   const layoutElement = grid.closest<HTMLElement>(".library-browser-layout");
   const sourceCell = tile.closest<HTMLElement>(".media-gridcell");
-  const partingNeighbors = collectLaunchPartingNeighbors(grid, sourceCell);
+  const partingNeighbors = includeNeighbors ? collectLaunchPartingNeighbors(grid, sourceCell) : [];
 
   return {
     mediaId,
@@ -331,9 +319,7 @@ export function capturePreviewEnterSnapshot(
   };
 }
 
-export function startPreviewEnterExpandAnimation(
-  snapshot: PreviewEnterSnapshot
-): () => void {
+function createEnterGhost(snapshot: PreviewEnterSnapshot) {
   const ghost = document.createElement("div");
   ghost.className = "preview-enter-ghost";
   ghost.setAttribute("aria-hidden", "true");
@@ -351,12 +337,124 @@ export function startPreviewEnterExpandAnimation(
     ghost.appendChild(img);
   }
 
-  // Place ghost immediately at the thumbnail rect so there is zero 1-frame gap
-  // while waiting 1 frame for CentralPreviewStage's exact viewport rect.
-  ghost.style.left = `${snapshot.fromRect.left}px`;
-  ghost.style.top = `${snapshot.fromRect.top}px`;
-  ghost.style.width = `${snapshot.fromRect.width}px`;
-  ghost.style.height = `${snapshot.fromRect.height}px`;
+  return ghost;
+}
+
+function expandFrames(snapshot: PreviewEnterSnapshot, to: ExitRect): Keyframe[] {
+  const pose = computeCoverMorphPose(to, snapshot.fromRect, snapshot.borderRadiusPx);
+  return [
+    {
+      transform: `translate3d(${pose.translateX}px, ${pose.translateY}px, 0) scale(${pose.scale})`,
+      clipPath: `inset(${pose.insetY}px ${pose.insetX}px round ${pose.radiusPx}px)`,
+      boxShadow: "0 12px 28px rgba(0, 0, 0, 0.3)"
+    },
+    {
+      transform: "translate3d(0px, 0px, 0) scale(1)",
+      clipPath: "inset(0px 0px round 0px)",
+      boxShadow: "0 0 0 rgba(0, 0, 0, 0)"
+    }
+  ];
+}
+
+function expandReadingPages(
+  viewport: HTMLElement,
+  snapshot: PreviewEnterSnapshot,
+  ghost: HTMLElement,
+  complete: () => void
+): () => void {
+  const clip = document.createElement("div");
+  clip.className = "preview-enter-layer";
+  const bounds = viewport.getBoundingClientRect();
+  positionElement(clip, bounds);
+  document.body.appendChild(clip);
+
+  const pages: {
+    page: HTMLElement;
+    source: PreviewEnterSnapshot;
+    node: HTMLElement;
+    flight: Animation;
+    rect: ExitRect;
+    sharp: boolean;
+  }[] = [];
+  for (const page of viewport.querySelectorAll<HTMLElement>(PAGE_SELECTOR)) {
+    if (page.closest(".double-page-layer--incoming")) continue;
+    const id = Number(page.dataset.previewMediaId);
+    const primary = id === snapshot.mediaId;
+    const rect = toRect(page.getBoundingClientRect());
+    if (!intersectExitRects(rect, bounds)) continue;
+    const source = primary ? snapshot : capturePreviewEnterSnapshot(id, undefined, null, false);
+    if (!source || (!primary && !intersectExitRects(source.fromRect, bounds))) continue;
+    const node = primary ? ghost : createEnterGhost(source);
+    if (source.tileElement) source.tileElement.dataset.previewLaunching = "true";
+    page.dataset.previewEnterTarget = "true";
+    positionElement(node, rect, bounds);
+    node.style.borderRadius = "0px";
+    clip.appendChild(node);
+    const flight = node.animate(expandFrames(source, rect), {
+      duration: PREVIEW_ENTER_EXPAND_DURATION_MS,
+      easing: MOTION_EASE_SHEET,
+      fill: "both"
+    });
+    pages.push({ page, source, node, flight, rect, sharp: false });
+  }
+
+  let raf = 0;
+  const deadline = performance.now() + PREVIEW_ENTER_EXPAND_DURATION_MS + LIVE_READY_MAX_EXTRA_WAIT_MS;
+  const tick = () => {
+    if (!viewport.isConnected || performance.now() > deadline) {
+      complete();
+      return;
+    }
+    let settled = true;
+    for (const item of pages) {
+      const { page, node, source, flight, rect } = item;
+      if (!page.isConnected || Number(page.dataset.previewMediaId) !== source.mediaId) {
+        complete();
+        return;
+      }
+      const visual = pageVisual(page);
+      const ready = visual && !page.querySelector('.manga-scroll-page-media[data-media-ready="false"]');
+      // Use the entire page as the destination. Only the viewport clips a tall manga page.
+      const next = (ready ? visual : page).getBoundingClientRect();
+      if (!sameImageBounds(rect, next)) {
+        positionElement(node, next, bounds);
+        if (flight.effect instanceof KeyframeEffect) flight.effect.setKeyframes(expandFrames(source, next));
+        item.rect = toRect(next);
+      }
+      if (ready && !item.sharp) {
+        const original = rasterizeElement(visual, next, source.canvas ?? undefined);
+        if (original && original !== source.canvas) {
+          original.className = "preview-enter-ghost-media";
+          node.replaceChildren(original);
+        }
+        item.sharp = true;
+      }
+      if (flight.playState !== "finished" || !ready) settled = false;
+    }
+    raf = window.requestAnimationFrame(settled ? complete : tick);
+  };
+  viewport.addEventListener("pointerdown", complete, true);
+  viewport.addEventListener("wheel", complete, true);
+  tick();
+  return () => {
+    window.cancelAnimationFrame(raf);
+    viewport.removeEventListener("pointerdown", complete, true);
+    viewport.removeEventListener("wheel", complete, true);
+    for (const { page, source, flight } of pages) {
+      flight.cancel();
+      delete page.dataset.previewEnterTarget;
+      if (source.tileElement) delete source.tileElement.dataset.previewLaunching;
+    }
+    clip.remove();
+  };
+}
+
+export function startPreviewEnterExpandAnimation(
+  snapshot: PreviewEnterSnapshot
+): () => void {
+  cancelActivePreviewEnterAnimation();
+  const ghost = createEnterGhost(snapshot);
+  positionElement(ghost, snapshot.fromRect);
   ghost.style.borderRadius = `${snapshot.borderRadiusPx}px`;
   document.body.appendChild(ghost);
 
@@ -394,6 +492,7 @@ export function startPreviewEnterExpandAnimation(
     activeAnimations.push(anim);
   }
 
+  let releasePages: (() => void) | undefined;
   let cancelled = false;
   let frameId = 0;
   let handoffTimer: number | null = null;
@@ -402,6 +501,7 @@ export function startPreviewEnterExpandAnimation(
   const cleanup = () => {
     if (cancelled) return;
     cancelled = true;
+    releasePages?.();
     if (frameId) {
       window.cancelAnimationFrame(frameId);
       frameId = 0;
@@ -440,7 +540,6 @@ export function startPreviewEnterExpandAnimation(
     }
   };
 
-  cancelActivePreviewEnterAnimation();
   activeEnterCleanup = cleanup;
 
   if (typeof ghost.animate !== "function") {
@@ -450,32 +549,13 @@ export function startPreviewEnterExpandAnimation(
 
   const runExpandTo = (toRect: ExitRect) => {
     if (cancelled) return;
-    ghost.style.left = `${toRect.left}px`;
-    ghost.style.top = `${toRect.top}px`;
-    ghost.style.width = `${toRect.width}px`;
-    ghost.style.height = `${toRect.height}px`;
+    positionElement(ghost, toRect);
     ghost.style.borderRadius = "0px";
-
-    const startPose = computeCoverMorphPose(toRect, snapshot.fromRect, snapshot.borderRadiusPx);
-    const transformAnimation = ghost.animate(
-      [
-        {
-          transform: `translate3d(${startPose.translateX}px, ${startPose.translateY}px, 0) scale(${startPose.scale})`,
-          clipPath: `inset(${startPose.insetY.toFixed(2)}px ${startPose.insetX.toFixed(2)}px round ${startPose.radiusPx.toFixed(1)}px)`,
-          boxShadow: "0 12px 28px rgba(0, 0, 0, 0.3)"
-        },
-        {
-          transform: "translate3d(0px, 0px, 0) scale(1)",
-          clipPath: "inset(0px 0px round 0px)",
-          boxShadow: "0 0 0 rgba(0, 0, 0, 0)"
-        }
-      ],
-      {
-        duration: PREVIEW_ENTER_EXPAND_DURATION_MS,
-        easing: PREVIEW_ENTER_EXPAND_EASING,
-        fill: "forwards"
-      }
-    );
+    const transformAnimation = ghost.animate(expandFrames(snapshot, toRect), {
+      duration: PREVIEW_ENTER_EXPAND_DURATION_MS,
+      easing: PREVIEW_ENTER_EXPAND_EASING,
+      fill: "forwards"
+    });
     activeAnimations.push(transformAnimation);
 
     let fadeStarted = false;
@@ -530,6 +610,20 @@ export function startPreviewEnterExpandAnimation(
   let attempts = 0;
   const pollLiveTarget = () => {
     if (cancelled) return;
+    const viewport = document.querySelector<HTMLElement>(
+      ".central-preview-overlay :is(.manga-scroll-viewport, .double-page-viewport)"
+    );
+    if (viewport) {
+      const page = viewport.querySelector<HTMLElement>(`[data-preview-media-id="${snapshot.mediaId}"]`);
+      if (page && intersectExitRects(page.getBoundingClientRect(), viewport.getBoundingClientRect())) {
+        releasePages = expandReadingPages(viewport, snapshot, ghost, cleanup);
+      } else if (++attempts < 12) {
+        frameId = window.requestAnimationFrame(pollLiveTarget);
+      } else {
+        cleanup();
+      }
+      return;
+    }
     const liveRect = resolveLivePreviewTargetRect(snapshot);
     if (liveRect) {
       runExpandTo(liveRect);

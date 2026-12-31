@@ -32,6 +32,7 @@ import { MediaLoadingIndicator, MediaLoadingRing } from "../loading/MediaLoading
 import { DampedMotionAxis, normalizeWheelDelta } from "../../core/dampedMotion";
 import { AnimationFramesGlyph } from "../../design/layoutModeGlyphs";
 import { VideoPlaybackControls } from "./VideoPlaybackControls";
+import { StageVideoContext, type StageVideoController } from "./StageVideoSurface";
 import { FrameStepperPanel, type FrameStepperSource } from "./FrameStepperPanel";
 import type { AnimatedImageController } from "./animatedFrames";
 import {
@@ -198,26 +199,15 @@ export function CentralPreviewStage({
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const stageContainerRectRef = useRef<DOMRect | null>(null);
   const transformRef = useRef<HTMLDivElement | null>(null);
-  const motionWrapperRef = useRef<HTMLDivElement | null>(null);
   const outgoingCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const outgoingAnimRef = useRef<Animation | null>(null);
   const incomingAnimRef = useRef<Animation | null>(null);
-  const modeTransitionCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const modeTransitionAnimRef = useRef<Animation | null>(null);
   const activeModeTransitionRef = useRef<ActiveModeTransitionController | null>(null);
   const previousReadingModeRef = useRef<PreviewReadingMode>(readingMode);
-  const pendingModeSnapshotRef = useRef<HTMLCanvasElement | null>(null);
-  const pendingModeHeroSnapshotRef = useRef<ModeTransitionHeroSnapshot | null>(null);
-  const previousScrubberIndexRef = useRef<number>(scrubberCurrent);
-  const navDirectionRef = useRef<-1 | 0 | 1>(0);
-  if (previousScrubberIndexRef.current !== scrubberCurrent) {
-    if (previousScrubberIndexRef.current > 0 && scrubberCurrent > 0) {
-      navDirectionRef.current = scrubberCurrent > previousScrubberIndexRef.current ? 1 : -1;
-    } else {
-      navDirectionRef.current = 0;
-    }
-    previousScrubberIndexRef.current = scrubberCurrent;
-  }
+  const pendingModeTransitionRef = useRef<{
+    snapshot: ModeTransitionHeroSnapshot;
+    ready: boolean;
+  } | null>(null);
   const pendingDoubleClickZoomRef = useRef<{
     mediaId: number;
     clientX: number;
@@ -259,26 +249,15 @@ export function CentralPreviewStage({
   );
   const orientationRef = useRef<VisualOrientation>(renderedOrientation);
 
-  // Snapshot the outgoing reading mode's visible media surfaces and persist
-  // active video timestamps before React commits the new mode so switching
-  // single/manga/double-page cross-dissolves smoothly with zero blank frames.
+  // The departing viewport is still mounted until React commits the new mode.
   if (
     previousReadingModeRef.current !== readingMode &&
-    pendingModeHeroSnapshotRef.current === null &&
+    pendingModeTransitionRef.current === null &&
     stageContainerRef.current !== null
   ) {
     saveActiveStageVideoPositions(stageContainerRef.current);
-    const backdrop = captureStageModeSnapshot(
-      stageContainerRef.current,
-      previousReadingModeRef.current === "single" ? orientationRef.current : undefined,
-      previousReadingModeRef.current === "single" ? scaleRef.current : undefined
-    );
-    pendingModeSnapshotRef.current = backdrop;
-    pendingModeHeroSnapshotRef.current = captureModeTransitionHero(
-      stageContainerRef.current,
-      selectedMedia.id,
-      backdrop
-    );
+    const snapshot = captureModeTransitionHero(stageContainerRef.current, selectedMedia.id);
+    if (snapshot) pendingModeTransitionRef.current = { snapshot, ready: false };
   }
   const lastReportedViewStateRef = useRef<{ mode: PreviewViewMode; scaleLabel: string; time: number }>({
     mode: initialViewState.mode,
@@ -354,7 +333,14 @@ export function CentralPreviewStage({
   const [videoLoop, setVideoLoop] = useState(true);
   const videoLoopRef = useRef(videoLoop);
   videoLoopRef.current = videoLoop;
-  const [videoElement, setVideoElement] = useState<HTMLVideoElement | null>(null);
+  const [singleVideo, setSingleVideo] = useState<HTMLVideoElement | null>(null);
+  const [stageVideo, setStageVideo] = useState<StageVideoController | null>(null);
+  const registerStageVideo = useCallback((controller: StageVideoController) => {
+    setStageVideo(controller);
+    return () => setStageVideo(current => current === controller ? null : current);
+  }, []);
+  const activeStageVideo = readingMode !== "single" && stageVideo?.mediaId === selectedMedia.id ? stageVideo : null;
+  const videoElement = readingMode === "single" ? singleVideo : activeStageVideo?.element ?? null;
   const [videoPlaybackRate, setVideoPlaybackRate] = useState(1);
   const [detectedVideoFps, setDetectedVideoFps] = useState<number | null>(null);
   const [animatedController, setAnimatedController] = useState<AnimatedImageController | null>(null);
@@ -364,8 +350,6 @@ export function CentralPreviewStage({
   const isScrubbingVideoRef = useRef(false);
   const pendingVideoSeekRef = useRef<{ time: number; until: number } | null>(null);
   const videoBufferingRef = useRef(false);
-  const modeTransitionWaitingRef = useRef(false);
-  const modeTransitionFallbackTimerRef = useRef<number | null>(null);
   const [videoPlayback, setVideoPlayback] = useState<VideoPlaybackSnapshot>({
     ...EMPTY_VIDEO_PLAYBACK_SNAPSHOT
   });
@@ -870,16 +854,13 @@ export function CentralPreviewStage({
 
   const onActiveVideoElementChangeRef = useRef(onActiveVideoElementChange);
   onActiveVideoElementChangeRef.current = onActiveVideoElementChange;
-  const handleVideoElementChange = useCallback((element: HTMLVideoElement | null) => {
-    if (element) {
-      element.loop = videoLoopRef.current;
-    }
-    setVideoElement(element);
-    onActiveVideoElementChangeRef.current?.(element);
-  }, []);
-  useEffect(() => () => {
-    onActiveVideoElementChangeRef.current?.(null);
-  }, []);
+  useLayoutEffect(() => {
+    pendingVideoSeekRef.current = null;
+    if (!videoElement) return;
+    videoElement.loop = videoLoopRef.current;
+    onActiveVideoElementChangeRef.current?.(videoElement);
+    return () => onActiveVideoElementChangeRef.current?.(null);
+  }, [videoElement]);
 
   const syncVideoPlayback = useCallback((element: HTMLVideoElement) => {
     setVideoPlayback((current) => {
@@ -1078,7 +1059,8 @@ export function CentralPreviewStage({
   }, [videoElement, videoFrameRate]);
 
   useEffect(() => {
-    if (!videoElement || selectedMedia.kind !== "video") return;
+    // Scroll and spread videos control autoplay according to their own viewport visibility.
+    if (readingMode !== "single" || !videoElement || selectedMedia.kind !== "video") return;
     if (Number(videoElement.dataset.previewMediaId) !== selectedMedia.id) return;
     if (
       autoplayAttemptRef.current?.element === videoElement &&
@@ -1126,9 +1108,10 @@ export function CentralPreviewStage({
       cancelled = true;
       detachUnlock?.();
     };
-  }, [selectedMedia.id, selectedMedia.kind, syncVideoPlayback, videoElement]);
+  }, [readingMode, selectedMedia.id, selectedMedia.kind, syncVideoPlayback, videoElement]);
 
   const toggleVideoPlayback = useCallback(async () => {
+    if (activeStageVideo) return activeStageVideo.togglePlayback();
     if (!videoElement) return;
     if (!videoElement.paused && !videoElement.ended) {
       videoElement.pause();
@@ -1164,7 +1147,7 @@ export function CentralPreviewStage({
         autoplayBlocked: isAutoplayPolicyError(error)
       }));
     }
-  }, [syncVideoPlayback, videoElement]);
+  }, [activeStageVideo, syncVideoPlayback, videoElement]);
 
   const handleVideoSeekStart = useCallback(() => {
     isScrubbingVideoRef.current = true;
@@ -1202,6 +1185,7 @@ export function CentralPreviewStage({
   }, [videoElement]);
 
   const toggleVideoMuted = useCallback(() => {
+    if (activeStageVideo) return activeStageVideo.toggleMuted();
     if (!videoElement) return;
     const nextMuted = !videoElement.muted;
     videoElement.muted = nextMuted;
@@ -1211,7 +1195,7 @@ export function CentralPreviewStage({
     }
     writePreferredVideoAudio({ muted: nextMuted, volume: normalizeVolume(videoElement.volume) });
     syncVideoPlayback(videoElement);
-  }, [syncVideoPlayback, videoElement]);
+  }, [activeStageVideo, syncVideoPlayback, videoElement]);
 
   const changeVideoVolume = useCallback((volume: number) => {
     if (!videoElement) return;
@@ -1438,11 +1422,6 @@ export function CentralPreviewStage({
     outgoingAnimRef.current = null;
     incomingAnimRef.current?.cancel();
     incomingAnimRef.current = null;
-    const motionNode = motionWrapperRef.current;
-    if (motionNode) {
-      motionNode.style.opacity = "";
-      motionNode.style.transform = "";
-    }
     const transformNode = transformRef.current;
     if (transformNode) {
       transformNode.style.opacity = "";
@@ -1590,24 +1569,14 @@ export function CentralPreviewStage({
         return;
       }
 
-      // Directional non-linear positional motion on prev/next switches,
-      // falling back to a stationary non-linear fade when direction is neutral.
+      // Overlay the outgoing snapshot directly over the already-painted next frame
+      // and run a fast stationary non-linear fade-out (no translation, no flicker).
       delete outgoing.dataset.transitionLayer;
-      const dir = navDirectionRef.current;
-      const duration = scrubberDraggingRef.current ? 95 : dir !== 0 ? 200 : 120;
+      const duration = scrubberDraggingRef.current ? 85 : 115;
       const easing = "cubic-bezier(0.22, 1, 0.36, 1)";
-      const exitOffsetPx = dir !== 0 ? -dir * 28 : 0;
       outgoing.style.opacity = "1";
       const outAnim = outgoing.animate(
-        dir !== 0
-          ? [
-              { opacity: 1, transform: "translate3d(0px, 0px, 0) scale(1)" },
-              {
-                opacity: 0,
-                transform: `translate3d(${exitOffsetPx}px, 0px, 0) scale(0.985)`
-              }
-            ]
-          : [{ opacity: 1 }, { opacity: 0 }],
+        [{ opacity: 1 }, { opacity: 0 }],
         { duration, easing, fill: "forwards" }
       );
       outgoingAnimRef.current = outAnim;
@@ -1622,33 +1591,6 @@ export function CentralPreviewStage({
           outgoing.getContext("2d")?.clearRect(0, 0, outgoing.width, outgoing.height);
         }
       };
-
-      const motionNode = motionWrapperRef.current;
-      if (dir !== 0 && motionNode && typeof motionNode.animate === "function") {
-        const enterOffsetPx = dir * 24;
-        const inDuration = scrubberDraggingRef.current ? 95 : 220;
-        const inAnim = motionNode.animate(
-          [
-            {
-              opacity: 0.72,
-              transform: `translate3d(${enterOffsetPx}px, 0px, 0)`
-            },
-            {
-              opacity: 1,
-              transform: "translate3d(0px, 0px, 0)"
-            }
-          ],
-          { duration: inDuration, easing, fill: "forwards" }
-        );
-        incomingAnimRef.current = inAnim;
-        inAnim.onfinish = () => {
-          if (incomingAnimRef.current !== inAnim) return;
-          incomingAnimRef.current = null;
-          inAnim.cancel();
-          motionNode.style.opacity = "";
-          motionNode.style.transform = "";
-        };
-      }
     },
     []
   );
@@ -1658,68 +1600,13 @@ export function CentralPreviewStage({
   const cancelActiveModeTransition = useCallback(() => {
     activeModeTransitionRef.current?.cancel();
     activeModeTransitionRef.current = null;
-    modeTransitionWaitingRef.current = false;
-    if (modeTransitionFallbackTimerRef.current !== null) {
-      window.clearTimeout(modeTransitionFallbackTimerRef.current);
-      modeTransitionFallbackTimerRef.current = null;
-    }
-    modeTransitionAnimRef.current?.cancel();
-    modeTransitionAnimRef.current = null;
-    const overlay = modeTransitionCanvasRef.current;
-    if (overlay) {
-      overlay.style.opacity = "0";
-      if (overlay.width > 0 && overlay.height > 0) {
-        overlay.getContext("2d")?.clearRect(0, 0, overlay.width, overlay.height);
-      }
-    }
   }, []);
 
-  const triggerModeTransitionFadeOut = useCallback(() => {
-    if (activeModeTransitionRef.current) {
-      activeModeTransitionRef.current.notifyReady();
-    }
-    if (!modeTransitionWaitingRef.current) return;
-    modeTransitionWaitingRef.current = false;
-    if (modeTransitionFallbackTimerRef.current !== null) {
-      window.clearTimeout(modeTransitionFallbackTimerRef.current);
-      modeTransitionFallbackTimerRef.current = null;
-    }
-    const overlay = modeTransitionCanvasRef.current;
-    if (!overlay) return;
-    modeTransitionAnimRef.current?.cancel();
-    modeTransitionAnimRef.current = null;
-    const reducedMotion =
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (reducedMotion || typeof overlay.animate !== "function") {
-      overlay.style.opacity = "0";
-      if (overlay.width > 0 && overlay.height > 0) {
-        overlay.getContext("2d")?.clearRect(0, 0, overlay.width, overlay.height);
-      }
-      return;
-    }
-    const anim = overlay.animate(
-      [
-        { opacity: 1, transform: "scale(1)" },
-        { opacity: 0, transform: "scale(0.99)" }
-      ],
-      {
-        duration: 240,
-        easing: "cubic-bezier(0.22, 1, 0.36, 1)",
-        fill: "forwards"
-      }
-    );
-    modeTransitionAnimRef.current = anim;
-    anim.onfinish = () => {
-      if (modeTransitionAnimRef.current !== anim) return;
-      modeTransitionAnimRef.current = null;
-      anim.cancel();
-      overlay.style.opacity = "0";
-      if (overlay.width > 0 && overlay.height > 0) {
-        overlay.getContext("2d")?.clearRect(0, 0, overlay.width, overlay.height);
-      }
-    };
+  const notifyModeFrameReady = useCallback(() => {
+    // Cached images can paint in child layout effects before the controller mounts.
+    const pending = pendingModeTransitionRef.current;
+    if (pending) pending.ready = true;
+    else activeModeTransitionRef.current?.notifyReady();
   }, []);
 
   const handleMediaReady = useCallback((failed = false) => {
@@ -1761,7 +1648,7 @@ export function CentralPreviewStage({
     if (!failed) {
       onMediaFrameReady?.(selectedMedia.id, selectedMedia.contentVersion ?? null);
     }
-    triggerModeTransitionFadeOut();
+    notifyModeFrameReady();
   }, [
     applyTransformDom,
     clearFrameTransition,
@@ -1769,7 +1656,7 @@ export function CentralPreviewStage({
     onMediaFrameReady,
     onPreviewMediaSettled,
     selectedMedia,
-    triggerModeTransitionFadeOut
+    notifyModeFrameReady
   ]);
   const handleMediaLoadingChange = useCallback((loading: boolean) => {
     setPreviewLoading(loading);
@@ -2142,8 +2029,8 @@ export function CentralPreviewStage({
   }, [documentType, onCommandChange, readingMode, resetTransform, selectedMedia.kind, toggleActualSizeAtCenter]);
 
   useEffect(() => {
-    reportViewState(viewMode, scale, true);
-  }, [reportViewState, scale, viewMode]);
+    if (readingMode === "single") reportViewState(viewMode, scale, true);
+  }, [readingMode, reportViewState, scale, viewMode]);
 
   const stepDampedWheelZoom = useCallback((frameTime: number) => {
     wheelZoomFrameRef.current = 0;
@@ -2606,6 +2493,7 @@ export function CentralPreviewStage({
   useLayoutEffect(() => {
     const controlsChanged = previousShowSingleVideoControlsRef.current !== showSingleVideoControls;
     previousShowSingleVideoControlsRef.current = showSingleVideoControls;
+    if (!stageRef.current) return;
     if (previewFailedRef.current) return;
     if (transformAnimFrameRef.current !== 0) return;
     if (fittedMediaIdRef.current !== selectedMedia.id) return;
@@ -2634,6 +2522,7 @@ export function CentralPreviewStage({
   }, [
     applyTransformDom,
     fitLongEdgeScaleForMedia,
+    readingMode,
     reportViewState,
     resolveTransformFromAnchor,
     selectedMedia.id,
@@ -2643,35 +2532,38 @@ export function CentralPreviewStage({
   useLayoutEffect(() => {
     const previousMode = previousReadingModeRef.current;
     previousReadingModeRef.current = readingMode;
-    const heroSnapshot = pendingModeHeroSnapshotRef.current;
-    pendingModeHeroSnapshotRef.current = null;
-    pendingModeSnapshotRef.current = null;
-    if (previousMode === readingMode) return;
+    const pending = pendingModeTransitionRef.current;
+    pendingModeTransitionRef.current = null;
     cancelActiveModeTransition();
-    if (readingMode === "single") {
+    if (previousMode === readingMode) return;
+
+    // Invalidate the departing viewport, never a newly painted single-page frame.
+    if (previousMode === "single") {
+      cancelTransformAnimation();
+      clearFrameTransition();
       viewModeRef.current = "fit-long-edge";
       setViewMode("fit-long-edge");
       preservedViewAnchorRef.current = null;
       pendingDoubleClickZoomRef.current = null;
       fittedMediaIdRef.current = null;
       setHasCommittedPreviewFrame(false);
-      setFitSyncTick((value) => value + 1);
     }
+
     const stageContainer = stageContainerRef.current;
-    if (!heroSnapshot || !stageContainer) return;
-    const fallbackTimeoutMs = selectedMediaKindRef.current === "video" ? 1100 : 360;
-    activeModeTransitionRef.current = startModeTransitionFlip(
+    if (!pending || !stageContainer) return;
+    const controller = startModeTransitionFlip(
       stageContainer,
-      heroSnapshot,
-      selectedMedia.id,
+      pending.snapshot,
       {
-        fallbackTimeoutMs,
+        fallbackTimeoutMs: selectedMediaKindRef.current === "video" ? 1100 : 650,
         onComplete: () => {
           activeModeTransitionRef.current = null;
         }
       }
     );
-  }, [cancelActiveModeTransition, readingMode, selectedMedia.id]);
+    activeModeTransitionRef.current = controller;
+    if (pending.ready) controller.notifyReady();
+  }, [cancelActiveModeTransition, cancelTransformAnimation, clearFrameTransition, readingMode, selectedMedia.id]);
 
   useEffect(() => () => {
     cancelActiveModeTransition();
@@ -2738,12 +2630,14 @@ export function CentralPreviewStage({
           });
           updatePointerNearBottom(nearBottom, overVideoControls || inVideoBarBand);
         }}>
+        <StageVideoContext.Provider value={registerStageVideo}>
         {useMangaStage ? (
           <div className="preview-stage-mode-host" key="mode:manga">
             <MangaScrollStage
+              consumePendingScrubJump={consumePendingScrubJump}
               onClosePreview={onClosePreview}
               onCommandChange={onCommandChange}
-              onFirstFrameReady={triggerModeTransitionFadeOut}
+              onFirstFrameReady={notifyModeFrameReady}
               onMeasuredMediaDimensions={onMeasuredMediaDimensions}
               onMediaContextMenu={onMediaContextMenu}
               onPreviewMediaSettled={onPreviewMediaSettled}
@@ -2785,7 +2679,7 @@ export function CentralPreviewStage({
               preservePosition={preservePosition}
               onClosePreview={onClosePreview}
               onCommandChange={onCommandChange}
-              onFirstFrameReady={triggerModeTransitionFadeOut}
+              onFirstFrameReady={notifyModeFrameReady}
               onMeasuredMediaDimensions={onMeasuredMediaDimensions}
               onMediaContextMenu={onMediaContextMenu}
               onPreviewMediaSettled={onPreviewMediaSettled}
@@ -2836,27 +2730,25 @@ export function CentralPreviewStage({
             ref={transformRef}
             style={{ transform: formatPreviewStageTransform(renderedTransformPan, scale, renderedOrientation) }}
           >
-            <div className="central-preview-motion-wrapper" ref={motionWrapperRef}>
-              <MediaPreview
-                displayScale={scale}
-                loop={videoLoop}
-                media={selectedMedia}
-                source="original"
-                thumbnail={thumbnail}
-                onAnimatedControllerChange={setAnimatedController}
-                onBeforeFrameReplace={handleBeforeFrameReplace}
-                onLoadingChange={handleMediaLoadingChange}
-                onMediaReady={handleMediaReady}
-                onNaturalSize={handleNaturalSize}
-                onVideoElementChange={handleVideoElementChange}
-                renderFilter={renderFilter}
-                zoomedBeyondFit={zoomedBeyondFit}
-                stableFrame
-              />
-              {renderPageOverlay && selectedMedia.kind === "image" ? (
-                <div className="preview-page-overlay-layer">{renderPageOverlay(selectedMedia)}</div>
-              ) : null}
-            </div>
+            <MediaPreview
+              displayScale={scale}
+              loop={videoLoop}
+              media={selectedMedia}
+              source="original"
+              thumbnail={thumbnail}
+              onAnimatedControllerChange={setAnimatedController}
+              onBeforeFrameReplace={handleBeforeFrameReplace}
+              onLoadingChange={handleMediaLoadingChange}
+              onMediaReady={handleMediaReady}
+              onNaturalSize={handleNaturalSize}
+              onVideoElementChange={setSingleVideo}
+              renderFilter={renderFilter}
+              zoomedBeyondFit={zoomedBeyondFit}
+              stableFrame
+            />
+            {renderPageOverlay && selectedMedia.kind === "image" ? (
+              <div className="preview-page-overlay-layer">{renderPageOverlay(selectedMedia)}</div>
+            ) : null}
           </div>
           <MediaLoadingIndicator
             active={previewLoading}
@@ -2867,11 +2759,7 @@ export function CentralPreviewStage({
           </MediaLoadingIndicator>
         </div>
         )}
-        <canvas
-          aria-hidden="true"
-          className="central-preview-mode-transition"
-          ref={modeTransitionCanvasRef}
-        />
+        </StageVideoContext.Provider>
         {showSingleVideoControls ? (
           <VideoPlaybackControls
             disabled={!videoElement}
@@ -3215,86 +3103,6 @@ function saveActiveStageVideoPositions(stageContainer: HTMLDivElement): void {
       video.duration
     );
   }
-}
-
-function captureStageModeSnapshot(
-  stageContainer: HTMLDivElement,
-  singleOrientation?: VisualOrientation,
-  singleScale?: number
-): HTMLCanvasElement | null {
-  if (typeof document === "undefined") return null;
-  if (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  ) {
-    return null;
-  }
-  const stageRect = stageContainer.getBoundingClientRect();
-  if (stageRect.width < 16 || stageRect.height < 16) return null;
-  const dpr = typeof window === "undefined" ? 1 : Math.min(2, window.devicePixelRatio || 1);
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(stageRect.width * dpr));
-  canvas.height = Math.max(1, Math.round(stageRect.height * dpr));
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return null;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-  const sources = stageContainer.querySelectorAll<HTMLCanvasElement | HTMLImageElement | HTMLVideoElement>(
-    [
-      "canvas.preview-canvas:not([data-frame-ready='false'])",
-      "img.preview-image:not(.preview-image-pending)",
-      "img.manga-scroll-video-poster",
-      "img.double-page-video-poster",
-      "video.preview-video:not(.preview-video-standby):not(.preview-video-decoder)"
-    ].join(", ")
-  );
-  let drewAny = false;
-  for (const source of sources) {
-    if (source.closest(".double-page-layer--incoming, .preview-lane-standby")) continue;
-    const rect = source.getBoundingClientRect();
-    if (rect.width < 2 || rect.height < 2) continue;
-    if (
-      rect.right <= stageRect.left ||
-      rect.left >= stageRect.right ||
-      rect.bottom <= stageRect.top ||
-      rect.top >= stageRect.bottom
-    ) {
-      continue;
-    }
-    if (source instanceof HTMLCanvasElement && (source.width <= 0 || source.height <= 0)) continue;
-    if (source instanceof HTMLVideoElement && (source.videoWidth <= 0 || source.videoHeight <= 0)) continue;
-    if (
-      source instanceof HTMLImageElement &&
-      (!source.complete || source.naturalWidth <= 0 || source.naturalHeight <= 0)
-    ) {
-      continue;
-    }
-    try {
-      if (singleOrientation && source.closest(".central-preview-transform")) {
-        drawOrientedSourceToContext(
-          ctx,
-          source,
-          rect,
-          stageRect,
-          singleOrientation,
-          singleScale ?? 1
-        );
-      } else {
-        ctx.drawImage(
-          source,
-          rect.left - stageRect.left,
-          rect.top - stageRect.top,
-          rect.width,
-          rect.height
-        );
-      }
-      drewAny = true;
-    } catch {
-      // Ignore tainted or unready surfaces.
-    }
-  }
-  return drewAny ? canvas : null;
 }
 
 function previewZoomDirection(event: Event): "in" | "out" | "reset" | "actual" | null {

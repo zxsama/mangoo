@@ -8,7 +8,6 @@ import {
   useState,
   type KeyboardEvent,
   type MouseEvent,
-  type PointerEvent,
   type ReactNode,
   type RefObject
 } from "react";
@@ -27,6 +26,7 @@ import { MediaLoadingRing } from "../loading/MediaLoadingRing";
 import { FileFormatArtwork } from "../media-grid/FileFormatArtwork";
 import { fileTypeLabel, formatByteSize } from "../media-grid/fileFormat";
 import { MediaPreview } from "./MediaPreview";
+import { skipReadingStageGesture, useReadingStageDrag } from "./useReadingStageDrag";
 import { StageVideoSurface } from "./StageVideoSurface";
 import { cancelActivePreviewEnterAnimation } from "./previewEnterAnimation";
 import {
@@ -63,6 +63,7 @@ interface MangaScrollStageProps {
   totalCount: number;
   scrubberSource: ScrubberSource;
   scrubberDragging?: boolean;
+  consumePendingScrubJump?: (targetIndex: number) => boolean;
   preservePosition?: boolean;
   renderFilter?: PreviewRenderFilter;
   videoFullscreen?: boolean;
@@ -99,6 +100,7 @@ export function MangaScrollStage({
   totalCount,
   scrubberSource,
   scrubberDragging = false,
+  consumePendingScrubJump,
   preservePosition = false,
   renderFilter = DEFAULT_PREVIEW_RENDER_FILTER,
   videoFullscreen = false,
@@ -123,7 +125,6 @@ export function MangaScrollStage({
   }>({ domTop: 0, virtualTop: 0 });
   const [zoom, setZoom] = useState(1);
   const [viewMode, setViewMode] = useState<PreviewViewMode>("fit-long-edge");
-  const [dragging, setDragging] = useState(false);
   const measuredSizesRef = useRef<
     Map<number, { naturalWidth: number; naturalHeight: number }>
   >(new Map());
@@ -145,18 +146,10 @@ export function MangaScrollStage({
   const userScrollActiveUntilRef = useRef(0);
   const pendingScrubTimerRef = useRef<number | null>(null);
   const initialScrolledRef = useRef(false);
-  const dragRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    lastX: number;
-    lastY: number;
-    moved: boolean;
-  } | null>(null);
   const preservePositionRef = useRef(preservePosition);
   preservePositionRef.current = preservePosition;
-  const scrollJumpAnimFrameRef = useRef(0);
   const zoomAnimFrameRef = useRef(0);
+  const scrollJumpAnimFrameRef = useRef(0);
   const pendingDoubleClickZoomRef = useRef<{
     mediaId: number;
     clientX: number;
@@ -435,13 +428,6 @@ export function MangaScrollStage({
   );
   lastRenderedRangeRef.current = { start: visibleRange.start, end: visibleRange.end };
 
-  const stopJumpScrollAnimation = useCallback(() => {
-    if (scrollJumpAnimFrameRef.current) {
-      window.cancelAnimationFrame(scrollJumpAnimFrameRef.current);
-      scrollJumpAnimFrameRef.current = 0;
-    }
-  }, []);
-
   const stopZoomAnimation = useCallback(() => {
     if (zoomAnimFrameRef.current) {
       window.cancelAnimationFrame(zoomAnimFrameRef.current);
@@ -449,13 +435,17 @@ export function MangaScrollStage({
     }
   }, []);
 
-  useEffect(
-    () => () => {
-      stopJumpScrollAnimation();
-      stopZoomAnimation();
-    },
-    [stopJumpScrollAnimation, stopZoomAnimation]
-  );
+  const stopJumpScrollAnimation = useCallback(() => {
+    if (scrollJumpAnimFrameRef.current) {
+      window.cancelAnimationFrame(scrollJumpAnimFrameRef.current);
+      scrollJumpAnimFrameRef.current = 0;
+    }
+  }, []);
+
+  useLayoutEffect(() => () => {
+    stopJumpScrollAnimation();
+    stopZoomAnimation();
+  }, [stopJumpScrollAnimation, stopZoomAnimation]);
 
   // Sync scroll position ONLY on initial enter (once real viewport dimensions
   // are known) or genuinely external jumps (scrubber bar drag, titlebar
@@ -500,41 +490,32 @@ export function MangaScrollStage({
       setZoom(1);
       setViewMode("fit-long-edge");
     }
-    const targetVirtualTop = stripLayoutRef.current.offsets[selectedIndex] ?? 0;
-    if (
-      isInitial ||
-      scrubberDraggingRef.current ||
-      prefersReducedMotion() ||
-      Math.abs(targetVirtualTop - virtualScrollTopRef.current) < 4
-    ) {
-      writeScrollPosition(targetVirtualTop, {
-        anchor: { index: selectedIndex, fractionInPage: 0, viewportY: 0 }
-      });
+    const targetTop = () => stripLayoutRef.current.offsets[selectedIndex] ?? 0;
+    const land = () => writeScrollPosition(targetTop(), {
+      anchor: { index: selectedIndex, fractionInPage: 0, viewportY: 0 }
+    });
+    const startTop = virtualScrollTopRef.current;
+    const clickJump = consumePendingScrubJump?.(selectedIndex);
+    if (isInitial || (scrubberDraggingRef.current && !clickJump) ||
+        prefersReducedMotion() || Math.abs(targetTop() - startTop) < 4) {
+      land();
       return;
     }
 
-    const startVirtualTop = virtualScrollTopRef.current;
-    const delta = targetVirtualTop - startVirtualTop;
     const startTime = performance.now();
-    const durationMs = 240;
-    const step = (frameTime: number) => {
-      const progress = Math.min(1, (frameTime - startTime) / durationMs);
-      const eased = 1 - Math.pow(1 - progress, 3);
-      const nextVirtual = startVirtualTop + delta * eased;
-      writeScrollPosition(
-        nextVirtual,
-        progress >= 1
-          ? { anchor: { index: selectedIndex, fractionInPage: 0, viewportY: 0 } }
-          : undefined
-      );
-      if (progress < 1) {
-        scrollJumpAnimFrameRef.current = window.requestAnimationFrame(step);
-      } else {
+    const step = (now: number) => {
+      const progress = Math.max(0, (now - startTime) / 240);
+      if (progress >= 1) {
         scrollJumpAnimFrameRef.current = 0;
+        land();
+        return;
       }
+      const eased = 1 - Math.pow(1 - progress, 3);
+      writeScrollPosition(startTop + (targetTop() - startTop) * eased);
+      scrollJumpAnimFrameRef.current = window.requestAnimationFrame(step);
     };
     scrollJumpAnimFrameRef.current = window.requestAnimationFrame(step);
-  }, [selectedIndex, stopJumpScrollAnimation, stopZoomAnimation, totalCount, viewport, writeScrollPosition]);
+  }, [consumePendingScrubJump, selectedIndex, stopJumpScrollAnimation, stopZoomAnimation, totalCount, viewport, writeScrollPosition]);
 
   // Request missing media slots around visible window (`endIndex` is exclusive).
   useEffect(() => {
@@ -630,6 +611,7 @@ export function MangaScrollStage({
       const clamped = Math.min(MAX_MANGA_ZOOM, Math.max(MIN_MANGA_ZOOM, nextZoom));
       const node = scrollRef.current;
       const previousZoom = zoomRef.current;
+      stopJumpScrollAnimation();
       wheelScrollAxisRef.current.stop();
       wheelScrollXAxisRef.current.stop();
       if (node && previousZoom > 0 && Math.abs(clamped - previousZoom) > 0.0005) {
@@ -661,7 +643,7 @@ export function MangaScrollStage({
       setZoom(clamped);
       setViewMode(nextMode);
     },
-    []
+    [stopJumpScrollAnimation]
   );
 
   const animateZoomTo = useCallback(
@@ -703,7 +685,6 @@ export function MangaScrollStage({
   const toggleActualSizeAt = useCallback(
     (pointer?: { clientX: number; clientY: number; pageIndex?: number }) => {
       cancelActivePreviewEnterAnimation();
-      stopJumpScrollAnimation();
       const targetMedia =
         pointer?.pageIndex !== undefined
           ? mediaSlotsRef.current.get(pointer.pageIndex) ?? selectedMedia
@@ -738,12 +719,7 @@ export function MangaScrollStage({
       const targetZoom = fitScale !== null && fitScale > 0 ? target.scale / fitScale : target.scale;
       animateZoomTo(targetZoom, "actual", pointer);
     },
-    [
-      animateZoomTo,
-      baseColumnWidth,
-      selectedMedia,
-      stopJumpScrollAnimation
-    ]
+    [animateZoomTo, baseColumnWidth, selectedMedia]
   );
 
   const toggleActualSize = useCallback(() => {
@@ -1021,6 +997,7 @@ export function MangaScrollStage({
     // User dragged the scrollbar or triggered native scroll: stop vertical wheel momentum
     // and adopt the DOM scrollTop as the authoritative position immediately so
     // layout anchoring never snaps back to a stale pre-drag index.
+    stopJumpScrollAnimation();
     wheelScrollAxisRef.current.stop();
     userScrollActiveUntilRef.current = performance.now() + 320;
     lastWrittenDomScrollTopRef.current = null;
@@ -1066,52 +1043,19 @@ export function MangaScrollStage({
       }
       syncSelectionForVirtualTop(nextVirtual, currentNode.clientHeight);
     });
-  }, [syncSelectionForVirtualTop]);
+  }, [stopJumpScrollAnimation, syncSelectionForVirtualTop]);
 
-  const handlePointerDown = useCallback((event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || !event.isPrimary) return;
-    if (
-      event.target instanceof Element &&
-      event.target.closest("button,a,input,video,audio,[data-skip-preview-pan]")
-    ) {
-      return;
-    }
-    event.preventDefault();
-    event.currentTarget.focus({ preventScroll: true });
-    stopJumpScrollAnimation();
-    stopZoomAnimation();
-    wheelScrollAxisRef.current.stop();
-    wheelScrollXAxisRef.current.stop();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    dragRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      lastX: event.clientX,
-      lastY: event.clientY,
-      moved: false
-    };
-  }, [stopJumpScrollAnimation, stopZoomAnimation]);
-
-  const handlePointerMove = useCallback(
-    (event: PointerEvent<HTMLDivElement>) => {
-      const drag = dragRef.current;
+  const { dragging, pointerHandlers } = useReadingStageDrag({
+    onStart(event) {
+      event.currentTarget.focus({ preventScroll: true });
+      stopJumpScrollAnimation();
+      stopZoomAnimation();
+      wheelScrollAxisRef.current.stop();
+      wheelScrollXAxisRef.current.stop();
+    },
+    onMove(dx, dy) {
       const node = scrollRef.current;
-      if (!drag || drag.pointerId !== event.pointerId || !node) return;
-      if (!drag.moved) {
-        if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 4) {
-          return;
-        }
-        drag.moved = true;
-        drag.lastX = event.clientX;
-        drag.lastY = event.clientY;
-        setDragging(true);
-        return;
-      }
-      const dx = event.clientX - drag.lastX;
-      const dy = event.clientY - drag.lastY;
-      drag.lastX = event.clientX;
-      drag.lastY = event.clientY;
+      if (!node) return;
       node.scrollLeft -= dx;
       if (dy !== 0) {
         userScrollActiveUntilRef.current = performance.now() + 260;
@@ -1122,18 +1066,8 @@ export function MangaScrollStage({
         writeScrollPosition(nextVirtual);
         syncSelectionForVirtualTop(nextVirtual, node.clientHeight);
       }
-    },
-    [syncSelectionForVirtualTop, writeScrollPosition]
-  );
-
-  const endDrag = useCallback((event: PointerEvent<HTMLDivElement>) => {
-    if (dragRef.current?.pointerId !== event.pointerId) return;
-    dragRef.current = null;
-    setDragging(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
     }
-  }, []);
+  });
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLDivElement>) => {
@@ -1153,7 +1087,10 @@ export function MangaScrollStage({
       } else if (matchShortcut(event, bindings, "zoomOut")) {
         event.preventDefault();
         applyZoom(zoomRef.current * 0.87, "actual");
+      } else if (selectedMedia.kind === "video" && matchShortcut(event, bindings, "videoTogglePlayback")) {
+        return;
       } else if (event.key === "ArrowDown" || event.key === "PageDown" || event.key === " ") {
+        stopJumpScrollAnimation();
         if (!node) return;
         event.preventDefault();
         const step = event.key === "ArrowDown" ? 180 : Math.round(node.clientHeight * 0.85);
@@ -1165,6 +1102,7 @@ export function MangaScrollStage({
         writeScrollPosition(nextVirtual);
         syncSelectionForVirtualTop(nextVirtual, node.clientHeight);
       } else if (event.key === "ArrowUp" || event.key === "PageUp") {
+        stopJumpScrollAnimation();
         if (!node) return;
         event.preventDefault();
         const step = event.key === "ArrowUp" ? -180 : -Math.round(node.clientHeight * 0.85);
@@ -1192,6 +1130,8 @@ export function MangaScrollStage({
       bindings,
       onClosePreview,
       onScrubTo,
+      selectedMedia.kind,
+      stopJumpScrollAnimation,
       syncSelectionForVirtualTop,
       totalCount,
       writeScrollPosition
@@ -1275,12 +1215,7 @@ export function MangaScrollStage({
       data-preview-reading-mode="manga"
       onContextMenu={(event) => handlePageContextMenu(selectedMedia, event)}
       onDoubleClick={(event) => {
-        if (
-          event.target instanceof Element &&
-          event.target.closest("video,audio,button,input,select,textarea,[data-skip-preview-pan]")
-        ) {
-          return;
-        }
+        if (skipReadingStageGesture(event.target)) return;
         event.preventDefault();
         const node = scrollRef.current;
         let clickedIndex: number | undefined;
@@ -1315,11 +1250,7 @@ export function MangaScrollStage({
         });
       }}
       onKeyDown={handleKeyDown}
-      onLostPointerCapture={endDrag}
-      onPointerCancel={endDrag}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={endDrag}
+      {...pointerHandlers}
       onScroll={handleScroll}
       ref={scrollRef}
       tabIndex={0}
@@ -1411,8 +1342,8 @@ const MangaScrollPageItem = memo(function MangaScrollPageItem({
   onContextMenu: (media: MediaRecord, event: MouseEvent<HTMLElement>) => void;
   renderPageOverlay?: (media: MediaRecord) => ReactNode;
 }) {
+  // The page is keyed by media ID. A cached canvas can report ready in its first layout effect.
   const [mediaReady, setMediaReady] = useState(false);
-  const mediaId = media?.id;
   const isNonMediaCard = Boolean(media && media.kind !== "image" && media.kind !== "video");
   const thumbnailSignature = media ? mediaThumbnailContentSignature(media) : "";
   const underlayUrl = useMemo(() => {
@@ -1423,10 +1354,6 @@ const MangaScrollPageItem = memo(function MangaScrollPageItem({
       null
     );
   }, [media, thumbnailSignature]);
-
-  useLayoutEffect(() => {
-    setMediaReady(false);
-  }, [mediaId]);
 
   useEffect(() => {
     if (isNonMediaCard) {

@@ -139,6 +139,7 @@ import {
 } from "./previewMediaWindow";
 import { canNavigatePreview, canStartPreviewNavigation } from "./previewNavigationGate";
 import {
+  cancelActivePreviewEnterAnimation,
   capturePreviewEnterSnapshot,
   startPreviewEnterExpandAnimation
 } from "../features/preview/previewEnterAnimation";
@@ -343,24 +344,25 @@ export function App() {
     useState<MediaGridLocateRequest | null>(null);
   const mediaGridLocateRequestRef = useRef<MediaGridLocateRequest | null>(null);
   const previewExitLocateSeqRef = useRef(0);
-  const previewEnterAnimationCleanupRef = useRef<(() => void) | null>(null);
-  const previewExitAnimationCleanupRef = useRef<(() => void) | null>(null);
-  useEffect(
-    () => () => {
-      previewEnterAnimationCleanupRef.current?.();
-      previewEnterAnimationCleanupRef.current = null;
-      previewExitAnimationCleanupRef.current?.();
-      previewExitAnimationCleanupRef.current = null;
-    },
-    []
-  );
+  const clearPreviewAnimations = useCallback(() => {
+    cancelActivePreviewEnterAnimation();
+    cancelActivePreviewExitAnimations();
+  }, []);
+  useEffect(() => clearPreviewAnimations, [clearPreviewAnimations]);
+  const cancelPreviewTransition = useCallback(() => {
+    clearPreviewAnimations();
+    if (mediaGridLocateRequestRef.current?.requestId.startsWith(PREVIEW_EXIT_LOCATE_REQUEST_PREFIX)) {
+      mediaGridLocateRequestRef.current = null;
+      setMediaGridLocateRequest(null);
+    }
+  }, [clearPreviewAnimations]);
   const mediaFocusSwitchKeyRef = useRef<string | null>(null);
   const mediaFocusLocateKeyRef = useRef<string | null>(null);
   const handleHistoryNavigateRef = useRef<
     (entry: NavigationHistoryEntry, meta: { sameDirectory: boolean }) => void
   >(() => {});
   const handleBeforeDirectorySwitchRef = useRef<
-    (target: { rootId: number; folderId: number | null; sameDirectory: boolean }) => void
+    (sameGrid: boolean) => void | { preserveSelection: boolean }
   >(() => {});
   const library = useLibraryData({
     activeLibraryId,
@@ -368,7 +370,7 @@ export function App() {
     persistentThumbnailCacheAutoRefresh:
       previewPreferences.persistentThumbnailCacheAutoRefresh,
     thumbnailGenerationMode: previewPreferences.thumbnailGenerationMode,
-    onBeforeDirectorySwitch: (target) => handleBeforeDirectorySwitchRef.current(target),
+    onBeforeDirectorySwitch: ({ sameGrid }) => handleBeforeDirectorySwitchRef.current(sameGrid),
     onHistoryNavigate: (entry, meta) => handleHistoryNavigateRef.current(entry, meta)
   });
 
@@ -557,28 +559,21 @@ export function App() {
     (closeOptions?: {
       recordHistory?: boolean;
       reason?: "return-to-grid" | "directory-switch";
+      locateGridMedia?: boolean;
     }) => {
       const targetMediaId = library.selectedMediaId;
       const reason = closeOptions?.reason ?? "return-to-grid";
-      const shouldAnimateLocate =
+      const shouldReturnToGrid =
         reason === "return-to-grid" &&
         previewOpen &&
         targetMediaId !== null &&
         pendingMediaFocusRef.current === null;
-      previewEnterAnimationCleanupRef.current?.();
-      previewEnterAnimationCleanupRef.current = null;
-      previewExitAnimationCleanupRef.current?.();
-      previewExitAnimationCleanupRef.current = null;
-      cancelActivePreviewExitAnimations();
-      const appliedTransform =
-        previewPreferences.previewReadingMode === "single" ? previewImageTransform : undefined;
+      cancelPreviewTransition();
       const exitSnapshot =
-        shouldAnimateLocate && targetMediaId !== null
-          ? capturePreviewExitSnapshot(targetMediaId, appliedTransform)
-          : null;
+        shouldReturnToGrid ? capturePreviewExitSnapshot(targetMediaId) : null;
       const dismissSnapshot =
         reason === "directory-switch" && previewOpen && targetMediaId !== null
-          ? capturePreviewDismissSnapshot(targetMediaId, appliedTransform)
+          ? capturePreviewDismissSnapshot(targetMediaId)
           : null;
       pendingPreviewSelectionRef.current = null;
       setScrubberDragging(false);
@@ -589,7 +584,7 @@ export function App() {
       if (closeOptions?.recordHistory !== false && previewOpen && reason === "return-to-grid") {
         library.recordPreviewHistory(false, targetMediaId);
       }
-      if (shouldAnimateLocate) {
+      if (shouldReturnToGrid && closeOptions?.locateGridMedia !== false) {
         previewExitLocateSeqRef.current += 1;
         const locateRequest: MediaGridLocateRequest = {
           requestId: `${PREVIEW_EXIT_LOCATE_REQUEST_PREFIX}${previewExitLocateSeqRef.current}`,
@@ -598,19 +593,14 @@ export function App() {
         };
         mediaGridLocateRequestRef.current = locateRequest;
         setMediaGridLocateRequest(locateRequest);
-        if (exitSnapshot) {
-          previewExitAnimationCleanupRef.current = startPreviewExitShrinkAnimation(exitSnapshot);
-        }
+      }
+      if (exitSnapshot) {
+        startPreviewExitShrinkAnimation(exitSnapshot);
       } else if (dismissSnapshot) {
-        previewExitAnimationCleanupRef.current = startPreviewDismissAnimation(dismissSnapshot);
+        startPreviewDismissAnimation(dismissSnapshot);
       }
     },
-    [
-      library,
-      previewImageTransform,
-      previewOpen,
-      previewPreferences.previewReadingMode
-    ]
+    [cancelPreviewTransition, library, previewOpen]
   );
 
   const clearMediaFocusState = useCallback((requestId: string) => {
@@ -1191,10 +1181,7 @@ export function App() {
   const handleOpenPreview = useCallback(
     (mediaId: number) => {
       fileOps.cancelRename();
-      previewEnterAnimationCleanupRef.current?.();
-      previewEnterAnimationCleanupRef.current = null;
-      previewExitAnimationCleanupRef.current?.();
-      previewExitAnimationCleanupRef.current = null;
+      cancelPreviewTransition();
       let targetItem =
         library.selectedMedia?.id === mediaId
           ? library.selectedMedia
@@ -1227,19 +1214,21 @@ export function App() {
       setPreviewViewState({ mode: "fit-long-edge", scale: 1 });
       setPreviewOpen(true);
       if (enterSnapshot) {
-        previewEnterAnimationCleanupRef.current = startPreviewEnterExpandAnimation(enterSnapshot);
+        startPreviewEnterExpandAnimation(enterSnapshot);
       }
     },
-    [fileOps, library]
+    [cancelPreviewTransition, fileOps, library]
   );
 
-  handleBeforeDirectorySwitchRef.current = ({ sameDirectory }) => {
+  handleBeforeDirectorySwitchRef.current = (sameGrid) => {
     if (previewOpen) {
       handleClosePreview({
         recordHistory: false,
-        reason: sameDirectory ? "return-to-grid" : "directory-switch"
+        reason: sameGrid ? "return-to-grid" : "directory-switch"
       });
+      return { preserveSelection: sameGrid };
     }
+    cancelPreviewTransition();
   };
 
   handleHistoryNavigateRef.current = (
@@ -1255,6 +1244,7 @@ export function App() {
     }
     if (entry.previewOpen && entry.selectedMediaId !== null) {
       if (!previewOpen) {
+        cancelPreviewTransition();
         paintedMediaIdRef.current = null;
         setPreviewDisplayedMediaId(null);
         setPreviewViewCommands(null);
@@ -1263,8 +1253,11 @@ export function App() {
     } else if (previewOpen) {
       handleClosePreview({
         recordHistory: false,
+        locateGridMedia: entry.selectedMediaId === library.selectedMediaId,
         reason: meta.sameDirectory ? "return-to-grid" : "directory-switch"
       });
+    } else {
+      cancelPreviewTransition();
     }
   };
 
@@ -1524,9 +1517,6 @@ export function App() {
 
   const handleQuickSearchOpenFolder = useCallback(
     (candidate: QuickSearchFolderCandidate) => {
-      if (previewOpen) {
-        handleClosePreview({ reason: "directory-switch" });
-      }
       if (candidate.kind === "root") {
         library.setSelectedRootId(candidate.rootId);
         if (candidate.folderId !== null) {
@@ -1539,13 +1529,14 @@ export function App() {
         locateFolder(candidate.folder.id);
       }
     },
-    [handleClosePreview, library, locateFolder, previewOpen]
+    [library, locateFolder]
   );
 
   const handleQuickSearchLocateMedia = useCallback(
     (media: MediaRecord) => {
       if (previewOpen) {
         handleClosePreview({
+          locateGridMedia: media.id === library.selectedMediaId,
           reason:
             media.folderId === library.selectedFolderId ? "return-to-grid" : "directory-switch"
         });

@@ -1,6 +1,9 @@
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -40,6 +43,15 @@ type VideoElementWithFrameCallback = HTMLVideoElement & {
   requestVideoFrameCallback?: (callback: () => void) => number;
   cancelVideoFrameCallback?: (handle: number) => void;
 };
+
+export interface StageVideoController {
+  mediaId: number;
+  element: HTMLVideoElement;
+  togglePlayback: () => void;
+  toggleMuted: () => void;
+}
+
+export const StageVideoContext = createContext<((controller: StageVideoController) => () => void) | null>(null);
 
 export interface StageVideoSurfaceProps {
   media: MediaRecord;
@@ -661,6 +673,15 @@ export function StageVideoSurface({
     }
   }, []);
 
+  const tapTimer = useRef<number | null>(null);
+  const cancelVideoTap = useCallback(() => {
+    if (tapTimer.current !== null) {
+      window.clearTimeout(tapTimer.current);
+      tapTimer.current = null;
+    }
+  }, []);
+  useEffect(() => cancelVideoTap, [active, cancelVideoTap, media.id, playbackActive]);
+
   const toggleMuted = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -675,6 +696,13 @@ export function StageVideoSurface({
     }
     setMuted(nextMuted);
   }, []);
+
+  const registerVideo = useContext(StageVideoContext);
+  useLayoutEffect(() => {
+    const element = videoRef.current;
+    if (!registerVideo || !active || !playbackActive || !audioFocused || failed || !element) return;
+    return registerVideo({ mediaId: media.id, element, togglePlayback, toggleMuted });
+  }, [active, audioFocused, failed, media.id, playbackActive, registerVideo, toggleMuted, togglePlayback]);
 
   const fractionForClientX = useCallback((clientX: number): number => {
     const track = trackRef.current;
@@ -785,7 +813,6 @@ export function StageVideoSurface({
       className={`${classPrefix}-video-shell stage-video-shell`}
       data-paused={!playing && frameReady ? "true" : undefined}
       data-scrubbing={scrubFraction !== null ? "true" : undefined}
-      data-skip-preview-pan="true"
       ref={shellRef}
     >
       {poster && !frameReady ? (
@@ -802,10 +829,20 @@ export function StageVideoSurface({
         className="preview-canvas stage-video-canvas"
         data-frame-ready={frameReady ? "true" : "false"}
         data-preview-media-id={active ? media.id : undefined}
+        onPointerDown={cancelVideoTap}
         onClick={(event) => {
           event.stopPropagation();
-          togglePlayback();
+          cancelVideoTap();
+          if (event.detail === 0) {
+            togglePlayback();
+          } else if (event.detail === 1) {
+            tapTimer.current = window.setTimeout(() => {
+              tapTimer.current = null;
+              togglePlayback();
+            }, 250);
+          }
         }}
+        onDoubleClick={cancelVideoTap}
         ref={handleCanvasRef}
       />
       <video
@@ -923,6 +960,7 @@ export function StageVideoSurface({
           className="stage-video-mini-controls"
           data-skip-preview-context-menu="true"
           data-skip-preview-pan="true"
+          onPointerDownCapture={cancelVideoTap}
           onClick={(event) => event.stopPropagation()}
         >
           <button

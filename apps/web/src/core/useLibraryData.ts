@@ -395,7 +395,8 @@ type UseLibraryDataOptions = {
     rootId: number;
     folderId: number | null;
     sameDirectory: boolean;
-  }) => void;
+    sameGrid: boolean;
+  }) => void | { preserveSelection: boolean };
   onHistoryNavigate?: (
     entry: NavigationHistoryEntry,
     meta: { sameDirectory: boolean }
@@ -4953,13 +4954,6 @@ export function useLibraryData(
       const sameDirectory =
         entry.rootId === selectedRootIdRef.current &&
         canonicalFolderId === currentCanonicalFolderId;
-      if (!selectOptions?.fromHistory) {
-        onBeforeDirectorySwitchRef.current?.({
-          rootId: entry.rootId,
-          folderId: canonicalFolderId,
-          sameDirectory
-        });
-      }
       const hadActiveSearch =
         searchActiveRef.current || searchStateRef.current.q.trim() !== "";
       const hasSearchRestore = selectOptions?.restoreSearch !== undefined;
@@ -4972,7 +4966,16 @@ export function useLibraryData(
           ? selectOptions.restoreShowChildFolderContents
           : showChildFolderContentsRef.current;
       const showChildChanged = nextShowChild !== showChildFolderContentsRef.current;
-      if (sameDirectory && !searchChanged && !showChildChanged) {
+      const sameGrid = sameDirectory && !searchChanged && !showChildChanged;
+      const transition = selectOptions?.fromHistory
+        ? undefined
+        : onBeforeDirectorySwitchRef.current?.({
+            rootId: entry.rootId,
+            folderId: canonicalFolderId,
+            sameDirectory,
+            sameGrid
+          });
+      if (sameGrid) {
         setSelectedFolderInfoState(null);
         if (selectOptions?.fromHistory) {
           const restoredMediaId = selectOptions.restoreSelectedMediaId ?? null;
@@ -4980,8 +4983,10 @@ export function useLibraryData(
           selectMedia(restoredMediaId);
           previewOpenHistoryRef.current = Boolean(selectOptions.restorePreviewOpen);
         } else {
-          selectedMediaIdRef.current = null;
-          selectMedia(null);
+          if (!transition?.preserveSelection) {
+            selectedMediaIdRef.current = null;
+            selectMedia(null);
+          }
           previewOpenHistoryRef.current = false;
         }
         return;

@@ -581,7 +581,7 @@ export function captureStageBackdropRegion(
     "canvas.central-preview-outgoing-frame"
   );
   const modeTransitionSources = stageContainer.querySelectorAll<HTMLCanvasElement>(
-    "canvas.central-preview-mode-transition"
+    ".preview-mode-transition-layer > canvas"
   );
 
   let drewAny = false;

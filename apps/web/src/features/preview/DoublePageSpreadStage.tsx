@@ -7,7 +7,6 @@ import {
   useState,
   type KeyboardEvent,
   type MouseEvent,
-  type PointerEvent,
   type ReactNode,
   type RefObject
 } from "react";
@@ -17,6 +16,7 @@ import { DampedMotionAxis, normalizeWheelDelta } from "../../core/dampedMotion";
 import { prefersReducedMotion } from "../../core/motion";
 import { matchCloseOrReturnShortcut, matchShortcut, useShortcutBindings } from "../shortcuts/shortcutBindings";
 import { MediaPreview } from "./MediaPreview";
+import { skipReadingStageGesture, useReadingStageDrag } from "./useReadingStageDrag";
 import { StageVideoSurface } from "./StageVideoSurface";
 import { cancelActivePreviewEnterAnimation } from "./previewEnterAnimation";
 import {
@@ -42,7 +42,6 @@ import {
   type PreviewRenderFilter
 } from "./previewRenderSettings";
 import type { ScrubberSource } from "./PreviewScrubberBar";
-import { pointerDistance } from "./previewPointerGesture";
 import {
   captureSpreadViewAnchor,
   clampPanForStage,
@@ -52,7 +51,6 @@ import {
 
 type PreviewViewMode = "fit-long-edge" | "actual";
 type FlipExitStyle = "exit-fade" | "exit-fade-fast" | "exit-jump";
-type SpreadSlideDirection = "next" | "prev";
 
 interface SpreadLayerSnapshot {
   key: string;
@@ -67,7 +65,6 @@ interface DualSlotState {
   layers: [SpreadLayerSnapshot | null, SpreadLayerSnapshot | null];
   outgoingPhase: "idle" | "waiting" | "exiting";
   exitStyle: FlipExitStyle | null;
-  slideDirection: SpreadSlideDirection | null;
   transitionId: number;
 }
 
@@ -201,7 +198,6 @@ export function DoublePageSpreadStage({
   const [viewMode, setViewMode] = useState<PreviewViewMode>("fit-long-edge");
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
-  const [dragging, setDragging] = useState(false);
 
   const spread = useMemo(
     () =>
@@ -221,7 +217,6 @@ export function DoublePageSpreadStage({
     layers: [buildSpreadSnapshot(spread, scrubberSource.mediaSlots, readingDirection), null],
     outgoingPhase: "idle",
     exitStyle: null,
-    slideDirection: null,
     transitionId: 0
   }));
   const pendingDoubleClickZoomRef = useRef<{
@@ -246,20 +241,10 @@ export function DoublePageSpreadStage({
   const waitTimeoutRef = useRef<number | null>(null);
   const exitTimeoutRef = useRef<number | null>(null);
 
+  // A drag or zoom can be ahead of the last React commit while video callbacks re-render the spread.
   const zoomRef = useRef(zoom);
-  zoomRef.current = zoom;
   const panRef = useRef(pan);
-  panRef.current = pan;
   const viewModeRef = useRef(viewMode);
-  viewModeRef.current = viewMode;
-  const dragRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    lastX: number;
-    lastY: number;
-    moved: boolean;
-  } | null>(null);
   const wheelZoomAxisRef = useRef(
     new DampedMotionAxis({
       acceleration: 0.35,
@@ -305,8 +290,7 @@ export function DoublePageSpreadStage({
         ...current,
         layers: nextLayers,
         outgoingPhase: "idle",
-        exitStyle: null,
-        slideDirection: null
+        exitStyle: null
       };
     });
   }, []);
@@ -345,8 +329,7 @@ export function DoublePageSpreadStage({
         ...current,
         layers: nextLayers,
         outgoingPhase: "idle",
-        exitStyle: null,
-        slideDirection: null
+        exitStyle: null
       });
       return;
     }
@@ -377,7 +360,6 @@ export function DoublePageSpreadStage({
         layers: nextLayers,
         outgoingPhase: "idle",
         exitStyle: null,
-        slideDirection: null,
         transitionId: current.transitionId + 1
       });
       return;
@@ -394,17 +376,6 @@ export function DoublePageSpreadStage({
       : scrubberDragging
         ? "exit-fade-fast"
         : "exit-fade";
-    const forward = nextSnapshot.anchorIndex > currentLayer.anchorIndex;
-    const slideDirection: SpreadSlideDirection | null =
-      isClickJump || nextSnapshot.anchorIndex === currentLayer.anchorIndex
-        ? null
-        : readingDirection === "rtl"
-          ? forward
-            ? "prev"
-            : "next"
-          : forward
-            ? "next"
-            : "prev";
 
     if (current.outgoingPhase === "waiting") {
       // Previous flip had not finished loading; keep the solid outgoing sheet
@@ -418,7 +389,6 @@ export function DoublePageSpreadStage({
         layers: nextLayers,
         outgoingPhase: "waiting",
         exitStyle,
-        slideDirection,
         transitionId: nextTransitionId
       });
       return;
@@ -434,7 +404,6 @@ export function DoublePageSpreadStage({
       layers: nextLayers,
       outgoingPhase: "waiting",
       exitStyle,
-      slideDirection,
       transitionId: nextTransitionId
     });
   }, [clearTransitionTimers, readingDirection, scrubberDragging, scrubberSource.mediaSlots, spread]);
@@ -898,16 +867,19 @@ export function DoublePageSpreadStage({
   }, [animateTransformTo]);
 
   const toggleActualSizeAt = useCallback(
-    (clientX: number, clientY: number) => {
+    (clientX: number, clientY: number, video?: HTMLCanvasElement | null) => {
       cancelActivePreviewEnterAnimation();
       stopTransformAnimation();
       if (dualSlotsRef.current.outgoingPhase === "waiting") {
         beginOutgoingExit(dualSlotsRef.current.transitionId);
       }
-      const fitScale = Math.max(0.05, effectiveFitScaleRef.current);
-      const measured = measuredSizes.get(selectedMedia.id);
-      const naturalWidth = measured?.naturalWidth ?? selectedMedia.width ?? null;
-      const naturalHeight = measured?.naturalHeight ?? selectedMedia.height ?? null;
+      const mediaId = Number(video?.dataset.previewMediaId ?? selectedMedia.id);
+      const measured = measuredSizes.get(mediaId);
+      const naturalWidth = measured?.naturalWidth ?? video?.width ?? selectedMedia.width ?? null;
+      const naturalHeight = measured?.naturalHeight ?? video?.height ?? selectedMedia.height ?? null;
+      const fitScale = Math.max(0.05, video && naturalWidth
+        ? video.getBoundingClientRect().width / (zoomRef.current * naturalWidth)
+        : effectiveFitScaleRef.current);
       const target = resolveDoubleClickZoomTarget({
         currentMode: viewModeRef.current,
         currentScale: fitScale * zoomRef.current,
@@ -921,7 +893,7 @@ export function DoublePageSpreadStage({
         return;
       }
       pendingDoubleClickZoomRef.current = {
-        mediaId: selectedMedia.id,
+        mediaId,
         clientX,
         clientY,
         needsNaturalUpgrade: target.needsNaturalUpgrade
@@ -1071,45 +1043,19 @@ export function DoublePageSpreadStage({
     return () => window.removeEventListener("mangoo:preview-zoom", handlePreviewZoom);
   }, [resetTransform, stageCenterPoint, toggleActualSizeAtCenter, zoomAtPoint]);
 
-  const handlePointerDown = useCallback((event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || !event.isPrimary) return;
-    if (
-      event.target instanceof Element &&
-      event.target.closest("video,audio,button,a,input,select,textarea,[data-skip-preview-pan]")
-    ) {
-      return;
-    }
-    stopTransformAnimation();
-    event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    dragRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      lastX: event.clientX,
-      lastY: event.clientY,
-      moved: false
-    };
-  }, [stopTransformAnimation]);
-
-  const handlePointerMove = useCallback(
-    (event: PointerEvent<HTMLDivElement>) => {
-      const drag = dragRef.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      if (!drag.moved) {
-        if (pointerDistance(drag.startX, drag.startY, event.clientX, event.clientY) < 4) {
-          return;
-        }
-        drag.moved = true;
-        drag.lastX = event.clientX;
-        drag.lastY = event.clientY;
-        setDragging(true);
-        return;
-      }
-      const dx = event.clientX - drag.lastX;
-      const dy = event.clientY - drag.lastY;
-      drag.lastX = event.clientX;
-      drag.lastY = event.clientY;
+  const { dragging, pointerHandlers } = useReadingStageDrag({
+    onStart() {
+      if (!transformAnimFrameRef.current && !wheelZoomFrameRef.current) return;
+      stopTransformAnimation();
+      wheelZoomAxisRef.current.stop();
+      window.cancelAnimationFrame(wheelZoomFrameRef.current);
+      wheelZoomFrameRef.current = 0;
+      wheelZoomLastTimeRef.current = 0;
+      setPan(panRef.current);
+      setZoom(zoomRef.current);
+      setViewMode(viewModeRef.current);
+    },
+    onMove(dx, dy) {
       const nextPan = { x: panRef.current.x + dx, y: panRef.current.y + dy };
       applyTransformDom(nextPan, zoomRef.current);
       if (viewModeRef.current === "actual" || Math.hypot(nextPan.x, nextPan.y) > 1.5) {
@@ -1118,40 +1064,20 @@ export function DoublePageSpreadStage({
         preservedAnchorRef.current = null;
       }
     },
-    [applyTransformDom, captureCurrentSpreadAnchor]
-  );
-
-  const finishDrag = useCallback(
-    (event: PointerEvent<HTMLDivElement>, allowEdgeTap: boolean) => {
-      const drag = dragRef.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      dragRef.current = null;
-      setDragging(false);
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
-      if (drag.moved) {
-        setPan(panRef.current);
-        if (viewModeRef.current === "actual" || Math.hypot(panRef.current.x, panRef.current.y) > 1.5) {
-          captureCurrentSpreadAnchor(panRef.current, zoomRef.current);
-        } else {
-          preservedAnchorRef.current = null;
-        }
-        return;
-      }
-      // Edge click-to-turn when fit-to-screen and not zoomed/panned.
-      if (allowEdgeTap && viewModeRef.current === "fit-long-edge" && event.detail === 1) {
-        const rect = event.currentTarget.getBoundingClientRect();
-        const relativeX = (event.clientX - rect.left) / Math.max(1, rect.width);
-        if (relativeX <= 0.22) {
-          stepSpread(readingDirection === "rtl" ? "next" : "previous");
-        } else if (relativeX >= 0.78) {
-          stepSpread(readingDirection === "rtl" ? "previous" : "next");
-        }
-      }
+    onCommit() {
+      setPan(panRef.current);
     },
-    [captureCurrentSpreadAnchor, readingDirection, stepSpread]
-  );
+    onTap(event) {
+      if (viewModeRef.current !== "fit-long-edge" || event.detail !== 1) return;
+      const rect = event.currentTarget.getBoundingClientRect();
+      const relativeX = (event.clientX - rect.left) / Math.max(1, rect.width);
+      if (relativeX <= 0.22) {
+        stepSpread(readingDirection === "rtl" ? "next" : "previous");
+      } else if (relativeX >= 0.78) {
+        stepSpread(readingDirection === "rtl" ? "previous" : "next");
+      }
+    }
+  });
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLDivElement>) => {
@@ -1253,21 +1179,15 @@ export function DoublePageSpreadStage({
       data-preview-reading-mode="double-page"
       onContextMenu={(event) => handlePageContextMenu(selectedMedia, event)}
       onDoubleClick={(event) => {
-        if (
-          event.target instanceof Element &&
-          event.target.closest("video,audio,button,input,select,textarea,[data-skip-preview-pan]")
-        ) {
-          return;
-        }
+        if (skipReadingStageGesture(event.target)) return;
         event.preventDefault();
-        toggleActualSizeAt(event.clientX, event.clientY);
+        const video = event.target instanceof Element
+          ? event.target.closest<HTMLCanvasElement>(".stage-video-canvas")
+          : null;
+        toggleActualSizeAt(event.clientX, event.clientY, video);
       }}
       onKeyDown={handleKeyDown}
-      onLostPointerCapture={(event) => finishDrag(event, false)}
-      onPointerCancel={(event) => finishDrag(event, false)}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={(event) => finishDrag(event, true)}
+      {...pointerHandlers}
       ref={stageRef}
       role="img"
       tabIndex={0}
@@ -1291,11 +1211,6 @@ export function DoublePageSpreadStage({
             isCurrent &&
             dualSlots.outgoingPhase === "exiting" &&
             dualSlots.exitStyle === "exit-jump";
-          const isEnteringSlide =
-            isCurrent &&
-            dualSlots.outgoingPhase === "exiting" &&
-            dualSlots.exitStyle !== "exit-jump" &&
-            dualSlots.slideDirection !== null;
           const isOutgoingWaiting = !isCurrent && dualSlots.outgoingPhase === "waiting";
           const isOutgoingExiting = !isCurrent && dualSlots.outgoingPhase === "exiting";
           const layerClassName = isOutgoingExiting
@@ -1306,9 +1221,7 @@ export function DoublePageSpreadStage({
                 ? "double-page-layer double-page-layer--incoming"
                 : isEnteringJump
                   ? "double-page-layer double-page-layer--enter-jump"
-                  : isEnteringSlide
-                    ? "double-page-layer double-page-layer--enter-slide"
-                    : "double-page-layer double-page-layer--active";
+                  : "double-page-layer double-page-layer--active";
 
           return (
             <div
@@ -1316,11 +1229,6 @@ export function DoublePageSpreadStage({
               className={layerClassName}
               data-double-page-role={
                 isCurrent ? (isWaitingIncoming ? "incoming" : "active") : "outgoing"
-              }
-              data-slide-dir={
-                (isOutgoingExiting || isEnteringSlide) && dualSlots.slideDirection
-                  ? dualSlots.slideDirection
-                  : undefined
               }
               key={slotId}
               onAnimationEnd={

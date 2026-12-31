@@ -37,28 +37,25 @@ async function dispatchNativeInput(window, request) {
       keyCode: request.keyCode,
       modifiers: request.modifiers ?? []
     });
-  } else if (request.type === "mouse-click") {
+  } else if (request.type === "mouse-click" || request.type === "mouse-double-click") {
     window.webContents.sendInputEvent({ type: "mouseMove", x: request.x, y: request.y });
-    window.webContents.sendInputEvent({
-      type: "mouseDown",
-      button: "left",
-      clickCount: 1,
-      x: request.x,
-      y: request.y
-    });
-    await delay(16);
-    window.webContents.sendInputEvent({
-      type: "mouseUp",
-      button: "left",
-      clickCount: 1,
-      x: request.x,
-      y: request.y
-    });
+    const clicks = request.type === "mouse-double-click" ? 2 : 1;
+    for (let clickCount = 1; clickCount <= clicks; clickCount++) {
+      const point = { button: "left", clickCount, x: request.x, y: request.y };
+      window.webContents.sendInputEvent({ type: "mouseDown", ...point });
+      await delay(16);
+      window.webContents.sendInputEvent({ type: "mouseUp", ...point });
+    }
   } else if (request.type === "mouse-drag") {
     window.webContents.sendInputEvent({ type: "mouseMove", x: request.x, y: request.y });
     window.webContents.sendInputEvent({ type: "mouseDown", button: "left", clickCount: 1, x: request.x, y: request.y });
     await delay(30);
-    window.webContents.sendInputEvent({ type: "mouseMove", x: request.endX, y: request.endY });
+    const move = { type: "mouseMove", modifiers: request.modifiers ?? [] };
+    if (request.midpoint) {
+      window.webContents.sendInputEvent({ ...move, x: request.midpoint.x, y: request.midpoint.y });
+      await delay(30);
+    }
+    window.webContents.sendInputEvent({ ...move, x: request.endX, y: request.endY });
     await delay(30);
     window.webContents.sendInputEvent({ type: "mouseUp", button: "left", clickCount: 1, x: request.endX, y: request.endY });
   } else if (request.type === "mouse-move") {

@@ -1,9 +1,11 @@
+import { prefersReducedMotion } from "../../core/motion.ts";
 import {
-  isPreviewImageTransformIdentity,
-  isQuarterTurnRotated,
-  type ImageRotationQuarter,
-  type PreviewImageTransform
-} from "./previewImageTransform.ts";
+  capturePreviewPages,
+  positionElement,
+  sameImageBounds,
+  type PreviewPageFrame,
+  type PreviewPagesSnapshot
+} from "./previewPageVisual.ts";
 
 export interface ExitRect {
   left: number;
@@ -74,10 +76,7 @@ export function computeCoverMorphPose(
 ): CoverMorphPose {
   const safeFullW = Math.max(1, fullRect.width);
   const safeFullH = Math.max(1, fullRect.height);
-  const scale = Math.max(
-    0.02,
-    Math.max(croppedRect.width / safeFullW, croppedRect.height / safeFullH)
-  );
+  const scale = Math.max(Math.max(1, croppedRect.width) / safeFullW, Math.max(1, croppedRect.height) / safeFullH);
   const fullCx = fullRect.left + fullRect.width / 2;
   const fullCy = fullRect.top + fullRect.height / 2;
   const croppedCx = croppedRect.left + croppedRect.width / 2;
@@ -127,16 +126,11 @@ export function computeVisibleSourceCrop(
   };
 }
 
-export interface PreviewExitSnapshot {
-  mediaId: number;
-  fromRect: ExitRect;
-  canvas: HTMLCanvasElement | null;
-  imageSrc: string | null;
+export interface PreviewExitSnapshot extends PreviewPagesSnapshot {
+  stageRect: ExitRect;
 }
 
-const MAX_SNAPSHOT_EDGE_PX = 720;
-const TARGET_LOOKUP_MAX_FRAMES = 14;
-const TARGET_RECT_STABLE_EPSILON_PX = 0.75;
+const TARGET_LOOKUP_MS = 145;
 export const PREVIEW_EXIT_SHRINK_DELAY_MS = 16;
 export const PREVIEW_EXIT_SHRINK_DURATION_MS = 310;
 export const PREVIEW_EXIT_LANDING_FADE_MS = 75;
@@ -165,180 +159,17 @@ function toExitRect(rect: DOMRect): ExitRect {
   };
 }
 
-function resolveActivePreviewVisualElement(
-  overlay: Element,
-  mediaId: number
-): HTMLElement | null {
-  const scopedSelectors = [
-    `.manga-scroll-page[data-preview-media-id="${mediaId}"] .preview-canvas`,
-    `.manga-scroll-page[data-preview-media-id="${mediaId}"] .preview-image`,
-    `.manga-scroll-page[data-preview-media-id="${mediaId}"] video`,
-    `.manga-scroll-page[data-preview-media-id="${mediaId}"] img`,
-    `.double-page-slot[data-preview-media-id="${mediaId}"] .preview-canvas`,
-    `.double-page-slot[data-preview-media-id="${mediaId}"] .preview-image`,
-    `.double-page-slot[data-preview-media-id="${mediaId}"] img`,
-    `.central-preview-transform .preview-canvas`,
-    `.central-preview-transform .preview-image`,
-    `.central-preview-transform video`,
-    `.central-preview-transform img`
-  ];
-  for (const selector of scopedSelectors) {
-    const candidate = overlay.querySelector<HTMLElement>(selector);
-    if (!candidate) continue;
-    const rect = candidate.getBoundingClientRect();
-    if (rect.width >= 8 && rect.height >= 8) {
-      return candidate;
-    }
-  }
-  return null;
-}
-
-function resolveAppliedPreviewTransform(
-  visual: HTMLElement,
-  explicit?: PreviewImageTransform
-): PreviewImageTransform | undefined {
-  if (explicit) {
-    return explicit;
-  }
-  const transformHost = visual.closest<HTMLElement>(".central-preview-transform");
-  if (!transformHost) {
-    return undefined;
-  }
-  const rawRotation = Number(transformHost.dataset.imageRotation ?? "0");
-  const rotation: ImageRotationQuarter =
-    rawRotation === 90 || rawRotation === 180 || rawRotation === 270 ? rawRotation : 0;
-  const flipHorizontal = transformHost.dataset.imageFlipH === "true";
-  const flipVertical = transformHost.dataset.imageFlipV === "true";
-  if (rotation === 0 && !flipHorizontal && !flipVertical) {
-    return undefined;
-  }
-  return {
-    rotation,
-    flipHorizontal,
-    flipVertical,
-    visualRotationDeg: rotation
-  };
-}
-
-function rasterizeVisualSnapshot(
-  source: HTMLCanvasElement | HTMLVideoElement | HTMLImageElement,
-  mediaRect: ExitRect,
-  visibleRect: ExitRect,
-  transform?: PreviewImageTransform
-): HTMLCanvasElement | null {
-  const sourceWidth =
-    source instanceof HTMLCanvasElement
-      ? source.width
-      : source instanceof HTMLVideoElement
-        ? source.videoWidth
-        : source.naturalWidth;
-  const sourceHeight =
-    source instanceof HTMLCanvasElement
-      ? source.height
-      : source instanceof HTMLVideoElement
-        ? source.videoHeight
-        : source.naturalHeight;
-  if (sourceWidth <= 0 || sourceHeight <= 0) {
-    return null;
-  }
-  const scaleDown = Math.min(
-    1,
-    MAX_SNAPSHOT_EDGE_PX / Math.max(visibleRect.width, visibleRect.height, 1)
-  );
-  const outWidth = Math.max(1, Math.round(visibleRect.width * scaleDown));
-  const outHeight = Math.max(1, Math.round(visibleRect.height * scaleDown));
-  const canvas = document.createElement("canvas");
-  canvas.width = outWidth;
-  canvas.height = outHeight;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return null;
-  if (transform && !isPreviewImageTransformIdentity(transform)) {
-    const scaleX = outWidth / Math.max(1, visibleRect.width);
-    const scaleY = outHeight / Math.max(1, visibleRect.height);
-    const quarterTurn = isQuarterTurnRotated(transform.rotation);
-    const unrotW = quarterTurn ? mediaRect.height : mediaRect.width;
-    const unrotH = quarterTurn ? mediaRect.width : mediaRect.height;
-    const mediaCx = mediaRect.left + mediaRect.width / 2;
-    const mediaCy = mediaRect.top + mediaRect.height / 2;
-    try {
-      ctx.save();
-      ctx.scale(scaleX, scaleY);
-      ctx.translate(mediaCx - visibleRect.left, mediaCy - visibleRect.top);
-      ctx.scale(transform.flipHorizontal ? -1 : 1, transform.flipVertical ? -1 : 1);
-      ctx.rotate((transform.rotation * Math.PI) / 180);
-      ctx.drawImage(source, -unrotW / 2, -unrotH / 2, unrotW, unrotH);
-      ctx.restore();
-      return canvas;
-    } catch {
-      ctx.restore();
-      return null;
-    }
-  }
-  const crop = computeVisibleSourceCrop(mediaRect, visibleRect, sourceWidth, sourceHeight);
-  try {
-    ctx.drawImage(source, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, outWidth, outHeight);
-    return canvas;
-  } catch {
-    return null;
-  }
-}
-
-export function capturePreviewExitSnapshot(
-  mediaId: number,
-  transform?: PreviewImageTransform
-): PreviewExitSnapshot | null {
-  if (typeof document === "undefined" || typeof window === "undefined") {
-    return null;
-  }
-  if (
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  ) {
-    return null;
-  }
+export function capturePreviewExitSnapshot(mediaId: number): PreviewExitSnapshot | null {
+  if (typeof document === "undefined" || prefersReducedMotion()) return null;
   const overlay = document.querySelector(".central-preview-overlay");
   if (!overlay) return null;
   const stage = overlay.querySelector(".central-preview-viewport") ??
-    overlay.querySelector(".central-preview-stage") ??
-    overlay;
-  const stageRect = toExitRect(stage.getBoundingClientRect());
+    overlay.querySelector(".central-preview-stage") ?? overlay;
+  const stageRect = stage.getBoundingClientRect();
   if (stageRect.width < 16 || stageRect.height < 16) return null;
 
-  const visual = resolveActivePreviewVisualElement(overlay, mediaId);
-  if (!visual) return null;
-
-  const mediaRect = toExitRect(visual.getBoundingClientRect());
-  const fromRect = intersectExitRects(mediaRect, stageRect);
-  if (!fromRect) return null;
-
-  const activeTransform = resolveAppliedPreviewTransform(visual, transform);
-  let canvas: HTMLCanvasElement | null = null;
-  let imageSrc: string | null = null;
-
-  if (visual instanceof HTMLCanvasElement) {
-    canvas = rasterizeVisualSnapshot(visual, mediaRect, fromRect, activeTransform);
-  } else if (visual instanceof HTMLVideoElement) {
-    if (visual.readyState >= 2) {
-      canvas = rasterizeVisualSnapshot(visual, mediaRect, fromRect, activeTransform);
-    }
-    if (!canvas && visual.poster) {
-      imageSrc = visual.poster;
-    }
-  } else if (visual instanceof HTMLImageElement) {
-    if (visual.complete && visual.naturalWidth > 0) {
-      canvas = rasterizeVisualSnapshot(visual, mediaRect, fromRect, activeTransform);
-      if (!canvas) {
-        imageSrc = visual.currentSrc || visual.src || null;
-      }
-    } else if (visual.currentSrc || visual.src) {
-      imageSrc = visual.currentSrc || visual.src;
-    }
-  }
-
-  if (!canvas && !imageSrc) {
-    return null;
-  }
-  return { mediaId, fromRect, canvas, imageSrc };
+  const pages = capturePreviewPages(overlay, stageRect, mediaId);
+  return pages && { ...pages, stageRect: toExitRect(stageRect) };
 }
 
 interface GridThumbnailTarget {
@@ -347,350 +178,218 @@ interface GridThumbnailTarget {
   radiusPx: number;
 }
 
-function rectsWithinEpsilon(a: ExitRect, b: ExitRect, epsilon: number): boolean {
-  return (
-    Math.abs(a.left - b.left) <= epsilon &&
-    Math.abs(a.top - b.top) <= epsilon &&
-    Math.abs(a.width - b.width) <= epsilon &&
-    Math.abs(a.height - b.height) <= epsilon
-  );
+function resolveGridTargetThumbnail(
+  layout: HTMLElement,
+  mediaId: number,
+  stageRect: ExitRect
+): GridThumbnailTarget | null {
+  const tile = layout.querySelector<HTMLElement>(`.media-tile[data-media-id="${mediaId}"]`);
+  const thumbnail = tile?.querySelector<HTMLElement>(".tile-thumb");
+  if (!tile || !thumbnail) return null;
+  const rect = toExitRect(thumbnail.getBoundingClientRect());
+  const grid = tile.closest(".virtual-grid");
+  if (grid && !intersectExitRects(rect, grid.getBoundingClientRect())) return null;
+  if (!intersectExitRects(rect, stageRect)) return null;
+  const style = getComputedStyle(thumbnail);
+  if (style.visibility === "hidden") return null;
+  rect.left -= stageRect.left;
+  rect.top -= stageRect.top;
+  return { tile, rect, radiusPx: Number.parseFloat(style.borderTopLeftRadius) || 0 };
 }
 
-function resolveGridTargetThumbnail(mediaId: number): GridThumbnailTarget | null {
-  const grid = document.querySelector<HTMLElement>(".virtual-grid");
-  if (!grid) return null;
-  if (grid.closest(".library-browser-layout--preview-covered")) {
-    return null;
-  }
-  const tile = grid.querySelector<HTMLElement>(`[data-media-id="${mediaId}"]`);
-  if (!tile) return null;
-  const gridRect = toExitRect(grid.getBoundingClientRect());
-  const thumbShell = tile.querySelector<HTMLElement>(".tile-thumb");
-  const radiusParsed = thumbShell
-    ? Number.parseFloat(window.getComputedStyle(thumbShell).borderRadius || "9")
-    : 9;
-  const radiusPx = Number.isFinite(radiusParsed) ? radiusParsed : 9;
-  const candidates = [
-    thumbShell,
-    tile.querySelector<HTMLElement>(".tile-thumb-image"),
-    tile
-  ];
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    const rawRect = toExitRect(candidate.getBoundingClientRect());
-    if (rawRect.width < 8 || rawRect.height < 8) continue;
-    if (intersectExitRects(rawRect, gridRect)) {
-      return { tile, rect: rawRect, radiusPx };
-    }
-  }
-  return null;
+function createExitLayer(snapshot: PreviewExitSnapshot) {
+  const layer = document.createElement("div");
+  layer.className = "preview-exit-layer";
+  layer.setAttribute("aria-hidden", "true");
+  positionElement(layer, snapshot.stageRect);
+  return layer;
 }
 
-export function startPreviewExitShrinkAnimation(
-  snapshot: PreviewExitSnapshot
-): () => void {
-  const ghost = document.createElement("div");
-  ghost.className = "preview-exit-ghost";
-  ghost.setAttribute("aria-hidden", "true");
-  ghost.dataset.previewExitMediaId = String(snapshot.mediaId);
-  ghost.style.left = `${snapshot.fromRect.left}px`;
-  ghost.style.top = `${snapshot.fromRect.top}px`;
-  ghost.style.width = `${snapshot.fromRect.width}px`;
-  ghost.style.height = `${snapshot.fromRect.height}px`;
+function mountPage(layer: HTMLElement, frame: PreviewPageFrame, primary: boolean) {
+  const node = document.createElement("div");
+  node.className = primary ? "preview-exit-ghost" : "preview-exit-companions";
+  node.dataset.previewExitMediaId = String(frame.mediaId);
+  positionElement(node, frame.fromRect);
+  node.style.transform = frame.fromRect.orientation ?? "none";
+  frame.canvas.className = "preview-exit-ghost-media";
+  node.appendChild(frame.canvas);
+  layer.appendChild(node);
+  return node;
+}
 
-  if (snapshot.canvas) {
-    snapshot.canvas.className = "preview-exit-ghost-media";
-    ghost.appendChild(snapshot.canvas);
-  } else if (snapshot.imageSrc) {
-    const img = document.createElement("img");
-    img.className = "preview-exit-ghost-media";
-    img.alt = "";
-    img.decoding = "sync";
-    img.src = snapshot.imageSrc;
-    ghost.appendChild(img);
-  }
-
-  document.body.appendChild(ghost);
-
-  let cancelled = false;
-  let frameId = 0;
-  let delayTimer: number | null = null;
-  let handoffTimer: number | null = null;
-  let fallbackTimer: number | null = null;
-  let landingTile: HTMLElement | null = null;
-  let activeAnimations: Animation[] = [];
-
-  const releaseLandingTile = () => {
-    if (landingTile) {
-      delete landingTile.dataset.previewLanding;
-      landingTile = null;
-    }
+function landingPose(from: ExitRect, target: GridThumbnailTarget): Keyframe {
+  const pose = computeCoverMorphPose(from, target.rect, target.radiusPx);
+  return {
+    transform: `translate3d(${pose.translateX}px, ${pose.translateY}px, 0) scale(${pose.scale})`,
+    clipPath: `inset(${pose.insetY}px ${pose.insetX}px round ${pose.radiusPx}px)`
   };
+}
 
-  const cleanup = () => {
-    if (cancelled) return;
-    cancelled = true;
-    if (frameId) {
-      window.cancelAnimationFrame(frameId);
-      frameId = 0;
+export function startPreviewExitShrinkAnimation(snapshot: PreviewExitSnapshot): () => void {
+  if (typeof document === "undefined" || prefersReducedMotion() || !Element.prototype.animate) {
+    return () => undefined;
+  }
+  const layer = createExitLayer(snapshot);
+  const pages = [...snapshot.companions, snapshot].map(frame => ({
+    frame,
+    node: mountPage(layer, frame, frame === snapshot),
+    target: null as GridThumbnailTarget | null,
+    flight: null as Animation | null,
+    finished: false
+  }));
+  document.body.appendChild(layer);
+  type ExitPage = (typeof pages)[number];
+
+  const started = performance.now();
+  let raf = 0;
+  let disposed = false;
+  let remaining = pages.length;
+  let reveal: Animation | undefined;
+  const originalLayout = document.querySelector<HTMLElement>(".library-browser-layout");
+  if (originalLayout) originalLayout.dataset.previewReturning = "true";
+
+  function reserve(page: ExitPage, target: GridThumbnailTarget | null) {
+    if (page.target?.tile !== target?.tile) {
+      if (page.target) delete page.target.tile.dataset.previewLanding;
+      if (target) target.tile.dataset.previewLanding = "true";
     }
-    if (delayTimer !== null) {
-      window.clearTimeout(delayTimer);
-      delayTimer = null;
+    page.target = target;
+  }
+
+  function cleanup() {
+    if (disposed) return;
+    disposed = true;
+    window.cancelAnimationFrame(raf);
+    window.clearTimeout(timeout);
+    if (originalLayout) delete originalLayout.dataset.previewReturning;
+    reveal?.cancel();
+    for (const page of pages) {
+      reserve(page, null);
+      for (const animation of page.node.getAnimations()) animation.cancel();
     }
-    if (handoffTimer !== null) {
-      window.clearTimeout(handoffTimer);
-      handoffTimer = null;
-    }
-    if (fallbackTimer !== null) {
-      window.clearTimeout(fallbackTimer);
-      fallbackTimer = null;
-    }
-    for (const animation of activeAnimations) {
-      try {
-        animation.cancel();
-      } catch {
-        // Ignore cancellation errors on detached animations.
-      }
-    }
-    activeAnimations = [];
-    releaseLandingTile();
-    ghost.remove();
+    layer.remove();
     activeExitCleanups.delete(cleanup);
-  };
+  }
 
-  activeExitCleanups.add(cleanup);
+  function finish(page: ExitPage) {
+    page.node.remove();
+    if (--remaining === 0) cleanup();
+  }
 
-  const runAnimation = (initialTarget: GridThumbnailTarget | null) => {
-    if (cancelled) return;
-    if (typeof ghost.animate !== "function") {
-      cleanup();
+  function land(page: ExitPage) {
+    if (disposed || page.finished) return;
+    page.finished = true;
+    reserve(page, null);
+    const handoff = page.node.animate([{ opacity: 1 }, { opacity: 0 }], {
+      duration: PREVIEW_EXIT_LANDING_FADE_MS, easing: PREVIEW_DISMISS_EASING, fill: "forwards"
+    });
+    handoff.onfinish = () => finish(page);
+  }
+
+  function fly(page: ExitPage, target: GridThumbnailTarget) {
+    const { node, frame, flight } = page;
+    const previous = page.target;
+    if (previous?.tile === target.tile && previous.radiusPx === target.radiusPx &&
+        sameImageBounds(previous.rect, target.rect)) return;
+    reserve(page, target);
+    const keys = [
+      { transform: node.style.transform, clipPath: "inset(0px 0px round 0px)" },
+      landingPose(frame.fromRect, target)
+    ];
+    // Grid cells can still be settling. Update the endpoint without restarting the easing.
+    if (flight) {
+      if (flight.effect instanceof KeyframeEffect) flight.effect.setKeyframes(keys);
       return;
     }
-    if (initialTarget && initialTarget.tile.isConnected) {
-      landingTile = initialTarget.tile;
-      landingTile.dataset.previewLanding = "true";
+    page.flight = node.animate(keys, {
+      delay: PREVIEW_EXIT_SHRINK_DELAY_MS, duration: PREVIEW_EXIT_SHRINK_DURATION_MS,
+      easing: PREVIEW_EXIT_SHRINK_EASING, fill: "both"
+    });
+    page.flight.onfinish = () => land(page);
+  }
+
+  function withdraw(page: ExitPage, scale: number) {
+    const { left, top, width, height, orientation } = page.frame.fromRect;
+    const x = ((snapshot.stageRect.width - width) / 2 - left) * (1 - scale);
+    const y = ((snapshot.stageRect.height - height) / 2 - top) * (1 - scale);
+    return `translate3d(${x}px, ${y}px, 0) scale(${scale}) ${orientation ?? ""}`;
+  }
+
+  function dismiss(page: ExitPage) {
+    page.finished = true;
+    const duration = PREVIEW_EXIT_FALLBACK_DURATION_MS;
+    page.node.animate([{ transform: page.node.style.transform }, { transform: withdraw(page, 0.82) }], {
+      duration, easing: PREVIEW_DISMISS_EASING, fill: "forwards"
+    });
+    const fade = page.node.animate([{ opacity: 1 }, { opacity: 0 }], {
+      delay: PREVIEW_EXIT_FALLBACK_DELAY_MS, duration: duration - PREVIEW_EXIT_FALLBACK_DELAY_MS,
+      easing: PREVIEW_DISMISS_EASING, fill: "forwards"
+    });
+    fade.onfinish = () => finish(page);
+  }
+
+  function tick(now: number) {
+    if (disposed) return;
+    const layout = document.querySelector<HTMLElement>(".library-browser-layout");
+    const ready = layout && !layout.classList.contains("library-browser-layout--preview-covered");
+    const elapsed = Math.max(0, now - started);
+    if (!reveal && (ready || elapsed >= TARGET_LOOKUP_MS)) {
+      if (originalLayout) delete originalLayout.dataset.previewReturning;
+      reveal = layout?.animate([{ opacity: 0 }, { opacity: 1 }], {
+        duration: PREVIEW_DISMISS_DURATION_MS, easing: PREVIEW_DISMISS_EASING
+      });
     }
-    const startDelayMs = initialTarget
-      ? PREVIEW_EXIT_SHRINK_DELAY_MS
-      : PREVIEW_EXIT_FALLBACK_DELAY_MS;
-    delayTimer = window.setTimeout(() => {
-      delayTimer = null;
-      if (cancelled) return;
-      const target = resolveGridTargetThumbnail(snapshot.mediaId) ?? initialTarget;
+    for (const page of pages) {
+      if (page.finished) continue;
+      const target = ready ? resolveGridTargetThumbnail(layout, page.frame.mediaId, snapshot.stageRect) : null;
       if (target) {
-        if (landingTile && landingTile !== target.tile) {
-          releaseLandingTile();
-        }
-        if (target.tile.isConnected) {
-          landingTile = target.tile;
-          landingTile.dataset.previewLanding = "true";
-        }
-        const pose = computeCoverMorphPose(snapshot.fromRect, target.rect, target.radiusPx);
-        const transformAnimation = ghost.animate(
-          [
-            {
-              transform: "translate3d(0px, 0px, 0) scale(1)",
-              clipPath: "inset(0px 0px round 0px)",
-              boxShadow: "0 18px 48px rgba(0, 0, 0, 0.34)"
-            },
-            {
-              transform: `translate3d(${pose.translateX}px, ${pose.translateY}px, 0) scale(${pose.scale})`,
-              clipPath: `inset(${pose.insetY.toFixed(2)}px ${pose.insetX.toFixed(2)}px round ${pose.radiusPx.toFixed(1)}px)`,
-              boxShadow: "0 6px 16px rgba(0, 0, 0, 0.14)"
-            }
-          ],
-          {
-            duration: PREVIEW_EXIT_SHRINK_DURATION_MS,
-            easing: PREVIEW_EXIT_SHRINK_EASING,
-            fill: "forwards"
-          }
-        );
-        activeAnimations = [transformAnimation];
-
-        let landingDissolveStarted = false;
-        const dissolveAtRest = () => {
-          if (cancelled || landingDissolveStarted) return;
-          landingDissolveStarted = true;
-          releaseLandingTile();
-          frameId = window.requestAnimationFrame(() => {
-            frameId = 0;
-            if (cancelled) return;
-            const opacityAnimation = ghost.animate(
-              [{ opacity: 1 }, { opacity: 0 }],
-              {
-                duration: PREVIEW_EXIT_LANDING_FADE_MS,
-                easing: "ease-out",
-                fill: "forwards"
-              }
-            );
-            activeAnimations.push(opacityAnimation);
-            opacityAnimation.onfinish = cleanup;
-            opacityAnimation.oncancel = cleanup;
-          });
-        };
-
-        handoffTimer = window.setTimeout(() => {
-          handoffTimer = null;
-          dissolveAtRest();
-        }, Math.max(0, PREVIEW_EXIT_SHRINK_DURATION_MS - 14));
-        transformAnimation.onfinish = dissolveAtRest;
-        fallbackTimer = window.setTimeout(
-          cleanup,
-          PREVIEW_EXIT_SHRINK_DURATION_MS + PREVIEW_EXIT_LANDING_FADE_MS + 140
-        );
+        fly(page, target);
+      } else if (page.flight) {
+        page.flight.pause();
+        land(page);
+      } else if (elapsed >= TARGET_LOOKUP_MS) {
+        dismiss(page);
       } else {
-        releaseLandingTile();
-        const fallbackAnimation = ghost.animate(
-          [
-            {
-              transform: "translate3d(0px, 0px, 0) scale(1)",
-              opacity: 1
-            },
-            {
-              transform: "translate3d(0px, 0px, 0) scale(0.84)",
-              opacity: 0
-            }
-          ],
-          {
-            duration: PREVIEW_EXIT_FALLBACK_DURATION_MS,
-            easing: PREVIEW_EXIT_SHRINK_EASING,
-            fill: "forwards"
-          }
-        );
-        activeAnimations = [fallbackAnimation];
-        fallbackAnimation.onfinish = cleanup;
-        fallbackAnimation.oncancel = cleanup;
-        fallbackTimer = window.setTimeout(cleanup, PREVIEW_EXIT_FALLBACK_DURATION_MS + 100);
+        // Keep the spread together while a virtual row is mounting.
+        page.node.style.transform = withdraw(page, 1 - 0.065 * (1 - Math.exp(-elapsed / 130)));
       }
-    }, startDelayMs);
-  };
-
-  let attempts = 0;
-  let lastTarget: GridThumbnailTarget | null = null;
-  const pollTarget = () => {
-    if (cancelled) return;
-    const target = resolveGridTargetThumbnail(snapshot.mediaId);
-    if (target) {
-      if (target.tile.isConnected && landingTile !== target.tile) {
-        releaseLandingTile();
-        landingTile = target.tile;
-        landingTile.dataset.previewLanding = "true";
-      }
-      if (
-        lastTarget &&
-        lastTarget.tile === target.tile &&
-        rectsWithinEpsilon(lastTarget.rect, target.rect, TARGET_RECT_STABLE_EPSILON_PX)
-      ) {
-        runAnimation(target);
-        return;
-      }
-      lastTarget = target;
     }
-    attempts += 1;
-    if (attempts >= TARGET_LOOKUP_MAX_FRAMES) {
-      runAnimation(lastTarget);
-      return;
-    }
-    frameId = window.requestAnimationFrame(pollTarget);
-  };
+    if (pages.some(page => !page.finished)) raf = window.requestAnimationFrame(tick);
+  }
 
-  frameId = window.requestAnimationFrame(pollTarget);
+  const timeout = window.setTimeout(cleanup, TARGET_LOOKUP_MS + PREVIEW_EXIT_SHRINK_DURATION_MS +
+    PREVIEW_EXIT_LANDING_FADE_MS + 250);
+  activeExitCleanups.add(cleanup);
+  raf = window.requestAnimationFrame(tick);
   return cleanup;
 }
 
-export function capturePreviewDismissSnapshot(
-  mediaId: number,
-  transform?: PreviewImageTransform
-): PreviewExitSnapshot | null {
-  return capturePreviewExitSnapshot(mediaId, transform);
-}
+export const capturePreviewDismissSnapshot = capturePreviewExitSnapshot;
 
-export function startPreviewDismissAnimation(
-  snapshot: PreviewExitSnapshot
-): () => void {
-  if (
-    typeof document === "undefined" ||
-    typeof window === "undefined" ||
-    (typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches)
-  ) {
+export function startPreviewDismissAnimation(snapshot: PreviewExitSnapshot): () => void {
+  if (typeof document === "undefined" || prefersReducedMotion() || !Element.prototype.animate) {
     return () => undefined;
   }
-
-  const ghost = document.createElement("div");
-  ghost.className = "preview-exit-ghost";
-  ghost.setAttribute("aria-hidden", "true");
-  ghost.dataset.previewExitMediaId = String(snapshot.mediaId);
-  ghost.dataset.previewDismiss = "true";
-  ghost.style.left = `${snapshot.fromRect.left}px`;
-  ghost.style.top = `${snapshot.fromRect.top}px`;
-  ghost.style.width = `${snapshot.fromRect.width}px`;
-  ghost.style.height = `${snapshot.fromRect.height}px`;
-
-  if (snapshot.canvas) {
-    snapshot.canvas.className = "preview-exit-ghost-media";
-    ghost.appendChild(snapshot.canvas);
-  } else if (snapshot.imageSrc) {
-    const img = document.createElement("img");
-    img.className = "preview-exit-ghost-media";
-    img.alt = "";
-    img.decoding = "sync";
-    img.src = snapshot.imageSrc;
-    ghost.appendChild(img);
+  const layer = createExitLayer(snapshot);
+  for (const frame of [...snapshot.companions, snapshot]) {
+    mountPage(layer, frame, frame === snapshot).dataset.previewDismiss = "true";
   }
-
-  document.body.appendChild(ghost);
-
-  let cancelled = false;
-  let fallbackTimer: number | null = null;
-  let animation: Animation | null = null;
+  const { left, top, width, height } = snapshot.fromRect;
+  layer.style.transformOrigin = `${left + width / 2}px ${top + height / 2}px`;
+  document.body.appendChild(layer);
+  const animation = layer.animate([
+    { transform: "translate3d(0px, 0px, 0) scale(1)", opacity: 1 },
+    { transform: "translate3d(0px, 14px, 0) scale(0.94)", opacity: 0 }
+  ], { duration: PREVIEW_DISMISS_DURATION_MS, easing: PREVIEW_DISMISS_EASING, fill: "forwards" });
 
   const cleanup = () => {
-    if (cancelled) return;
-    cancelled = true;
-    if (fallbackTimer !== null) {
-      window.clearTimeout(fallbackTimer);
-      fallbackTimer = null;
-    }
-    if (animation) {
-      try {
-        animation.cancel();
-      } catch {
-        // Ignore cancellation errors on detached animations.
-      }
-      animation = null;
-    }
-    ghost.remove();
+    window.clearTimeout(timeout);
+    animation.cancel();
+    layer.remove();
     activeExitCleanups.delete(cleanup);
   };
-
+  const timeout = window.setTimeout(cleanup, PREVIEW_DISMISS_DURATION_MS + 120);
   activeExitCleanups.add(cleanup);
-
-  if (typeof ghost.animate !== "function") {
-    cleanup();
-    return cleanup;
-  }
-
-  animation = ghost.animate(
-    [
-      {
-        transform: "translate3d(0px, 0px, 0) scale(1)",
-        opacity: 1
-      },
-      {
-        transform: "translate3d(0px, 14px, 0) scale(0.94)",
-        opacity: 0
-      }
-    ],
-    {
-      duration: PREVIEW_DISMISS_DURATION_MS,
-      easing: PREVIEW_DISMISS_EASING,
-      fill: "forwards"
-    }
-  );
   animation.onfinish = cleanup;
-  animation.oncancel = cleanup;
-  fallbackTimer = window.setTimeout(cleanup, PREVIEW_DISMISS_DURATION_MS + 120);
   return cleanup;
 }
