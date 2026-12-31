@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type RefObject } from "react";
+import { useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { createCoreClient as createTransportClient, type HostPluginProjection, type HostPluginViewDocument } from "@mangoo/core-client";
 import { createCoreClient, getCoreClientConfig } from "../../core/client";
@@ -21,10 +21,31 @@ function currentPluginTheme(): PluginUiTheme {
 
 export interface PluginViewSelection extends PluginUiContext { plugin: HostPluginProjection; viewId: string; expectedContextRevision?: number; }
 
-export function PluginView({ open = true, selection, onClose, onStateChanged, restoreFocusRef }: { open?: boolean; selection: PluginViewSelection; onClose: () => void; onStateChanged: () => void; restoreFocusRef?: RefObject<HTMLElement | null> }) {
+interface PluginViewProps {
+  open?: boolean;
+  selection: PluginViewSelection;
+  onClose: () => void;
+  onStateChanged: () => void;
+  restoreFocusRef?: RefObject<HTMLElement | null>;
+}
+
+export function PluginView({ open = true, selection, onClose, onStateChanged, restoreFocusRef }: PluginViewProps) {
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const dialogId = `plugin-view-${useId()}`;
+  const title = selection.plugin.contributions?.ui?.views.find((view) => view.id === selection.viewId)?.title ?? selection.plugin.name;
+
+  return <ModalSurface ariaLabelledBy={`${dialogId}-title`} className="plugin-view-modal" id={dialogId} initialFocusRef={closeRef} onDismiss={onClose} open={open} restoreFocusRef={restoreFocusRef} role="dialog" rootId="plugin-view">
+    <OverlayDialogHeader title={title} titleId={`${dialogId}-title`} />
+    <OverlayDialogBody className="plugin-view-body">
+      <PluginViewContent open={open} selection={selection} onClose={onClose} onStateChanged={onStateChanged} title={title} />
+    </OverlayDialogBody>
+    <OverlayDialogActions><LiquidGlassButton disabled={!open} onClick={onClose} ref={closeRef} type="button">关闭</LiquidGlassButton></OverlayDialogActions>
+  </ModalSurface>;
+}
+
+function PluginViewContent({ open, selection, onClose, onStateChanged, title }: PluginViewProps & { title: string }) {
   const queryClient = useQueryClient();
   const iframe = useRef<HTMLIFrameElement>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const onStateChangedRef = useRef(onStateChanged);
@@ -33,13 +54,12 @@ export function PluginView({ open = true, selection, onClose, onStateChanged, re
   const [error, setError] = useState<string | null>(null);
   const bridgeRef = useRef<ReturnType<typeof createPluginUiBridge> | null>(null);
   const loadCount = useRef(0);
-  const exitId = useId();
-  const dialogId = open ? "plugin-view" : `plugin-view-exit-${exitId}`;
-  const title = selection.plugin.contributions?.ui?.views.find((view) => view.id === selection.viewId)?.title ?? selection.plugin.name;
-
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!open) {
+      if (iframe.current) iframe.current.inert = true;
+      return;
+    }
     setDocument(null); setError(null); loadCount.current = 0;
-    if (!open) return;
     const controller = new AbortController();
     const client = createTransportClient({ ...getCoreClientConfig(), signal: controller.signal });
     let sessionClient: ReturnType<typeof createTransportClient> | null = null;
@@ -54,7 +74,7 @@ export function PluginView({ open = true, selection, onClose, onStateChanged, re
             const current = await client.getPlugin(selection.plugin.pluginId);
             if (!disposed && (current.lifecycleEpoch !== selection.plugin.lifecycleEpoch || current.accountUuid !== selection.plugin.accountUuid)) { bridge?.revoke(); onStateChangedRef.current(); }
             await invalidatePluginQueries(queryClient); broadcastPluginChange();
-          }, close: () => onCloseRef.current() });
+          }, close: () => { if (!disposed) onCloseRef.current(); } });
         bridgeRef.current = bridge;
       }
       void bridge.receive(event).catch((cause: unknown) => { if (!disposed) setError(cause instanceof Error ? cause.message : String(cause)); });
@@ -88,11 +108,9 @@ export function PluginView({ open = true, selection, onClose, onStateChanged, re
     };
   }, [open, selection.plugin.pluginId, selection.plugin.selectedVersion, selection.plugin.lifecycleEpoch, selection.plugin.contributions?.ui?.sha256, selection.viewId, selection.libraryUuid, selection.rootId, selection.rootUuid, selection.expectedContextRevision, queryClient]);
 
-  return <ModalSurface ariaLabelledBy={`${dialogId}-title`} className="plugin-view-modal" id={dialogId} initialFocusRef={closeRef} onDismiss={onClose} open={open} restoreFocusRef={restoreFocusRef} role="dialog" rootId="plugin-view">
-    <OverlayDialogHeader title={title} titleId={`${dialogId}-title`} />
-    <OverlayDialogBody className="plugin-view-body">
-      {!open ? null : error ? <OverlayInlineStatus tone="error">{error}</OverlayInlineStatus> : document ? <iframe className="plugin-view-frame" ref={iframe} title={title} tabIndex={0} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={pluginUiDocument(document.document)} onLoad={() => { if (++loadCount.current > 1) { bridgeRef.current?.revoke(); onCloseRef.current(); } }} /> : <p role="status">正在加载插件视图…</p>}
-    </OverlayDialogBody>
-    <OverlayDialogActions><LiquidGlassButton onClick={onClose} ref={closeRef} type="button">关闭</LiquidGlassButton></OverlayDialogActions>
-  </ModalSurface>;
+  if (error) return <OverlayInlineStatus tone="error">{error}</OverlayInlineStatus>;
+  if (!document) return <p role="status">正在加载插件视图…</p>;
+  return <iframe className="plugin-view-frame" ref={iframe} title={title} tabIndex={open ? 0 : -1} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={pluginUiDocument(document.document)} onLoad={() => {
+    if (open && ++loadCount.current > 1) { bridgeRef.current?.revoke(); onCloseRef.current(); }
+  }} />;
 }

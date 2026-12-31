@@ -7,7 +7,7 @@ import { createServer, type ViteDevServer } from "./viteTestServer.mts";
 const webRoot = fileURLToPath(new URL("../../", import.meta.url));
 const runner = fileURLToPath(new URL("../fixtures/runOverlayLifecycle.mjs", import.meta.url));
 let server: ViteDevServer;
-let result: { ok: boolean; error?: string; absent: unknown; evidence: unknown; sandbox: string; modalShared: boolean; flow: string[]; keyboard: unknown; revoked: boolean; epochPinned: boolean; parentCsp: string; updatedNotice: boolean; changedDocumentRejected: boolean; pluginOwnedSetup: unknown; notifications: Record<string, unknown>; desktopNotifications: Record<string, unknown> };
+let result: { ok: boolean; error?: string; absent: unknown; evidence: unknown; sandbox: string; modalShared: boolean; flow: string[]; keyboard: unknown; exit: unknown; freshSession: boolean; revoked: boolean; epochPinned: boolean; parentCsp: string; updatedNotice: boolean; changedDocumentRejected: boolean; pluginOwnedSetup: unknown; notifications: Record<string, unknown>; desktopNotifications: Record<string, unknown> };
 before(async () => {
   const parent = await readFile(new URL("../../index.html", import.meta.url), "utf8");
   const parentCsp = parent.match(/<meta\s+http-equiv="Content-Security-Policy"[\s\S]*?\/>/)?.[0];
@@ -27,6 +27,10 @@ describe("mounted Host plugin extension", () => {
   it("runs a contributed document with an opaque origin, blocked networking and no Host credentials", () => { assert.deepEqual(result.evidence, { isolated: true, networkBlocked: true, denied: true, noPreload: true, noToken: true, theme: "dark" }); assert.equal(result.sandbox, "allow-scripts"); });
   it("uses the shared modal, routes preflight before commit and revokes a disabled plugin", () => { assert.equal(result.modalShared, true); assert.deepEqual(result.flow, ["preflight", "commit"]); assert.equal(result.revoked, true); });
   it("allows native keyboard entry, nested iframe dialog Escape, and return to Host controls", () => assert.deepEqual(result.keyboard, { enteredFrame: true, innerEscapeKeptHost: true, returnedToHost: true }));
+  it("keeps the closing view painted while revoking its session and returning focus", () => {
+    assert.deepEqual(result.exit, { retained: true, focusRestored: true, revoked: true });
+  });
+  it("starts a fresh interactive session when reopened during exit", () => assert.equal(result.freshSession, true));
   it("runs under the actual parent CSP and pins the verified document lifecycle epoch on Core calls", () => { assert.match(result.parentCsp, /default-src 'self'/); assert.equal(result.epochPinned, true); });
   it("ends a successfully changed session with Host feedback and rejects a mismatched document epoch", () => { assert.equal(result.updatedNotice, true); assert.equal(result.changedDocumentRejected, true); });
   it("keeps enablement and grants in Host without rendering duplicate setup for a UI plugin", () => assert.deepEqual(result.pluginOwnedSetup, { noConfigurationReads: true, explicitEnable: true, explicitGrants: true, noHostSetup: true }));

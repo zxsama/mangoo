@@ -82,17 +82,33 @@ async function key(keyCode: string) {
   inputWindow.__overlayLifecycleInputRequest = { id, type: "cdp-key", keyCode };
   await waitFor(() => inputWindow.__overlayLifecycleInputResponseId === id);
 }
+function activePluginView() {
+  const dialogs = [...document.querySelectorAll<HTMLElement>('.plugin-view-modal')];
+  for (const dialog of dialogs) {
+    const title = document.getElementById(dialog.getAttribute('aria-labelledby') ?? '');
+    if (!dialog.id || document.getElementById(dialog.id) !== dialog || !title || !dialog.contains(title)) {
+      throw new Error('Plugin dialog and title must have unique, linked IDs');
+    }
+  }
+  const active = dialogs.filter((dialog) => !dialog.closest('[aria-hidden="true"]'));
+  if (active.length !== 1) throw new Error(`Expected one active plugin dialog, got ${active.length}`);
+  return active[0];
+}
+function closePluginView() {
+  activePluginView().querySelector<HTMLButtonElement>('.overlay-dialog-actions button')!.click();
+}
 try {
   await act(async () => root.render(<QueryClientProvider client={queryClient}><LiquidGlassLayer><OverlayProvider><PluginContributionsSlot slot="library-settings" libraryUuid="library-a" /></OverlayProvider></LiquidGlassLayer></QueryClientProvider>));
   await waitFor(() => requests.length > 0); await delay();
   const absent = { noFrame: document.querySelector('iframe') === null, noActions: document.querySelector('button') === null, noSyncRequests: requests.every((p) => !p.includes('/sync')) };
   installed = true; await act(async () => queryClient.invalidateQueries({ queryKey: ['plugins'] }));
   await waitFor(() => Boolean(document.querySelector('button')));
-  await act(async () => document.querySelector<HTMLButtonElement>('button')!.click());
+  const launch = document.querySelector<HTMLButtonElement>('button')!;
+  await act(async () => launch.click());
   await waitFor(() => evidence !== null);
   const frame = document.querySelector('iframe')!;
   const sandbox = frame.getAttribute('sandbox');
-  const modal = document.querySelector('#plugin-view')!;
+  const modal = activePluginView();
   const modalShared = modal.classList.contains('overlay-modal-surface');
   const close = modal.querySelector<HTMLButtonElement>('.overlay-dialog-actions button')!;
   close.focus();
@@ -106,27 +122,49 @@ try {
   await waitFor(() => frameFocus === 'dismiss');
   await key('Escape');
   await waitFor(() => frameFocus === 'launch');
-  const innerEscapeKeptHost = document.querySelector('#plugin-view') === modal;
+  const innerEscapeKeptHost = activePluginView() === modal;
   await key('Tab');
   await waitFor(() => document.activeElement === close);
   const keyboard = { enteredFrame, innerEscapeKeptHost, returnedToHost: document.activeElement === close };
   const initialFlow = [...flow];
   frame.contentWindow!.postMessage({ type: 'fixture-configure' }, '*');
-  await waitFor(() => Boolean(document.querySelector('#plugin-view-updated')));
+  await waitFor(() => Boolean(document.querySelector('#plugin-view-updated')) && !frame.isConnected);
   const updatedNotice = document.querySelector('iframe') === null && document.body.textContent!.includes('插件状态已更新，请重新打开视图继续');
   await act(async () => document.querySelector<HTMLButtonElement>('#plugin-view-updated button')!.click());
   mismatchDocument = true;
-  await act(async () => document.querySelector<HTMLButtonElement>('button')!.click());
+  await act(async () => launch.click());
   await waitFor(() => document.body.textContent!.includes('Plugin view changed while loading'));
   const changedDocumentRejected = document.querySelector('iframe') === null;
-  await act(async () => document.querySelector<HTMLButtonElement>('#plugin-view .overlay-dialog-actions button')!.click());
+  await act(async () => closePluginView());
   mismatchDocument = false;
   evidence = null;
-  await act(async () => document.querySelector<HTMLButtonElement>('button')!.click());
+  await act(async () => launch.click());
   await waitFor(() => evidence !== null);
+  const exiting = activePluginView();
+  const retiringFrame = exiting.querySelector('iframe')!;
+  const beforeExit = requests.length;
+  await act(async () => closePluginView());
+  const focusRestored = document.activeElement === launch;
+  const retained = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ? !retiringFrame.isConnected
+    : exiting.dataset.overlayState === 'closing' && retiringFrame.isConnected && retiringFrame.inert;
+  retiringFrame.contentWindow?.postMessage({ type: 'fixture-configure' }, '*');
+  await waitFor(() => !exiting.isConnected);
+  const exit = { retained, focusRestored, revoked: !requests.slice(beforeExit).some((path) => path.endsWith('/configuration')) };
+  evidence = null;
+  await act(async () => launch.click());
+  await waitFor(() => evidence !== null);
+  const previous = activePluginView().querySelector('iframe')!;
+  await act(async () => closePluginView());
+  evidence = null;
+  await act(async () => launch.click());
+  await waitFor(() => evidence !== null);
+  const reopened = activePluginView();
+  const freshSession = !previous.isConnected && !reopened.querySelector('iframe')!.inert && reopened.contains(document.activeElement);
   plugin.enabledIntent = false;
   await act(async () => queryClient.invalidateQueries({ queryKey: ['plugins'] }));
   await waitFor(() => document.querySelector('iframe') === null);
+  const revoked = !reopened.isConnected;
   const configurationReads = requests.filter((path) => path.endsWith('/configuration')).length;
   const setupPlugin: HostPluginProjection = { ...plugin, permissionRequired: true, contributions: { ...plugin.contributions!, configuration: [{ id: 'app', label: 'Application', description: 'Example', format: 'text', required: true, environment: 'EXAMPLE_APP', defaultValue: null, choices: [], hidden: false, debugOnly: false }] } };
   await act(async () => root.render(<QueryClientProvider client={queryClient}><LiquidGlassLayer><OverlayProvider><PluginDetail plugin={setupPlugin} busy={false} onApprovePermissions={() => {}} onToggleEnabled={() => {}} onRetry={() => {}} onRemove={() => {}} onRefresh={() => {}} /></OverlayProvider></LiquidGlassLayer></QueryClientProvider>));
@@ -176,7 +214,7 @@ try {
   await waitFor(() => notificationEvidence !== null);
   const contributedStatus = notificationEvidence;
   const contributedFrame = document.querySelector('iframe')!;
-  const notificationIsolation = contributedFrame.getAttribute('sandbox') === 'allow-scripts' && document.querySelector('#plugin-view')!.classList.contains('overlay-modal-surface');
+  const notificationIsolation = contributedFrame.getAttribute('sandbox') === 'allow-scripts' && activePluginView().classList.contains('overlay-modal-surface');
   plugin.enabledIntent = false;
   plugin.lifecycleEpoch++;
   await act(async () => queryClient.invalidateQueries({ queryKey: ['plugins'] }));
@@ -244,23 +282,26 @@ try {
   await act(async () => root.render(<QueryClientProvider client={queryClient}><OverlayProvider><PluginsWindow /></OverlayProvider></QueryClientProvider>));
   await waitFor(() => notificationEvidence !== null);
   const intentOpened = notificationEvidence;
-  await act(async () => document.querySelector<HTMLButtonElement>('#plugin-view .overlay-dialog-actions button')!.click());
+  await act(async () => closePluginView());
   const ordinaryViewButton = () => [...document.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent === 'Example view');
   await waitFor(() => Boolean(ordinaryViewButton()));
   evidence = null;
   await act(async () => ordinaryViewButton()!.click());
   await waitFor(() => evidence !== null);
-  const previousFrame = document.querySelector('iframe')!;
+  const previousFrame = activePluginView().querySelector('iframe')!;
   notificationEvidence = null;
   await act(async () => deliverIntent?.(intent));
   await waitFor(() => notificationEvidence !== null);
-  const hotIntentReplacesView = !previousFrame.isConnected && document.querySelectorAll('iframe').length === 1 && document.querySelectorAll('#plugin-view').length === 1;
-  await act(async () => document.querySelector<HTMLButtonElement>('#plugin-view .overlay-dialog-actions button')!.click());
+  const replacement = activePluginView();
+  await waitFor(() => !previousFrame.isConnected);
+  const hotIntentReplacesView = replacement === activePluginView() && replacement.contains(document.activeElement) &&
+    replacement.contains(document.querySelector('iframe')) && document.querySelectorAll('iframe').length === 1;
+  await act(async () => closePluginView());
   await act(async () => deliverIntent?.({ ...intent, contextRevision: 99 }));
-  await waitFor(() => document.body.textContent!.includes('插件入口已变化'));
-  const staleIntentRejected = document.querySelector('iframe') === null;
+  await waitFor(() => document.body.textContent!.includes('插件入口已变化') && !replacement.isConnected);
+  const staleIntentRejected = document.querySelector('.plugin-view-modal, iframe') === null;
   const desktopNotifications = { ...restricted, intentOpened, hotIntentReplacesView, staleIntentRejected };
-  (window as unknown as { __overlayLifecycleResult: unknown }).__overlayLifecycleResult = { ok: true, absent, evidence, sandbox, modalShared, flow: initialFlow, keyboard, epochPinned, updatedNotice, changedDocumentRejected, pluginOwnedSetup, notifications, desktopNotifications, parentCsp: document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute('content'), revoked: true };
+  (window as unknown as { __overlayLifecycleResult: unknown }).__overlayLifecycleResult = { ok: true, absent, evidence, sandbox, modalShared, flow: initialFlow, keyboard, exit, freshSession, epochPinned, updatedNotice, changedDocumentRejected, pluginOwnedSetup, notifications, desktopNotifications, parentCsp: document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute('content'), revoked };
 } catch (cause) {
   (window as unknown as { __overlayLifecycleResult: unknown }).__overlayLifecycleResult = { ok: false, error: cause instanceof Error ? cause.stack : String(cause) };
 }
