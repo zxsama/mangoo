@@ -159,7 +159,9 @@ await buildElectron({
       requestedExecutionLevel: "asInvoker",
       signAndEditExecutable: true
     },
-    npmRebuild: false
+    // esbuild already bundles all non-Electron runtime dependencies into stageDir/dist.
+    // Returning false from beforeBuild skips both native rebuilds and redundant node_modules collection.
+    beforeBuild: () => false
   }
 });
 
