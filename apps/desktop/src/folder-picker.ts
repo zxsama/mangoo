@@ -20,7 +20,8 @@ const MODES = new Set<DesktopFolderPickerRequest["mode"]>([
   "enroll-existing",
   "materialize-remote",
   "relocate",
-  "rebind-existing"
+  "rebind-existing",
+  "exclude-directory"
 ]);
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

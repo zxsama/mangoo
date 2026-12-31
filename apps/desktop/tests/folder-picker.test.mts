@@ -44,6 +44,28 @@ describe("managed root folder picker request", () => {
     });
   });
 
+  it("accepts exclude-directory mode and forwards suggested path and title", () => {
+    const request = parseFolderPickerRequest({
+      libraryUuid: "018f26a2-c25e-7e51-9a82-42866f27d504",
+      rootUuid: null,
+      mode: "exclude-directory",
+      suggestedPath: "D:\\Media\\MoonArt",
+      dialogTitle: "选择要排除的目录"
+    });
+    assert.deepEqual(request, {
+      libraryUuid: "018f26a2-c25e-7e51-9a82-42866f27d504",
+      rootUuid: null,
+      mode: "exclude-directory",
+      suggestedPath: "D:\\Media\\MoonArt",
+      dialogTitle: "选择要排除的目录"
+    });
+    assert.deepEqual(folderPickerDialogOptions(request), {
+      properties: ["openDirectory"],
+      defaultPath: "D:\\Media\\MoonArt",
+      title: "选择要排除的目录"
+    });
+  });
+
   it("uses the invoking window as owner and returns null on cancellation", async () => {
     const owner = { id: 7 };
     const calls: unknown[][] = [];

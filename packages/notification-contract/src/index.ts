@@ -239,10 +239,12 @@ export interface DesktopWebPreview {
   subscribe: (listener: (state: WebPreviewState) => void) => () => void;
 }
 
+export type DesktopFolderPickerMode = RootPathPreflightMode | "exclude-directory";
+
 export interface DesktopFolderPickerRequest {
   readonly libraryUuid: string;
   readonly rootUuid: string | null;
-  readonly mode: RootPathPreflightMode;
+  readonly mode: DesktopFolderPickerMode;
   readonly suggestedPath: string | null;
   readonly dialogTitle: string;
 }
