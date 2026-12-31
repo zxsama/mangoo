@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { promisify } from "node:util";
@@ -67,8 +68,13 @@ test("two notebook writers recover large IndexedDB and legacy drafts after a rea
   assert.ok(addr && typeof addr === "object");
   const electron = (await import("electron")).default as unknown as string;
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
+  const profileRoot = fileURLToPath(new URL("../../../../.tmp/notebook-drafts/", import.meta.url));
+  mkdirSync(profileRoot, { recursive: true });
+  const profile = mkdtempSync(`${profileRoot}/electron-profile-`);
+  t.after(() => rmSync(profile, { recursive: true, force: true, maxRetries: 5 }));
   const { stdout } = await promisify(execFile)(electron, [
     fileURLToPath(new URL("../fixtures/runOverlayLifecycle.mjs", import.meta.url)), "http://127.0.0.1:" + addr.port + "/",
+    `--user-data-dir=${profile}`,
   ], { env, windowsHide: true, timeout: 60000 });
   const result = JSON.parse(stdout.slice(stdout.lastIndexOf("OVERLAY_LIFECYCLE_RESULT:") + "OVERLAY_LIFECYCLE_RESULT:".length));
   assert.equal(result.ok, true, result.error);
@@ -82,6 +88,7 @@ async function draftScenario() {
   const check = (value: unknown, why: string) => { if (!value) throw Error(why); };
   const scope = { libraryId: "library", contextRevision: 4 };
   const large = "甲a".repeat(3 * 1024 * 1024);
+  let pendingSave: Promise<void> | undefined;
   let remote = JSON.parse(sessionStorage.getItem("remote") || "null") || {
     id: "note", title: "Notebook", markdown: "original", format: "markdown", styles: {},
     revision: 1, createdAt: 1, updatedAt: 1, attachments: [],
@@ -89,6 +96,7 @@ async function draftScenario() {
   host.notebookTestCore = {
     getNote: async () => remote,
     updateNote: async (_id: string, input: { expectedRevision: number }, options: typeof scope) => {
+      if (pendingSave) await pendingSave;
       check(options.libraryId === scope.libraryId && options.contextRevision === scope.contextRevision, "Lost active context");
       if (input.expectedRevision !== remote.revision) throw Error("Unexpected revision");
       remote = { ...remote, ...input, revision: remote.revision + 1 };
@@ -105,17 +113,26 @@ async function draftScenario() {
     frame.src = "/writer"; document.body.append(frame); await loaded;
     const secondApi = await (frame.contentWindow as any).eval('import("/session.js")');
     const first = await open(api), second = await open(secondApi);
-    first.edit({ markdown: large }); await first.waitForDraft();
-    check(first.draftOnDisk && !first.draftError, "Large draft failed to persist");
+    first.edit({ markdown: large });
     first.dispose();
+    await first.waitForDraft();
+    check(first.draftOnDisk && !first.draftError, "Large draft failed to persist");
     let observed = false;
     for (let n = 0; n < 100 && !observed; n++) {
       observed = second.otherDrafts.some((draft: any) => draft.preview.startsWith("甲a"));
       if (!observed) await new Promise(resolve => setTimeout(resolve, 10));
     }
     check(observed, "Second writer missed first writer's IndexedDB notification");
+    // Keep autosave from clearing B's draft while IndexedDB is still busy.
+    let acknowledge!: () => void;
+    pendingSave = new Promise<void>(resolve => { acknowledge = resolve; });
     second.edit({ markdown: "window B" }); await second.waitForDraft();
-    check((await api.readDrafts(scope.libraryId, "note")).length === 2, "One writer overwrote another draft");
+    const drafts = await api.readDrafts(scope.libraryId, "note");
+    check(drafts.length === 2 && drafts[0].writer !== drafts[1].writer &&
+      drafts.some((draft: any) => draft.preview === "window B") &&
+      drafts.some((draft: any) => draft.preview.startsWith("甲a")), "One writer overwrote another draft");
+    acknowledge();
+    pendingSave = undefined;
     await second.flush(); second.dispose();
     check(remote.markdown === "window B", "Second window did not save");
     sessionStorage.setItem("remote", JSON.stringify(remote));
