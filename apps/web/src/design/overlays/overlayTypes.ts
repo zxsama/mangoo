@@ -76,6 +76,8 @@ export interface OverlayLayerRegistration {
   dismissOnFocusOutside: boolean;
   /** Close this popover together with its nested controls when focus or a press leaves both. */
   dismissOnFamilyExit?: boolean;
+  /** Close this layer and all nested descendants together on Escape when every descendant allows Escape. */
+  dismissFamilyOnEscape?: boolean;
   dismissOnOutsidePointer: boolean;
   dismissOnWindowBlur: boolean;
   /** Consulted before removal, including the synchronous start of an async save. */

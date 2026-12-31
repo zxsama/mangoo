@@ -5,7 +5,8 @@ import {
   formatTooltipKeyToken,
   parseShortcutChips,
   resolveTooltipContent,
-  resolveTooltipPosition
+  resolveTooltipPosition,
+  shouldSuppressRedundantTooltip
 } from "../../src/design/overlays/tooltipModel.ts";
 
 describe("tooltipModel", () => {
@@ -129,5 +130,72 @@ describe("tooltipModel", () => {
       "top"
     );
     assert.equal(fromRightEdge.left, 1110);
+  });
+
+  test("suppresses redundant plain title tooltips when visible text is already fully shown", () => {
+    assert.equal(
+      shouldSuppressRedundantTooltip({
+        content: { text: "素材目录", shortcuts: [] },
+        hasExplicitTooltip: false,
+        visibleText: "  素材目录 ",
+        isOverflowing: false,
+        overflowOnly: false
+      }),
+      true
+    );
+
+    // Keeps tooltip when text is actually truncated/overflowing.
+    assert.equal(
+      shouldSuppressRedundantTooltip({
+        content: { text: "很长的文件夹名称", shortcuts: [] },
+        hasExplicitTooltip: false,
+        visibleText: "很长的文件夹名称",
+        isOverflowing: true,
+        overflowOnly: false
+      }),
+      false
+    );
+
+    // Never suppresses icon-only buttons, shortcuts, or explicit data-tooltip hints.
+    assert.equal(
+      shouldSuppressRedundantTooltip({
+        content: { text: "筛选文件", shortcuts: [] },
+        hasExplicitTooltip: false,
+        visibleText: "",
+        isOverflowing: false,
+        overflowOnly: false
+      }),
+      false
+    );
+    assert.equal(
+      shouldSuppressRedundantTooltip({
+        content: { text: "全局搜索", shortcuts: [["Ctrl", "K"]] },
+        hasExplicitTooltip: false,
+        visibleText: "全局搜索",
+        isOverflowing: false,
+        overflowOnly: false
+      }),
+      false
+    );
+    assert.equal(
+      shouldSuppressRedundantTooltip({
+        content: { text: ".moon", shortcuts: [] },
+        hasExplicitTooltip: true,
+        visibleText: ".moon",
+        isOverflowing: false,
+        overflowOnly: true
+      }),
+      true
+    );
+    assert.equal(
+      shouldSuppressRedundantTooltip({
+        content: { text: "a/b/c/very/long/path", shortcuts: [] },
+        hasExplicitTooltip: true,
+        visibleText: "a/b/c/very/long/path",
+        isOverflowing: true,
+        overflowOnly: true
+      }),
+      false
+    );
   });
 });

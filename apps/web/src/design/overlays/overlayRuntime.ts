@@ -36,6 +36,59 @@ export function shouldDismissOverlayLayer(
   }
 }
 
+export function resolveOverlayDismissTarget(
+  layers: readonly OverlayLayerRegistration[],
+  reason: OverlayDismissReason,
+  targetBelongs: (layer: OverlayLayerRegistration) => boolean
+): OverlayLayerRegistration | null {
+  if (layers.length === 0) return null;
+  const topLayer = layers[layers.length - 1];
+
+  if (reason === "outside-pointer" || reason === "focus-outside") {
+    if (topLayer.kind === "modal") {
+      return shouldDismissOverlayLayer(topLayer, reason, targetBelongs(topLayer)) ? topLayer : null;
+    }
+    if (!shouldDismissOverlayLayer(topLayer, reason, targetBelongs(topLayer))) {
+      return null;
+    }
+    let chainStart = 0;
+    for (let index = layers.length - 1; index >= 0; index -= 1) {
+      if (layers[index].kind === "modal") {
+        chainStart = index + 1;
+        break;
+      }
+    }
+    let targetIndex = layers.length - 1;
+    while (targetIndex > chainStart) {
+      const parent = layers[targetIndex - 1];
+      if (targetBelongs(parent)) break;
+      if (!shouldDismissOverlayLayer(parent, reason, false)) break;
+      targetIndex -= 1;
+    }
+    return layers[targetIndex];
+  }
+
+  if (reason === "escape") {
+    if (!shouldDismissOverlayLayer(topLayer, "escape", false)) return null;
+    if (topLayer.kind === "modal") return topLayer;
+    let chainStart = 0;
+    for (let index = layers.length - 1; index >= 0; index -= 1) {
+      if (layers[index].kind === "modal") {
+        chainStart = index + 1;
+        break;
+      }
+    }
+    for (let index = layers.length - 1; index >= chainStart; index -= 1) {
+      const candidate = layers[index];
+      if (!shouldDismissOverlayLayer(candidate, "escape", false)) break;
+      if (candidate.dismissFamilyOnEscape) return candidate;
+    }
+    return topLayer;
+  }
+
+  return shouldDismissOverlayLayer(topLayer, reason, targetBelongs(topLayer)) ? topLayer : null;
+}
+
 export function shouldRestoreOverlayFocus(
   layer: OverlayLayerRegistration,
   reason: OverlayDismissReason

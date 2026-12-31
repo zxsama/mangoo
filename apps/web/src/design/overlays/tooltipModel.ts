@@ -280,6 +280,36 @@ export function resolveTooltipContent(input: ResolveTooltipContentInput): Toolti
   return { text, shortcuts };
 }
 
+export interface RedundantTooltipCheckInput {
+  content: TooltipContent;
+  hasExplicitTooltip: boolean;
+  visibleText: string;
+  isOverflowing: boolean;
+  overflowOnly: boolean;
+}
+
+function normalizeVisibleTooltipText(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+export function shouldSuppressRedundantTooltip(input: RedundantTooltipCheckInput): boolean {
+  if (input.overflowOnly && !input.isOverflowing) {
+    return true;
+  }
+  if (input.hasExplicitTooltip || input.content.shortcuts.length > 0) {
+    return false;
+  }
+  if (input.isOverflowing) {
+    return false;
+  }
+  const tooltipText = normalizeVisibleTooltipText(input.content.text);
+  const visibleText = normalizeVisibleTooltipText(input.visibleText);
+  if (!tooltipText || !visibleText) {
+    return false;
+  }
+  return tooltipText === visibleText;
+}
+
 function clamp(value: number, min: number, max: number): number {
   if (max <= min) return min;
   return Math.max(min, Math.min(max, value));

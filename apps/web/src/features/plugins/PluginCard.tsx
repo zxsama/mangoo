@@ -71,7 +71,6 @@ export function PluginCard({
         id={pluginTabId(plugin.pluginId)}
         tabIndex={selected ? 0 : -1}
         type="button"
-        title={plugin.name}
       >
         <span data-button-content className="plugin-card-icon" data-capability={capability} data-direct-contact-content>
           <PluginIcon aria-hidden="true" size={21} weight="regular" />

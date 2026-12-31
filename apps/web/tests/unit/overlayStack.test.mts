@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import * as overlayStack from "../../src/design/overlays/overlayStack.ts";
+import { resolveOverlayDismissTarget } from "../../src/design/overlays/overlayRuntime.ts";
 
 const {
   closeOverlayRoot,
@@ -186,5 +187,87 @@ describe("overlay stack", () => {
     state = closeOverlayRoot(state, "filter");
     assert.equal(state.activeRootId, null);
     assert.deepEqual(state.layers, []);
+  });
+});
+
+describe("resolveOverlayDismissTarget", () => {
+  it("dismisses multi-level non-modal menus together when pointer or focus leaves all levels", () => {
+    const l0 = layer("menu-root", "library", "root");
+    const l1 = layer("menu-sub-1", "library", "nested", "menu-root");
+    const l2 = layer("menu-sub-2", "library", "nested", "menu-sub-1");
+
+    assert.equal(
+      resolveOverlayDismissTarget([l0, l1], "outside-pointer", () => false),
+      l0
+    );
+    assert.equal(
+      resolveOverlayDismissTarget([l0, l1, l2], "outside-pointer", () => false),
+      l0
+    );
+    assert.equal(
+      resolveOverlayDismissTarget([l0, l1, l2], "focus-outside", () => false),
+      l0
+    );
+  });
+
+  it("keeps the parent open when pointer hits the parent layer outside its submenu", () => {
+    const l0 = layer("menu-root", "library", "root");
+    const l1 = layer("menu-sub-1", "library", "nested", "menu-root");
+    const l2 = layer("menu-sub-2", "library", "nested", "menu-sub-1");
+
+    assert.equal(
+      resolveOverlayDismissTarget([l0, l1], "outside-pointer", (item) => item === l0),
+      l1
+    );
+    assert.equal(
+      resolveOverlayDismissTarget([l0, l1, l2], "outside-pointer", (item) => item === l0),
+      l1
+    );
+  });
+
+  it("blocks outside dismissal when the topmost nested menu is busy", () => {
+    const l0 = layer("menu-root", "library", "root");
+    const busySub = {
+      ...layer("menu-sub-1", "library", "nested", "menu-root"),
+      dismissOnOutsidePointer: false,
+      dismissOnEscape: false
+    };
+
+    assert.equal(
+      resolveOverlayDismissTarget([l0, busySub], "outside-pointer", () => false),
+      null
+    );
+  });
+
+  it("preserves a parent modal when dismissing a nested control outside both", () => {
+    const modal = layer("dialog", "library", "modal");
+    const select = layer("select", "library", "nested", "dialog");
+
+    assert.equal(
+      resolveOverlayDismissTarget([modal, select], "outside-pointer", () => false),
+      select
+    );
+  });
+
+  it("dismisses a context-menu family together on Escape when opted in and unblocked", () => {
+    const ctxRoot = { ...layer("context-menu-root", "library", "root"), dismissFamilyOnEscape: true };
+    const sub = layer("root-exclusions-menu", "library", "nested", "context-menu-root");
+    const busySub = { ...sub, dismissOnEscape: false };
+
+    assert.equal(
+      resolveOverlayDismissTarget([ctxRoot, sub], "escape", () => false),
+      ctxRoot
+    );
+    assert.equal(
+      resolveOverlayDismissTarget([ctxRoot, busySub], "escape", () => false),
+      null
+    );
+
+    const dialogRoot = layer("library-root", "library", "root");
+    const actionMenu = layer("library-actions", "library", "nested", "library-root");
+    assert.equal(
+      resolveOverlayDismissTarget([dialogRoot, actionMenu], "escape", () => false),
+      actionMenu
+    );
   });
 });

@@ -15,6 +15,7 @@ import { useOptionalOverlayPassiveBlur } from "./OverlayProvider";
 import {
   resolveTooltipContent,
   resolveTooltipPosition,
+  shouldSuppressRedundantTooltip,
   type TooltipContent,
   type TooltipPlacement,
   type TooltipPreferredPlacement
@@ -65,10 +66,11 @@ interface TooltipCoords {
 }
 
 const STASHED_TITLE_ATTR = "data-mangoo-stashed-title";
-const HOVER_COLD_DELAY_MS = 340;
-const HOVER_WARM_DELAY_MS = 60;
-const HOVER_WARM_WINDOW_MS = 500;
-const FOCUS_DELAY_MS = 90;
+const HOVER_COLD_DELAY_MS = 650;
+const HOVER_WARM_DELAY_MS = 220;
+const HOVER_WARM_WINDOW_MS = 380;
+const POINTER_REST_MOVE_THRESHOLD_PX = 4;
+const FOCUS_DELAY_MS = 140;
 const ENTER_DURATION_MS = 180;
 const EXIT_DURATION_MS = 130;
 
@@ -131,10 +133,22 @@ function isElementVisible(element: HTMLElement): boolean {
   return rect.width > 0 || rect.height > 0;
 }
 
-function readElementTooltipContent(
+function isElementTextOverflowing(element: HTMLElement): boolean {
+  return (
+    element.scrollWidth > element.clientWidth + 1 ||
+    element.scrollHeight > element.clientHeight + 1
+  );
+}
+
+type ElementTooltipLookup =
+  | { kind: "show"; content: TooltipContent }
+  | { kind: "suppressed" }
+  | null;
+
+function readElementTooltipLookup(
   element: HTMLElement,
   resolveShortcut?: (actionId: string) => string | null
-): TooltipContent | null {
+): ElementTooltipLookup {
   if (
     EXCLUDED_TAG_NAMES.has(element.tagName) ||
     element.getAttribute("data-tooltip") === "off" ||
@@ -148,34 +162,67 @@ function readElementTooltipContent(
     element.getAttribute("title") ?? element.getAttribute(STASHED_TITLE_ATTR);
   if (!tooltipAttr && !titleAttr) return null;
 
-  return resolveTooltipContent({
+  const content = resolveTooltipContent({
     tooltipAttr,
     titleAttr,
     shortcutActionAttr: element.getAttribute("data-shortcut-action"),
     shortcutAttr: element.getAttribute("data-shortcut"),
     resolveShortcut
   });
+  if (!content) return null;
+
+  const overflowOnly = element.getAttribute("data-tooltip-when") === "overflow";
+  if (
+    shouldSuppressRedundantTooltip({
+      content,
+      hasExplicitTooltip: Boolean(tooltipAttr),
+      visibleText: element.textContent ?? "",
+      isOverflowing: isElementTextOverflowing(element),
+      overflowOnly
+    })
+  ) {
+    return { kind: "suppressed" };
+  }
+
+  return { kind: "show", content };
 }
+
+function readElementTooltipContent(
+  element: HTMLElement,
+  resolveShortcut?: (actionId: string) => string | null
+): TooltipContent | null {
+  const lookup = readElementTooltipLookup(element, resolveShortcut);
+  return lookup?.kind === "show" ? lookup.content : null;
+}
+
+type TooltipTargetMatch =
+  | { kind: "show"; element: HTMLElement; content: TooltipContent }
+  | { kind: "suppressed"; element: HTMLElement }
+  | null;
 
 function findTooltipTarget(
   start: EventTarget | null,
   resolveShortcut?: (actionId: string) => string | null
-): { element: HTMLElement; content: TooltipContent } | null {
+): TooltipTargetMatch {
   if (!(start instanceof Node)) return null;
   let current: Element | null =
     start instanceof Element ? start : start.parentElement;
+  let suppressedElement: HTMLElement | null = null;
 
   while (current) {
     if (current instanceof HTMLElement) {
-      const content = readElementTooltipContent(current, resolveShortcut);
-      if (content) {
-        return { element: current, content };
+      const lookup = readElementTooltipLookup(current, resolveShortcut);
+      if (lookup?.kind === "show") {
+        return { kind: "show", element: current, content: lookup.content };
+      }
+      if (lookup?.kind === "suppressed" && !suppressedElement) {
+        suppressedElement = current;
       }
     }
     current = current.parentElement;
   }
 
-  return null;
+  return suppressedElement ? { kind: "suppressed", element: suppressedElement } : null;
 }
 
 export function GlobalTooltipHost({
@@ -202,6 +249,8 @@ export function GlobalTooltipHost({
   const activeTargetRef = useRef<HTMLElement | null>(null);
   const activeModeRef = useRef<"hover" | "focus" | null>(null);
   const pendingTargetRef = useRef<HTMLElement | null>(null);
+  const pendingDelayRef = useRef<number>(HOVER_COLD_DELAY_MS);
+  const pointerAnchorRef = useRef<{ x: number; y: number } | null>(null);
   const showTimerRef = useRef<number | null>(null);
   const phaseTimerRef = useRef<number | null>(null);
   const lastVisibleAtRef = useRef(0);
@@ -418,6 +467,7 @@ export function GlobalTooltipHost({
           : warm
             ? HOVER_WARM_DELAY_MS
             : HOVER_COLD_DELAY_MS;
+      pendingDelayRef.current = delay;
 
       showTimerRef.current = window.setTimeout(() => {
         showTimerRef.current = null;
@@ -444,17 +494,56 @@ export function GlobalTooltipHost({
 
   // Global delegated pointer, focus, scroll, and keyboard listeners.
   useEffect(() => {
-    const handlePointerMove = () => {
+    const handlePointerMove = (event: PointerEvent) => {
       inputModalityRef.current = "pointer";
+      if (
+        activeModeRef.current === "focus" &&
+        activeTargetRef.current &&
+        event.target instanceof Node &&
+        !activeTargetRef.current.contains(event.target)
+      ) {
+        hideTooltip(false);
+      }
+      const pendingTarget = pendingTargetRef.current;
+      if (
+        activeModeRef.current !== "hover" ||
+        !pendingTarget ||
+        showTimerRef.current === null
+      ) {
+        pointerAnchorRef.current = { x: event.clientX, y: event.clientY };
+        return;
+      }
+      const prev = pointerAnchorRef.current;
+      if (!prev) {
+        pointerAnchorRef.current = { x: event.clientX, y: event.clientY };
+        return;
+      }
+      const distance = Math.hypot(event.clientX - prev.x, event.clientY - prev.y);
+      if (distance < POINTER_REST_MOVE_THRESHOLD_PX) {
+        return;
+      }
+      // Require the pointer to settle before revealing a hover tooltip so
+      // sweeping across buttons or panels does not pop hints mid-motion.
+      pointerAnchorRef.current = { x: event.clientX, y: event.clientY };
+      clearShowTimer();
+      showTimerRef.current = window.setTimeout(() => {
+        showTimerRef.current = null;
+        if (pendingTargetRef.current !== pendingTarget) return;
+        openTooltipForTarget(pendingTarget, "hover");
+      }, pendingDelayRef.current);
     };
 
     const handlePointerOver = (event: PointerEvent) => {
       if (event.pointerType === "touch") return;
       inputModalityRef.current = "pointer";
+      pointerAnchorRef.current = { x: event.clientX, y: event.clientY };
       const match = findTooltipTarget(event.target, resolveShortcutRef.current);
-      if (!match) {
-        if (activeModeRef.current === "hover") {
+      if (!match || match.kind === "suppressed") {
+        if (activeModeRef.current !== null) {
           hideTooltip(false);
+        }
+        if (match?.kind === "suppressed") {
+          stashTitleChain(match.element);
         }
         return;
       }
@@ -462,18 +551,29 @@ export function GlobalTooltipHost({
     };
 
     const handlePointerOut = (event: PointerEvent) => {
-      if (activeModeRef.current !== "hover") return;
+      const related = event.relatedTarget;
+      if (activeModeRef.current !== "hover") {
+        if (stashedTitlesRef.current.size > 0) {
+          const nextMatch = findTooltipTarget(related, resolveShortcutRef.current);
+          if (!nextMatch) {
+            restoreStashedTitles();
+          }
+        }
+        return;
+      }
       const currentTarget = activeTargetRef.current ?? pendingTargetRef.current;
       if (!currentTarget) return;
-      const related = event.relatedTarget;
       if (related instanceof Node && currentTarget.contains(related)) return;
       const nextMatch = findTooltipTarget(related, resolveShortcutRef.current);
-      if (nextMatch && nextMatch.element === currentTarget) return;
-      if (nextMatch) {
+      if (nextMatch?.kind === "show" && nextMatch.element === currentTarget) return;
+      if (nextMatch?.kind === "show") {
         scheduleTooltipForTarget(nextMatch.element, "hover");
         return;
       }
       hideTooltip(false);
+      if (nextMatch?.kind === "suppressed") {
+        stashTitleChain(nextMatch.element);
+      }
     };
 
     const handlePointerDown = () => {
@@ -518,7 +618,7 @@ export function GlobalTooltipHost({
         return;
       }
       const match = findTooltipTarget(target, resolveShortcutRef.current);
-      if (!match) {
+      if (!match || match.kind !== "show") {
         if (activeModeRef.current === "focus") {
           hideTooltip(true);
         }
@@ -582,8 +682,10 @@ export function GlobalTooltipHost({
     clearShowTimer,
     disconnectObserver,
     hideTooltip,
+    openTooltipForTarget,
     restoreStashedTitles,
-    scheduleTooltipForTarget
+    scheduleTooltipForTarget,
+    stashTitleChain
   ]);
 
   // Synchronously position the tooltip before paint whenever content or target changes.

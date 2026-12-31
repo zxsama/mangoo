@@ -8,7 +8,7 @@ type FormatStyle = CSSProperties & { "--file-format-color": string };
 export function FileFormatBadge({ file }: { file: FormatFile }) {
   const format = resolveFileFormat(file);
   if (!format.showBadge) return null;
-  return <span className="file-format-badge" style={{ "--file-format-color": format.color } as FormatStyle} title={format.label}>{format.label}</span>;
+  return <span className="file-format-badge" style={{ "--file-format-color": format.color } as FormatStyle}>{format.label}</span>;
 }
 
 const glyphs: Record<FileCategory, ReactNode> = {
@@ -38,7 +38,7 @@ export function FileFormatArtwork({ file }: { file: FormatFile }) {
         <rect x="18" y="30" width="52" height="38" rx="8" fill="var(--file-format-color)" />
         <g stroke="white" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">{glyphs[format.category]}</g>
       </svg>
-      <span className="file-format-artwork-label" title={format.label}>{format.label}</span>
+      <span className="file-format-artwork-label">{format.label}</span>
     </span>
   );
 }

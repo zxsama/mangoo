@@ -23,6 +23,7 @@ import {
 } from "./overlayStack";
 import {
   bindOverlayDismissalListeners,
+  resolveOverlayDismissTarget,
   resolveOverlayFocusRestoreTarget,
   shouldDismissOverlayLayer,
   shouldRestoreOverlayFocus,
@@ -301,18 +302,13 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
           return true;
         }
 
-        if (reason === "outside-pointer" || reason === "focus-outside") {
-          // An appearance editor and its portaled color/category controls act as
-          // one transient surface. A focus move straight out of a child need
-          // not produce a second event for its parent.
-          const familyIndex = current.layers.findIndex(item => item.dismissOnFamilyExit);
-          if (familyIndex >= 0 && !current.layers.slice(familyIndex).some(item => targetBelongsToLayer(item, event.target))) {
-            return dismissLayer(current.layers[familyIndex], reason);
-          }
-        }
-        const targetBelongs = targetBelongsToLayer(layer, event.target);
-        if (!shouldDismissOverlayLayer(layer, reason, targetBelongs)) return false;
-        return dismissLayer(layer, reason);
+        const target = resolveOverlayDismissTarget(
+          current.layers,
+          reason,
+          (candidate) => targetBelongsToLayer(candidate, event.target)
+        );
+        if (!target) return false;
+        return dismissLayer(target, reason);
       }
     });
     const handleNonClientPointerDown = () => {

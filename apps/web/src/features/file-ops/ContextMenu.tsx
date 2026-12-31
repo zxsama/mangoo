@@ -160,6 +160,7 @@ export function ContextMenu({
       anchor={open ? anchor : null}
       ariaLabel={ariaLabel}
       className="context-menu"
+      dismissFamilyOnEscape
       fitToViewport
       id="context-menu-root"
       onDismiss={onDismiss}

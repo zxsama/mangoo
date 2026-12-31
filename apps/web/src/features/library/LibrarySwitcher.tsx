@@ -588,7 +588,7 @@ export function LibrarySwitcher({
         </AnchoredOverlay>
         {item.active ? <AnchoredOverlay anchor={removeMenuAnchor} ariaLabel="移除文件夹" id="library-remove-folders" onDismiss={() => { cancelNestedClose(); dispatch({ kind: "remove", type: "dismiss-nested" }); }} open={removeMenuOpen} parentId={menuId} placement="right-start" preferredWidth={232} role="menu" rootId="library" surfaceRole="nested">
           <OverlayMenuList ariaLabel="移除文件夹" autoFocus={nestedAutoFocus} className="library-switcher-remove-menu">
-            {library.roots.length === 0 ? <div className="library-switcher-remove-menu-empty">没有可移除的文件夹</div> : library.roots.map((root) => <OverlayMenuItem className="library-switcher-remove-menu-item" icon={<FolderMinus size={16} />} key={root.id} onClick={() => { cancelNestedClose(); dispatch({ name: root.displayName, rootId: root.id, type: "open-remove-confirmation" }); }} title={root.displayName}>{root.displayName}</OverlayMenuItem>)}
+            {library.roots.length === 0 ? <div className="library-switcher-remove-menu-empty">没有可移除的文件夹</div> : library.roots.map((root) => <OverlayMenuItem className="library-switcher-remove-menu-item" icon={<FolderMinus size={16} />} key={root.id} onClick={() => { cancelNestedClose(); dispatch({ name: root.displayName, rootId: root.id, type: "open-remove-confirmation" }); }}>{root.displayName}</OverlayMenuItem>)}
           </OverlayMenuList>
         </AnchoredOverlay> : null}
       </li>
@@ -703,7 +703,7 @@ export function LibrarySwitcher({
       <ModalSurface ariaDescribedBy="library-forget-description" ariaLabelledBy="library-forget-title" busy={forgetPending} className="library-operation-dialog library-forget-dialog" id="library-forget-confirm" initialFocusRef={forgetCancelRef} onDismiss={() => { if (!forgetPendingRef.current) setForgetTarget(null); }} open={forgetTarget !== null} restoreFocusRef={forgetTriggerRef} role="alertdialog" rootId="library">
         <OverlayDialogHeader title="从列表移除资源库？" titleId="library-forget-title" />
         <OverlayDialogBody data-overlay-scroll-container>
-          <p className="library-operation-name" title={forgetTarget?.name}>{forgetTarget?.name}</p>
+          <p className="library-operation-name">{forgetTarget?.name}</p>
           <p id="library-forget-description">仅从列表移除，资源库中的文件和数据会保留。以后可通过“打开已有资源库”重新打开。{forgetTarget?.bindingState !== "local-only" ? "已启用的同步仍会继续。" : ""}</p>
           {forgetTarget?.active ? <p>当前资源库将关闭。</p> : null}
           {forgetError ? <OverlayInlineStatus tone="error">{forgetError}</OverlayInlineStatus> : null}

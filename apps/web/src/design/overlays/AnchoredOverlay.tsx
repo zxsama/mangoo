@@ -33,6 +33,7 @@ export interface AnchoredOverlayProps {
   autoFocus?: boolean;
   busy?: boolean;
   dismissOnFamilyExit?: boolean;
+  dismissFamilyOnEscape?: boolean;
   isDismissLocked?: () => boolean;
   trapFocus?: boolean;
   children: ReactNode;
@@ -80,6 +81,7 @@ export function AnchoredOverlay({
   autoFocus = false,
   busy = false,
   dismissOnFamilyExit,
+  dismissFamilyOnEscape,
   isDismissLocked,
   trapFocus = false,
   children,
@@ -221,6 +223,7 @@ export function AnchoredOverlay({
       dismissOnEscape: !busy,
       dismissOnFocusOutside: !busy,
       dismissOnFamilyExit,
+      dismissFamilyOnEscape,
       dismissOnOutsidePointer: !busy,
       dismissOnWindowBlur: !busy,
       isDismissLocked,
@@ -231,6 +234,7 @@ export function AnchoredOverlay({
     anchor,
     busy,
     dismissOnFamilyExit,
+    dismissFamilyOnEscape,
     isDismissLocked,
     id,
     kind,
