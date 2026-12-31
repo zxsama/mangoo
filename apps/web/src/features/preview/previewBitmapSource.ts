@@ -3,6 +3,7 @@ import type { MediaRecord } from "@mangoo/core-client";
 import { createCoreClient } from "../../core/client";
 import {
   configureOriginalPreviewBuffer,
+  isBrowserRenderableImageExtension,
   mediaCacheEpochToken,
   mediaFileContentSignature,
   registerMediaCacheResetListener,
@@ -46,6 +47,7 @@ export type PreviewBitmapRequestOptions = {
 
 const ORIGINAL_TIER = "original";
 const MAX_INTERACTIVE_PREVIEW_FETCHES = 4;
+const MAX_AHEAD_PREVIEW_FETCHES = 2;
 
 /**
  * Latest-wins concurrency gate for interactive preview requests. Callers that
@@ -124,6 +126,7 @@ export function createLatestWinsFetchGate(maxConcurrent = MAX_INTERACTIVE_PREVIE
 }
 
 const interactivePreviewFetchGate = createLatestWinsFetchGate();
+const aheadPreviewFetchGate = createLatestWinsFetchGate(MAX_AHEAD_PREVIEW_FETCHES);
 
 const MAX_INVALIDATED_KEY_HISTORY = 128;
 const invalidatedBitmapKeys = new Set<string>();
@@ -348,6 +351,43 @@ export async function decodeBlobOnMainThread(
   return bitmap;
 }
 
+export function isPreviewAbortError(cause: unknown): boolean {
+  if (typeof DOMException === "function" && cause instanceof DOMException && cause.name === "AbortError") {
+    return true;
+  }
+  return (
+    typeof cause === "object" &&
+    cause !== null &&
+    "name" in cause &&
+    (cause as { name?: unknown }).name === "AbortError"
+  );
+}
+
+export function isTransientPreviewError(cause: unknown): boolean {
+  if (isPreviewAbortError(cause)) {
+    return false;
+  }
+  if (typeof cause === "object" && cause !== null) {
+    const status = (cause as { status?: unknown }).status;
+    if (
+      typeof status === "number" &&
+      (status === 408 || status === 429 || (status >= 500 && status <= 504))
+    ) {
+      return true;
+    }
+    const code = (cause as { code?: unknown }).code;
+    if (code === "source_unavailable") {
+      return true;
+    }
+  }
+  if (cause instanceof Error) {
+    return /timed out|timeout|network|failed to fetch|load failed|preview decode worker failed|library switched/i.test(
+      cause.message
+    );
+  }
+  return false;
+}
+
 async function decodeBlob(
   blob: Blob,
   signal?: AbortSignal,
@@ -358,7 +398,22 @@ async function decodeBlob(
   }
   const worker = workerHolder.get();
   if (worker) {
-    return worker.decode(blob, signal, abandonKey);
+    try {
+      return await worker.decode(blob, signal, abandonKey);
+    } catch (cause) {
+      if (
+        !signal?.aborted &&
+        cause instanceof Error &&
+        cause.message === "preview decode worker failed"
+      ) {
+        return decodeBlobOnMainThread(
+          blob,
+          signal,
+          async (input) => (await createImageBitmap(input)) as unknown as PoolableBitmap
+        );
+      }
+      throw cause;
+    }
   }
   return decodeBlobOnMainThread(
     blob,
@@ -478,6 +533,7 @@ type InFlightPreviewRequest = {
   epoch: number;
   mediaId: number;
   contentSignature: string;
+  resourcePriority: "preview" | "ahead";
   controller: AbortController;
   promise: Promise<PooledPreviewFrame>;
   waiters: number;
@@ -539,14 +595,19 @@ export async function requestPreviewBitmap(
   }
   const epoch = mediaCacheEpochToken();
   const contentSignature = mediaFileContentSignature(media);
-  if (options.original) {
+  const effectiveOriginal =
+    Boolean(options.original) && isBrowserRenderableImageExtension(media.ext);
+  const effectiveViewportLongPx = effectiveOriginal
+    ? undefined
+    : (options.viewportLongPx ?? (options.original ? 4096 : 2048));
+  if (effectiveOriginal) {
     const originalKey = previewBitmapKey(epoch, media.id, ORIGINAL_TIER, contentSignature);
     const pooledOriginal = previewBitmapPool.get(originalKey);
     if (pooledOriginal) {
       return { bitmap: pooledOriginal, tier: ORIGINAL_TIER, key: originalKey };
     }
   } else {
-    const wantedViewport = options.viewportLongPx ?? 0;
+    const wantedViewport = effectiveViewportLongPx ?? 0;
     const warmed = warmedViewportByMediaId.get(media.id);
     if (
       warmed?.viewportLongPx === wantedViewport &&
@@ -559,24 +620,30 @@ export async function requestPreviewBitmap(
     }
   }
 
-  const dedupKey = `${epoch}:${media.id}:${contentSignature}:${options.original ? ORIGINAL_TIER : (options.viewportLongPx ?? 0)}`;
+  const requestedPriority: "preview" | "ahead" =
+    options.resourcePriority === "ahead" ? "ahead" : "preview";
+  const dedupKey = `${epoch}:${media.id}:${contentSignature}:${effectiveOriginal ? ORIGINAL_TIER : (effectiveViewportLongPx ?? 0)}`;
   const existingRequest = inFlightPreviewRequests.get(dedupKey);
-  if (existingRequest && !existingRequest.controller.signal.aborted) {
+  if (
+    existingRequest &&
+    !existingRequest.controller.signal.aborted &&
+    !(requestedPriority === "preview" && existingRequest.resourcePriority === "ahead")
+  ) {
     return attachCallerToInFlight(existingRequest, options.signal);
   }
 
   const controller = new AbortController();
   const fetchResource = () =>
     client.getPreviewResource(media.id, {
-      requestPriority: options.resourcePriority === "ahead" ? "resource" : "interactive",
-      signal: undefined,
+      requestPriority: requestedPriority === "ahead" ? "resource" : "interactive",
+      signal: controller.signal,
       version: contentSignature,
-      viewportLongPx: options.original ? undefined : options.viewportLongPx
+      viewportLongPx: effectiveOriginal ? undefined : effectiveViewportLongPx
     });
 
   const sharedPromise = (async (): Promise<PooledPreviewFrame> => {
-    const resource = options.resourcePriority === "ahead"
-      ? await fetchResource()
+    const resource = requestedPriority === "ahead"
+      ? await aheadPreviewFetchGate.run(fetchResource, controller.signal)
       : await interactivePreviewFetchGate.run(fetchResource, controller.signal);
     if (resource.blob.size === 0) {
       throw new Error("empty preview image");
@@ -585,9 +652,9 @@ export async function requestPreviewBitmap(
     const key = previewBitmapKey(epoch, media.id, resource.tier, contentSignature);
     const pooled = previewBitmapPool.get(key);
     if (pooled) {
-      if (!options.original) {
+      if (!effectiveOriginal) {
         warmedViewportByMediaId.set(media.id, {
-          viewportLongPx: options.viewportLongPx ?? 0,
+          viewportLongPx: effectiveViewportLongPx ?? 0,
           contentSignature
         });
       }
@@ -600,9 +667,9 @@ export async function requestPreviewBitmap(
       throw new DOMException("aborted", "AbortError");
     }
     const liveBitmap = previewBitmapPool.set(key, bitmap);
-    if (!options.original) {
+    if (!effectiveOriginal) {
       warmedViewportByMediaId.set(media.id, {
-        viewportLongPx: options.viewportLongPx ?? 0,
+        viewportLongPx: effectiveViewportLongPx ?? 0,
         contentSignature
       });
     }
@@ -614,6 +681,7 @@ export async function requestPreviewBitmap(
     epoch,
     mediaId: media.id,
     contentSignature,
+    resourcePriority: requestedPriority,
     controller,
     promise: sharedPromise,
     waiters: 0
@@ -657,7 +725,6 @@ export function prefetchPreviewBitmap(
   ) {
     return;
   }
-  warmedViewportByMediaId.set(media.id, { viewportLongPx: wantedViewport, contentSignature });
   void requestPreviewBitmap(media, { ...options, resourcePriority: "ahead" }).catch(
     () => undefined
   );

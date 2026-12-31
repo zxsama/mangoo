@@ -4,6 +4,7 @@ import { openVideoSource } from "../../core/videoPlaybackSession";
 import { flushSync } from "react-dom";
 import type { MediaRecord, ThumbnailResponse } from "@mangoo/core-client";
 import {
+  isBrowserRenderableImageExtension,
   mediaContentSignature,
   mediaPreviewKind,
   mediaPreviewContentSignature,
@@ -18,6 +19,7 @@ import {
 } from "../../core/mediaResources";
 import { FileFormatArtwork } from "../media-grid/FileFormatArtwork";
 import { PreviewCanvas } from "./PreviewCanvas";
+import { isPreviewAbortError, isTransientPreviewError } from "./previewBitmapSource";
 import {
   isEmptyMediaFile,
   PreviewFailureNotice,
@@ -111,7 +113,12 @@ export function MediaPreview({
   thumbnail?: ThumbnailResponse;
 }) {
   const previewKind = mediaPreviewKind(media);
-  const canUseOriginal = previewKind !== "static-thumbnail" || !isThumbnailUnavailable(media);
+  const staticThumbnailUnavailable =
+    previewKind === "static-thumbnail" &&
+    (isThumbnailUnavailable(media) ||
+      thumbnail?.state === "unavailable" ||
+      media.thumbnailState === "unavailable");
+  const canUseOriginal = previewKind !== "static-thumbnail" || !staticThumbnailUnavailable;
   const usesCanvasLane =
     source === "original" &&
     canUseOriginal &&
@@ -126,12 +133,14 @@ export function MediaPreview({
   const originalVersionKey = mediaPreviewContentSignature(media);
   const isEmptySource = isEmptyMediaFile(media) && !media.customThumbnailVersion;
   const hasLiveReadyThumbnail = thumbnail?.state === "ready" && thumbnail.updatedAt !== null;
-  const hasRowReadyThumbnail = media.thumbnailState === "ready";
+  const hasRowReadyThumbnail = media.thumbnailState === "ready" && (!thumbnail || thumbnail.state === "ready");
   const hasCachedThumbnail = readCachedThumbnailObjectUrl(thumbnailObjectUrlCacheKey(media.id, mediaThumbnailContentSignature(media), null)) !== null;
   const shouldUseOriginalWhilePending =
     source === "thumbnail" &&
     preferOriginalWhilePending &&
     previewKind === "original-image" &&
+    isBrowserRenderableImageExtension(media.ext) &&
+    media.size <= 16 * 1024 * 1024 &&
     !isEmptySource &&
     thumbnail?.state !== "failed" &&
     thumbnail?.state !== "skipped_small" &&
@@ -171,6 +180,7 @@ export function MediaPreview({
         onVideoElementChange={onVideoElementChange}
         preserveNaturalFrame={shouldPreserveNaturalFrame}
         renderFilter={renderFilter}
+        thumbnail={thumbnail}
         viewportLongPx={viewportLongPx}
         zoomedBeyondFit={zoomedBeyondFit}
       />
@@ -373,9 +383,17 @@ function PreviewFallbackImage({
   );
 }
 
-function resolveCentralOriginalLane(media: MediaRecord): CentralOriginalLane {
+function resolveCentralOriginalLane(
+  media: MediaRecord,
+  thumbnail?: ThumbnailResponse
+): CentralOriginalLane {
   const previewKind = mediaPreviewKind(media);
-  const canUseOriginal = previewKind !== "static-thumbnail" || !isThumbnailUnavailable(media);
+  const staticThumbnailUnavailable =
+    previewKind === "static-thumbnail" &&
+    (isThumbnailUnavailable(media) ||
+      thumbnail?.state === "unavailable" ||
+      media.thumbnailState === "unavailable");
+  const canUseOriginal = previewKind !== "static-thumbnail" || !staticThumbnailUnavailable;
   if (
     canUseOriginal &&
     selectPreviewRenderLane({
@@ -447,6 +465,7 @@ function CentralOriginalPreviewHost({
   onVideoElementChange,
   preserveNaturalFrame,
   renderFilter,
+  thumbnail,
   viewportLongPx,
   zoomedBeyondFit
 }: {
@@ -462,11 +481,12 @@ function CentralOriginalPreviewHost({
   onVideoElementChange?: (element: HTMLVideoElement | null) => void;
   preserveNaturalFrame: boolean;
   renderFilter: PreviewRenderFilter;
+  thumbnail?: ThumbnailResponse;
   viewportLongPx: number;
   zoomedBeyondFit: boolean;
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const targetLane = resolveCentralOriginalLane(media);
+  const targetLane = resolveCentralOriginalLane(media, thumbnail);
   const targetVersionKey = mediaPreviewContentSignature(media);
   const [committedLane, setCommittedLane] = useState<CentralOriginalLane | null>(null);
   const committedMediaRef = useRef<MediaRecord>(media);
@@ -2055,191 +2075,220 @@ function ReadyPreviewMedia({
         : null;
 
     const controller = new AbortController();
-    const request = source === "original"
-      ? requestOriginalPreviewBlob(media, {
-          requestPriority: "interactive",
-          resourcePriority: "preview",
-          signal: controller.signal
-        })
-      : requestThumbnailBlob(media.id, typeof versionKey === "number" ? versionKey : null, {
-          contentVersion,
-          requestPriority: "interactive",
-          resourcePriority: "preview",
-          signal: controller.signal
-        });
-    request
-      .then(async (blob) => {
-        if (blob.size === 0) {
-          throw new Error("empty preview image");
-        }
-        if (shouldUseBufferedSwap && isAnimatedFrameCandidateExtension(media.ext)) {
-          const session = await AnimatedImageSession.open(blob, media.ext, controller.signal);
-          if (revoked || controller.signal.aborted) {
-            session?.dispose();
-            return;
-          }
-          if (session !== null) {
-            const firstBitmap =
-              session.getCachedFrame(0) ??
-              (await session.frame(0).catch(() => null));
-            if (revoked || controller.signal.aborted || !firstBitmap) {
-              session.dispose();
-              return;
-            }
-            const outgoingSource = activeAnimatedCanvasRef.current ?? activeImgRef.current;
-            if (outgoingSource) {
-              onBeforeFrameReplaceRef.current?.(outgoingSource);
-            }
-            const previousObjectUrl = objectUrlRef.current;
-            if (pendingObjectUrlRef.current) {
-              schedulePreviewObjectUrlRevoke(pendingObjectUrlRef.current);
-              pendingObjectUrlRef.current = null;
-            }
-            objectUrlRef.current = null;
-            disposeAnimatedSession(false);
-            animatedSessionRef.current = session;
-            animatedMediaIdRef.current = media.id;
-            animatedIndexRef.current = 0;
-            animatedPlayingRef.current = true;
-            animatedSpeedRef.current = 1;
-            animatedLoopRef.current = true;
-            animatedElapsedMsRef.current = 0;
-            const nextSessionId = ++animatedSessionSeqRef.current;
-            const nextNaturalSize = {
-              naturalWidth: session.width,
-              naturalHeight: session.height
-            };
-            const nextController = buildAnimatedController(session, media.id);
-            notifyAnimatedSubscribers();
-            if (!suspendedRef.current) {
-              onAnimatedControllerChangeRef.current?.(nextController);
-            }
-            flushSync(() => {
-              setPendingPreview(null);
-              setSrc(null);
-              setSrcInvalidated(false);
-              setFailureReason(null);
-              setContainedMediaStyle(undefined);
-              setNaturalFrameStyle(naturalFrameStyleForSize(nextNaturalSize));
-              setAnimatedView({
-                mediaId: media.id,
-                width: session.width,
-                height: session.height,
-                frameCount: session.frameCount,
-                playing: true,
-                sessionId: nextSessionId
-              });
-              onNaturalSize?.(nextNaturalSize);
-              onLoadingChange?.(false);
-              onMediaReady?.(false);
-            });
-            if (activeAnimatedCanvasRef.current) {
-              drawAnimatedBitmap(
-                activeAnimatedCanvasRef.current,
-                firstBitmap,
-                session.width,
-                session.height
-              );
-            }
-            if (previousObjectUrl) {
-              schedulePreviewObjectUrlRevoke(previousObjectUrl);
-            }
-            if (session.frameCount > 1 && !session.getCachedFrame(1)) {
-              void session.frame(1).catch(() => undefined);
-            }
-            if (typeof window !== "undefined") {
-              window.dispatchEvent(new CustomEvent("mangoo:preview-backdrop-dirty"));
-            }
-            return;
-          }
-        }
-        objectUrl = URL.createObjectURL(blob);
-        if (revoked) {
-          URL.revokeObjectURL(objectUrl);
-          return;
-        }
-        const nextObjectUrl = objectUrl;
-
-        if (shouldUseBufferedSwap) {
-          pendingObjectUrlRef.current = nextObjectUrl;
-          setPendingPreview({
-            frameStyle: initialNaturalSize ? naturalFrameStyleForSize(initialNaturalSize) : undefined,
-            naturalSize: initialNaturalSize,
-            src: nextObjectUrl
-          });
-          return;
-        }
-
-        if (!preserveNaturalFrame) {
-          // Decode the incoming bitmap before swapping so the outgoing frame stays solid and never flickers.
-          return preloadImageObjectUrl(nextObjectUrl).then((naturalSize) => {
-            if (revoked) {
-              schedulePreviewObjectUrlRevoke(nextObjectUrl);
-              return;
-            }
-            const previousObjectUrl = objectUrlRef.current;
-            objectUrlRef.current = nextObjectUrl;
-            setNaturalFrameStyle(undefined);
-            commitInspectorDisplaySrc(
-              nextObjectUrl,
-              containedPreviewMediaStyle(naturalSize),
-              previousObjectUrl
-            );
-            onLoadingChange?.(false);
-          });
-        }
-
-        if (initialNaturalSize) {
-          onNaturalSize?.(initialNaturalSize);
-          setContainedMediaStyle(undefined);
-          setNaturalFrameStyle({
-            height: `${initialNaturalSize.naturalHeight}px`,
-            width: `${initialNaturalSize.naturalWidth}px`
-          });
-        }
-        const previousObjectUrl = objectUrlRef.current;
-        if (
-          source === "original" &&
-          previousObjectUrl &&
-          previousObjectUrl !== nextObjectUrl &&
-          activeImgRef.current
-        ) {
-          onBeforeFrameReplaceRef.current?.(activeImgRef.current);
-        }
-        objectUrlRef.current = nextObjectUrl;
-        setFailureReason(null);
-        setSrcInvalidated(false);
-        setSrc(nextObjectUrl);
-        onLoadingChange?.(false);
-        if (previousObjectUrl) schedulePreviewObjectUrlRevoke(previousObjectUrl);
-        void preloadImageObjectUrl(nextObjectUrl)
-          .then((naturalSize) => {
-            if (revoked || objectUrlRef.current !== nextObjectUrl) {
-              return;
-            }
-            if (source === "original" && preserveNaturalFrame) {
-              onNaturalSize?.(naturalSize);
-              setContainedMediaStyle(undefined);
-              setNaturalFrameStyle({
-                height: `${naturalSize.naturalHeight}px`,
-                width: `${naturalSize.naturalWidth}px`
-              });
-            }
+    let retryTimer: number | null = null;
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+    const runFetch = (retriesLeft: number) => {
+      const request = source === "original"
+        ? requestOriginalPreviewBlob(media, {
+            requestPriority: "interactive",
+            resourcePriority: "preview",
+            signal: controller.signal
           })
-          .catch(() => undefined);
-      })
-      .catch(() => {
-        if (objectUrl && objectUrlRef.current !== objectUrl) {
-          schedulePreviewObjectUrlRevoke(objectUrl);
-          objectUrl = null;
-        }
-        if (!revoked && !controller.signal.aborted) {
+        : requestThumbnailBlob(media.id, typeof versionKey === "number" ? versionKey : null, {
+            contentVersion,
+            requestPriority: "interactive",
+            resourcePriority: "preview",
+            signal: controller.signal
+          });
+      request
+        .then(async (blob) => {
+          if (blob.size === 0) {
+            throw new Error("empty preview image");
+          }
+          if (shouldUseBufferedSwap && isAnimatedFrameCandidateExtension(media.ext)) {
+            const session = await AnimatedImageSession.open(blob, media.ext, controller.signal);
+            if (revoked || controller.signal.aborted) {
+              session?.dispose();
+              return;
+            }
+            if (session !== null) {
+              const firstBitmap =
+                session.getCachedFrame(0) ??
+                (await session.frame(0).catch(() => null));
+              if (revoked || controller.signal.aborted || !firstBitmap) {
+                session.dispose();
+                return;
+              }
+              const outgoingSource = activeAnimatedCanvasRef.current ?? activeImgRef.current;
+              if (outgoingSource) {
+                onBeforeFrameReplaceRef.current?.(outgoingSource);
+              }
+              const previousObjectUrl = objectUrlRef.current;
+              if (pendingObjectUrlRef.current) {
+                schedulePreviewObjectUrlRevoke(pendingObjectUrlRef.current);
+                pendingObjectUrlRef.current = null;
+              }
+              objectUrlRef.current = null;
+              disposeAnimatedSession(false);
+              animatedSessionRef.current = session;
+              animatedMediaIdRef.current = media.id;
+              animatedIndexRef.current = 0;
+              animatedPlayingRef.current = true;
+              animatedSpeedRef.current = 1;
+              animatedLoopRef.current = true;
+              animatedElapsedMsRef.current = 0;
+              const nextSessionId = ++animatedSessionSeqRef.current;
+              const nextNaturalSize = {
+                naturalWidth: session.width,
+                naturalHeight: session.height
+              };
+              const nextController = buildAnimatedController(session, media.id);
+              notifyAnimatedSubscribers();
+              if (!suspendedRef.current) {
+                onAnimatedControllerChangeRef.current?.(nextController);
+              }
+              flushSync(() => {
+                setPendingPreview(null);
+                setSrc(null);
+                setSrcInvalidated(false);
+                setFailureReason(null);
+                setContainedMediaStyle(undefined);
+                setNaturalFrameStyle(naturalFrameStyleForSize(nextNaturalSize));
+                setAnimatedView({
+                  mediaId: media.id,
+                  width: session.width,
+                  height: session.height,
+                  frameCount: session.frameCount,
+                  playing: true,
+                  sessionId: nextSessionId
+                });
+                onNaturalSize?.(nextNaturalSize);
+                onLoadingChange?.(false);
+                onMediaReady?.(false);
+              });
+              if (activeAnimatedCanvasRef.current) {
+                drawAnimatedBitmap(
+                  activeAnimatedCanvasRef.current,
+                  firstBitmap,
+                  session.width,
+                  session.height
+                );
+              }
+              if (previousObjectUrl) {
+                schedulePreviewObjectUrlRevoke(previousObjectUrl);
+              }
+              if (session.frameCount > 1 && !session.getCachedFrame(1)) {
+                void session.frame(1).catch(() => undefined);
+              }
+              if (typeof window !== "undefined") {
+                window.dispatchEvent(new CustomEvent("mangoo:preview-backdrop-dirty"));
+              }
+              return;
+            }
+          }
+          objectUrl = URL.createObjectURL(blob);
+          if (revoked) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          const nextObjectUrl = objectUrl;
+
+          if (shouldUseBufferedSwap) {
+            pendingObjectUrlRef.current = nextObjectUrl;
+            setPendingPreview({
+              frameStyle: initialNaturalSize ? naturalFrameStyleForSize(initialNaturalSize) : undefined,
+              naturalSize: initialNaturalSize,
+              src: nextObjectUrl
+            });
+            return;
+          }
+
+          if (!preserveNaturalFrame) {
+            // Decode the incoming bitmap before swapping so the outgoing frame stays solid and never flickers.
+            return preloadImageObjectUrl(nextObjectUrl).then((naturalSize) => {
+              if (revoked) {
+                schedulePreviewObjectUrlRevoke(nextObjectUrl);
+                return;
+              }
+              const previousObjectUrl = objectUrlRef.current;
+              objectUrlRef.current = nextObjectUrl;
+              setNaturalFrameStyle(undefined);
+              commitInspectorDisplaySrc(
+                nextObjectUrl,
+                containedPreviewMediaStyle(naturalSize),
+                previousObjectUrl
+              );
+              onLoadingChange?.(false);
+            });
+          }
+
+          if (initialNaturalSize) {
+            onNaturalSize?.(initialNaturalSize);
+            setContainedMediaStyle(undefined);
+            setNaturalFrameStyle({
+              height: `${initialNaturalSize.naturalHeight}px`,
+              width: `${initialNaturalSize.naturalWidth}px`
+            });
+          }
+          const previousObjectUrl = objectUrlRef.current;
+          if (
+            source === "original" &&
+            previousObjectUrl &&
+            previousObjectUrl !== nextObjectUrl &&
+            activeImgRef.current
+          ) {
+            onBeforeFrameReplaceRef.current?.(activeImgRef.current);
+          }
+          objectUrlRef.current = nextObjectUrl;
+          setFailureReason(null);
+          setSrcInvalidated(false);
+          setSrc(nextObjectUrl);
+          onLoadingChange?.(false);
+          if (previousObjectUrl) schedulePreviewObjectUrlRevoke(previousObjectUrl);
+          void preloadImageObjectUrl(nextObjectUrl)
+            .then((naturalSize) => {
+              if (revoked || objectUrlRef.current !== nextObjectUrl) {
+                return;
+              }
+              if (source === "original" && preserveNaturalFrame) {
+                onNaturalSize?.(naturalSize);
+                setContainedMediaStyle(undefined);
+                setNaturalFrameStyle({
+                  height: `${naturalSize.naturalHeight}px`,
+                  width: `${naturalSize.naturalWidth}px`
+                });
+              }
+            })
+            .catch(() => undefined);
+        })
+        .catch((cause) => {
+          if (objectUrl && objectUrlRef.current !== objectUrl) {
+            schedulePreviewObjectUrlRevoke(objectUrl);
+            objectUrl = null;
+          }
+          if (revoked || controller.signal.aborted) {
+            return;
+          }
+          const recoverable = isPreviewAbortError(cause) || isTransientPreviewError(cause);
+          if (recoverable && retriesLeft > 0) {
+            clearRetryTimer();
+            retryTimer = window.setTimeout(() => {
+              retryTimer = null;
+              if (!revoked && !controller.signal.aborted) {
+                runFetch(retriesLeft - 1);
+              }
+            }, 250);
+            return;
+          }
+          if (recoverable && source === "original" && !preserveNaturalFrame) {
+            // Inspector temporary original fallback while the thumbnail is pending:
+            // avoid permanently stamping "corrupt" on a transient error.
+            onLoadingChange?.(false);
+            return;
+          }
           enterFailure(isEmptyMediaFile(media) ? "empty" : "corrupt");
-        }
-      });
+        });
+    };
+    runFetch(1);
 
     return () => {
       revoked = true;
+      clearRetryTimer();
       controller.abort();
       if (objectUrl && objectUrlRef.current !== objectUrl) {
         if (pendingObjectUrlRef.current === objectUrl) {
@@ -2317,6 +2366,20 @@ function ReadyPreviewMedia({
   ) : null;
 
   if (failureReason) {
+    if (mediaPreviewKind(media) === "static-thumbnail" && !isEmptyMediaFile(media)) {
+      return (
+        <>
+          <div
+            className="preview-placeholder file-fallback"
+            data-preview-source={source}
+            style={effectiveFrameStyle}
+          >
+            <FileFormatArtwork file={media} />
+          </div>
+          {pendingImage}
+        </>
+      );
+    }
     return (
       <>
         <div

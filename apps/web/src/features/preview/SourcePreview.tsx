@@ -10,6 +10,21 @@ import { copyText } from "../../core/desktop";
 import { Check, Code, Copy, Search } from "../../design/icons";
 import { LiquidGlassButton } from "../../design/liquid-glass";
 import { sourceLanguage } from "./sourceLanguages";
+import {
+  applySourceLineEnding,
+  detectSourceLineEnding,
+  normalizeSourceDocText,
+  shouldAutoSaveSourceDocument,
+  type SourceLineEnding
+} from "./sourcePreviewModel";
+
+export {
+  applySourceLineEnding,
+  detectSourceLineEnding,
+  normalizeSourceDocText,
+  shouldAutoSaveSourceDocument,
+  type SourceLineEnding
+};
 
 const syntaxColors = HighlightStyle.define([
   { tag: [tags.keyword, tags.modifier, tags.operatorKeyword], color: "#cfacfc" },
@@ -63,9 +78,16 @@ export default function SourcePreview({
 
   const fileIdRef = useRef(fileId);
   fileIdRef.current = fileId;
-  const versionRef = useRef(contentVersion ?? "");
-  const savedTextRef = useRef(content.text);
-  const latestTextRef = useRef(content.text);
+  const versionByFileIdRef = useRef<Map<number, string>>(
+    new Map([[fileId, contentVersion ?? ""]])
+  );
+  if (contentVersion && !versionByFileIdRef.current.has(fileId)) {
+    versionByFileIdRef.current.set(fileId, contentVersion);
+  }
+  const lineEndingRef = useRef<SourceLineEnding>(detectSourceLineEnding(content.text));
+  const savedDocTextRef = useRef(normalizeSourceDocText(content.text));
+  const latestDocTextRef = useRef(normalizeSourceDocText(content.text));
+  const hasUserEditsRef = useRef(false);
   const saveInFlightRef = useRef<Promise<boolean> | null>(null);
   const pendingResaveRef = useRef(false);
   const saveHandlerRef = useRef(onSaveTextPreview);
@@ -82,9 +104,9 @@ export default function SourcePreview({
 
   useEffect(() => {
     if (contentVersion && !saveInFlightRef.current) {
-      versionRef.current = contentVersion;
+      versionByFileIdRef.current.set(fileId, contentVersion);
     }
-  }, [contentVersion]);
+  }, [contentVersion, fileId]);
 
   useEffect(() => {
     setEncoding(content.encoding);
@@ -95,9 +117,16 @@ export default function SourcePreview({
     const saveHandler = saveHandlerRef.current;
     if (!saveHandler) return true;
 
-    const currentText = editor.current?.state.doc.toString() ?? latestTextRef.current;
-    latestTextRef.current = currentText;
-    if (currentText === savedTextRef.current) {
+    const currentDocText = editor.current?.state.doc.toString() ?? latestDocTextRef.current;
+    latestDocTextRef.current = currentDocText;
+    if (
+      !shouldAutoSaveSourceDocument({
+        editable,
+        hasUserEdits: hasUserEditsRef.current,
+        currentDocText,
+        savedDocText: savedDocTextRef.current
+      })
+    ) {
       if (mountedRef.current && saveStatus === "dirty") {
         setSaveStatus("idle");
       }
@@ -110,22 +139,26 @@ export default function SourcePreview({
     }
 
     const targetFileId = fileIdRef.current;
-    const expectedVersion = versionRef.current;
-    const textToSave = currentText;
+    const expectedVersion = versionByFileIdRef.current.get(targetFileId) ?? "";
+    const docTextToSave = currentDocText;
+    const wireTextToSave = applySourceLineEnding(docTextToSave, lineEndingRef.current);
     if (mountedRef.current) {
       setSaveStatus("saving");
     }
 
     const task = (async () => {
       try {
-        const result = await saveHandler(targetFileId, textToSave, expectedVersion);
+        const result = await saveHandler(targetFileId, wireTextToSave, expectedVersion);
         if (fileIdRef.current === targetFileId) {
-          savedTextRef.current = textToSave;
-          versionRef.current = result.media.contentVersion ?? versionRef.current;
+          savedDocTextRef.current = docTextToSave;
+          if (result.media.contentVersion) {
+            versionByFileIdRef.current.set(targetFileId, result.media.contentVersion);
+          }
+          const stillDirty = latestDocTextRef.current !== savedDocTextRef.current;
+          hasUserEditsRef.current = stillDirty;
           if (mountedRef.current) {
             setEncoding(result.preview.encoding);
             onSavedContentRef.current?.(result.preview);
-            const stillDirty = latestTextRef.current !== savedTextRef.current;
             setSaveStatus(stillDirty ? "dirty" : "saved");
           }
         }
@@ -144,7 +177,12 @@ export default function SourcePreview({
         if (
           pendingResaveRef.current &&
           fileIdRef.current === targetFileId &&
-          latestTextRef.current !== savedTextRef.current
+          shouldAutoSaveSourceDocument({
+            editable,
+            hasUserEdits: hasUserEditsRef.current,
+            currentDocText: latestDocTextRef.current,
+            savedDocText: savedDocTextRef.current
+          })
         ) {
           pendingResaveRef.current = false;
           void flushSave();
@@ -201,9 +239,11 @@ export default function SourcePreview({
   latestPropTextRef.current = content.text;
   useEffect(() => {
     let disposed = false;
+    const effectFileId = fileId;
     const startText = latestPropTextRef.current;
-    savedTextRef.current = startText;
-    latestTextRef.current = startText;
+    const effectLineEnding = detectSourceLineEnding(startText);
+    lineEndingRef.current = effectLineEnding;
+    hasUserEditsRef.current = false;
     setSaveStatus("idle");
 
     const extensions = [
@@ -242,9 +282,11 @@ export default function SourcePreview({
         ]),
         EditorView.updateListener.of((update) => {
           if (!update.docChanged) return;
-          const nextText = update.state.doc.toString();
-          latestTextRef.current = nextText;
-          setSaveStatus(nextText === savedTextRef.current ? "idle" : "dirty");
+          const nextDocText = update.state.doc.toString();
+          latestDocTextRef.current = nextDocText;
+          const dirty = nextDocText !== savedDocTextRef.current;
+          hasUserEditsRef.current = dirty;
+          setSaveStatus(dirty ? "dirty" : "idle");
         }),
         EditorView.domEventHandlers({
           blur: () => {
@@ -261,6 +303,10 @@ export default function SourcePreview({
       doc: startText,
       extensions
     });
+    const initialDocText = view.state.doc.toString();
+    savedDocTextRef.current = initialDocText;
+    latestDocTextRef.current = initialDocText;
+    hasUserEditsRef.current = false;
     editor.current = view;
     const description = sourceLanguage(fileName);
     if (description) {
@@ -273,10 +319,18 @@ export default function SourcePreview({
     return () => {
       disposed = true;
       if (editable) {
-        const finalText = view.state.doc.toString();
-        latestTextRef.current = finalText;
-        if (finalText !== savedTextRef.current && saveHandlerRef.current && !saveInFlightRef.current) {
-          void saveHandlerRef.current(fileIdRef.current, finalText, versionRef.current).catch(() => {});
+        const finalDocText = view.state.doc.toString();
+        latestDocTextRef.current = finalDocText;
+        const shouldSave = shouldAutoSaveSourceDocument({
+          editable,
+          hasUserEdits: hasUserEditsRef.current,
+          currentDocText: finalDocText,
+          savedDocText: savedDocTextRef.current
+        });
+        if (shouldSave && saveHandlerRef.current && !saveInFlightRef.current) {
+          const effectVersion = versionByFileIdRef.current.get(effectFileId) ?? "";
+          const wireText = applySourceLineEnding(finalDocText, effectLineEnding);
+          void saveHandlerRef.current(effectFileId, wireText, effectVersion).catch(() => {});
         }
       }
       editor.current = null;
@@ -332,7 +386,10 @@ export default function SourcePreview({
             setWrap(!wrap);
           }}>自动换行</LiquidGlassButton>
           <LiquidGlassButton type="button" tone="control" aria-label={copyLabel} title={copyLabel} onClick={async () => {
-            const textToCopy = editor.current?.state.doc.toString() ?? latestTextRef.current;
+            const textToCopy = applySourceLineEnding(
+              editor.current?.state.doc.toString() ?? latestDocTextRef.current,
+              lineEndingRef.current
+            );
             const ok = await copyText(textToCopy).catch(() => false);
             setCopyState(ok ? "copied" : "error");
           }}>{copied ? <Check size={15} /> : <Copy size={15} />}<span aria-live="polite">{copyLabel}</span></LiquidGlassButton>

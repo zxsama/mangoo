@@ -4,9 +4,12 @@ import type { CSSProperties } from "react";
 import type { MediaRecord } from "@mangoo/core-client";
 
 import {
+  captureOriginalFallbackObjectUrlToken,
+  isBrowserRenderableImageExtension,
   mediaFileContentSignature,
   mediaThumbnailContentSignature,
   previewPlaceholderDataUrl,
+  readCachedOriginalFallbackObjectUrl,
   readCachedThumbnailObjectUrl,
   thumbnailObjectUrlCacheKey
 } from "../../core/mediaResources";
@@ -18,6 +21,8 @@ import {
 
 import { isDetachedBitmap, type PoolableBitmap } from "./previewBitmapPool";
 import {
+  isPreviewAbortError,
+  isTransientPreviewError,
   pinPreviewBitmapKey,
   previewBitmapPool,
   readAnyPooledPreviewFrame,
@@ -76,6 +81,13 @@ export function PreviewCanvas({
   const callbacksRef = useRef({ onBeforeFrameReplace, onLoadingChange, onMediaReady, onNaturalSize });
   callbacksRef.current = { onBeforeFrameReplace, onLoadingChange, onMediaReady, onNaturalSize };
   const activeFrameRef = useRef<ActiveCanvasFrame | null>(null);
+  const lastDrawnRef = useRef<{
+    canvas: HTMLCanvasElement;
+    key: string;
+    filter: PreviewRenderFilter;
+    backingWidth: number;
+    backingHeight: number;
+  } | null>(null);
   const pinnedKeyRef = useRef<string | null>(null);
   const renderFilterRef = useRef<PreviewRenderFilter>(renderFilter);
   renderFilterRef.current = renderFilter;
@@ -112,7 +124,7 @@ export function PreviewCanvas({
   const usesGpuFilter = isGpuResampledFilter(renderFilter);
 
   useEffect(() => {
-    if (!usesGpuFilter) {
+    if (!usesGpuFilter || activeFrameRef.current === null) {
       setSettledDisplayScale(displayScale);
       return undefined;
     }
@@ -129,10 +141,10 @@ export function PreviewCanvas({
       scaleForGpu: number | undefined
     ):
       | { status: "ok"; backingLongPx: number; cssHeight: number; cssWidth: number }
-      | { status: "detached" | "error" } => {
+      | { status: "detached" | "unmounted" | "error" } => {
       const canvas = canvasRef.current;
       if (!canvas) {
-        return { status: "error" };
+        return { status: "unmounted" };
       }
       if (isDetachedBitmap(frame.bitmap)) {
         return { status: "detached" };
@@ -146,6 +158,24 @@ export function PreviewCanvas({
           displayScale: effectiveScale,
           dpr
         });
+        const prev = lastDrawnRef.current;
+        if (
+          prev &&
+          prev.canvas === canvas &&
+          prev.key === frame.key &&
+          prev.filter === filter &&
+          prev.backingWidth === gpuTarget.backingWidth &&
+          prev.backingHeight === gpuTarget.backingHeight &&
+          canvas.width === gpuTarget.backingWidth &&
+          canvas.height === gpuTarget.backingHeight
+        ) {
+          return {
+            status: "ok",
+            backingLongPx: Math.max(gpuTarget.backingWidth, gpuTarget.backingHeight),
+            cssHeight: target.cssHeight,
+            cssWidth: target.cssWidth
+          };
+        }
         if (
           resampleBitmapToCanvas(
             frame.bitmap,
@@ -155,6 +185,13 @@ export function PreviewCanvas({
             filter as GpuResampleFilter
           )
         ) {
+          lastDrawnRef.current = {
+            canvas,
+            key: frame.key,
+            filter,
+            backingWidth: gpuTarget.backingWidth,
+            backingHeight: gpuTarget.backingHeight
+          };
           return {
             status: "ok",
             backingLongPx: Math.max(gpuTarget.backingWidth, gpuTarget.backingHeight),
@@ -165,6 +202,25 @@ export function PreviewCanvas({
         if (isDetachedBitmap(frame.bitmap)) {
           return { status: "detached" };
         }
+      }
+
+      const prev2d = lastDrawnRef.current;
+      if (
+        prev2d &&
+        prev2d.canvas === canvas &&
+        prev2d.key === frame.key &&
+        prev2d.filter === filter &&
+        prev2d.backingWidth === target.backingWidth &&
+        prev2d.backingHeight === target.backingHeight &&
+        canvas.width === target.backingWidth &&
+        canvas.height === target.backingHeight
+      ) {
+        return {
+          status: "ok",
+          backingLongPx: Math.max(target.backingWidth, target.backingHeight),
+          cssHeight: target.cssHeight,
+          cssWidth: target.cssWidth
+        };
       }
 
       if (canvas.width !== target.backingWidth || canvas.height !== target.backingHeight) {
@@ -193,6 +249,13 @@ export function PreviewCanvas({
         }
         return { status: "error" };
       }
+      lastDrawnRef.current = {
+        canvas,
+        key: frame.key,
+        filter,
+        backingWidth: target.backingWidth,
+        backingHeight: target.backingHeight
+      };
       return {
         status: "ok",
         backingLongPx: Math.max(target.backingWidth, target.backingHeight),
@@ -203,19 +266,30 @@ export function PreviewCanvas({
     [dpr]
   );
 
+  const canFetchOriginal = isBrowserRenderableImageExtension(media.ext);
+  const hasKnownDimensions =
+    typeof media.width === "number" &&
+    typeof media.height === "number" &&
+    media.width > 0 &&
+    media.height > 0;
+  const canPreferGpuOriginal =
+    canFetchOriginal &&
+    shouldRequestOriginalForRenderFilter(renderFilter, media) &&
+    (hasKnownDimensions || media.size <= 16 * 1024 * 1024);
   const requiredBackingLongPx =
     painted && displayScale && displayScale > 0
       ? Math.ceil(painted.cssLongPx * displayScale * dpr)
       : Number.POSITIVE_INFINITY;
   const wantsZoomOriginal =
+    canFetchOriginal &&
     zoomedBeyondFit &&
     painted !== null &&
     painted.tier !== "original" &&
     requiredBackingLongPx > painted.backingLongPx * 1.15;
   const wantsGpuOriginal =
+    canPreferGpuOriginal &&
     painted !== null &&
-    painted.tier !== "original" &&
-    shouldRequestOriginalForRenderFilter(renderFilter, media);
+    painted.tier !== "original";
   const wantsFullResolution = wantsZoomOriginal || wantsGpuOriginal;
 
   useLayoutEffect(() => {
@@ -234,6 +308,7 @@ export function PreviewCanvas({
         canvas.height = 0;
       }
       activeFrameRef.current = null;
+      lastDrawnRef.current = null;
       updatePinnedKey(null);
       setBoxStyle(undefined);
       setPainted(null);
@@ -251,9 +326,16 @@ export function PreviewCanvas({
       return undefined;
     }
 
-    const paint = (bitmap: PoolableBitmap, key: string, tier: string): boolean => {
-      if (disposed || isDetachedBitmap(bitmap)) {
-        return false;
+    const paint = (
+      bitmap: PoolableBitmap,
+      key: string,
+      tier: string
+    ): "ok" | "detached" | "unmounted" | "error" => {
+      if (disposed) {
+        return "unmounted";
+      }
+      if (isDetachedBitmap(bitmap)) {
+        return "detached";
       }
       const previousFrame = activeFrameRef.current;
       const canvas = canvasRef.current;
@@ -276,15 +358,17 @@ export function PreviewCanvas({
         mediaSignature
       };
       const drawn = drawFrameToCanvas(nextFrame, renderFilterRef.current, displayScaleRef.current);
-      if (drawn.status === "detached") {
+      if (drawn.status === "detached" || drawn.status === "unmounted") {
         if (pinnedKeyRef.current === key) {
           updatePinnedKey(null);
         }
-        return false;
+        return drawn.status;
       }
       if (drawn.status !== "ok") {
-        failPreview("corrupt");
-        return false;
+        if (pinnedKeyRef.current === key) {
+          updatePinnedKey(null);
+        }
+        return "error";
       }
       activeFrameRef.current = nextFrame;
       setFailureReason(null);
@@ -300,14 +384,13 @@ export function PreviewCanvas({
       });
       callbacksRef.current.onLoadingChange?.(false);
       callbacksRef.current.onMediaReady?.(false);
-      return true;
+      return "ok";
     };
 
     // 1. Synchronous path: a pooled neighbour paints in this tick without flash.
     const warm = readAnyPooledPreviewFrame(media);
-    if (warm && paint(warm.bitmap, warm.key, warm.tier)) {
-      // Warm frame painted synchronously.
-    } else {
+    const warmPainted = Boolean(warm && paint(warm.bitmap, warm.key, warm.tier) === "ok");
+    if (!warmPainted) {
       if (failureReasonRef.current !== null) {
         setFailureReason(null);
       }
@@ -315,35 +398,117 @@ export function PreviewCanvas({
     }
 
     // 2. Resolve the intended representation.
-    const preferOriginal = shouldRequestOriginalForRenderFilter(renderFilterRef.current, media);
-    const loadFrame = (retryDetached: boolean) => {
+    const preferOriginal =
+      canFetchOriginal &&
+      shouldRequestOriginalForRenderFilter(renderFilterRef.current, media) &&
+      (hasKnownDimensions || media.size <= 16 * 1024 * 1024);
+    if (warmPainted && warm && preferOriginal && warm.tier !== "original") {
+      // Let the background sharpening effect (#3) perform the single original
+      // upgrade instead of issuing a duplicate original request here.
+      return () => {
+        disposed = true;
+        controller.abort();
+      };
+    }
+
+    let retryTimer: number | null = null;
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    type LoadFrameOptions = {
+      original: boolean;
+      detachedRetriesLeft: number;
+      abortRetriesLeft: number;
+      transientRetriesLeft: number;
+      allowModeFallback: boolean;
+    };
+
+    const fallbackOrFail = (opts: LoadFrameOptions) => {
+      if (opts.allowModeFallback && canFetchOriginal) {
+        loadFrame({
+          original: !opts.original,
+          detachedRetriesLeft: 1,
+          abortRetriesLeft: 1,
+          transientRetriesLeft: 0,
+          allowModeFallback: false
+        });
+        return;
+      }
+      failPreview("corrupt");
+    };
+
+    const loadFrame = (opts: LoadFrameOptions) => {
       void requestPreviewBitmap(media, {
-        original: preferOriginal || undefined,
+        original: opts.original || undefined,
         signal: controller.signal,
         viewportLongPx
       })
         .then((frame) => {
-          if (disposed) {
+          if (disposed || controller.signal.aborted) {
             return;
           }
-          if (!paint(frame.bitmap, frame.key, frame.tier) && retryDetached && !disposed) {
-            loadFrame(false);
+          if (activeFrameRef.current?.key === frame.key) {
+            return;
           }
+          const outcome = paint(frame.bitmap, frame.key, frame.tier);
+          if (outcome === "ok" || outcome === "unmounted") {
+            return;
+          }
+          if (outcome === "detached" && opts.detachedRetriesLeft > 0 && !disposed) {
+            loadFrame({
+              ...opts,
+              detachedRetriesLeft: opts.detachedRetriesLeft - 1
+            });
+            return;
+          }
+          fallbackOrFail(opts);
         })
         .catch((cause) => {
           if (disposed || controller.signal.aborted) {
             return;
           }
-          if (cause instanceof DOMException && cause.name === "AbortError") {
+          if (isPreviewAbortError(cause)) {
+            // An external abort (for example cache invalidation on a shared
+            // in-flight request) does not mean the file is corrupt; retry once.
+            if (opts.abortRetriesLeft > 0) {
+              loadFrame({
+                ...opts,
+                abortRetriesLeft: opts.abortRetriesLeft - 1
+              });
+            }
             return;
           }
-          failPreview("corrupt");
+          if (isTransientPreviewError(cause) && opts.transientRetriesLeft > 0) {
+            clearRetryTimer();
+            retryTimer = window.setTimeout(() => {
+              retryTimer = null;
+              if (!disposed && !controller.signal.aborted) {
+                loadFrame({
+                  ...opts,
+                  transientRetriesLeft: opts.transientRetriesLeft - 1
+                });
+              }
+            }, 250);
+            return;
+          }
+          fallbackOrFail(opts);
         });
     };
-    loadFrame(true);
+    loadFrame({
+      original: preferOriginal,
+      detachedRetriesLeft: 2,
+      abortRetriesLeft: 1,
+      transientRetriesLeft: 1,
+      allowModeFallback: canFetchOriginal
+    });
 
     return () => {
       disposed = true;
+      clearRetryTimer();
       controller.abort();
     };
     // Keyed on the media's CONTENT SIGNATURE, not object identity.
@@ -400,6 +565,9 @@ export function PreviewCanvas({
         if (disposed || isDetachedBitmap(sharp.bitmap)) {
           return;
         }
+        if (activeFrameRef.current?.key === sharp.key) {
+          return;
+        }
         const natural =
           media.width && media.height && media.width > 0 && media.height > 0
             ? { naturalHeight: media.height, naturalWidth: media.width }
@@ -421,11 +589,19 @@ export function PreviewCanvas({
           return;
         }
         activeFrameRef.current = upgraded;
+        if (upgraded.natural === null) {
+          setBoxStyle({ height: `${drawn.cssHeight}px`, width: `${drawn.cssWidth}px` });
+          callbacksRef.current.onNaturalSize?.({
+            naturalHeight: drawn.cssHeight,
+            naturalWidth: drawn.cssWidth
+          });
+        }
         setPainted((current) =>
           current
             ? {
                 ...current,
                 backingLongPx: drawn.backingLongPx,
+                cssLongPx: Math.max(drawn.cssWidth, drawn.cssHeight),
                 tier: sharp.tier
               }
             : current
@@ -446,7 +622,9 @@ export function PreviewCanvas({
     !failed && painted === null
       ? readCachedThumbnailObjectUrl(
           thumbnailObjectUrlCacheKey(media.id, mediaThumbnailContentSignature(media), null)
-        ) ?? previewPlaceholderDataUrl(media)
+        ) ??
+        readCachedOriginalFallbackObjectUrl(captureOriginalFallbackObjectUrlToken(media)) ??
+        previewPlaceholderDataUrl(media)
       : null;
 
   return (

@@ -755,6 +755,44 @@ export function CentralPreviewStage({
         : null;
   }, [selectedMedia.id]);
 
+  useLayoutEffect(() => {
+    if (
+      hasCommittedPreviewFrame ||
+      fittedMediaIdRef.current !== null ||
+      previewFailedRef.current ||
+      viewModeRef.current !== "fit-long-edge"
+    ) {
+      return;
+    }
+    if (
+      !selectedMedia.width ||
+      !selectedMedia.height ||
+      selectedMedia.width <= 0 ||
+      selectedMedia.height <= 0
+    ) {
+      return;
+    }
+    const effective = effectiveTransformedSize(
+      selectedMedia.width,
+      selectedMedia.height,
+      imageTransform.rotation
+    );
+    const preFitScale = fitScaleForDimensions(stageRef.current, effective.width, effective.height);
+    if (preFitScale === null || Math.abs(preFitScale - scaleRef.current) < 0.0001) {
+      return;
+    }
+    applyTransformDom({ x: 0, y: 0 }, preFitScale);
+    setScale(preFitScale);
+    setPan({ x: 0, y: 0 });
+  }, [
+    applyTransformDom,
+    hasCommittedPreviewFrame,
+    imageTransform.rotation,
+    selectedMedia.height,
+    selectedMedia.id,
+    selectedMedia.width
+  ]);
+
   useEffect(() => {
     if (!videoElement || Number(videoElement.dataset.previewMediaId) !== committedMedia.id) {
       setVideoPlayback({ ...EMPTY_VIDEO_PLAYBACK_SNAPSHOT, loop: videoLoopRef.current });

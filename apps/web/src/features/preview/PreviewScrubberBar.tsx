@@ -12,6 +12,7 @@ import {
   adoptThumbnailObjectUrl,
   captureOriginalFallbackObjectUrlToken,
   createOriginalFallbackObjectUrl,
+  isBrowserRenderableImageExtension,
   isThumbnailBlobMissing,
   isThumbnailUnavailable,
   mediaPreviewKind,
@@ -91,7 +92,8 @@ interface PreviewScrubberBarProps {
 }
 
 const HOVER_SLOT_FETCH_THROTTLE_MS = 48;
-const HOVER_THUMBNAIL_REPOLL_MS = 80;
+const HOVER_THUMBNAIL_REPOLL_MS = 300;
+const SCRUBBER_MAX_ORIGINAL_FALLBACK_BYTES = 16 * 1024 * 1024;
 const HOVER_SLOT_LOOKBEHIND = 24;
 const HOVER_SLOT_LOOKAHEAD = 24;
 const SCRUBBER_IMMEDIATE_ORIGINAL_MAX_BYTES = 1_536 * 1024;
@@ -374,7 +376,12 @@ function ScrubberHoverPreviewStage({
       }
     }
 
-    const canFetchOriginal = isImage && !isThumbnailUnavailable(currentEntry);
+    const canFetchOriginal =
+      isImage &&
+      !isThumbnailUnavailable(currentEntry) &&
+      isBrowserRenderableImageExtension(currentEntry.ext) &&
+      currentEntry.size > 0 &&
+      currentEntry.size <= SCRUBBER_MAX_ORIGINAL_FALLBACK_BYTES;
     const shouldTryOriginal =
       canFetchOriginal && thumbState !== "failed" && thumbState !== "unavailable";
 

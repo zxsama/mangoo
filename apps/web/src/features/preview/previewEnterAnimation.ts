@@ -50,7 +50,7 @@ export const PREVIEW_ENTER_EXPAND_EASING = "cubic-bezier(0.16, 1, 0.3, 1)";
 const MAX_PREVIEW_FIT_SCALE = 8;
 const MAX_ENTER_SNAPSHOT_EDGE_PX = 720;
 const LIVE_TARGET_MAX_POLL_FRAMES = 4;
-const LIVE_READY_MAX_EXTRA_WAIT_MS = 650;
+const LIVE_READY_MAX_EXTRA_WAIT_MS = 1200;
 
 /**
  * Matches CentralPreviewStage's exact `fitScaleForDimensions` math (`paddingPx = 0`,

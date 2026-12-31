@@ -828,7 +828,7 @@ function MediaNativeFields({
     effectiveThumbnailState !== "unavailable";
 
   const showDimensionRow =
-    hasDimensions || media.kind === "image" || media.kind === "video";
+    media.kind === "image" || media.kind === "video";
   const detailsReady = mediaDetails?.fileId === media.id;
   const createdAt =
     detailsReady && isValidUnixSeconds(mediaDetails.createdAt)

@@ -168,6 +168,7 @@ export default function DocumentPreview({ file, onReady, onClose, onSaveTextPrev
               : <span>{kind === "link" ? "没有可打开的 HTTP 或 HTTPS 链接" : "网页过大，已切换为源码预览"}</span>}
           </div>}
           <SourcePreview
+            key={displayedFile.id}
             content={content}
             contentVersion={displayedFile.contentVersion ?? ""}
             fileId={displayedFile.id}

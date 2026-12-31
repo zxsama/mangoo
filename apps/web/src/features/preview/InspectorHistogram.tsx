@@ -563,8 +563,9 @@ export function InspectorHistogram({
         try {
           const thumbKey = thumbnailObjectUrlCacheKey(media.id, signature, null);
           let imageUrl = readCachedThumbnailObjectUrl(thumbKey);
-          if (!imageUrl && thumbState !== "unavailable" && thumbState !== "failed") {
-            const blob = await requestThumbnailBlob(media.id, null, {
+          if (!imageUrl && thumbState === "ready") {
+            const blob = await requestThumbnailBlob(media.id, thumbnail?.updatedAt ?? null, {
+              contentVersion: media.customThumbnailVersion ?? media.contentVersion,
               resourcePriority: "selected",
               signal: controller.signal
             });
@@ -595,7 +596,16 @@ export function InspectorHistogram({
         URL.revokeObjectURL(createdObjectUrl);
       }
     };
-  }, [cacheKey, isVideo, media.id, signature, thumbState]);
+  }, [
+    cacheKey,
+    isVideo,
+    media.contentVersion,
+    media.customThumbnailVersion,
+    media.id,
+    signature,
+    thumbState,
+    thumbnail?.updatedAt
+  ]);
 
   const matchedLiveVideo =
     isVideo &&
@@ -624,8 +634,9 @@ export function InspectorHistogram({
         try {
           const thumbKey = thumbnailObjectUrlCacheKey(media.id, signature, null);
           let imageUrl = readCachedThumbnailObjectUrl(thumbKey);
-          if (!imageUrl && thumbState !== "unavailable" && thumbState !== "failed") {
-            const blob = await requestThumbnailBlob(media.id, null, {
+          if (!imageUrl && thumbState === "ready") {
+            const blob = await requestThumbnailBlob(media.id, thumbnail?.updatedAt ?? null, {
+              contentVersion: media.customThumbnailVersion ?? media.contentVersion,
               resourcePriority: "selected",
               signal: controller.signal
             });
@@ -660,7 +671,16 @@ export function InspectorHistogram({
         URL.revokeObjectURL(createdObjectUrl);
       }
     };
-  }, [cacheKey, isVideo, media.id, signature, thumbState]);
+  }, [
+    cacheKey,
+    isVideo,
+    media.contentVersion,
+    media.customThumbnailVersion,
+    media.id,
+    signature,
+    thumbState,
+    thumbnail?.updatedAt
+  ]);
 
   // Live video frame sampling during preview playback & seeking
   useEffect(() => {

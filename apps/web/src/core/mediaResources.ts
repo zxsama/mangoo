@@ -24,6 +24,26 @@ export {
 
 export type ThumbnailStateByMediaId = Record<number, ThumbnailResponse>;
 
+const BROWSER_RENDERABLE_IMAGE_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".jfif",
+  ".webp",
+  ".gif",
+  ".avif",
+  ".bmp",
+  ".ico",
+  ".svg",
+  ".apng"
+]);
+
+export function isBrowserRenderableImageExtension(ext: string | null | undefined): boolean {
+  if (!ext) return false;
+  const normalized = ext.startsWith(".") ? ext.toLowerCase() : `.${ext.toLowerCase()}`;
+  return BROWSER_RENDERABLE_IMAGE_EXTENSIONS.has(normalized);
+}
+
 export function mediaPreviewKind(media: MediaRecord) {
   if (media.presentation) return media.presentation.previewKind;
   if (media.kind === "image") return "original-image";
@@ -671,7 +691,7 @@ export function gridOriginalLoad(
   priority: "interactive" | "resource",
   skippedSmall: boolean
 ): "immediate" | "delayed" | "none" {
-  if (media.size === 0) {
+  if (media.size === 0 || !isBrowserRenderableImageExtension(media.ext)) {
     return "none";
   }
   if (priority === "interactive" || skippedSmall ||
@@ -687,6 +707,9 @@ export function requestOriginalPreviewBlob(
 ): Promise<Blob> {
   if (mediaRecord.size === 0) {
     return Promise.reject(new Error("Original preview unavailable: empty file"));
+  }
+  if (mediaRecord.kind === "image" && !isBrowserRenderableImageExtension(mediaRecord.ext)) {
+    return Promise.reject(new Error("Original preview unavailable: format requires transcoded preview"));
   }
   if (mediaPreviewKind(mediaRecord) === "static-thumbnail" && isThumbnailUnavailable(mediaRecord)) {
     return Promise.reject(new Error("Original preview unavailable for this file"));
@@ -769,7 +792,13 @@ export function prefetchOriginalPreview(
   mediaRecord: MediaRecord,
   options: OriginalPreviewRequestOptions = {}
 ): void {
-  if (mediaRecord.size === 0 || mediaPreviewKind(mediaRecord) !== "original-image") return;
+  if (
+    mediaRecord.size === 0 ||
+    mediaPreviewKind(mediaRecord) !== "original-image" ||
+    !isBrowserRenderableImageExtension(mediaRecord.ext)
+  ) {
+    return;
+  }
   void requestOriginalPreviewBlob(mediaRecord, {
     ...options,
     requestPriority: options.requestPriority ?? "resource",

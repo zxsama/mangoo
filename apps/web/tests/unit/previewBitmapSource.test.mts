@@ -13,6 +13,8 @@ const {
   createDispatcherHolder,
   createLatestWinsFetchGate,
   decodeBlobOnMainThread,
+  isPreviewAbortError,
+  isTransientPreviewError,
   prefetchPreviewBitmap,
   previewBitmapPool,
   previewPrefetchBudgetBytes,
@@ -420,6 +422,182 @@ describe("empty preview source fast-fail", () => {
       assert.equal(frame.bitmap.width, 10);
       assert.equal(frame.bitmap.height, 10);
       assert.equal(fetchCount, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+      globalThis.createImageBitmap = originalCreateImageBitmap;
+    }
+  });
+
+  it("classifies plain AbortError and transient errors accurately", () => {
+    const plainAbort = new Error("The operation was aborted.");
+    plainAbort.name = "AbortError";
+    assert.equal(isPreviewAbortError(plainAbort), true);
+    assert.equal(isPreviewAbortError(new DOMException("aborted", "AbortError")), true);
+    assert.equal(isPreviewAbortError(new Error("boom")), false);
+
+    assert.equal(isTransientPreviewError(plainAbort), false);
+    assert.equal(isTransientPreviewError(new Error("Core request timed out")), true);
+    assert.equal(isTransientPreviewError(new Error("preview decode worker failed")), true);
+    assert.equal(isTransientPreviewError({ status: 503, code: "source_unavailable" }), true);
+    assert.equal(isTransientPreviewError({ status: 404, code: "not_found" }), false);
+    assert.equal(isTransientPreviewError(new Error("empty preview image")), false);
+  });
+
+  it("does not starve an interactive preview behind an in-flight ahead prefetch", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCreateImageBitmap = globalThis.createImageBitmap;
+    let releaseAheadFetch!: () => void;
+    let fetchCount = 0;
+    globalThis.fetch = (async () => {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        await new Promise<void>((resolve) => {
+          releaseAheadFetch = resolve;
+        });
+      }
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { "x-mangoo-preview-tier": "preview_2048" }
+      });
+    }) as typeof fetch;
+    globalThis.createImageBitmap = (async () => fakeBitmap() as unknown as ImageBitmap) as typeof createImageBitmap;
+
+    try {
+      configurePreviewBitmapBudget(64 * 1024 * 1024);
+      const media = {
+        id: 99124,
+        rootId: 1,
+        folderId: 2,
+        name: "priority.png",
+        ext: "png",
+        size: 1234,
+        mtime: 200,
+        kind: "image" as const,
+        width: 8000,
+        height: 5000
+      };
+      const aheadPromise = requestPreviewBitmap(media, {
+        resourcePriority: "ahead",
+        viewportLongPx: 2048
+      });
+      const interactiveFrame = await requestPreviewBitmap(media, {
+        resourcePriority: "preview",
+        viewportLongPx: 2048
+      });
+      assert.equal(interactiveFrame.tier, "preview_2048");
+      assert.equal(fetchCount, 2, "interactive preview must bypass slow ahead prefetch");
+      releaseAheadFetch();
+      await aheadPromise;
+    } finally {
+      globalThis.fetch = originalFetch;
+      globalThis.createImageBitmap = originalCreateImageBitmap;
+    }
+  });
+
+  it("caps concurrent ahead preview prefetches at 2", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCreateImageBitmap = globalThis.createImageBitmap;
+    let activeFetches = 0;
+    let maxActiveFetches = 0;
+    const releases: Array<() => void> = [];
+    globalThis.fetch = (async () => {
+      activeFetches += 1;
+      maxActiveFetches = Math.max(maxActiveFetches, activeFetches);
+      await new Promise<void>((resolve) => {
+        releases.push(resolve);
+      });
+      activeFetches -= 1;
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { "x-mangoo-preview-tier": "preview_2048" }
+      });
+    }) as typeof fetch;
+    globalThis.createImageBitmap = (async () => fakeBitmap() as unknown as ImageBitmap) as typeof createImageBitmap;
+
+    try {
+      configurePreviewBitmapBudget(64 * 1024 * 1024);
+      const promises = Array.from({ length: 5 }, (_, index) =>
+        requestPreviewBitmap(
+          {
+            id: 99200 + index,
+            rootId: 1,
+            folderId: 2,
+            name: `ahead_${index}.png`,
+            ext: "png",
+            size: 1234,
+            mtime: 200,
+            kind: "image" as const,
+            width: 800,
+            height: 600
+          },
+          { resourcePriority: "ahead", viewportLongPx: 2048 }
+        )
+      );
+
+      // Flush microtasks so the gate dispatches its initial slots.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(activeFetches, 2, "at most 2 ahead preview prefetches may run concurrently");
+      assert.equal(maxActiveFetches, 2);
+
+      // Drain all 5 requests step-by-step and verify concurrency never exceeds 2.
+      while (releases.length > 0 || activeFetches > 0) {
+        const next = releases.shift();
+        if (next) {
+          next();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      await Promise.all(promises);
+      assert.equal(maxActiveFetches, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+      globalThis.createImageBitmap = originalCreateImageBitmap;
+    }
+  });
+
+  it("does not poison warmed viewport state when an ahead prefetch fails", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCreateImageBitmap = globalThis.createImageBitmap;
+    let fetchCount = 0;
+    globalThis.fetch = (async () => {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        throw new Error("transient network error");
+      }
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { "x-mangoo-preview-tier": "preview_2048" }
+      });
+    }) as typeof fetch;
+    globalThis.createImageBitmap = (async () => fakeBitmap() as unknown as ImageBitmap) as typeof createImageBitmap;
+
+    try {
+      configurePreviewBitmapBudget(64 * 1024 * 1024);
+      const media = {
+        id: 99250,
+        rootId: 1,
+        folderId: 2,
+        name: "warm_poison.png",
+        ext: "png",
+        size: 1234,
+        mtime: 200,
+        kind: "image" as const,
+        width: 800,
+        height: 600
+      };
+
+      // Seed a lower-tier frame in the pool first so a poisoned warmed entry for
+      // viewportLongPx=2048 would falsely satisfy a later request for 2048.
+      const lowTierKey = `0:${media.id}:preview_1024:1234:200`;
+      previewBitmapPool.set(lowTierKey, fakeBitmap() as unknown as ImageBitmap);
+
+      prefetchPreviewBitmap(media, { viewportLongPx: 2048 });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(fetchCount, 1);
+
+      const frame = await requestPreviewBitmap(media, { viewportLongPx: 2048 });
+      assert.equal(fetchCount, 2, "failed ahead prefetch must not poison warmedViewportByMediaId");
+      assert.equal(frame.tier, "preview_2048");
     } finally {
       globalThis.fetch = originalFetch;
       globalThis.createImageBitmap = originalCreateImageBitmap;
