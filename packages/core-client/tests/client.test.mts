@@ -24,7 +24,7 @@ interface HangingBodyRecordedRequest extends RecordedRequest {
 }
 
 const BASE_URL = "http://127.0.0.1:47321/api";
-const CORE_RESOURCE_SLOT_COUNT = 12;
+const CORE_RESOURCE_SLOT_COUNT = 4;
 
 let originalFetch: typeof fetch;
 let recorded: RecordedRequest[] = [];
@@ -568,7 +568,7 @@ describe("createCoreClient", () => {
     }
     await Promise.all(blockers);
 
-    // All slots must be free: a fresh full batch of 12 must all reach fetch.
+    // All slots must be free: a fresh full batch must all reach fetch.
     const followUps = Array.from({ length: CORE_RESOURCE_SLOT_COUNT }, (_value, index) =>
       resourcesClient
         .getThumbnailBlob(9000 + index, "grid_320", { requestPriority: "resource" })
@@ -581,7 +581,7 @@ describe("createCoreClient", () => {
     assert.equal(
       followUpPaths.length,
       CORE_RESOURCE_SLOT_COUNT,
-      "all 12 follow-up requests must reach fetch, proving no slot leaked"
+      `all ${CORE_RESOURCE_SLOT_COUNT} follow-up requests must reach fetch, proving no slot leaked`
     );
     for (const request of requests) {
       request.resolveJson("thumbnail bytes");
@@ -1809,5 +1809,136 @@ describe("createCoreClient", () => {
       flipVertical: false,
       expectedContentVersion: "v1"
     });
+  });
+
+  test("searchMedia serializes exclusion filters and root exclusion endpoints preserve context revision", async () => {
+    const api = createCoreClient({ baseUrl: BASE_URL, sessionToken: "fixture-session" });
+    mockFetch({ items: [], nextCursor: null, totalCount: 0 });
+    await api.searchMedia({
+      rootId: 3,
+      excludedExtensions: ["psd", "tmp"],
+      excludedFileTerms: ["_bak", "拷贝"],
+      excludedFolderTerms: ["cache", "Art/Temp"],
+      sort: "name_asc"
+    });
+    const searchUrl = new URL(recorded[0].url);
+    assert.equal(searchUrl.pathname, "/api/search");
+    assert.deepEqual(searchUrl.searchParams.getAll("excludeExtension"), ["psd", "tmp"]);
+    assert.deepEqual(searchUrl.searchParams.getAll("excludeFile"), ["_bak", "拷贝"]);
+    assert.deepEqual(searchUrl.searchParams.getAll("excludeFolder"), ["cache", "Art/Temp"]);
+
+    const exclusionItem = {
+      id: 10,
+      rootId: 3,
+      relativePath: ".moon",
+      existsOnDisk: true,
+      createdAt: 1700000000
+    };
+    mockFetch({ items: [exclusionItem] });
+    assert.deepEqual(await api.listRootExclusions(3), { items: [exclusionItem] });
+    assert.equal(recorded[1].method, "GET");
+    assert.equal(recorded[1].url, `${BASE_URL}/roots/3/exclusions`);
+
+    mockFetch({ items: [{ name: ".moon", relativePath: ".moon", excluded: true, hasChildren: true }] });
+    await api.listRootExclusionCandidates(3, { parent: "Art/Sub" });
+    assert.equal(recorded[2].method, "GET");
+    const candUrl = new URL(recorded[2].url);
+    assert.equal(candUrl.pathname, "/api/roots/3/exclusions/candidates");
+    assert.equal(candUrl.searchParams.get("parent"), "Art/Sub");
+
+    mockFetch({ item: exclusionItem, items: [exclusionItem], retiredFolders: 2, retiredFiles: 5 });
+    await api.addRootExclusion(3, { path: ".moon" }, { contextRevision: 15 });
+    assert.equal(recorded[3].method, "POST");
+    assert.equal(recorded[3].url, `${BASE_URL}/roots/3/exclusions`);
+    assert.equal(recorded[3].headers["x-mangoo-context-revision"], "15");
+    assert.deepEqual(JSON.parse(recorded[3].body!), { path: ".moon" });
+
+    mockFetch({ removed: exclusionItem, items: [], rescanQueued: true, taskId: 88 });
+    await api.removeRootExclusion(3, 10, { contextRevision: 15 });
+    assert.equal(recorded[4].method, "DELETE");
+    assert.equal(recorded[4].url, `${BASE_URL}/roots/3/exclusions/10`);
+    assert.equal(recorded[4].headers["x-mangoo-context-revision"], "15");
+  });
+
+  test("three-lane scheduler isolates interactive, metadata, and background requests", async () => {
+    const requests = mockDeferredFetch();
+    const api = client();
+
+    // Fill the 2-slot metadata lane and verify a 3rd metadata call queues
+    // while an interactive navigation call still starts immediately.
+    const meta1 = api.getBrowseStatus({ rootId: 1 });
+    const meta2 = api.getThumbnailCacheStats({}, { requestPriority: "metadata" });
+    const meta3 = api.listTasks({ requestPriority: "metadata" });
+    await waitForRequestCount(requests, 2);
+    await flushMicrotasks();
+    assert.equal(requests.length, 2, "3rd metadata request must wait for one of the 2 metadata slots");
+
+    const interactive = api.listRoots({ requestPriority: "navigation" });
+    await waitForRequestCount(requests, 3);
+    assert.equal(requestPath(requests[2]!), "/api/roots", "interactive request must not wait behind metadata");
+
+    // Resolve the interactive + metadata requests so we can verify metadata is
+    // also isolated from a saturated 12-slot background/resource lane.
+    requests[2]!.resolveJson({ items: [] });
+    requests[0]!.resolveJson({ revision: 1, counting: false, orderedInventory: false, fileCount: 0, folderCount: 0 });
+    requests[1]!.resolveJson({ cachedCount: 0, pendingCount: 0, failedCount: 0, activeBulkTaskCount: 0, totalBytes: 0, totalEligibleCount: 0, staleCount: 0 });
+    await waitForRequestCount(requests, 4);
+    requests[3]!.resolveJson({ items: [] });
+    await Promise.all([meta1, meta2, meta3, interactive]);
+
+    const bgStartIndex = requests.length;
+    const bgPromises = Array.from({ length: CORE_RESOURCE_SLOT_COUNT + 1 }, (_, index) =>
+      api.getThumbnail(index + 1, { requestPriority: "background" })
+    );
+    await waitForRequestCount(requests, bgStartIndex + CORE_RESOURCE_SLOT_COUNT);
+    await flushMicrotasks();
+    assert.equal(
+      requests.length,
+      bgStartIndex + CORE_RESOURCE_SLOT_COUNT,
+      "13th background request must wait for one of the 12 background slots"
+    );
+
+    const metaWhileBgFull = api.getBrowseStatus({ rootId: 1 });
+    await waitForRequestCount(requests, bgStartIndex + CORE_RESOURCE_SLOT_COUNT + 1);
+    assert.equal(
+      requestPath(requests.at(-1)!),
+      "/api/browse/status",
+      "metadata request must not wait behind saturated background slots"
+    );
+
+    requests.at(-1)!.resolveJson({ revision: 2, counting: false, orderedInventory: false, fileCount: 0, folderCount: 0 });
+    await metaWhileBgFull;
+    for (let i = bgStartIndex; i < bgStartIndex + CORE_RESOURCE_SLOT_COUNT; i += 1) {
+      requests[i]!.resolveJson({
+        fileId: i - bgStartIndex + 1,
+        target: "grid_320",
+        state: "pending",
+        shortSidePx: 320,
+        outputFormat: "image/webp",
+        width: null,
+        height: null,
+        byteSize: null,
+        servedBy: null,
+        asset: null,
+        error: null,
+        updatedAt: null
+      });
+    }
+    await waitForRequestCount(requests, bgStartIndex + CORE_RESOURCE_SLOT_COUNT + 2);
+    requests.at(-1)!.resolveJson({
+      fileId: CORE_RESOURCE_SLOT_COUNT + 1,
+      target: "grid_320",
+      state: "pending",
+      shortSidePx: 320,
+      outputFormat: "image/webp",
+      width: null,
+      height: null,
+      byteSize: null,
+      servedBy: null,
+      asset: null,
+      error: null,
+      updatedAt: null
+    });
+    await Promise.all(bgPromises);
   });
 });

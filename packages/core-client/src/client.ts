@@ -57,6 +57,13 @@ import type {
   DirectorySortRule,
   DirectorySortState,
   DirectorySortMutationResult,
+  AddRootExclusionRequest,
+  RootExcludedDirectoryRecord,
+  RootExclusionAddResponse,
+  RootExclusionCandidateListResponse,
+  RootExclusionCandidateRecord,
+  RootExclusionListResponse,
+  RootExclusionRemoveResponse,
   ReorderFolderChildrenRequest,
   FolderChildrenPage,
   FolderDetailsResponse,
@@ -266,8 +273,9 @@ type QueryParams = Partial<ListMediaParams & ListFolderChildrenParams> & {
   state?: string;
 };
 
-const MAX_CORE_REQUESTS = 12;
-const MAX_CORE_INTERACTIVE_REQUESTS = 2;
+const MAX_CORE_REQUESTS = 4;
+const MAX_CORE_INTERACTIVE_REQUESTS = 4;
+const MAX_CORE_METADATA_REQUESTS = 2;
 // Hard ceiling on how long a single Core request may stay in flight. A dropped
 // connection (e.g. Core restart during dev, or a half-open socket) can leave a
 // `fetch` pending forever; without a timeout its scheduler slot is never
@@ -278,6 +286,7 @@ const MAX_CORE_INTERACTIVE_REQUESTS = 2;
 const CORE_REQUEST_TIMEOUT_MS = 60_000;
 let activeCoreRequests = 0;
 let activeCoreInteractiveRequests = 0;
+let activeCoreMetadataRequests = 0;
 let coreRequestSequence = 0;
 const coreRequestQueue: QueuedCoreRequest[] = [];
 
@@ -309,6 +318,7 @@ if (typeof window !== "undefined") {
     return {
       active: activeCoreRequests,
       interactive: activeCoreInteractiveRequests,
+      metadata: activeCoreMetadataRequests,
       queued: coreRequestQueue.length,
       max: MAX_CORE_REQUESTS,
       // Populated only while window.__mangooDebug is on.
@@ -737,7 +747,7 @@ export function createCoreClient(config: CoreClientConfig) {
     enqueueInteractiveFolderScan: (folderId: number, options: CoreRequestOptions = {}) =>
       request<AcceptedRootResponse>("/tasks/interactive-folder-scan", {
         method: "POST",
-        requestPriority: options.requestPriority ?? "background",
+        requestPriority: options.requestPriority ?? "interactive",
         body: JSON.stringify({ folderId } satisfies InteractiveFolderScanTaskRequest),
         signal: options.signal
       }),
@@ -822,6 +832,50 @@ export function createCoreClient(config: CoreClientConfig) {
       request<DirectorySortMutationResult>(`/roots/${rootId}/sort`, {
         method: "DELETE", headers: { "X-Mangoo-Context-Revision": String(options.contextRevision) },
         requestPriority: options.requestPriority ?? "interactive", signal: options.signal
+      }),
+    listRootExclusions: (rootId: number, options: CoreRequestOptions = {}) =>
+      request<RootExclusionListResponse>(`/roots/${rootId}/exclusions`, {
+        requestPriority: options.requestPriority ?? "navigation",
+        signal: options.signal
+      }),
+    listRootExclusionCandidates: (
+      rootId: number,
+      params: { parent?: string } = {},
+      options: CoreRequestOptions = {}
+    ) => {
+      const search = new URLSearchParams();
+      if (params.parent) search.set("parent", params.parent);
+      const qs = search.toString();
+      return request<RootExclusionCandidateListResponse>(
+        `/roots/${rootId}/exclusions/candidates${qs ? `?${qs}` : ""}`,
+        {
+          requestPriority: options.requestPriority ?? "navigation",
+          signal: options.signal
+        }
+      );
+    },
+    addRootExclusion: (
+      rootId: number,
+      input: AddRootExclusionRequest,
+      options: CoreRequestOptions & { contextRevision: number }
+    ) =>
+      request<RootExclusionAddResponse>(`/roots/${rootId}/exclusions`, {
+        method: "POST",
+        body: JSON.stringify(input),
+        headers: { "X-Mangoo-Context-Revision": String(options.contextRevision) },
+        requestPriority: options.requestPriority ?? "interactive",
+        signal: options.signal
+      }),
+    removeRootExclusion: (
+      rootId: number,
+      exclusionId: number,
+      options: CoreRequestOptions & { contextRevision: number }
+    ) =>
+      request<RootExclusionRemoveResponse>(`/roots/${rootId}/exclusions/${exclusionId}`, {
+        method: "DELETE",
+        headers: { "X-Mangoo-Context-Revision": String(options.contextRevision) },
+        requestPriority: options.requestPriority ?? "interactive",
+        signal: options.signal
       }),
     getFolderSort: (folderId: number, options: CoreRequestOptions = {}) =>
       request<DirectorySortState>(`/folders/${folderId}/sort`, {
@@ -919,7 +973,7 @@ export function createCoreClient(config: CoreClientConfig) {
       params: { rootId: number; folderId?: number; includeDescendants?: boolean },
       options: CoreRequestOptions = {}
     ) => request<BrowseStatus>(`/browse/status${query(params)}`, {
-      requestPriority: options.requestPriority ?? "background",
+      requestPriority: options.requestPriority ?? "metadata",
       signal: options.signal
     }),
     listMedia: (params: ListMediaParams = {}, options: CoreRequestOptions = {}) =>
@@ -1157,7 +1211,7 @@ export function createCoreClient(config: CoreClientConfig) {
       request<NotificationOutboxResponse>(
         `/notifications/outbox${notificationOutboxQuery(params)}`,
         {
-          requestPriority: options.requestPriority ?? "metadata",
+          requestPriority: options.requestPriority ?? "background",
           signal: options.signal
         }
       ),
@@ -1532,7 +1586,8 @@ function scheduleCoreRequest<T>(
 function pumpCoreRequests(): void {
   if (
     activeCoreResourceRequests() >= MAX_CORE_REQUESTS &&
-    activeCoreInteractiveRequests >= MAX_CORE_INTERACTIVE_REQUESTS
+    activeCoreInteractiveRequests >= MAX_CORE_INTERACTIVE_REQUESTS &&
+    activeCoreMetadataRequests >= MAX_CORE_METADATA_REQUESTS
   ) {
     return;
   }
@@ -1560,9 +1615,11 @@ function pumpCoreRequests(): void {
     }
 
     activeCoreRequests += 1;
-    const isInteractiveRequest = isInteractiveCoreRequest(entry.priority);
-    if (isInteractiveRequest) {
+    const lane = coreRequestLane(entry.priority);
+    if (lane === "interactive") {
       activeCoreInteractiveRequests += 1;
+    } else if (lane === "metadata") {
+      activeCoreMetadataRequests += 1;
     }
     if (coreDebugEnabled()) {
       coreDebugActive.set(entry.sequence, {
@@ -1586,8 +1643,10 @@ function pumpCoreRequests(): void {
       coreDebugActive.delete(entry.sequence);
       entry.signal?.removeEventListener("abort", onAbort);
       activeCoreRequests = Math.max(0, activeCoreRequests - 1);
-      if (isInteractiveRequest) {
+      if (lane === "interactive") {
         activeCoreInteractiveRequests = Math.max(0, activeCoreInteractiveRequests - 1);
+      } else if (lane === "metadata") {
+        activeCoreMetadataRequests = Math.max(0, activeCoreMetadataRequests - 1);
       }
       pumpCoreRequests();
     };
@@ -1603,18 +1662,32 @@ function pumpCoreRequests(): void {
 }
 
 function activeCoreResourceRequests(): number {
-  return Math.max(0, activeCoreRequests - activeCoreInteractiveRequests);
+  return Math.max(
+    0,
+    activeCoreRequests - activeCoreInteractiveRequests - activeCoreMetadataRequests
+  );
+}
+
+function coreRequestLane(priority: CoreRequestPriority): "interactive" | "metadata" | "resource" {
+  const rank = coreRequestPriorityRank(priority);
+  if (rank >= coreRequestPriorityRank("interactive")) {
+    return "interactive";
+  }
+  if (rank === coreRequestPriorityRank("metadata")) {
+    return "metadata";
+  }
+  return "resource";
 }
 
 function canStartCoreRequest(priority: CoreRequestPriority): boolean {
-  if (isInteractiveCoreRequest(priority)) {
+  const lane = coreRequestLane(priority);
+  if (lane === "interactive") {
     return activeCoreInteractiveRequests < MAX_CORE_INTERACTIVE_REQUESTS;
   }
+  if (lane === "metadata") {
+    return activeCoreMetadataRequests < MAX_CORE_METADATA_REQUESTS;
+  }
   return activeCoreResourceRequests() < MAX_CORE_REQUESTS;
-}
-
-function isInteractiveCoreRequest(priority: CoreRequestPriority): boolean {
-  return coreRequestPriorityRank(priority) >= coreRequestPriorityRank("metadata");
 }
 
 function coreRequestPriorityRank(priority: CoreRequestPriority): number {
@@ -1647,6 +1720,9 @@ function thumbnailPriorityCoreRequestPriority(priority: ThumbnailPriority): Core
 }
 
 function createAbortError(): Error {
+  if (typeof DOMException === "function") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
   const error = new Error("The operation was aborted.");
   error.name = "AbortError";
   return error;
@@ -1755,6 +1831,15 @@ function searchQuery(params: SearchParams): string {
   const search = new URLSearchParams();
   for (const group of params.fileGroups ?? []) search.append("fileGroup", group);
   for (const extension of params.extensions ?? []) search.append("extension", extension);
+  for (const extension of params.excludedExtensions ?? []) {
+    search.append("excludeExtension", extension);
+  }
+  for (const term of params.excludedFileTerms ?? []) {
+    search.append("excludeFile", term);
+  }
+  for (const term of params.excludedFolderTerms ?? []) {
+    search.append("excludeFolder", term);
+  }
   for (const field of ["minBytes", "maxBytes", "modifiedSince", "untagged", "unrated"] as const) {
     if (params[field] !== undefined) search.set(field, String(params[field]));
   }

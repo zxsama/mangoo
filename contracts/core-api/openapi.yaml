@@ -1292,6 +1292,76 @@ paths:
         "400": { description: Invalid rule. }
         "404": { description: Active directory not found. }
         "409": { description: Stale Library context. }
+  /roots/{rootId}/exclusions:
+    get:
+      operationId: listRootExclusions
+      summary: List excluded directories configured for a root
+      parameters:
+        - $ref: "#/components/parameters/rootId"
+      responses:
+        "200":
+          description: Excluded directories for the root.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RootExclusionListResponse" }
+        "404": { description: Enabled root not found or pending removal. }
+    post:
+      operationId: addRootExclusion
+      summary: Exclude a subdirectory under a root from display, scanning, and watching
+      parameters:
+        - $ref: "#/components/parameters/rootId"
+        - $ref: "#/components/parameters/contextRevision"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AddRootExclusionRequest" }
+      responses:
+        "200":
+          description: Added exclusion and updated exclusion list.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RootExclusionAddResponse" }
+        "400": { description: Invalid directory path or outside root. }
+        "404": { description: Enabled root or folder not found. }
+        "409": { description: Stale Library context. }
+  /roots/{rootId}/exclusions/candidates:
+    get:
+      operationId: listRootExclusionCandidates
+      summary: List direct on-disk subdirectories under a root for exclusion selection
+      parameters:
+        - $ref: "#/components/parameters/rootId"
+        - name: parent
+          in: query
+          description: Optional relative subdirectory path under the root.
+          schema: { type: string }
+      responses:
+        "200":
+          description: Direct subdirectories on disk with current exclusion state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RootExclusionCandidateListResponse" }
+        "400": { description: Invalid parent path. }
+        "404": { description: Enabled root not found or pending removal. }
+  /roots/{rootId}/exclusions/{exclusionId}:
+    delete:
+      operationId: removeRootExclusion
+      summary: Remove a root directory exclusion and enqueue a root rescan
+      parameters:
+        - $ref: "#/components/parameters/rootId"
+        - name: exclusionId
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - $ref: "#/components/parameters/contextRevision"
+      responses:
+        "200":
+          description: Removed exclusion, updated list, and rescan status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RootExclusionRemoveResponse" }
+        "404": { description: Root or exclusion not found. }
+        "409": { description: Stale Library context. }
   /folders/{folderId}/sort:
     get:
       operationId: getFolderSort
@@ -2818,6 +2888,33 @@ paths:
             type: array
             maxItems: 128
             items: { type: string, pattern: '^\.?[A-Za-z0-9_+#-]{1,32}$' }
+        - name: excludeExtension
+          in: query
+          description: Exclude files matching any of the specified extensions, case insensitive, with or without a leading dot.
+          style: form
+          explode: true
+          schema:
+            type: array
+            maxItems: 128
+            items: { type: string, pattern: '^\.?[A-Za-z0-9_+#-]{1,32}$' }
+        - name: excludeFile
+          in: query
+          description: Exclude files whose name contains any of the specified case-insensitive substrings.
+          style: form
+          explode: true
+          schema:
+            type: array
+            maxItems: 64
+            items: { type: string, minLength: 1, maxLength: 128 }
+        - name: excludeFolder
+          in: query
+          description: Exclude files inside folders whose name or relative path matches any of the specified case-insensitive terms (including descendants).
+          style: form
+          explode: true
+          schema:
+            type: array
+            maxItems: 64
+            items: { type: string, minLength: 1, maxLength: 256 }
         - name: minBytes
           in: query
           schema: { type: integer, format: int64, minimum: 0 }
@@ -5981,6 +6078,10 @@ components:
           type: integer
           minimum: 0
           description: Total active media files in this root, including every descendant folder.
+        excludedDirectoryCount:
+          type: integer
+          minimum: 0
+          description: Number of excluded subdirectories configured for this root.
         reachable:
           type: boolean
           description: Live reachability of the root's storage, refreshed by a background probe every 30s. Defaults to true until first probed.
@@ -5995,6 +6096,63 @@ components:
         nextCursor:
           type: string
           nullable: true
+    RootExcludedDirectoryRecord:
+      type: object
+      required: [id, rootId, relativePath, existsOnDisk, createdAt]
+      properties:
+        id: { type: integer }
+        rootId: { type: integer }
+        relativePath: { type: string }
+        existsOnDisk: { type: boolean }
+        createdAt: { type: integer }
+    RootExclusionCandidateRecord:
+      type: object
+      required: [name, relativePath, excluded, hasChildren]
+      properties:
+        name: { type: string }
+        relativePath: { type: string }
+        excluded: { type: boolean }
+        hasChildren: { type: boolean }
+    AddRootExclusionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        path: { type: string }
+        folderId: { type: integer, minimum: 1 }
+    RootExclusionListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/RootExcludedDirectoryRecord" }
+    RootExclusionCandidateListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/RootExclusionCandidateRecord" }
+    RootExclusionAddResponse:
+      type: object
+      required: [item, items, retiredFolders, retiredFiles]
+      properties:
+        item: { $ref: "#/components/schemas/RootExcludedDirectoryRecord" }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/RootExcludedDirectoryRecord" }
+        retiredFolders: { type: integer, minimum: 0 }
+        retiredFiles: { type: integer, minimum: 0 }
+    RootExclusionRemoveResponse:
+      type: object
+      required: [removed, items, rescanQueued, taskId]
+      properties:
+        removed: { $ref: "#/components/schemas/RootExcludedDirectoryRecord" }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/RootExcludedDirectoryRecord" }
+        rescanQueued: { type: boolean }
+        taskId: { type: integer, nullable: true }
     DirectorySortOrder:
       type: string
       enum: [name_asc, name_desc, manual]

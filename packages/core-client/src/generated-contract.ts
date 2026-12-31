@@ -433,7 +433,50 @@ export interface RootRecord {
   rootFolderId: number | null;
   mediaCount: number;
   fileCount: number;
+  excludedDirectoryCount?: number;
   reachable: boolean;
+}
+
+export interface RootExcludedDirectoryRecord {
+  id: number;
+  rootId: number;
+  relativePath: string;
+  existsOnDisk: boolean;
+  createdAt: number;
+}
+
+export interface RootExclusionCandidateRecord {
+  name: string;
+  relativePath: string;
+  excluded: boolean;
+  hasChildren: boolean;
+}
+
+export interface AddRootExclusionRequest {
+  path?: string;
+  folderId?: number;
+}
+
+export interface RootExclusionListResponse {
+  items: RootExcludedDirectoryRecord[];
+}
+
+export interface RootExclusionCandidateListResponse {
+  items: RootExclusionCandidateRecord[];
+}
+
+export interface RootExclusionAddResponse {
+  item: RootExcludedDirectoryRecord;
+  items: RootExcludedDirectoryRecord[];
+  retiredFolders: number;
+  retiredFiles: number;
+}
+
+export interface RootExclusionRemoveResponse {
+  removed: RootExcludedDirectoryRecord;
+  items: RootExcludedDirectoryRecord[];
+  rescanQueued: boolean;
+  taskId: number | null;
 }
 
 export type TaskKind = "root_scan" | "interactive_folder_scan" | "thumbnail" | "root_purge";
@@ -824,6 +867,9 @@ export interface ListMediaParams {
 export interface SearchParams {
   fileGroups?: ("image" | "video" | "audio" | "document" | "code" | "web" | "archive" | "other")[];
   extensions?: string[];
+  excludedExtensions?: string[];
+  excludedFileTerms?: string[];
+  excludedFolderTerms?: string[];
   minBytes?: number;
   maxBytes?: number;
   modifiedSince?: number;
