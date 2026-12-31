@@ -702,6 +702,7 @@ export function useThumbnailCardMotion(
         }
       }
 
+      grid.dispatchEvent(new Event("mangoo:card-motion", { bubbles: true }));
       if (needsNextFrame) {
         rafId = window.requestAnimationFrame(stepMotion);
       } else {

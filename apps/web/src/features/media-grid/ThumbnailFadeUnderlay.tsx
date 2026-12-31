@@ -3,7 +3,7 @@ import {
   useEffect,
   useReducer,
   useRef,
-  useState,
+  useSyncExternalStore,
   type AnimationEvent
 } from "react";
 import type { MediaRecord } from "@mangoo/core-client";
@@ -24,28 +24,54 @@ function readReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
+const reducedMotionListeners = new Set<() => void>();
+let sharedReducedMotionQuery: MediaQueryList | null = null;
+let sharedReducedMotionHandler: (() => void) | null = null;
+
+function subscribeReducedMotion(listener: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  reducedMotionListeners.add(listener);
+  if (!sharedReducedMotionQuery) {
+    const query = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const handler = () => {
+      for (const cb of reducedMotionListeners) {
+        cb();
+      }
+    };
+    if (typeof query.addEventListener === "function") {
+      query.addEventListener("change", handler);
+      sharedReducedMotionQuery = query;
+      sharedReducedMotionHandler = handler;
+    }
+  }
+  return () => {
+    reducedMotionListeners.delete(listener);
+    if (
+      reducedMotionListeners.size === 0 &&
+      sharedReducedMotionQuery &&
+      sharedReducedMotionHandler
+    ) {
+      sharedReducedMotionQuery.removeEventListener("change", sharedReducedMotionHandler);
+      sharedReducedMotionQuery = null;
+      sharedReducedMotionHandler = null;
+    }
+  };
+}
+
 export function useThumbnailFade(available: boolean, animate: boolean) {
-  const [reducedMotion, setReducedMotion] = useState(readReducedMotion);
+  const reducedMotion = useSyncExternalStore(
+    subscribeReducedMotion,
+    readReducedMotion,
+    () => false
+  );
   const [state, dispatch] = useReducer(
     reduceThumbnailFade,
     undefined,
     () => createThumbnailFadeState(available, animate, reducedMotion)
   );
   const imgRef = useRef<HTMLImageElement | null>(null);
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return undefined;
-    }
-    const mediaQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const onChange = () => setReducedMotion(mediaQuery.matches);
-    onChange();
-    if (typeof mediaQuery.addEventListener === "function") {
-      mediaQuery.addEventListener("change", onChange);
-      return () => mediaQuery.removeEventListener("change", onChange);
-    }
-    return undefined;
-  }, []);
 
   useEffect(() => {
     dispatch({ type: "sync", available, animate, reducedMotion });

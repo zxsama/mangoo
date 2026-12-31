@@ -65,10 +65,8 @@ const LAYOUT_TRANSITION_PROPERTIES = new Set([
 // in the media grid) each frame, forcing a synchronous layout each time. During
 // thumbnail generation the grid mutates constantly, so those forced reflows were
 // never free — measured ~2s of getBoundingClientRect over a 6s span (~48% main-
-// thread blocked = the reported jank). Target POSITIONS only change on scroll or
-// resize (the grid is virtualized with fixed geometry), NOT when a tile's content
-// swaps loading->image, so caching rects and invalidating only on scroll/resize is
-// correct and turns the per-frame cost from O(targets) reflows into cheap math.
+// thread blocked = the reported jank). Content swaps leave grid geometry intact.
+// Card transforms invalidate only nearby targets, not the entire virtual grid.
 let affordanceRectCache = new WeakMap<HTMLElement, DOMRect>();
 let bypassRectCacheUntil = 0;
 const measuredBorderInsetTargets = new WeakSet<HTMLElement>();
@@ -148,6 +146,7 @@ const INTERACTIVE_AFFORDANCE_SELECTOR = [
 export function LiquidGlassLayer({ children }: { children: ReactNode }) {
   useEffect(() => {
     let animationFrame = 0;
+    let cardFrame = 0;
     let latestPointer: { x: number; y: number } | null = null;
     // The last cursor position we saw, retained across frames. Layout changes
     // (scroll / resize / folder expand) move the affordances under a stationary
@@ -160,6 +159,10 @@ export function LiquidGlassLayer({ children }: { children: ReactNode }) {
 
     function clearPointerFrame() {
       latestPointer = null;
+      if (cardFrame) {
+        window.cancelAnimationFrame(cardFrame);
+        cardFrame = 0;
+      }
       if (animationFrame) {
         window.cancelAnimationFrame(animationFrame);
         animationFrame = 0;
@@ -259,6 +262,33 @@ export function LiquidGlassLayer({ children }: { children: ReactNode }) {
       }, SCROLL_GLOW_SETTLE_MS);
     }
 
+    // Scripted card transforms don't emit transition events. Refresh the lit
+    // targets even when the pointer stops before the spring settles.
+    function handleCardMotion(event: Event) {
+      const grid = event.target;
+      if (!lastCursor || scrollActive || !(grid instanceof HTMLElement)) return;
+      let changed = false;
+      for (const target of litAffordanceTargets) {
+        if (!grid.contains(target)) continue;
+        affordanceRectCache.delete(target);
+        changed = true;
+      }
+      if (!changed || animationFrame || cardFrame) return;
+      cardFrame = window.requestAnimationFrame(() => {
+        cardFrame = 0;
+        if (!lastCursor || scrollActive || animationFrame) return;
+        const positions = [];
+        for (const target of litAffordanceTargets) {
+          if (!grid.contains(target)) continue;
+          const rect = cachedBoundingRect(target, true);
+          positions.push({ target, x: lastCursor.x - rect.left, y: lastCursor.y - rect.top });
+        }
+        for (const { target, x, y } of positions) {
+          writeInteractivePointerPosition(target, x, y);
+        }
+      });
+    }
+
     function handlePointerMove(event: globalThis.PointerEvent) {
       requestPointerUpdate(event.clientX, event.clientY);
     }
@@ -287,6 +317,7 @@ export function LiquidGlassLayer({ children }: { children: ReactNode }) {
     // A native disclosure changes the positions of existing controls without
     // inserting children or resizing the window.
     document.addEventListener("toggle", handleLayoutShift, true);
+    document.addEventListener("mangoo:card-motion", handleCardMotion);
     document.addEventListener("transitionstart", handleTransitionStart, true);
     document.addEventListener("transitionend", handleTransitionSettled, true);
     document.addEventListener("transitioncancel", handleTransitionSettled, true);
@@ -344,6 +375,7 @@ export function LiquidGlassLayer({ children }: { children: ReactNode }) {
       window.removeEventListener("blur", handlePointerExit);
       window.removeEventListener("scroll", handleScroll, { capture: true });
       document.removeEventListener("toggle", handleLayoutShift, true);
+      document.removeEventListener("mangoo:card-motion", handleCardMotion);
       document.removeEventListener("transitionstart", handleTransitionStart, true);
       document.removeEventListener("transitionend", handleTransitionSettled, true);
       document.removeEventListener("transitioncancel", handleTransitionSettled, true);
@@ -701,6 +733,11 @@ function isOccludedFolderTarget(
 // attribute writes — nothing reads data-interactive-pointer).
 let litAffordanceTargets = new Set<HTMLElement>();
 
+function writeInteractivePointerPosition(target: HTMLElement, localX: number, localY: number) {
+  target.style.setProperty("--interactive-pointer-x", `${localX.toFixed(1)}px`);
+  target.style.setProperty("--interactive-pointer-y", `${localY.toFixed(1)}px`);
+}
+
 function updateInteractiveAffordancePointers(clientX: number, clientY: number) {
   const index = resolveAffordanceTargetIndex();
   const maxDistance = pointerEdgeProximity();
@@ -796,8 +833,7 @@ function updateInteractiveAffordancePointers(clientX: number, clientY: number) {
       target.style.setProperty("--interactive-pointer-left", `${-insets[3]}px`);
       measuredBorderInsetTargets.add(target);
     }
-    target.style.setProperty("--interactive-pointer-x", `${localX.toFixed(1)}px`);
-    target.style.setProperty("--interactive-pointer-y", `${localY.toFixed(1)}px`);
+    writeInteractivePointerPosition(target, localX, localY);
     target.style.setProperty("--interactive-pointer-opacity", "1");
     nextLit.add(target);
   }
